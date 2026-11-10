@@ -18,6 +18,7 @@
     "build:skill": "node packaging/build-skill.mjs",
     "release:cli:check": "node scripts/release-cli-check.mjs",
     "eval:context-window": "node scripts/context-window-ab-eval.mjs",
+    "bench:hermes": "node scripts/hermes-cli-benchmark.mjs",
     "publish:skill": "npm run build:skill && packaging/publish-skill.sh"
   },
   "devDependencies": {
