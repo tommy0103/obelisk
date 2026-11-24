@@ -23,6 +23,7 @@ import type { KiroDatabaseOpener } from './providers/kiro.ts';
 import type { MinimaxDatabaseOpener } from './providers/minimax.ts';
 import type { OpencodeDatabaseOpener } from './providers/opencode.ts';
 import type { DevinDatabaseOpener } from './providers/devin.ts';
+import type { AntigravityCliDatabaseOpener } from './providers/antigravity-cli.ts';
 
 export type PersistedProviderSettings = Record<string, unknown> & {
   providerRoots?: Record<string, unknown>;
@@ -248,6 +249,7 @@ export function createConfiguredBuiltinProviderRuntime(
     openMinimaxDatabase,
     openOpencodeDatabase,
     openDevinDatabase,
+    openAntigravityCliDatabase,
   }: {
     homeDir?: string;
     codexHomeDir?: string;
@@ -260,9 +262,10 @@ export function createConfiguredBuiltinProviderRuntime(
     openMinimaxDatabase?: MinimaxDatabaseOpener;
     openOpencodeDatabase?: OpencodeDatabaseOpener;
     openDevinDatabase?: DevinDatabaseOpener;
+    openAntigravityCliDatabase?: AntigravityCliDatabaseOpener;
   } = {},
 ): { roots: Record<string, string>; registry: ProviderRegistry } {
-  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase });
+  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityCliDatabase });
   const roots = resolveProviderRoots(defaults, persisted, { homeDir, codexHomeDir });
   const codexConfiguredRoots = resolveCodexConfiguredRoots(persisted, { homeDir: codexHomeDir });
   const codexInvalidArray = (
@@ -292,7 +295,7 @@ export function createConfiguredBuiltinProviderRuntime(
       ...(opencodeUsesAutomaticRoots ? { opencode: undefined } : {}),
     },
     {
-      cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase,
+      cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityCliDatabase,
       copilotUserDataRoots,
       claudeSourceRoots,
       claudeDefaultRoot,
