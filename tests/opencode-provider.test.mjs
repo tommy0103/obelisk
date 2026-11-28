@@ -2193,24 +2193,24 @@ test('WAL checkpoint reconciles once without retracting equal canonical records 
   } finally { source.db.close(); idx.close(); }
 });
 
-test('a source update between discovery and parse rolls back the unit and retries a fresh observation', () => {
+test('a body-only update between discovery and parse is published from the parse snapshot', () => {
   const source = upstreamStore('v2.0.32'); upstreamSession(source.db, 's', 'session_v2');
   upstreamMessage(source.db, 's', 'm', 'user', 0, { text: 'last-good' });
   const idx = indexFixture(source.provider);
   try {
-    idx.run(); const before = idx.db.prepare("SELECT * FROM index_state WHERE jsonl_path NOT LIKE '__opencode_observation%' ORDER BY jsonl_path").all();
+    idx.run();
     source.db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'intermediate' }));
     const plan = createProviderIndexPlan(idx.db, createProviderRegistry([source.provider]));
     source.db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'fresh' }));
-    const errors = [];
     const result = indexProviderPlan({ db: idx.db, plan,
-      runTransaction: (_label, work) => runWriteTransaction(idx.db, work), onError: e => { errors.push(e); return 'skip'; } });
-    assert.equal(result.complete, false);
-    assert.equal(errors[0].name, 'RetryableSourceReadError'); assert.equal(errors[0].sourcePath, source.path);
-    assert.deepEqual(idx.db.prepare("SELECT * FROM index_state WHERE jsonl_path NOT LIKE '__opencode_observation%' ORDER BY jsonl_path").all(), before);
-    assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'last-good');
-    assert.equal(idx.run().result.complete, true);
+      runTransaction: (_label, work) => runWriteTransaction(idx.db, work), onError: (error) => { throw error; } });
+    assert.equal(result.complete, true);
     assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'fresh');
+    // The cursor carries the stamp sampled before that update, so a later
+    // body-only rewrite is still an unexplained write on the next discovery.
+    source.db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'later' }));
+    assert.equal(idx.run().result.complete, true);
+    assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'later');
   } finally { source.db.close(); idx.close(); }
 });
 
@@ -2324,4 +2324,49 @@ test('large replay batches read the pending observation once and use bounded cur
     assert.equal(pendingReads, 1, 'full pending list is verified once, not once per session');
     assert.ok(controlBytes < sessions * 512, `bounded control bytes per session: ${controlBytes}`);
   } finally { source.db.close(); db.close(); }
+});
+
+test('a session that keeps being written does not stop other sessions from being indexed', () => {
+  const source = upstreamStore('v2.0.32');
+  for (const id of ['quiet', 'busy']) {
+    upstreamSession(source.db, id, 'session_v2'); upstreamMessage(source.db, id, `${id}-0`, 'user', 0, { text: `${id} first` });
+  }
+  const idx = indexFixture(source.provider);
+  const texts = () => idx.db.prepare('SELECT text FROM messages ORDER BY text').all().map(row => row.text);
+  try {
+    idx.run();
+    upstreamMessage(source.db, 'quiet', 'quiet-1', 'user', 1, { text: 'quiet second' });
+    const plan = createProviderIndexPlan(idx.db, createProviderRegistry([source.provider]));
+    // OpenCode appends to the live session after discovery and before any unit is parsed.
+    upstreamMessage(source.db, 'busy', 'busy-1', 'user', 1, { text: 'busy second' });
+    indexProviderPlan({ db: idx.db, plan,
+      runTransaction: (_label, work) => runWriteTransaction(idx.db, work), onError: () => 'skip' });
+    assert.ok(texts().includes('quiet second'), 'the session nobody wrote to during the run is indexed in that run');
+    assert.equal(idx.run().result.complete, true);
+    assert.deepEqual(texts(), ['busy first', 'busy second', 'quiet first', 'quiet second']);
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('a store write while discovery reads the inventory does not discard that inventory', () => {
+  const source = upstreamStore('v2.0.32');
+  for (const id of ['quiet', 'busy']) {
+    upstreamSession(source.db, id, 'session_v2'); upstreamMessage(source.db, id, `${id}-0`, 'user', 0, { text: `${id} first` });
+  }
+  let writes = 0;
+  const provider = createOpencodeProvider({ rootDir: source.dir, openDatabase: path => {
+    const db = openOpencodeDatabaseWithNodeSqlite(path);
+    return { prepare: sql => db.prepare(sql), close: () => db.close(), exec: sql => {
+      db.exec(sql);
+      // OpenCode commits to the live session between the provider's file sample and its snapshot.
+      if (sql === 'BEGIN' && writes === 0) upstreamMessage(source.db, 'busy', `busy-${++writes}`, 'user', writes, { text: 'busy second' });
+    } };
+  } });
+  const idx = indexFixture(provider);
+  try {
+    const { plan, result } = idx.run();
+    assert.equal(writes, 1);
+    assert.deepEqual(plan.inventoryIssues, []);
+    assert.equal(result.complete, true);
+    assert.ok(idx.db.prepare('SELECT text FROM messages').all().some(row => row.text === 'quiet first'));
+  } finally { source.db.close(); idx.close(); }
 });

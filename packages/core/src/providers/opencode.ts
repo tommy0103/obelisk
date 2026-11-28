@@ -150,7 +150,6 @@ interface OpencodeSessionMeta {
   format: 'v1' | 'v2';
   dbPath: string;
   rawSessionId: string;
-  manifest: string;
   revision: number;
   store: StoreObservation;
   reason: 'changed-session' | 'source-replaced' | 'unexplained-write' | 'cursor-upgrade';
@@ -219,6 +218,10 @@ function discoverAtStore(
 
   try {
     sourceTables(db); // Initialize SQLite's read-only WAL coordination before sampling files.
+    // Sampled before the snapshot begins, so the stamp is never newer than what
+    // any later parse reads: a write after this point shows up as a different
+    // stamp on the next discovery. A live store commits every few seconds, so
+    // requiring the stamp to hold still for the rest of the run can never pass.
     const physical = storePhysicalState(dbPath);
     db.exec('BEGIN');
     try {
@@ -226,9 +229,6 @@ function discoverAtStore(
       const schema = transcriptSchema(db);
       const store: StoreObservation = { ...physical, schema };
       const sessionsMap = observeSessions(db, tables);
-      if (storePhysicalState(dbPath).stamp !== store.stamp) {
-        throw new RetryableSourceReadError(dbPath, 'opencode: source changed during inventory');
-      }
 
       const units: IndexUnit[] = [];
       const liveSessionIds = new Set<string>();
@@ -312,7 +312,6 @@ function discoverAtStore(
             format: entry.format,
             dbPath,
             rawSessionId: session.id,
-            manifest: entry.manifest,
             revision,
             store,
             reason: state === null ? 'cursor-upgrade' : replaced ? 'source-replaced' : reconcile ? 'unexplained-write' : 'changed-session',
@@ -496,12 +495,9 @@ function* parse(
       const physical = storePhysicalState(meta.dbPath);
       db.exec('BEGIN');
       try {
-        const tables = sourceTables(db);
-        const current = observeSessions(db, tables);
-        const inventory = digest([...current].map(([id, e]) => [id, e.manifest]).sort((a, b) => a[0]!.localeCompare(b[0]!)));
-        if (inventory !== meta.observation.inventory || transcriptSchema(db) !== meta.observation.store.schema
-          || physical.identity !== meta.observation.store.identity || physical.stamp !== meta.observation.store.stamp
-          || storePhysicalState(meta.dbPath).stamp !== physical.stamp) {
+        sourceTables(db);
+        if (transcriptSchema(db) !== meta.observation.store.schema
+          || physical.identity !== meta.observation.store.identity) {
           throw new RetryableSourceReadError(meta.dbPath, 'opencode: source changed before observation commit');
         }
         return encodeStoreCursor(meta.observation);
@@ -544,9 +540,6 @@ function* parse(
       if (exists) {
         throw new RetryableSourceReadError(meta.dbPath, `opencode: session still present during tombstone parse: ${unit.sessionId}`);
       }
-      if (storePhysicalState(meta.dbPath).stamp !== tombstonePhysical.stamp) {
-        throw new RetryableSourceReadError(meta.dbPath, 'opencode: source changed during tombstone verification');
-      }
       db.exec('COMMIT');
       return TOMBSTONE_CURSOR;
     } finally {
@@ -566,9 +559,12 @@ function* parse(
     try {
       const tables = sourceTables(db);
       const entry = observeSession(db, tables, meta.rawSessionId);
-      if (entry === undefined || entry.manifest !== meta.manifest
-        || transcriptSchema(db) !== meta.store.schema || physical.identity !== meta.store.identity
-        || physical.stamp !== meta.store.stamp) {
+      // The discovered manifest only says why this session is worth reading. What
+      // is published is this snapshot, so only the facts the unit was planned
+      // from have to hold: a live store keeps writing between discovery and parse.
+      if (entry === undefined || entry.format !== meta.format || entry.isSubagent !== (unit.isSubagent ?? false)
+        || (projectSlugFromPath(normalizeObservedCwd(entry.row.directory)) ?? undefined) !== unit.project
+        || transcriptSchema(db) !== meta.store.schema || physical.identity !== meta.store.identity) {
         throw new RetryableSourceReadError(meta.dbPath, `opencode: source changed before parse: ${meta.rawSessionId}`);
       }
       const generator = entry.format === 'v2'
@@ -576,9 +572,6 @@ function* parse(
       const records: TranscriptRecord[] = [];
       let step = generator.next();
       while (!step.done) { records.push(step.value); step = generator.next(); }
-      if (storePhysicalState(meta.dbPath).stamp !== meta.store.stamp) {
-        throw new RetryableSourceReadError(meta.dbPath, `opencode: source changed during parse: ${meta.rawSessionId}`);
-      }
       if (meta.reconcileFingerprint === undefined || meta.reconcileFingerprint !== step.value) {
         if (meta.reconcileFingerprint !== undefined) yield { kind: 'delete-session', sessionId: unit.sessionId };
         yield* records;

@@ -147,9 +147,13 @@ keeps failed reconciliation units pending across partial commits and restart.
 No shared checkpoint or fake canonical session was needed. Related children replay
 when a parent can be retracted, preserving links removed by destination cascades.
 
-Read-only WAL initialization occurs before sampling the physical files; sampling
-then brackets the SQLite snapshot. Parse checks the discovered manifest/schema/
-physical observation and buffers projection before publishing. Instability uses a
+Read-only WAL initialization occurs before sampling the physical files, and the
+sample precedes the SQLite snapshot, so the recorded stamp is never newer than
+what a later parse reads. Parse publishes its own snapshot: it checks the store
+identity, schema and the facts the unit was planned from (format, sub-agent
+status, project), not that the store stood still since discovery, and buffers
+projection before publishing. A live store commits between discovery and parse
+on every run (#255). Instability uses a
 provider-neutral RetryableSourceReadError; both indexers feed it into the existing
 bounded inventory retry path, including strict rebuild failures.
 
