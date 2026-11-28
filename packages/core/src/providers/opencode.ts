@@ -150,6 +150,8 @@ interface OpencodeSessionMeta {
   format: 'v1' | 'v2';
   dbPath: string;
   rawSessionId: string;
+  /** Parent the unit was ordered and scheduled under; parse refuses another one. */
+  parentId: string | null;
   revision: number;
   store: StoreObservation;
   reason: 'changed-session' | 'source-replaced' | 'unexplained-write' | 'cursor-upgrade';
@@ -312,6 +314,7 @@ function discoverAtStore(
             format: entry.format,
             dbPath,
             rawSessionId: session.id,
+            parentId: session.parent_id,
             revision,
             store,
             reason: state === null ? 'cursor-upgrade' : replaced ? 'source-replaced' : reconcile ? 'unexplained-write' : 'changed-session',
@@ -540,6 +543,11 @@ function* parse(
       if (exists) {
         throw new RetryableSourceReadError(meta.dbPath, `opencode: session still present during tombstone parse: ${unit.sessionId}`);
       }
+      // WAL lets another connection restore the session after this snapshot was
+      // taken. The window is this one probe, not the run, so a live store passes.
+      if (storePhysicalState(meta.dbPath).stamp !== tombstonePhysical.stamp) {
+        throw new RetryableSourceReadError(meta.dbPath, 'opencode: source changed during tombstone verification');
+      }
       db.exec('COMMIT');
       return TOMBSTONE_CURSOR;
     } finally {
@@ -563,6 +571,7 @@ function* parse(
       // is published is this snapshot, so only the facts the unit was planned
       // from have to hold: a live store keeps writing between discovery and parse.
       if (entry === undefined || entry.format !== meta.format || entry.isSubagent !== (unit.isSubagent ?? false)
+        || entry.row.parent_id !== meta.parentId
         || (projectSlugFromPath(normalizeObservedCwd(entry.row.directory)) ?? undefined) !== unit.project
         || transcriptSchema(db) !== meta.store.schema || physical.identity !== meta.store.identity) {
         throw new RetryableSourceReadError(meta.dbPath, `opencode: source changed before parse: ${meta.rawSessionId}`);

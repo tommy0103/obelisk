@@ -16,6 +16,7 @@ import { persist } from '../packages/core/src/persist.ts';
 import {
   createProviderIndexPlan,
   indexProviderPlan,
+  indexProviderPlanStrict,
   readRecentTranscriptHints,
 } from '../packages/core/src/provider-indexing.ts';
 import { runWriteTransaction } from '../packages/core/src/tx.ts';
@@ -2368,5 +2369,76 @@ test('a store write while discovery reads the inventory does not discard that in
     assert.deepEqual(plan.inventoryIssues, []);
     assert.equal(result.complete, true);
     assert.ok(idx.db.prepare('SELECT text FROM messages').all().some(row => row.text === 'quiet first'));
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('a message appended to a scheduled session after discovery is published by that strict run', () => {
+  const source = upstreamStore('v2.0.32'); upstreamSession(source.db, 's', 'session_v2');
+  upstreamMessage(source.db, 's', 'm0', 'user', 0, { text: 'old' });
+  const idx = indexFixture(source.provider);
+  try {
+    idx.run();
+    upstreamMessage(source.db, 's', 'm1', 'user', 1, { text: 'planned' });
+    const plan = createProviderIndexPlan(idx.db, createProviderRegistry([source.provider]));
+    upstreamMessage(source.db, 's', 'm2', 'user', 2, { text: 'appended' });
+    const result = runWriteTransaction(idx.db, () => indexProviderPlanStrict({ db: idx.db, plan }));
+    assert.equal(result.complete, true);
+    assert.deepEqual(idx.db.prepare('SELECT text FROM messages ORDER BY timestamp, uuid').all().map(row => row.text).sort(),
+      ['appended', 'old', 'planned']);
+    assert.equal(transcriptItems(idx.run().plan.items).length, 0, 'the cursor describes the snapshot that was published');
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('a sub-agent session re-imported under another parent after discovery is retried, and converges to a fresh build', () => {
+  const source = upstreamStore('v2.0.32');
+  const child = (id, parent) => { upstreamSession(source.db, id, 'session_v2', parent); upstreamMessage(source.db, id, `m${id}`, 'user', 0, { text: id }); };
+  child('a', null); child('c', 'a'); child('z', 'a');
+  const idx = indexFixture(source.provider);
+  const links = db => db.prepare('SELECT agent_id, session_id FROM subagents ORDER BY agent_id').all();
+  try {
+    idx.run();
+    upstreamMessage(source.db, 'a', 'ma1', 'user', 1, { text: 'a again' });
+    const plan = createProviderIndexPlan(idx.db, createProviderRegistry([source.provider]));
+    assert.equal(transcriptItems(plan.items).length, 3, 'the parent replay schedules both children');
+    source.db.prepare('DELETE FROM session_message WHERE session_id=?').run('c');
+    source.db.prepare('DELETE FROM session_v2 WHERE id=?').run('c');
+    child('c', 'z');
+    const result = indexProviderPlan({ db: idx.db, plan,
+      runTransaction: (_label, work) => runWriteTransaction(idx.db, work), onError: () => 'skip' });
+    assert.equal(result.complete, false, 'c was ordered and scheduled under a, so its unit cannot publish it under z');
+    for (let pass = 0; pass < 3 && idx.run().plan.items.length > 0; pass++);
+    const fresh = indexFixture(source.provider);
+    try {
+      fresh.run();
+      assert.equal(links(fresh.db).length, 2);
+      assert.deepEqual(links(idx.db), links(fresh.db));
+    } finally { fresh.close(); }
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('a session restored while its tombstone is being verified keeps its last-good rows', () => {
+  const source = upstreamStore('v2.0.32');
+  const insert = () => { upstreamSession(source.db, 's', 'session_v2'); upstreamMessage(source.db, 's', 'm', 'user', 0, { text: 'last-good' }); };
+  insert();
+  let restore = false; let restored = 0;
+  const provider = createOpencodeProvider({ rootDir: source.dir, openDatabase: path => {
+    const db = openOpencodeDatabaseWithNodeSqlite(path);
+    return { exec: sql => db.exec(sql), close: () => db.close(), prepare: sql => {
+      // The read snapshot is pinned by the schema read; the probe below still sees the deleted state.
+      if (restore && restored === 0 && sql.startsWith('SELECT 1 FROM session_v2')) { restored++; insert(); }
+      return db.prepare(sql);
+    } };
+  } });
+  const idx = indexFixture(provider);
+  try {
+    idx.run();
+    source.db.prepare('DELETE FROM session_message').run(); source.db.prepare('DELETE FROM session_v2').run();
+    const plan = createProviderIndexPlan(idx.db, createProviderRegistry([provider]));
+    restore = true;
+    const result = indexProviderPlan({ db: idx.db, plan,
+      runTransaction: (_label, work) => runWriteTransaction(idx.db, work), onError: () => 'skip' });
+    assert.equal(restored, 1);
+    assert.equal(result.complete, false);
+    assert.equal(idx.db.prepare('SELECT text FROM messages').get()?.text, 'last-good');
   } finally { source.db.close(); idx.close(); }
 });
