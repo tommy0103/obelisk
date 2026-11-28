@@ -2385,7 +2385,12 @@ test('a message appended to a scheduled session after discovery is published by 
     assert.equal(result.complete, true);
     assert.deepEqual(idx.db.prepare('SELECT text FROM messages ORDER BY timestamp, uuid').all().map(row => row.text).sort(),
       ['appended', 'old', 'planned']);
-    assert.equal(transcriptItems(idx.run().plan.items).length, 0, 'the cursor describes the snapshot that was published');
+    // Nothing but the body changes after the run. The cursor must not claim the
+    // metadata it read past discovery, or this rewrite has no trigger left.
+    source.db.prepare('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({ text: 'rewritten' }), 'm2');
+    for (let pass = 0; pass < 3 && idx.run().plan.items.length > 0; pass++);
+    assert.deepEqual(idx.db.prepare('SELECT text FROM messages').all().map(row => row.text).sort(), ['old', 'planned', 'rewritten']);
+    assert.equal(idx.run().plan.items.length, 0);
   } finally { source.db.close(); idx.close(); }
 });
 

@@ -152,6 +152,7 @@ interface OpencodeSessionMeta {
   rawSessionId: string;
   /** Parent the unit was ordered and scheduled under; parse refuses another one. */
   parentId: string | null;
+  manifest: string;
   revision: number;
   store: StoreObservation;
   reason: 'changed-session' | 'source-replaced' | 'unexplained-write' | 'cursor-upgrade';
@@ -315,6 +316,7 @@ function discoverAtStore(
             dbPath,
             rawSessionId: session.id,
             parentId: session.parent_id,
+            manifest: entry.manifest,
             revision,
             store,
             reason: state === null ? 'cursor-upgrade' : replaced ? 'source-replaced' : reconcile ? 'unexplained-write' : 'changed-session',
@@ -585,8 +587,12 @@ function* parse(
         if (meta.reconcileFingerprint !== undefined) yield { kind: 'delete-session', sessionId: unit.sessionId };
         yield* records;
       }
+      // Acknowledge the manifest discovery observed, not the newer one this
+      // snapshot may hold: the store observation still lists the discovered
+      // one, so metadata that moved in between must stay a pending difference
+      // or a later body-only rewrite would have nothing left to trigger it.
       return encodeCursor(entry.row.time_updated ?? 0, {
-        manifest: entry.manifest, revision: meta.revision, store: meta.store, fingerprint: step.value,
+        manifest: meta.manifest, revision: meta.revision, store: meta.store, fingerprint: step.value,
       });
     } finally {
       db.exec('COMMIT');
