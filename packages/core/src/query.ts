@@ -104,10 +104,15 @@ function normalizeOpts(optsOrScalar: QueryOptions | string | number | null | und
   return optsOrScalar;
 }
 
-// A CLI query runs in a VM with separate Object and Function prototypes.
-const intrinsicOptionPrototypeNames = new Map([Object, Function].map(constructor => [
-  Function.prototype.toString.call(constructor),
-  new Set(Object.getOwnPropertyNames(constructor.prototype)),
+// A CLI query runs in a VM with separate intrinsic prototypes.
+const intrinsicOptionPrototypeNames = new Map([
+  Object.prototype,
+  Function.prototype,
+  Object.getPrototypeOf(function* () {}),
+  Object.getPrototypeOf(async function* () {}),
+].map(prototype => [
+  Function.prototype.toString.call(prototype.constructor),
+  new Set(Object.getOwnPropertyNames(prototype)),
 ]));
 const callableMetadataNames = new Set(['name', 'length', 'prototype', 'arguments', 'caller']);
 

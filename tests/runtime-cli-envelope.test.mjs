@@ -125,6 +125,7 @@ test('--query rejects unsupported scope and bounds before returning broader data
     ['search', 'branch', "search('needle', Object.defineProperty({}, 'branch', { value: 'main' }))"],
     ['search', 'branch', "search('needle', Object.defineProperty(() => {}, 'branch', { value: 'main' }))"],
     ['search', 'branch', "search('needle', Object.setPrototypeOf(() => {}, { branch: 'main' }))"],
+    ['search', 'branch', "search('needle', Object.defineProperty(function* () {}, 'branch', { value: 'main' }))"],
     ['fileHistory', 'sessionId', "fileHistory('/repo/app.py', { sessionId: 'target-session' })"],
     ['fileHistory', 'project', "fileHistory('/repo/app.py', { project: '%target%' })"],
     ['fileHistory', 'project', "fileHistory('/repo/app.py', Object.assign(Object.create(null), { project: '%target%' }))"],
@@ -151,12 +152,14 @@ test('--query applies supported scope from class, null-prototype, and callable o
   writeFileSync(scriptPath, `
     const classOptions = new class { get sessionId() { return 'target-session'; } };
     const bareOptions = Object.assign(Object.create(null), { sessionId: 'target-session' });
-    const callableOptions = Object.assign(function () {}, { sessionId: 'target-session' });
-    return [classOptions, bareOptions, callableOptions].map(opts => search('needle', opts).map(hit => hit.message.uuid));
+    function* generator() {}
+    const callables = [function () {}, async function () {}, generator, async function* () {}, generator.bind(null)];
+    const callableOptions = callables.map(fn => Object.assign(fn, { sessionId: 'target-session' }));
+    return [classOptions, bareOptions, ...callableOptions].map(opts => search('needle', opts).map(hit => hit.message.uuid));
   `);
   const result = runRuntime(['--query', scriptPath], { home });
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.deepEqual(JSON.parse(result.stdout), [['target-1'], ['target-1'], ['target-1']]);
+  assert.deepEqual(JSON.parse(result.stdout), Array.from({ length: 7 }, () => ['target-1']));
 });
 
 test('--query exposes bounded messages and preserves compatibility globals in the built CLI', () => {
