@@ -289,10 +289,9 @@ These helpers are convenience accessors over the same SQLite structure. They do
 not replace `sql()`, but they are the default first-pass surface. Use `sql()`
 when you need an exact aggregation or a join the helper does not expose.
 
-All list helpers accept a bounded `limit`. Many also accept:
-`{ project, after, before, sessionId, sessions, branch, source }`. Check
-`references/api-reference.md` or a tiny sample before relying on less common
-filters or return fields.
+Check `references/api-reference.md` for the options each helper supports.
+`thread()` retrieves the complete session with the requested visibility and
+meta filters. Use `search()` or `sql()` with a limit for bounded retrieval.
 
 - `overview(opts?)` -- compact orientation map. Returns current cwd/project if knowable, the invoking session id (`current.session_id`) when the invocation nonce resolved, global project/source counts, and current-project recent sessions plus memory records. It is a map, not evidence.
 - `sessions(opts?)` -- session rows, newest first. `project` is a SQL `LIKE` pattern. `message_count` counts the visible canonical transcript; inactive and hidden records are excluded. The invoking session row carries `is_invoking: true`.

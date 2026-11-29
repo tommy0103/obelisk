@@ -58,6 +58,19 @@ interface MessageQueryOptions {
   includeSession?: boolean;
 }
 
+const QUERY_OPTION_KEYS = {
+  search: [
+    'limit', 'sessionId', 'project', 'projectPath', 'after', 'before', 'cwd', 'source',
+    'includeMeta', 'includeInactive', 'contextLimit', 'snippetTokens', 'fallback',
+  ],
+  messages: [
+    'uuid', 'around', 'sessionId', 'relation', 'beforeCount', 'afterCount', 'after', 'before',
+    'limit', 'cursor', 'agentId', 'contentTypes', 'includeMeta', 'includeInactive', 'includeSession',
+  ],
+  thread: ['includeMeta', 'includeInactive'],
+  fileHistory: ['limit', 'after', 'before', 'source', 'includeInactive'],
+} as const;
+
 interface ColumnAliases {
   sessionId: string;
   project: string;
@@ -89,6 +102,13 @@ function normalizeOpts(optsOrScalar: QueryOptions | string | number | null | und
   if (typeof optsOrScalar === 'string') return { [scalarKey]: optsOrScalar };
   if (typeof optsOrScalar === 'number') return { limit: optsOrScalar };
   return optsOrScalar;
+}
+
+function assertSupportedOptions(helper: keyof typeof QUERY_OPTION_KEYS, opts: object | null): void {
+  const allowed: readonly string[] = QUERY_OPTION_KEYS[helper];
+  for (const key of Object.keys(opts ?? {})) {
+    if (!allowed.includes(key)) throw new TypeError(`${helper}() does not support option ${key}`);
+  }
 }
 
 function assertNonNegativeLimit(value: number, label: string): void {
@@ -347,6 +367,7 @@ function createQueryApi(
   };
 
   const search = (text: string, opts: QueryOptions = {}) => {
+    assertSupportedOptions('search', opts);
     const {
       limit = 20,
       sessionId,
@@ -508,11 +529,7 @@ function createQueryApi(
     if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
       throw new TypeError('messages() requires uuid, around, or sessionId');
     }
-    const allowed = new Set(['uuid', 'around', 'sessionId', 'relation', 'beforeCount', 'afterCount',
-      'after', 'before', 'limit', 'cursor', 'agentId', 'contentTypes', 'includeMeta', 'includeInactive', 'includeSession']);
-    for (const key of Object.keys(opts)) {
-      if (!allowed.has(key)) throw new TypeError(`messages() does not support option ${key}`);
-    }
+    assertSupportedOptions('messages', opts);
     const locators = ['uuid', 'around', 'sessionId'].filter(key => key in opts);
     if (locators.length !== 1) throw new TypeError('messages() requires exactly one of uuid, around, or sessionId');
     const mode = locators[0];
@@ -650,6 +667,7 @@ function createQueryApi(
   };
 
   const thread = (sid: string, opts: QueryOptions = {}) => {
+    assertSupportedOptions('thread', opts);
     const includeMeta = opts?.includeMeta === true;
     const includeInactive = opts?.includeInactive === true;
     const metaClause = includeMeta ? '' : 'AND COALESCE(is_meta,0)=0';
@@ -706,6 +724,7 @@ function createQueryApi(
   };
 
   const fileHistory = (fp: string, opts: QueryOptions = {}) => {
+    assertSupportedOptions('fileHistory', opts);
     const { limit = 200, after, before, source, includeInactive = false } = opts;
     assertNonNegativeLimit(limit, 'fileHistory() limit');
     let where = `tc.file_path=? AND ${visibilitySql('m', includeInactive)}`;
