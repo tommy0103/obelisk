@@ -104,9 +104,38 @@ function normalizeOpts(optsOrScalar: QueryOptions | string | number | null | und
   return optsOrScalar;
 }
 
-function assertSupportedOptions(helper: keyof typeof QUERY_OPTION_KEYS, opts: object | null): void {
+const objectPrototypeNames = new Set(Object.getOwnPropertyNames(Object.prototype));
+const objectConstructorSource = Function.prototype.toString.call(Object);
+
+function* queryOptionNames(opts: object | null): Iterable<string> {
+  if (opts === null || typeof opts !== 'object') {
+    yield* Object.keys(opts ?? {});
+    return;
+  }
+
+  const visited = new Set<object>();
+  for (let owner: object | null = opts; owner !== null;) {
+    if (visited.has(owner)) throw new TypeError('Query options have a cyclic prototype chain');
+    visited.add(owner);
+    const parent: object | null = Object.getPrototypeOf(owner);
+    const constructor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
+    const isConstructorPrototype = owner !== opts && typeof constructor === 'function'
+      && Object.getOwnPropertyDescriptor(constructor, 'prototype')?.value === owner;
+    // CLI query scripts run in a VM with its own Object.prototype.
+    const isObjectPrototype = isConstructorPrototype && parent === null
+      && Function.prototype.toString.call(constructor) === objectConstructorSource;
+    for (const name of Object.getOwnPropertyNames(owner)) {
+      if (isConstructorPrototype && name === 'constructor') continue;
+      if (isObjectPrototype && objectPrototypeNames.has(name)) continue;
+      yield name;
+    }
+    owner = parent;
+  }
+}
+
+function assertSupportedOptions(helper: keyof typeof QUERY_OPTION_KEYS, keys: Iterable<string>): void {
   const allowed: readonly string[] = QUERY_OPTION_KEYS[helper];
-  for (const key of Object.keys(opts ?? {})) {
+  for (const key of keys) {
     if (!allowed.includes(key)) throw new TypeError(`${helper}() does not support option ${key}`);
   }
 }
@@ -367,7 +396,7 @@ function createQueryApi(
   };
 
   const search = (text: string, opts: QueryOptions = {}) => {
-    assertSupportedOptions('search', opts);
+    assertSupportedOptions('search', queryOptionNames(opts));
     const {
       limit = 20,
       sessionId,
@@ -529,7 +558,7 @@ function createQueryApi(
     if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
       throw new TypeError('messages() requires uuid, around, or sessionId');
     }
-    assertSupportedOptions('messages', opts);
+    assertSupportedOptions('messages', Object.keys(opts));
     const locators = ['uuid', 'around', 'sessionId'].filter(key => key in opts);
     if (locators.length !== 1) throw new TypeError('messages() requires exactly one of uuid, around, or sessionId');
     const mode = locators[0];
@@ -667,7 +696,7 @@ function createQueryApi(
   };
 
   const thread = (sid: string, opts: QueryOptions = {}) => {
-    assertSupportedOptions('thread', opts);
+    assertSupportedOptions('thread', queryOptionNames(opts));
     const includeMeta = opts?.includeMeta === true;
     const includeInactive = opts?.includeInactive === true;
     const metaClause = includeMeta ? '' : 'AND COALESCE(is_meta,0)=0';
@@ -724,7 +753,7 @@ function createQueryApi(
   };
 
   const fileHistory = (fp: string, opts: QueryOptions = {}) => {
-    assertSupportedOptions('fileHistory', opts);
+    assertSupportedOptions('fileHistory', queryOptionNames(opts));
     const { limit = 200, after, before, source, includeInactive = false } = opts;
     assertNonNegativeLimit(limit, 'fileHistory() limit');
     let where = `tc.file_path=? AND ${visibilitySql('m', includeInactive)}`;

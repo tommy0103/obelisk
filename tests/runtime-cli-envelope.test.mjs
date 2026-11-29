@@ -121,13 +121,17 @@ test('--query rejects unsupported scope and bounds before returning broader data
   for (const [helper, option, script] of [
     ['search', 'sessions', "search('needle', { sessions: ['target-session'], limit: 10 })"],
     ['search', 'branch', "search('needle', { branch: 'main', limit: 10 })"],
+    ['search', 'branch', "search('needle', Object.create({ branch: 'main' }))"],
+    ['search', 'branch', "search('needle', Object.defineProperty({}, 'branch', { value: 'main' }))"],
     ['fileHistory', 'sessionId', "fileHistory('/repo/app.py', { sessionId: 'target-session' })"],
     ['fileHistory', 'project', "fileHistory('/repo/app.py', { project: '%target%' })"],
+    ['fileHistory', 'project', "fileHistory('/repo/app.py', Object.assign(Object.create(null), { project: '%target%' }))"],
     ['thread', 'limit', "thread('target-session', { limit: 1 })"],
     ['thread', 'after', "thread('target-session', { after: '2026-09-28T10:00:00Z' })"],
     ['thread', 'unknown', "thread('target-session', { unknown: true })"],
+    ['thread', 'limit', "thread('target-session', new class { get limit() { return 1; } })"],
   ]) {
-    await t.test(`${helper}() rejects ${option}`, () => {
+    await t.test(script, () => {
       writeFileSync(scriptPath, `return ${script};`);
       const result = runRuntime(['--query', scriptPath], { home });
 
@@ -137,6 +141,19 @@ test('--query rejects unsupported scope and bounds before returning broader data
       assert.equal(typeof payload.stack, 'string');
     });
   }
+});
+
+test('--query applies supported scope from a class getter or a null-prototype object', () => {
+  const { home } = populatedSearchHome();
+  const scriptPath = join(home, 'inherited-search-scope.mjs');
+  writeFileSync(scriptPath, `
+    const classOptions = new class { get sessionId() { return 'target-session'; } };
+    const bareOptions = Object.assign(Object.create(null), { sessionId: 'target-session' });
+    return [classOptions, bareOptions].map(opts => search('needle', opts).map(hit => hit.message.uuid));
+  `);
+  const result = runRuntime(['--query', scriptPath], { home });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout), [['target-1'], ['target-1']]);
 });
 
 test('--query exposes bounded messages and preserves compatibility globals in the built CLI', () => {
