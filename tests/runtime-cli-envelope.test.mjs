@@ -123,6 +123,8 @@ test('--query rejects unsupported scope and bounds before returning broader data
     ['search', 'branch', "search('needle', { branch: 'main', limit: 10 })"],
     ['search', 'branch', "search('needle', Object.create({ branch: 'main' }))"],
     ['search', 'branch', "search('needle', Object.defineProperty({}, 'branch', { value: 'main' }))"],
+    ['search', 'branch', "search('needle', Object.defineProperty(() => {}, 'branch', { value: 'main' }))"],
+    ['search', 'branch', "search('needle', Object.setPrototypeOf(() => {}, { branch: 'main' }))"],
     ['fileHistory', 'sessionId', "fileHistory('/repo/app.py', { sessionId: 'target-session' })"],
     ['fileHistory', 'project', "fileHistory('/repo/app.py', { project: '%target%' })"],
     ['fileHistory', 'project', "fileHistory('/repo/app.py', Object.assign(Object.create(null), { project: '%target%' }))"],
@@ -143,17 +145,18 @@ test('--query rejects unsupported scope and bounds before returning broader data
   }
 });
 
-test('--query applies supported scope from a class getter or a null-prototype object', () => {
+test('--query applies supported scope from class, null-prototype, and callable options', () => {
   const { home } = populatedSearchHome();
   const scriptPath = join(home, 'inherited-search-scope.mjs');
   writeFileSync(scriptPath, `
     const classOptions = new class { get sessionId() { return 'target-session'; } };
     const bareOptions = Object.assign(Object.create(null), { sessionId: 'target-session' });
-    return [classOptions, bareOptions].map(opts => search('needle', opts).map(hit => hit.message.uuid));
+    const callableOptions = Object.assign(function () {}, { sessionId: 'target-session' });
+    return [classOptions, bareOptions, callableOptions].map(opts => search('needle', opts).map(hit => hit.message.uuid));
   `);
   const result = runRuntime(['--query', scriptPath], { home });
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.deepEqual(JSON.parse(result.stdout), [['target-1'], ['target-1']]);
+  assert.deepEqual(JSON.parse(result.stdout), [['target-1'], ['target-1'], ['target-1']]);
 });
 
 test('--query exposes bounded messages and preserves compatibility globals in the built CLI', () => {

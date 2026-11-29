@@ -104,11 +104,15 @@ function normalizeOpts(optsOrScalar: QueryOptions | string | number | null | und
   return optsOrScalar;
 }
 
-const objectPrototypeNames = new Set(Object.getOwnPropertyNames(Object.prototype));
-const objectConstructorSource = Function.prototype.toString.call(Object);
+// A CLI query runs in a VM with separate Object and Function prototypes.
+const intrinsicOptionPrototypeNames = new Map([Object, Function].map(constructor => [
+  Function.prototype.toString.call(constructor),
+  new Set(Object.getOwnPropertyNames(constructor.prototype)),
+]));
+const callableMetadataNames = new Set(['name', 'length', 'prototype', 'arguments', 'caller']);
 
 function* queryOptionNames(opts: object | null): Iterable<string> {
-  if (opts === null || typeof opts !== 'object') {
+  if (opts === null || (typeof opts !== 'object' && typeof opts !== 'function')) {
     yield* Object.keys(opts ?? {});
     return;
   }
@@ -121,12 +125,13 @@ function* queryOptionNames(opts: object | null): Iterable<string> {
     const constructor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
     const isConstructorPrototype = owner !== opts && typeof constructor === 'function'
       && Object.getOwnPropertyDescriptor(constructor, 'prototype')?.value === owner;
-    // CLI query scripts run in a VM with its own Object.prototype.
-    const isObjectPrototype = isConstructorPrototype && parent === null
-      && Function.prototype.toString.call(constructor) === objectConstructorSource;
+    const intrinsicNames = isConstructorPrototype
+      ? intrinsicOptionPrototypeNames.get(Function.prototype.toString.call(constructor))
+      : undefined;
     for (const name of Object.getOwnPropertyNames(owner)) {
       if (isConstructorPrototype && name === 'constructor') continue;
-      if (isObjectPrototype && objectPrototypeNames.has(name)) continue;
+      const isMetadata = intrinsicNames?.has(name) || (typeof owner === 'function' && callableMetadataNames.has(name));
+      if (isMetadata && !Object.prototype.propertyIsEnumerable.call(owner, name)) continue;
       yield name;
     }
     owner = parent;
