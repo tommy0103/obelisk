@@ -114,6 +114,31 @@ test('--query rejects a negative helper limit instead of returning unbounded res
   assert.equal(typeof payload.stack, 'string');
 });
 
+test('--query rejects unsupported scope and bounds before returning broader data', async t => {
+  const { home } = populatedSearchHome();
+  const scriptPath = join(home, 'unsupported-helper-option.mjs');
+
+  for (const [helper, option, script] of [
+    ['search', 'sessions', "search('needle', { sessions: ['target-session'], limit: 10 })"],
+    ['search', 'branch', "search('needle', { branch: 'main', limit: 10 })"],
+    ['fileHistory', 'sessionId', "fileHistory('/repo/app.py', { sessionId: 'target-session' })"],
+    ['fileHistory', 'project', "fileHistory('/repo/app.py', { project: '%target%' })"],
+    ['thread', 'limit', "thread('target-session', { limit: 1 })"],
+    ['thread', 'after', "thread('target-session', { after: '2026-09-28T10:00:00Z' })"],
+    ['thread', 'unknown', "thread('target-session', { unknown: true })"],
+  ]) {
+    await t.test(`${helper}() rejects ${option}`, () => {
+      writeFileSync(scriptPath, `return ${script};`);
+      const result = runRuntime(['--query', scriptPath], { home });
+
+      assert.equal(result.status, 1, 'unsupported options must fail the query');
+      const payload = JSON.parse(result.stdout);
+      assert.equal(payload.error, `${helper}() does not support option ${option}`);
+      assert.equal(typeof payload.stack, 'string');
+    });
+  }
+});
+
 test('--query exposes bounded messages and preserves compatibility globals in the built CLI', () => {
   const home = tempHome();
   const scriptPath = join(home, 'message-page.mjs');
