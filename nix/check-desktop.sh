@@ -125,11 +125,15 @@ fi
 "${isolated[@]}" timeout -k 5 180 "$desktop" "${flags[@]}" >"$work/desktop.log" 2>&1 &
 desktop_pid=$!
 
-# Verify Vue mounted the shipped UI, then query its updater through the preload.
-# Do not open the WAL database with a second SQLite (the sqlite3 CLI or the
-# node:sqlite CLI) while the packaged app still has the -shm mapped: a second
-# connection can recreate the shm and the app then SIGBUS on page-in.
-timeout 100 node --input-type=module - "$work/user-data/DevToolsActivePort" "$desktop_pid" <<'JS'
+# Verify Vue mounted the shipped UI, confirm the fixture through the app's own
+# preload IPC (the main process's existing better-sqlite3 connection), then quit
+# through CDP Browser.close. Do not open the WAL with a second SQLite while the
+# app still has the -shm mapped: that is the macOS SIGBUS. Do not signal the
+# timeout wrapper: on Linux that forwards SIGTERM to the process group and the
+# app dies with SIGTRAP during async before-quit.
+expected='Reply with exactly: ok'
+message_uuid=e895cf23-a540-4481-b1d3-9d13799d33e6
+timeout 100 node --input-type=module - "$work/user-data/DevToolsActivePort" "$desktop_pid"   "$session" "$message_uuid" "$expected" <<'JS'
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -195,51 +199,141 @@ async function verifyRenderer(page) {
   }
 }
 
+const sessionId = process.argv[4];
+const messageUuid = process.argv[5];
+const expectedText = process.argv[6];
+
+async function evaluate(page, expression) {
+  const socket = new WebSocket(page.webSocketDebuggerUrl);
+  let timer;
+  try {
+    const response = await new Promise(resolve => {
+      timer = setTimeout(() => resolve(null), 10_000);
+      socket.onclose = socket.onerror = () => resolve(null);
+      socket.onopen = () => socket.send(JSON.stringify({
+        id: 1,
+        method: 'Runtime.evaluate',
+        params: { expression, awaitPromise: true, returnByValue: true },
+      }));
+      socket.onmessage = event => {
+        const message = JSON.parse(event.data);
+        if (message.id === 1) resolve(message);
+      };
+    });
+    if (!response) return { ok: false, value: null };
+    const { error, result } = response;
+    if (error || result.exceptionDetails) throw new Error(JSON.stringify(error || result.exceptionDetails));
+    return { ok: true, value: result.result.value };
+  } finally {
+    clearTimeout(timer);
+    socket.close();
+  }
+}
+
+async function fixtureInIndex(page) {
+  const expression = `(async () => {
+    const sessions = await window.obelisk.getSessions({ source: 'all', sessionId: ${JSON.stringify(sessionId)}, limit: 1 });
+    if (!sessions?.some(session => session.id === ${JSON.stringify(sessionId)})) return false;
+    const messages = await window.obelisk.getSessionMessages(${JSON.stringify(sessionId)});
+    return Boolean(messages?.some(message => message.uuid === ${JSON.stringify(messageUuid)} && message.text === ${JSON.stringify(expectedText)}));
+  })()`;
+  const { ok, value } = await evaluate(page, expression);
+  return ok && value === true;
+}
+
+async function browserWebSocketUrl() {
+  const portFile = await readFile(process.argv[2], 'utf8').catch(() => '');
+  const [port, rest] = portFile.split('\n');
+  if (!port) throw new Error('DevTools port file is empty');
+  const path = rest?.trim();
+  if (path?.startsWith('/')) return `ws://127.0.0.1:${port}${path}`;
+  const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(10_000) });
+  if (!response.ok) throw new Error(`DevTools version returned HTTP ${response.status}`);
+  const url = (await response.json()).webSocketDebuggerUrl;
+  if (!url) throw new Error('DevTools did not publish a browser WebSocket');
+  return url;
+}
+
+async function closeBrowser(url) {
+  const socket = new WebSocket(url);
+  try {
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        error ? reject(error) : resolve();
+      };
+      const timer = setTimeout(() => finish(new Error('Timed out closing the installed app through CDP')), 10_000);
+      socket.onerror = () => finish(new Error('DevTools browser socket failed during close'));
+      socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+      socket.onmessage = event => {
+        const message = JSON.parse(event.data);
+        if (message.id === 1) finish(message.error ? new Error(JSON.stringify(message.error)) : undefined);
+      };
+      socket.onclose = () => finish();
+    });
+  } finally {
+    socket.close();
+  }
+}
+
 const deadline = Date.now() + 60_000;
 let foundPage = false;
+let uiReady = false;
+let indexed = false;
+let page;
 while (true) {
   if (!appStillRunning()) {
     throw new Error('The desktop app exited before the renderer check finished');
   }
-  const page = await rendererPage();
+  page = await rendererPage();
   if (page) {
     foundPage = true;
-    if (await verifyRenderer(page)) break;
+    if (!uiReady) uiReady = await verifyRenderer(page);
+    if (uiReady && !indexed) indexed = await fixtureInIndex(page);
+    if (uiReady && indexed) break;
   }
   if (Date.now() >= deadline) {
-    throw new Error(foundPage ? 'Installed renderer did not mount its UI and return its updater state'
-      : 'Installed renderer did not appear in DevTools targets');
+    throw new Error(!foundPage ? 'Installed renderer did not appear in DevTools targets'
+      : !uiReady ? 'Installed renderer did not mount its UI and return its updater state'
+      : 'Installed app did not index the fixture session through its preload IPC');
   }
   await delay(200);
 }
+// Resolve the browser socket before the page goes away. windowControl("close")
+// is the title-bar path and quits on Linux; Browser.close is required on macOS,
+// where window-all-closed does not call app.quit.
+const browserUrl = await browserWebSocketUrl();
+try {
+  await evaluate(page, 'window.obelisk.windowControl("close")');
+} catch {
+  // The page may already be tearing down; Browser.close still quits the process.
+}
+await closeBrowser(browserUrl);
 JS
 
-# Quit the writer and wait until it is gone before any other SQLite opens the db.
-if ! kill -0 "$desktop_pid" 2>/dev/null; then
-  wait "$desktop_pid" 2>/dev/null || desktop_status=$?
-  echo "The desktop app exited before the renderer check finished" >&2
-  exit 1
+# Browser.close has already been issued. Wait for a natural exit; do not signal
+# the timeout wrapper.
+if kill -0 "$desktop_pid" 2>/dev/null; then
+  quit_deadline=$((SECONDS + 30))
+  while kill -0 "$desktop_pid" 2>/dev/null; do
+    if ((SECONDS >= quit_deadline)); then
+      echo "The installed app did not exit after a graceful close" >&2
+      exit 1
+    fi
+    sleep 0.1
+  done
 fi
-kill "$desktop_pid" 2>/dev/null || true
-quit_deadline=$((SECONDS + 15))
-while kill -0 "$desktop_pid" 2>/dev/null; do
-  if ((SECONDS >= quit_deadline)); then
-    kill -9 "$desktop_pid" 2>/dev/null || true
-    break
-  fi
-  sleep 0.1
-done
 wait "$desktop_pid" 2>/dev/null || desktop_status=$?
 desktop_pid=
-if ((desktop_status > 128)); then
-  sig=$(kill -l $((desktop_status - 128)) 2>/dev/null || echo $((desktop_status - 128)))
-  # SIGTERM is the signal this script sent; SIGKILL is the bounded fallback.
-  if [[ $sig != TERM && $sig != KILL ]]; then
-    echo "The installed app died from SIG$sig (status $desktop_status)" >&2
-    exit 1
+if ((desktop_status != 0)); then
+  if ((desktop_status > 128)); then
+    echo "The installed app died from SIG$(kill -l $((desktop_status - 128)) 2>/dev/null || echo $((desktop_status - 128))) (status $desktop_status)" >&2
+  else
+    echo "The installed app exited with status $desktop_status" >&2
   fi
-elif ((desktop_status != 0)); then
-  echo "The installed app exited with status $desktop_status" >&2
   exit 1
 fi
 
@@ -258,8 +352,7 @@ done
 
 # A CLI pointed at its own database could index the same fixture. Require the
 # desktop-only marker in the query run by both readers.
-query="SELECT text FROM messages WHERE session_id = '$session' AND uuid = 'e895cf23-a540-4481-b1d3-9d13799d33e6' AND ($marker) = 1"
-expected='Reply with exactly: ok'
+query="SELECT text FROM messages WHERE session_id = '$session' AND uuid = '$message_uuid' AND ($marker) = 1"
 if [[ $(sqlite3 -readonly "$database" "$query") != "$expected" ]]; then
   echo "Desktop completed its index without the expected Claude message" >&2
   exit 1
