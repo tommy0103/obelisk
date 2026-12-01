@@ -105,6 +105,22 @@ export interface PiFamilyConfig {
   readonly color: string;
   readonly indexVersionMarker: string;
   readonly allowTitlePrelude?: boolean;
+  readonly discovery?: PiFamilyDiscovery;
+}
+
+export type PiFamilyDiscovery = 'pi-recursive' | 'omp-sessions';
+
+const OMP_ARTIFACT_DIRECTORIES: Record<string, true> = {
+  blobs: true,
+  local: true,
+  'btw-history': true,
+};
+
+type OmpJsonlDisposition = 'transcript' | 'artifact' | 'unknown';
+
+function ompJsonlDisposition(depth: number, name: string): OmpJsonlDisposition {
+  if (name.startsWith('.') || name === 'changes.jsonl') return 'artifact';
+  return depth < 2 ? 'unknown' : 'transcript';
 }
 
 const SOURCE = 'pi';
@@ -358,14 +374,16 @@ function invalidUnitId(path: string, source: string): string {
   return `${source}:invalid:${createHash('sha256').update(path).digest('hex').slice(0, 24)}`;
 }
 
-function listJsonlFiles(root: string): {
+function listJsonlFiles(root: string, discovery: PiFamilyDiscovery): {
   files: string[];
+  artifacts: InventoryIssue[];
   complete: boolean;
   rootMissing: boolean;
   issue: InventoryIssue | null;
 } {
-  const stack = [root];
+  const stack = [{ path: root, depth: 0 }];
   const files: string[] = [];
+  const artifacts: InventoryIssue[] = [];
   let complete = true;
   let rootMissing = false;
   let issue: InventoryIssue | null = null;
@@ -373,19 +391,35 @@ function listJsonlFiles(root: string): {
     const current = stack.pop()!;
     let entries;
     try {
-      entries = readdirSync(current, { withFileTypes: true });
+      entries = readdirSync(current.path, { withFileTypes: true });
     } catch (error) {
       complete = false;
-      issue ??= inventoryIssue(current, error);
-      if (current === root) {
+      issue ??= inventoryIssue(current.path, error);
+      if (current.depth === 0) {
         rootMissing = (error as { code?: unknown } | null)?.code === 'ENOENT';
       }
       continue;
     }
     for (const entry of entries) {
-      const path = join(current, entry.name);
-      if (entry.isDirectory()) stack.push(path);
-      else if (entry.name.toLowerCase().endsWith('.jsonl')) {
+      const path = join(current.path, entry.name);
+      if (entry.isDirectory()) {
+        if (
+          discovery === 'omp-sessions'
+          && (entry.name.startsWith('.') || OMP_ARTIFACT_DIRECTORIES[entry.name] === true)
+        ) continue;
+        stack.push({ path, depth: current.depth + 1 });
+      } else if (entry.name.toLowerCase().endsWith('.jsonl')) {
+        if (discovery === 'omp-sessions') {
+          const disposition = ompJsonlDisposition(current.depth + 1, entry.name);
+          if (disposition === 'artifact') continue;
+          if (disposition === 'unknown') {
+            artifacts.push({
+              path: normalize(path),
+              error: 'Unrecognized OMP session artifact',
+            });
+            continue;
+          }
+        }
         if (entry.isFile()) {
           files.push(normalize(path));
         } else if (entry.isSymbolicLink()) {
@@ -408,7 +442,7 @@ function listJsonlFiles(root: string): {
       }
     }
   }
-  return { files: files.sort(), complete, rootMissing, issue };
+  return { files: files.sort(), artifacts, complete, rootMissing, issue };
 }
 
 function normalizedChangedPaths(root: string, changedPaths: readonly string[] | undefined): string[] | null {
@@ -444,7 +478,8 @@ function fileDigest(path: string, expectedCursor: string): string {
 }
 
 function discoverAt(root: string, ctx: DiscoverContext, config: PiFamilyConfig): IndexUnit[] {
-  const inventory = listJsonlFiles(root);
+  const inventory = listJsonlFiles(root, config.discovery ?? 'pi-recursive');
+  for (const artifact of inventory.artifacts) ctx.reportSkippedArtifact?.(artifact);
   const indexedSessions = (ctx.indexedSessions?.() ?? []).map((session) => ({
     sessionId: session.sessionId,
     path: normalize(session.jsonlPath),
