@@ -51,6 +51,7 @@ export function createOmpProvider({
       color: '#8b5cf6',
       indexVersionMarker: OMP_CANONICAL_TRANSCRIPT_MARKER,
       allowTitlePrelude: true,
+      discovery: 'omp-sessions',
     },
   });
 }

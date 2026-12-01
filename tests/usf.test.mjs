@@ -39,7 +39,10 @@ function piRecords(name) {
 function ompRecords() {
   const root = makeTempDir('obelisk-usf-omp-');
   mkdirSync(join(root, '--tmp-omp-project--'));
-  copyFileSync(fixture('omp/session.jsonl'), join(root, '--tmp-omp-project--', 'session.jsonl'));
+  copyFileSync(
+    fixture('omp/--tmp-omp-project--/2026-08-17T06-39-14-459Z_omp-fixture-session.jsonl'),
+    join(root, '--tmp-omp-project--', '2026-08-17T06-39-14-459Z_omp-fixture-session.jsonl'),
+  );
   return recordsOf(createOmpProvider({ rootDir: root }));
 }
 

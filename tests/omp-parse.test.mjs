@@ -3,7 +3,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -14,7 +14,10 @@ import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const SCHEMA = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
-const FIXTURE = readFileSync(new URL('./fixtures/omp/session.jsonl', import.meta.url), 'utf8');
+const FIXTURE = readFileSync(
+  new URL('./fixtures/omp/--tmp-omp-project--/2026-08-17T06-39-14-459Z_omp-fixture-session.jsonl', import.meta.url),
+  'utf8',
+);
 
 function drain(generator) {
   const values = [];
@@ -28,6 +31,24 @@ function drain(generator) {
 
 function writeFixture(root, content = FIXTURE) {
   const path = join(root, '--tmp-omp-project--', 'session.jsonl');
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+  return path;
+}
+
+const OMP_SESSION_TS = '2026-11-16T00-00-00-000Z';
+const OMP_SESSION_ID = '01a01e7d-c7ed-7000-a578-c944045672fe';
+
+function writeSession(root, { id = OMP_SESSION_ID, content = FIXTURE } = {}) {
+  const project = join(root, '--tmp-omp-project--');
+  const path = join(project, `${OMP_SESSION_TS}_${id}.jsonl`);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+  return { project, path, artifacts: join(project, `${OMP_SESSION_TS}_${id}`) };
+}
+
+function writeArtifact(dir, relativePath, content = '{"type":"change"}\n') {
+  const path = join(dir, relativePath);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content);
   return path;
@@ -116,4 +137,89 @@ test('OMP title prelude updates the title without changing session identity', ()
   const session = second.values.find(record => record.kind === 'session');
   assert.equal(secondUnit.sessionId, firstUnit.sessionId);
   assert.equal(session.title, 'Updated OMP title');
+});
+
+test('OMP discovery indexes nested transcripts and silently skips known session artifacts', () => {
+  const root = makeTempDir('obelisk-omp-artifacts-');
+  const main = writeSession(root);
+  writeArtifact(main.artifacts, 'changes.jsonl', '{"type":"call","agent":"Main","tool":"bash"}\n');
+  writeArtifact(main.artifacts, 'blobs/blob.jsonl');
+  writeArtifact(main.artifacts, 'local/log.jsonl');
+  writeArtifact(main.artifacts, 'btw-history/history.jsonl');
+  writeArtifact(main.artifacts, '.hidden/artifact.jsonl');
+  writeArtifact(main.artifacts, 'changes.jsonl.gz', 'not jsonl');
+  const childPath = writeArtifact(
+    main.artifacts,
+    'Explore/Explore.Readme.jsonl',
+    FIXTURE.replace('"id":"omp-fixture-session"', '"id":"omp-fixture-child"'),
+  );
+
+  const reported = [];
+  const units = createOmpProvider({ rootDir: root }).discover({
+    lastCursor: () => null,
+    reportSkippedArtifact: issue => reported.push(issue),
+  });
+
+  assert.deepEqual(reported, []);
+  assert.deepEqual(units.map(unit => unit.key).sort(), [main.path, childPath].sort());
+  assert.ok(units.every(unit => unit.meta.kind === 'omp-session'));
+});
+
+test('OMP discovery reports an unrecognized artifact without withholding readable sessions', () => {
+  const root = makeTempDir('obelisk-omp-unknown-');
+  const main = writeSession(root);
+  const stray = writeArtifact(root, 'stray.jsonl', '{"type":"unrelated"}\n');
+
+  const reported = [];
+  const units = createOmpProvider({ rootDir: root }).discover({
+    lastCursor: () => null,
+    reportSkippedArtifact: issue => reported.push(issue),
+  });
+
+  assert.deepEqual(units.map(unit => unit.key), [main.path]);
+  assert.deepEqual(reported.map(issue => issue.path), [stray]);
+  assert.match(reported[0].error, /Unrecognized OMP session artifact/);
+});
+
+test('a deleted OMP session tombstones while its edit journal remains', () => {
+  const root = makeTempDir('obelisk-omp-tombstone-');
+  const main = writeSession(root);
+  writeArtifact(main.artifacts, 'changes.jsonl', '{"type":"change","tool":"write"}\n');
+  const provider = createOmpProvider({ rootDir: root });
+  const first = provider.discover({ lastCursor: () => null })[0];
+  const firstParse = drain(provider.parse(first, null));
+  const session = firstParse.values.find(record => record.kind === 'session');
+
+  unlinkSync(main.path);
+  const units = provider.discover({
+    lastCursor: () => firstParse.cursor,
+    changedPaths: [main.path],
+    indexedSessions: () => [{ sessionId: session.id, jsonlPath: main.path }],
+  });
+
+  assert.equal(units.length, 1);
+  assert.equal(units[0].meta.kind, 'omp-tombstone');
+  assert.deepEqual(units[0].retractSessionIds, [session.id]);
+  assert.deepEqual(drain(provider.parse(units[0], firstParse.cursor)).values, []);
+});
+
+test('a malformed OMP transcript still fails closed instead of becoming an artifact skip', () => {
+  const root = makeTempDir('obelisk-omp-malformed-');
+  const path = writeArtifact(
+    join(root, '--tmp-omp-project--'),
+    `${OMP_SESSION_TS}_${OMP_SESSION_ID}.jsonl`,
+    '{"type":"change","tool":"write"}\n',
+  );
+
+  const reported = [];
+  const units = createOmpProvider({ rootDir: root }).discover({
+    lastCursor: () => null,
+    reportSkippedArtifact: issue => reported.push(issue),
+  });
+
+  assert.deepEqual(reported, []);
+  assert.equal(units.length, 1);
+  assert.equal(units[0].key, path);
+  assert.match(units[0].sessionId, /^omp:invalid:/);
+  assert.equal(units[0].meta.discoveredSessionId, units[0].sessionId);
 });

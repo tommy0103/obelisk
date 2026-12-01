@@ -2166,3 +2166,25 @@ test('Pi records of every captured session say who wrote each message', () => {
     assertHarnessConformance(parseOnly(root).values);
   }
 });
+
+test('Pi discovery keeps its recursive layout instead of OMP artifact skips', () => {
+  const root = makeTempDir('obelisk-pi-recursive-');
+  const session = writeSession(jsonl([
+    header(),
+    userEntry('a', null, 'Pi keeps every nested jsonl in its inventory'),
+  ]), { root });
+  const journal = writeSession('{"type":"change"}\n', {
+    root,
+    relativePath: 'project/session/changes.jsonl',
+  });
+  const reported = [];
+
+  const units = createPiProvider({ rootDir: root }).discover({
+    lastCursor: () => null,
+    reportSkippedArtifact: issue => reported.push(issue),
+  });
+
+  assert.deepEqual(reported, []);
+  assert.deepEqual(units.map(unit => unit.key).sort(), [journal.path, session.path].sort());
+  assert.match(units.find(unit => unit.key === journal.path).sessionId, /^pi:invalid:/);
+});
