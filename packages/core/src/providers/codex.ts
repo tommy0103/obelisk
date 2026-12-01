@@ -24,8 +24,8 @@ import {
   codexEventText, codexMessagePayloadText, codexVisibleMessageKey,
   codexToolInput, codexToolOutput,
   isSkillInstructions,
-  readCodexGuardianThreadInfo, normalizeTranscriptTimestamp,
-  isCodexCompressedPath, isCodexTranscriptPath, readCodexCompressedBytes,
+  readCodexRolloutInfo, normalizeTranscriptTimestamp,
+  isCodexCompressedPath, isCodexTranscriptPath, readZstdLines,
   readCodexBufferLines, readCodexLines,
 } from '../parsing.ts';
 
@@ -460,7 +460,7 @@ function hasRenamedCodexRollout(identity: CodexFileIdentity | null, path: string
 function matchesLegacyGuardian(path: string, sessionId: string, mtime: number): boolean {
   try {
     if (tryRealpath(path) !== path || statSync(path).mtimeMs !== mtime) return false;
-    const guardian = readCodexGuardianThreadInfo(isCodexCompressedPath(path) ? readCodexCompressedBytes(path) : path);
+    const { guardian } = readCodexRolloutInfo(path);
     return guardian !== null && codexDbId(guardian.threadRawId) === sessionId;
   } catch { return false; }
 }
@@ -748,32 +748,11 @@ function discoverAtRoot(
       // retracts them.
       if (!sessionIndexChanged && !fileChanged && !scopeMigration && unchangedSource && unchangedStore) return [];
       let guardian: { threadRawId: string; lineNum: number } | null;
-      let meta: any = null;
+      let meta: any;
       try {
-        if (isCodexCompressedPath(file.path)) {
-          const decompressed = readCodexCompressedBytes(file.path);
-          guardian = readCodexGuardianThreadInfo(decompressed);
-          readCodexBufferLines(decompressed, (line: string) => {
-            try {
-              const record = JSON.parse(line);
-              if (record?.type === 'session_meta' && record.payload?.id) {
-                meta = record.payload;
-                return false;
-              }
-            } catch { /* malformed source line */ }
-          });
-        } else {
-          guardian = readCodexGuardianThreadInfo(file.path);
-          readLines(file.path, (line: string) => {
-            try {
-              const record = JSON.parse(line);
-              if (record?.type === 'session_meta' && record.payload?.id) {
-                meta = record.payload;
-                return false;
-              }
-            } catch { /* malformed source line */ }
-          });
-        }
+        const info = readCodexRolloutInfo(file.path);
+        guardian = info.guardian;
+        meta = info.meta;
       } catch (error) {
         ctx.reportIncompleteInventory?.({
           path: file.path,
@@ -1264,6 +1243,19 @@ function sameStat(a: CodexStats, b: CodexStats): boolean {
     && a.birthtimeNsExact === b.birthtimeNsExact;
 }
 
+// The descriptor a reader was given, against the artifact the caller started
+// from. Birth time separates a recycled inode of the same device and size;
+// filesystems that report none compare the other three fields.
+function sameDescriptor(
+  identity: { dev: bigint; ino: bigint; size: bigint; birthtimeNs: bigint },
+  stat: CodexStats,
+): boolean {
+  return String(BigInt.asUintN(64, identity.dev)) === stat.devExact
+    && String(BigInt.asUintN(64, identity.ino)) === stat.inoExact
+    && Number(identity.size) === stat.size
+    && (!usableBirthtimeNs(stat.birthtimeNsExact) || String(identity.birthtimeNs) === stat.birthtimeNsExact);
+}
+
 function sameSource(a: CodexStats, b: CodexStats): boolean {
   return a.devExact === b.devExact
     && a.inoExact === b.inoExact
@@ -1399,18 +1391,25 @@ export function* parse(
     return _cursor;
   }
   const prior = compressed ? null : decodeCodexCursor(_cursor);
-  const decoded = compressed ? readCodexCompressedBytes(unit.key) : null;
-  if (compressed && metrics) metrics.sourceBytesRead += stat.size;
 
   const readSourceLines = (
     callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
     options: { start?: number; onBytesRead?: (bytes: number) => void } = {},
   ): void => {
-    if (decoded !== null) {
+    if (compressed) {
       if ((options.start ?? 0) !== 0) {
         throw new Error('Compressed Codex rollout cannot resume at a byte offset');
       }
-      readCodexBufferLines(decoded, callback);
+      // Each pass opens the path again; a pass that lands on another inode would
+      // publish one archive's records under the other's cursor.
+      readZstdLines(unit.key, callback, {
+        verifyFd: (identity) => {
+          if (!sameDescriptor(identity, stat)) {
+            throw new RetryableSourceReadError(unit.key, 'Codex rollout changed before it could be read');
+          }
+        },
+        onBytesRead: options.onBytesRead,
+      });
       return;
     }
     readLines(unit.key, callback, options);

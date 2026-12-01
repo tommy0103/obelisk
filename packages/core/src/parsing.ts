@@ -5,12 +5,15 @@
 // providers can be consumed by the app (better-sqlite3 / a Node without
 // node:sqlite). Originally extracted verbatim from db/indexer; it now exposes a
 // typed seam while remaining limited to node:fs/path/os.
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, normalize } from 'node:path';
 
 import type { HarnessKind, InventoryIssue } from './providers/types.ts';
-import { createZstdFrameDecoder, scanZstdFrames } from './vendor/dsh-zstd.ts';
+import { RetryableSourceReadError } from './providers/source-read-error.ts';
+import {
+  createZstdFrameDecoder, ZstdFrameScanner, type ZstdFrameDecoder, type ZstdFrameScan,
+} from './vendor/dsh-zstd.ts';
 
 const CLAUDE_DIR = join(homedir(), '.claude');
 const CODEX_DIR = join(homedir(), '.codex');
@@ -175,6 +178,69 @@ interface ReadLinesOptions {
   onBytesRead?: (bytes: number) => void;
 }
 
+interface LineSplitter {
+  /** Feed the next plaintext bytes; returns false once the callback asked to stop. */
+  push(chunk: Buffer): boolean;
+  /** Deliver an unterminated tail, if any. */
+  end(): void;
+}
+
+/**
+ * Split a plaintext byte stream into lines. `offset` tracks absolute plaintext
+ * offsets so a resumed read reports the same `endOffset` values.
+ */
+function createLineSplitter(
+  callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
+  offset = 0,
+): LineSplitter {
+  // A line that spans chunks keeps its pieces and joins them once, when it ends:
+  // re-concatenating the accumulated prefix on every chunk is quadratic in the
+  // line length, which a transcript can make as large as the artifact.
+  let pieces: Buffer[] = [];
+  let pieceBytes = 0;
+  let consumed = offset;
+  return {
+    push(chunk: Buffer): boolean {
+      let start = 0;
+      for (;;) {
+        const newline = chunk.indexOf(0x0a, start);
+        if (newline < 0) {
+          if (start < chunk.length) {
+            // `chunk` is reused by the next read; retain an owned copy so a line
+            // spanning chunks is never overwritten before it is completed.
+            const rest = Buffer.from(chunk.subarray(start));
+            pieces.push(rest);
+            pieceBytes += rest.length;
+            consumed += rest.length;
+          }
+          return true;
+        }
+        const segment = chunk.subarray(start, newline);
+        let lineBytes: Buffer = segment;
+        if (pieceBytes > 0) {
+          if (segment.length > 0) {
+            pieces.push(segment);
+            pieceBytes += segment.length;
+          }
+          lineBytes = Buffer.concat(pieces, pieceBytes);
+        }
+        const line = lineBytes.toString('utf8');
+        pieces = [];
+        pieceBytes = 0;
+        consumed += segment.length + 1;
+        start = newline + 1;
+        if (line && callback(line, true, consumed) === false) return false;
+      }
+    },
+    end(): void {
+      // `terminated: false` — the final chunk had no trailing newline, so this
+      // tail may still be growing (or may simply be an unterminated last line;
+      // the caller cannot tell, and must decide what that means).
+      if (pieceBytes > 0) callback(Buffer.concat(pieces, pieceBytes).toString('utf8'), false);
+    },
+  };
+}
+
 function readLines(
   filePath: string,
   callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
@@ -183,33 +249,16 @@ function readLines(
   const fd = openSync(filePath, 'r');
   const bufSize = 64 * 1024;
   const buf = Buffer.alloc(bufSize);
-  let remainder = Buffer.alloc(0);
+  const splitter = createLineSplitter(callback, start);
   let bytesRead;
   let position = start;
   try {
     while ((bytesRead = readSync(fd, buf, 0, bufSize, position)) > 0) {
       onBytesRead?.(bytesRead);
-      const chunkStart = position;
       position += bytesRead;
-      const chunk = buf.subarray(0, bytesRead);
-      const combinedStart = chunkStart - remainder.length;
-      const data = remainder.length === 0 ? chunk : Buffer.concat([remainder, chunk]);
-      let lineStart = 0;
-      while (true) {
-        const newline = data.indexOf(0x0a, lineStart);
-        if (newline < 0) break;
-        const line = data.toString('utf8', lineStart, newline);
-        lineStart = newline + 1;
-        if (line && callback(line, true, combinedStart + lineStart) === false) return;
-      }
-      // `buf` is reused by the next readSync; retain an owned copy so a line
-      // spanning chunks is never overwritten before it is completed.
-      remainder = Buffer.from(data.subarray(lineStart));
+      if (!splitter.push(buf.subarray(0, bytesRead))) return;
     }
-    // `terminated: false` — the final chunk had no trailing newline, so this
-    // tail may still be growing (or may simply be an unterminated last line;
-    // the caller cannot tell, and must decide what that means).
-    if (remainder.length > 0) callback(remainder.toString('utf8'), false);
+    splitter.end();
   } finally {
     closeSync(fd);
   }
@@ -223,26 +272,144 @@ function isCodexTranscriptPath(path: string): boolean {
   return path.endsWith('.jsonl') || isCodexCompressedPath(path);
 }
 
-function readCodexCompressedBytes(filePath: string): Buffer {
-  const source = readFileSync(filePath);
-  const { frames, tornStart } = scanZstdFrames(source);
+const ZSTD_SCAN_WINDOW = 1024 * 1024;
+const ZSTD_DECODE_SLICE = 1024 * 1024;
 
-  if (tornStart !== undefined || frames.length === 0) {
-    throw new Error('Incomplete Zstandard Codex rollout');
+/**
+ * Buffers one read borrows for its lifetime. A read holds them exclusively, so a
+ * callback that starts another read gets its own — sharing them across nested
+ * reads would let the inner read overwrite the outer one's output.
+ */
+interface ZstdWorkspace {
+  decoder: ZstdFrameDecoder;
+  scanWindow: Buffer;
+  slice: Buffer;
+}
+
+// Reuse across sequential reads: a fresh 1 MiB allocation per artifact leaves
+// GC-dependent external memory behind, which is most of the resident set when a
+// tree holds hundreds of archives. This assumes one read at a time per module
+// instance: readers are synchronous and a worker thread gets its own copy, and a
+// read started inside another read's callback borrows a fresh workspace instead
+// of this one.
+//
+// The decoder is reused only after a reset. A frame range that no longer matches
+// the file — the file was rewritten after the scan — can end mid-frame without an
+// error, and a handle left in that state corrupts the next artifact it decodes,
+// which is not the file that caused it.
+let idleWorkspace: ZstdWorkspace | null = null;
+
+function borrowWorkspace(): ZstdWorkspace {
+  const idle = idleWorkspace;
+  idleWorkspace = null;
+  if (idle !== null) return idle;
+  return {
+    decoder: createZstdFrameDecoder(),
+    scanWindow: Buffer.allocUnsafe(ZSTD_SCAN_WINDOW),
+    slice: Buffer.allocUnsafe(ZSTD_DECODE_SLICE),
+  };
+}
+
+function releaseWorkspace(workspace: ZstdWorkspace, reusable: boolean): void {
+  if (reusable) {
+    // Discard any partly decoded frame, so the next read starts at a boundary.
+    try {
+      workspace.decoder.reset();
+    } catch {
+      reusable = false;
+    }
   }
+  if (!reusable) workspace.decoder.close();
+  else if (idleWorkspace === null) idleWorkspace = workspace;
+  else workspace.decoder.close();
+}
 
-  const decoder = createZstdFrameDecoder();
-  const chunks: Buffer[] = [];
+/** Structurally scan an open artifact without decoding it. */
+function scanZstdFile(fd: number, workspace: ZstdWorkspace, onBytesRead?: (bytes: number) => void): ZstdFrameScan {
+  const scanner = new ZstdFrameScanner();
+  const window = workspace.scanWindow;
+  let position = 0;
+  for (;;) {
+    const bytes = readSync(fd, window, 0, window.length, position);
+    if (bytes === 0) break;
+    onBytesRead?.(bytes);
+    position += bytes;
+    scanner.push(bytes === window.length ? window : window.subarray(0, bytes));
+  }
+  return scanner.finish();
+}
 
+interface ZstdReadOptions {
+  /** Called with the opened descriptor's identity; throw to reject the handle. */
+  verifyFd?: (identity: { dev: bigint; ino: bigint; size: bigint; birthtimeNs: bigint }) => void;
+  /**
+   * Reports bytes actually read from the artifact. One read scans and then
+   * decodes, so a caller summing this sees the artifact's size twice per pass,
+   * not once.
+   */
+  onBytesRead?: (bytes: number) => void;
+}
+
+/**
+ * Read a concatenated-frame artifact line by line with bounded memory. The whole
+ * artifact is scanned and decoded before the read returns, so damage anywhere in
+ * it fails the read; a callback returning false stops delivery, not validation.
+ */
+function readZstdLines(
+  filePath: string,
+  callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
+  { verifyFd, onBytesRead }: ZstdReadOptions = {},
+): void {
+  const fd = openSync(filePath, 'r');
+  let workspace: ZstdWorkspace | null = null;
+  let reusable = true;
   try {
-    for (const decoded of decoder.decode(source, frames)) {
-      chunks.push(Buffer.from(decoded));
+    // The descriptor identity lets a caller reject a handle that is not the file it
+    // meant to read; the version fields below catch the same file being rewritten
+    // while it is read. Without them a caller that classifies one archive from two
+    // parts of its content — discovery keeps the first session identity and the
+    // guardian marker separately — can publish a combination that never existed.
+    const opened = fstatSync(fd, { bigint: true });
+    verifyFd?.(opened);
+    workspace = borrowWorkspace();
+    const scan = scanZstdFile(fd, workspace, onBytesRead);
+    const incomplete = new Error('Incomplete Zstandard Codex rollout');
+    if (scan.tornStart !== undefined || scan.frames.length === 0) throw incomplete;
+    const splitter = createLineSplitter(callback);
+    const slice = workspace.slice;
+    let delivering = true;
+    const read = (offset: number, length: number): Buffer => {
+      const bytes = readSync(fd, slice, 0, Math.min(length, slice.length), offset);
+      // A short read only means this read was short; EOF before a scanned range
+      // ends is truncation, not a frame-validation failure.
+      if (bytes === 0) throw incomplete;
+      onBytesRead?.(bytes);
+      return slice.subarray(0, bytes);
+    };
+    try {
+      for (const frame of scan.frames) {
+        workspace.decoder.streamFrame(frame, read, (chunk) => {
+          if (delivering) delivering = splitter.push(chunk);
+        });
+      }
+    } catch (error) {
+      reusable = false;
+      throw error;
+    }
+    if (delivering) splitter.end();
+    const after = fstatSync(fd, { bigint: true });
+    if (after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) {
+      // Transient, not malformed: the indexers keep the unit and reuse their bounded
+      // inventory backoff instead of dropping the artifact or rewriting its cursor.
+      throw new RetryableSourceReadError(filePath, 'Artifact changed while it was being read');
     }
   } finally {
-    decoder.close();
+    try {
+      if (workspace !== null) releaseWorkspace(workspace, reusable);
+    } finally {
+      closeSync(fd);
+    }
   }
-
-  return Buffer.concat(chunks);
 }
 
 function readCodexBufferLines(
@@ -271,7 +438,7 @@ function readCodexLines(
   callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
 ): void {
   if (isCodexCompressedPath(filePath)) {
-    readCodexBufferLines(readCodexCompressedBytes(filePath), callback);
+    readZstdLines(filePath, callback);
     return;
   }
   readLines(filePath, callback);
@@ -456,19 +623,26 @@ function codexIsGuardianThread(meta: JsonRecord, records: CodexLineRecord[] = []
   return records.some(({ obj }) => obj?.payload?.model === CODEX_AUTO_REVIEW_MODEL || obj?.model === CODEX_AUTO_REVIEW_MODEL);
 }
 
-function readCodexGuardianThreadInfo(source: string | Buffer): { threadRawId: string; lineNum: number } | null {
-  let metaRecord: CodexLineRecord | null = null;
+export interface CodexRolloutInfo {
+  /** First `session_meta` payload carrying a thread id. */
+  meta: JsonRecord | null;
+  /** Legacy guardian classification, by the rules of `codexIsGuardianThread`. */
+  guardian: { threadRawId: string; lineNum: number } | null;
+}
+
+/**
+ * Read one rollout once, reporting its session identity and its legacy guardian
+ * classification. The two are not interchangeable: a file can open with a subagent
+ * meta, rewrite the meta later, and only then show the auto-review model, so the
+ * identity of the guardian is the last meta the classifier accepted.
+ */
+function readCodexRolloutInfo(filePath: string): CodexRolloutInfo {
+  let meta: JsonRecord | null = null;
+  let guardianMeta: CodexLineRecord | null = null;
   let sawAutoReviewModel = false;
   let guardian = false;
   let lineNum = 0;
-  const lineReader = (cb: (line: string) => boolean | void) => {
-    if (typeof source === 'string') {
-      readCodexLines(source, cb);
-    } else {
-      readCodexBufferLines(source, cb);
-    }
-  };
-  lineReader((line) => {
+  readCodexLines(filePath, (line) => {
     lineNum++;
     let obj: JsonRecord;
     try {
@@ -476,26 +650,33 @@ function readCodexGuardianThreadInfo(source: string | Buffer): { threadRawId: st
     } catch {
       return;
     }
+    if (meta === null && obj?.type === 'session_meta' && obj.payload?.id) {
+      meta = obj.payload;
+    }
     sawAutoReviewModel ||= obj?.payload?.model === CODEX_AUTO_REVIEW_MODEL
       || obj?.model === CODEX_AUTO_REVIEW_MODEL;
     if (obj?.type === 'session_meta' && obj.payload?.id) {
-      metaRecord = { lineNum, obj };
+      guardianMeta = { lineNum, obj };
       if (obj.payload?.source?.subagent?.other === 'guardian') {
         guardian = true;
         return false;
       }
       if (obj.payload?.thread_source !== 'subagent') return false;
     }
-    if (metaRecord && sawAutoReviewModel) {
+    if (guardianMeta && sawAutoReviewModel) {
       guardian = true;
       return false;
     }
   });
-  const capturedMeta = metaRecord as CodexLineRecord | null;
-  const meta = capturedMeta?.obj?.payload;
-  if (!meta || !guardian) return null;
-  const threadRawId = codexRawId(meta.id);
-  return threadRawId ? { threadRawId, lineNum } : null;
+  const captured = guardianMeta as CodexLineRecord | null;
+  const payload = captured?.obj?.payload;
+  const threadRawId = guardian && payload ? codexRawId(payload.id) : null;
+  return {
+    meta,
+    // `lineNum` is where classification stopped, not the line of the meta the
+    // classifier kept: a rewrite followed by the auto-review record stops later.
+    guardian: threadRawId ? { threadRawId, lineNum } : null,
+  };
 }
 
 function codexAgentNickname(meta: JsonRecord): string | null {
@@ -590,10 +771,10 @@ function codexToolOutput(payload: JsonRecord): string | null {
 export {
   CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, getTextLimit, setTextLimit,
   trunc, truncJson, extractText, extractContentType, extractHarnessKind, extractMessageIsMeta, isSkillInstructions, filePath, isDir, readLines, tryRealpath,
-  isCodexCompressedPath, isCodexTranscriptPath, readCodexCompressedBytes, readCodexBufferLines, readCodexLines,
+  isCodexCompressedPath, isCodexTranscriptPath, readZstdLines, readCodexBufferLines, readCodexLines,
   normalizeObservedCwd, projectSlugFromPath, inferProjectPath,
   discoverJsonlFiles, discoverCodexJsonlFiles, sourceInventoryIssue, normalizeTranscriptTimestamp,
   codexDbId, codexRawId, codexLineUuid, codexCallId, codexParentThreadId, codexIsGuardianThread,
-  readCodexGuardianThreadInfo, codexAgentNickname, codexAgentRole,
+  readCodexRolloutInfo, codexAgentNickname, codexAgentRole,
   codexUsage, codexEventText, codexMessagePayloadText, codexVisibleMessageKey, codexToolInput, codexToolOutput,
 };

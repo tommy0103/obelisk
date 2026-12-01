@@ -40,6 +40,155 @@ export interface ZstdFrameScan {
 }
 
 /**
+ * Incremental structural scanner for a concatenated Zstandard stream.
+ * `scanZstdFrames` drives it over one buffer, the transcript reader over successive
+ * reads; both must accept and reject identically.
+ */
+export class ZstdFrameScanner {
+  private readonly frames: ZstdFrameRange[] = [];
+  private readonly head = Buffer.allocUnsafe(16);
+  private headBytes = 0;
+  private state: 'magic' | 'descriptor' | 'rest' | 'block' | 'payload' | 'checksum' = 'magic';
+  private position = 0;
+  private frameStart = 0;
+  private payloadBytes = 0;
+  private lastBlock = false;
+  private restBytes = 0;
+  private checksum = false;
+  private complete = false;
+
+  private readonly maxFrames: number;
+
+  /** @param maxFrames - stop after this many complete frames, leaving later bytes unscanned. */
+  constructor(maxFrames = Number.POSITIVE_INFINITY) {
+    this.maxFrames = maxFrames;
+  }
+
+  /** Feed the next bytes of the stream. */
+  push(chunk: Buffer): void {
+    let cursor = 0;
+    while (cursor < chunk.length && !this.complete) {
+      if (this.state === 'payload') {
+        const take = Math.min(this.payloadBytes, chunk.length - cursor);
+        this.payloadBytes -= take;
+        this.position += take;
+        cursor += take;
+        if (this.payloadBytes === 0) this.finishBlock();
+        continue;
+      }
+      const needed = this.headBytesNeeded();
+      if (this.headBytes < needed) {
+        const take = Math.min(needed - this.headBytes, chunk.length - cursor);
+        chunk.copy(this.head, this.headBytes, cursor, cursor + take);
+        this.headBytes += take;
+        this.position += take;
+        cursor += take;
+        if (this.headBytes < needed) return;
+      }
+      this.consumeHead();
+    }
+  }
+
+  /** Close the scan, reporting the start of a frame that EOF left incomplete. */
+  finish(): ZstdFrameScan {
+    if (this.complete) return { frames: this.frames };
+    if (this.state === 'magic' && this.headBytes === 0) return { frames: this.frames };
+    return { frames: this.frames, tornStart: this.frameStart };
+  }
+
+  private headBytesNeeded(): number {
+    switch (this.state) {
+      case 'magic': return 4;
+      case 'descriptor': return 1;
+      case 'rest': return this.restBytes;
+      case 'block': return 3;
+      case 'checksum': return 4;
+      default: return 0;
+    }
+  }
+
+  private consumeHead(): void {
+    const absolute = this.position - this.headBytes;
+    const head = this.head;
+    this.headBytes = 0;
+    switch (this.state) {
+      case 'magic': {
+        if (head.readUInt32LE(0) !== ZSTD_MAGIC) {
+          throw new Error(`corrupt Zstandard session log: invalid frame magic at byte ${absolute}`);
+        }
+        this.frameStart = absolute;
+        this.state = 'descriptor';
+        return;
+      }
+      case 'descriptor': {
+        const descriptor = head.readUInt8(0);
+        if ((descriptor & 0x18) !== 0) {
+          throw new Error(`corrupt Zstandard session log: reserved frame-header bit at byte ${absolute}`);
+        }
+        const contentSizeFlag = descriptor >>> 6;
+        const singleSegment = (descriptor & 0x20) !== 0;
+        this.checksum = (descriptor & 0x04) !== 0;
+        const dictionaryFlag = descriptor & 0x03;
+        const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag;
+        const contentSizeBytes = contentSizeFlag === 0
+          ? (singleSegment ? 1 : 0)
+          : 1 << contentSizeFlag;
+        this.restBytes = (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes;
+        this.state = 'rest';
+        return;
+      }
+      case 'rest':
+        this.state = 'block';
+        return;
+      case 'block': {
+        const blockHeader = head.readUIntLE(0, 3);
+        const lastBlock = (blockHeader & 1) !== 0;
+        const blockType = (blockHeader >>> 1) & 0x03;
+        const blockSize = blockHeader >>> 3;
+        if (blockType === 0x03) {
+          throw new Error(`corrupt Zstandard session log: reserved block type at byte ${absolute}`);
+        }
+        this.lastBlock = lastBlock;
+        this.payloadBytes = blockType === 0x01 ? 1 : blockSize;
+        if (this.payloadBytes > 0) {
+          this.state = 'payload';
+          return;
+        }
+        this.finishBlock();
+        return;
+      }
+      case 'checksum':
+        this.completeFrame();
+        return;
+      default:
+        return;
+    }
+  }
+
+  private finishBlock(): void {
+    if (!this.lastBlock) {
+      this.state = 'block';
+      return;
+    }
+    if (this.checksum) {
+      this.state = 'checksum';
+      return;
+    }
+    this.completeFrame();
+  }
+
+  private completeFrame(): void {    const end = this.position;
+    this.frames.push({ start: this.frameStart, end });
+    if (this.frames.length === this.maxFrames) {
+      this.complete = true;
+      return;
+    }
+    this.frameStart = end;
+    this.state = 'magic';
+  }
+}
+
+/**
  * Locate complete frames without decompressing their blocks. Invalid complete
  * structure rejects; EOF inside the final frame returns its start for repair.
  * @param buffer - complete bytes currently present in the session artifact.
@@ -47,62 +196,13 @@ export interface ZstdFrameScan {
  * @returns complete frame ranges and an optional incomplete-final-frame start.
  */
 export function scanZstdFrames(buffer: Buffer, maxFrames = Number.POSITIVE_INFINITY): ZstdFrameScan {
-  const frames: ZstdFrameRange[] = [];
-  let offset = 0;
-
-  while (offset < buffer.length) {
-    const start = offset;
-    if (buffer.length - offset < 4) return { frames, tornStart: start };
-    if (buffer.readUInt32LE(offset) !== ZSTD_MAGIC) {
-      throw new Error(`corrupt Zstandard session log: invalid frame magic at byte ${offset}`);
-    }
-    offset += 4;
-
-    if (offset === buffer.length) return { frames, tornStart: start };
-    const descriptor = buffer.readUInt8(offset);
-    offset += 1;
-    if ((descriptor & 0x18) !== 0) {
-      throw new Error(`corrupt Zstandard session log: reserved frame-header bit at byte ${offset - 1}`);
-    }
-
-    const contentSizeFlag = descriptor >>> 6;
-    const singleSegment = (descriptor & 0x20) !== 0;
-    const checksum = (descriptor & 0x04) !== 0;
-    const dictionaryFlag = descriptor & 0x03;
-    const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag;
-    const contentSizeBytes = contentSizeFlag === 0
-      ? (singleSegment ? 1 : 0)
-      : 1 << contentSizeFlag;
-    const remainingHeaderBytes = (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes;
-    if (buffer.length - offset < remainingHeaderBytes) return { frames, tornStart: start };
-    offset += remainingHeaderBytes;
-
-    for (;;) {
-      if (buffer.length - offset < 3) return { frames, tornStart: start };
-      const blockHeader = buffer.readUIntLE(offset, 3);
-      offset += 3;
-      const lastBlock = (blockHeader & 1) !== 0;
-      const blockType = (blockHeader >>> 1) & 0x03;
-      const blockSize = blockHeader >>> 3;
-      if (blockType === 0x03) {
-        throw new Error(`corrupt Zstandard session log: reserved block type at byte ${offset - 3}`);
-      }
-      const payloadBytes = blockType === 0x01 ? 1 : blockSize;
-      if (buffer.length - offset < payloadBytes) return { frames, tornStart: start };
-      offset += payloadBytes;
-      if (lastBlock) break;
-    }
-
-    if (checksum) {
-      if (buffer.length - offset < 4) return { frames, tornStart: start };
-      offset += 4;
-    }
-    frames.push({ start, end: offset });
-    if (frames.length === maxFrames) return { frames };
-  }
-
-  return { frames };
+  const scanner = new ZstdFrameScanner(maxFrames);
+  scanner.push(buffer);
+  return scanner.finish();
 }
+
+/** Supplies the bytes of one scanned frame; the returned view stays valid until the next call. */
+export type ZstdFrameSource = (offset: number, length: number) => Buffer;
 
 /** Common lifecycle for interchangeable synchronous multi-frame decoders. */
 export interface ZstdFrameDecoder {
@@ -114,6 +214,21 @@ export interface ZstdFrameDecoder {
    * @returns one plaintext buffer per frame.
    */
   decode(source: Buffer, frames: readonly ZstdFrameRange[]): Generator<Buffer, void, void>;
+  /**
+   * Decode one structurally complete frame from a source the caller reads in pieces,
+   * without holding the frame or its output. Repeated calls on one decoder reuse its
+   * native context; `decode` and `streamFrame` do not share a start guard.
+   * @param frame - the scanned range to decode.
+   * @param read - supplies up to `length` bytes at `offset`; an empty result means the source ended early.
+   * @param onChunk - receives decoded plaintext; each view is valid only until the next chunk is emitted.
+   */
+  streamFrame(frame: ZstdFrameRange, read: ZstdFrameSource, onChunk: (chunk: Buffer) => void): void;
+  /**
+   * Discard a partly decoded frame. Without it a range that no longer matches its
+   * file leaves the handle mid-frame, and the next artifact decoded on that handle
+   * fails or returns another file's bytes.
+   */
+  reset(): void;
   /** Release decoder-owned resources; repeated calls are harmless. */
   close(): void;
 }
@@ -145,6 +260,34 @@ class PublicZstdFrameDecoder implements ZstdFrameDecoder {
     }
   }
 
+  /**
+   * @inheritdoc
+   * The one-shot API cannot stream, so this collects the frame before decoding it.
+   */
+  public streamFrame(frame: ZstdFrameRange, read: ZstdFrameSource, onChunk: (chunk: Buffer) => void): void {
+    if (this.closed) throw new Error('cannot start a closed Zstandard frame decoder');
+    const parts: Buffer[] = [];
+    let offset = frame.start;
+    while (offset < frame.end) {
+      const piece = read(offset, frame.end - offset);
+      if (piece.length === 0) throw new Error('Zstandard frame source ended early');
+      parts.push(Buffer.from(piece));
+      offset += piece.length;
+    }
+    let decoded: Buffer;
+    try {
+      decoded = zstdDecompressSync(Buffer.concat(parts));
+    } catch (error) {
+      throw new Error(`corrupt Zstandard session log: frame at byte ${frame.start} failed validation`, {
+        cause: error,
+      });
+    }
+    onChunk(decoded);
+  }
+
+  /** @inheritdoc */
+  reset(): void {}
+
   /** @inheritdoc */
   close(): void {
     this.closed = true;
@@ -152,6 +295,7 @@ class PublicZstdFrameDecoder implements ZstdFrameDecoder {
 }
 
 const DECODE_CHUNK_SIZE = 1024 * 1024;
+const EMPTY_INPUT = Buffer.alloc(0);
 
 interface NodeZstdPrivateHandle {
   writeSync(
@@ -172,6 +316,8 @@ interface NodeZstdPrivateState {
   _handle: NodeZstdPrivateHandle | null;
   _writeState: NodeZstdPrivateWriteState;
   _defaultFlushFlag: number;
+  /** Present on the stream's prototype; the shape check below does not require it. */
+  reset?: () => void;
 }
 
 type NodeZstdPrivateStream = ReturnType<typeof createZstdDecompress> & NodeZstdPrivateState;
@@ -311,6 +457,91 @@ class NodePrivateZstdFrameDecoder implements ZstdFrameDecoder {
       fullChunks.push(Buffer.from(this.output));
       inputOffset += consumed;
       inputRemaining = inputAfter;
+    }
+  }
+
+  /**
+   * @inheritdoc
+   * One handle serves consecutive frames; a slice the handle did not consume is
+   * presented again before the next read, and a filled output block that ends the
+   * frame is released with one zero-length write.
+   */
+  public streamFrame(frame: ZstdFrameRange, read: ZstdFrameSource, onChunk: (chunk: Buffer) => void): void {
+    const handle = this.stream._handle;
+    /* v8 ignore next -- the reader rejects closed instances before framing a range. */
+    if (this.closed || handle === null) throw new Error('cannot decode with a closed Zstandard frame decoder');
+
+    let offset = frame.start;
+    let chunk: Buffer | null = null;
+    let chunkOffset = 0;
+    let free = this.output.length;
+    /** Only the native side's failures are frame-validation failures; source and consumer errors pass through. */
+    const invalid = (error: unknown): never => {
+      throw new Error(`corrupt Zstandard session log: frame at byte ${frame.start} failed validation`, {
+        cause: error,
+      });
+    };
+    const write = (input: Buffer, inputOffset: number, inputLength: number): void => {
+      try {
+        handle.writeSync(
+          this.stream._defaultFlushFlag,
+          input,
+          inputOffset,
+          inputLength,
+          this.output,
+          0,
+          this.output.length,
+        );
+      } catch (error) {
+        invalid(error);
+      }
+    };
+    const flush = (): number => {
+      if (this.decoderError !== undefined) invalid(this.decoderError);
+      const internalError = this.stream[this.errorKey];
+      if (internalError !== null) {
+        invalid(internalError instanceof Error
+          ? internalError
+          : new Error('Zstandard decoder exposed a non-Error internal failure'));
+      }
+      return this.stream._writeState[0];
+    };
+    for (;;) {
+      if (offset >= frame.end && (chunk === null || chunkOffset >= chunk.length)) {
+        if (free !== 0) return;
+        // A block that ended exactly with the frame still holds the write state.
+        write(EMPTY_INPUT, 0, 0);
+        const drained = flush();
+        const released = this.output.length - drained;
+        if (released > 0) onChunk(this.output.subarray(0, released));
+        if (drained === 0) invalid(new Error('Zstandard frame decoder did not drain the final block'));
+        return;
+      }
+      if (chunk === null || chunkOffset >= chunk.length) {
+        chunk = read(offset, Math.min(frame.end - offset, DECODE_CHUNK_SIZE));
+        chunkOffset = 0;
+        if (chunk.length === 0) throw new Error('Zstandard frame source ended early');
+      }
+      const presented = chunk.length - chunkOffset;
+      write(chunk, chunkOffset, presented);
+      free = flush();
+      const consumed = presented - this.stream._writeState[1];
+      chunkOffset += consumed;
+      offset += consumed;
+      if (free !== this.output.length) onChunk(this.output.subarray(0, this.output.length - free));
+    }
+  }
+
+  /** @inheritdoc */
+  reset(): void {
+    if (this.closed) return;
+    const reset = this.stream.reset;
+    if (typeof reset !== 'function') throw new Error('Zstandard frame decoder cannot discard a partial frame');
+    reset.call(this.stream);
+    // A native reset failure is reported through the stream's error channel, not by
+    // throwing; a decoder in that state is destroyed and must not be pooled.
+    if (this.stream._handle === null || this.stream[this.errorKey] !== null) {
+      throw new Error('Zstandard frame decoder failed to reset');
     }
   }
 
