@@ -1336,3 +1336,67 @@ test('sessions applies scope before each reference cap and unions both ID inputs
   assert.deepEqual(api.sessions({ sessionId: 'raw-exact', source: 'pi' }), []);
   db.close();
 });
+
+test('recent() keeps default limit 10 while accepting sessions() option grammar', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  const insert = db.prepare('INSERT INTO sessions(id, project, source, git_branch, started_at, ended_at) VALUES(?,?,?,?,?,?)');
+  for (let i = 0; i < 12; i++) {
+    const ts = `2026-10-${String(i + 1).padStart(2, '0')}T10:00:00Z`;
+    insert.run(
+      `alpha-sid-${String(i).padStart(2, '0')}`,
+      'myapp',
+      i % 2 === 0 ? 'codex' : 'claude',
+      i >= 8 ? 'feat' : 'main',
+      ts,
+      ts,
+    );
+    const otherTs = `2026-11-${String(i + 1).padStart(2, '0')}T10:00:00Z`;
+    insert.run(`beta-sid-${String(i).padStart(2, '0')}`, 'other', 'claude', 'main', otherTs, otherTs);
+  }
+  insert.run('pi:raw-frag:p0', 'other', 'pi', 'main', '2026-09-01T10:00:00Z', '2026-09-01T10:00:00Z');
+
+  const api = createQueryApi(db, { invokingSessionId: 'beta-sid-11' });
+  const defaults = api.recent();
+  assert.equal(defaults.length, 10);
+  assert.equal(defaults[0].id, 'beta-sid-11');
+  assert.equal(defaults[0].is_invoking, true);
+  assert.equal(defaults[1].is_invoking, undefined);
+  assert.deepEqual(api.recent(2).map(row => row.id), ['beta-sid-11', 'beta-sid-10']);
+  assert.deepEqual(api.recent(0), []);
+  assert.equal(api.recent({}).length, 10);
+  assert.equal(api.recent(null).length, 10);
+
+  const scoped = api.recent({ project: '%myapp%' });
+  assert.equal(scoped.length, 10);
+  assert.ok(scoped.every(row => row.project === 'myapp'));
+  assert.equal(api.recent({ project: '%myapp%', limit: 11 }).length, 11);
+  assert.equal(api.sessions({ project: '%myapp%' }).length, 12);
+
+  assert.deepEqual(
+    api.recent({
+      project: '%myapp%',
+      branch: 'feat',
+      source: 'codex',
+      after: '2026-10-08T00:00:00Z',
+      before: '2026-10-12T00:00:00Z',
+      limit: 11,
+    }).map(row => row.id),
+    ['alpha-sid-10', 'alpha-sid-08'],
+  );
+  assert.deepEqual(
+    api.recent({ sessions: ['alpha-sid-01', 'raw-frag'] }).map(row => row.id),
+    ['alpha-sid-01', 'pi:raw-frag:p0'],
+  );
+
+  // String shorthand resolves sessionId (exact or fragment), never project.
+  assert.deepEqual(api.recent('raw-frag').map(row => row.id), ['pi:raw-frag:p0']);
+  assert.deepEqual(api.recent('alpha-sid-01').map(row => row.id), ['alpha-sid-01']);
+  assert.deepEqual(api.recent('myapp'), []);
+
+  assert.throws(
+    () => api.recent({ project: '%myapp%', limit: -1 }),
+    { name: 'RangeError', message: 'sessions() limit must be non-negative (got -1)' },
+  );
+  db.close();
+});

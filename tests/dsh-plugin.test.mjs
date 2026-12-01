@@ -65,6 +65,18 @@ test('registers the plugin-owned Obelisk skill as a runtime contribution', () =>
   assert.equal(resolve(loaded.resourceBase.path), pluginSkillRoot)
 })
 
+test('deprecates recent() across the plugin-owned skill and references', () => {
+  const api = readFileSync(join(pluginSkillRoot, 'references', 'api-reference.md'), 'utf8')
+  const pitfalls = readFileSync(join(pluginSkillRoot, 'references', 'pitfalls.md'), 'utf8')
+
+  assert.doesNotMatch(pluginSkill, /\brecent\(/)
+  assert.match(api, /Deprecated compatibility alias `recent` remains exported/)
+  assert.match(api, /#### `recent\(optsOrN\?\)` — deprecated compatibility alias/)
+  assert.match(api, /Compatibility alias for `sessions\(optsOrN\?\)`/)
+  assert.doesNotMatch(pitfalls, /\brecent\(/)
+  assert.match(pitfalls, /unscoped `sessions\(\)`/)
+})
+
 test('exposes every resource referenced by the plugin-owned skill', () => {
   const loaded = boot()
   const references = [...loaded.content.matchAll(/`(references\/[^`]+\.md)`/g)].map(match => match[1])

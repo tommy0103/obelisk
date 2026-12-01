@@ -179,6 +179,67 @@ test('--query exposes bounded messages and preserves compatibility globals in th
   });
 });
 
+test('--query keeps recent() compatibility global with sessions() option grammar and default limit 10', () => {
+  const home = tempHome();
+  const captured = readFileSync(new URL('./fixtures/claude/custom-title-session.jsonl', import.meta.url), 'utf8')
+    .trim().split('\n').map(line => JSON.parse(line)).find(row => row.type === 'user');
+  const targetProject = join(home, 'project_target');
+  const otherProject = join(home, 'project_other');
+  const targetDir = join(home, '.claude', 'projects', 'project_target');
+  const otherDir = join(home, '.claude', 'projects', 'project_other');
+  mkdirSync(targetDir, { recursive: true });
+  mkdirSync(otherDir, { recursive: true });
+  for (let i = 0; i < 12; i++) {
+    const sid = `target-${String(i).padStart(2, '0')}`;
+    writeFileSync(join(targetDir, `${sid}.jsonl`), `${JSON.stringify({
+      ...captured,
+      sessionId: sid,
+      uuid: `${sid}-msg`,
+      cwd: targetProject,
+      parentUuid: null,
+      timestamp: `2026-09-10T10:${String(i).padStart(2, '0')}:00.000Z`,
+      message: { role: 'user', content: `target ${sid}` },
+    })}\n`);
+  }
+  for (let i = 0; i < 2; i++) {
+    const sid = `other-${String(i).padStart(2, '0')}`;
+    writeFileSync(join(otherDir, `${sid}.jsonl`), `${JSON.stringify({
+      ...captured,
+      sessionId: sid,
+      uuid: `${sid}-msg`,
+      cwd: otherProject,
+      parentUuid: null,
+      timestamp: `2026-09-20T10:${String(i).padStart(2, '0')}:00.000Z`,
+      message: { role: 'user', content: `other ${sid}` },
+    })}\n`);
+  }
+
+  const scriptPath = join(home, 'recent-compat.mjs');
+  writeFileSync(scriptPath, `return {
+    type: typeof recent,
+    defaultIds: recent().map(row => row.id),
+    numericIds: recent(2).map(row => row.id),
+    scopedDefaultIds: recent({ project: '%project_target%' }).map(row => row.id),
+    scopedAllIds: recent({ project: '%project_target%', limit: 12 }).map(row => row.id),
+    stringIds: recent('target-01').map(row => row.id),
+  };`);
+  const result = runRuntime(['--query', scriptPath], { home });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.type, 'function');
+  assert.equal(payload.defaultIds.length, 10);
+  assert.deepEqual(payload.numericIds, ['other-01', 'other-00']);
+  assert.equal(payload.scopedDefaultIds.length, 10);
+  assert.ok(payload.scopedDefaultIds.every(id => id.startsWith('target-')));
+  assert.equal(payload.scopedAllIds.length, 12);
+  assert.deepEqual(payload.stringIds, ['target-01']);
+
+  writeFileSync(scriptPath, "return recent({ project: '%project_target%', limit: -1 });");
+  const invalid = runRuntime(['--query', scriptPath], { home });
+  assert.equal(invalid.status, 1);
+  assert.equal(JSON.parse(invalid.stdout).error, 'sessions() limit must be non-negative (got -1)');
+});
+
 test('--query surfaces an invalid messages mode through the existing error envelope', () => {
   const home = tempHome();
   const scriptPath = join(home, 'invalid-message-window.mjs');

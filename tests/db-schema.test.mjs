@@ -359,6 +359,8 @@ test('api reference documents query helpers and current return fields', async ()
   assert.match(ref, /totalLength/);
   assert.match(ref, /hasMore/);
   assert.match(ref, /messageCount/);
+  assert.match(ref, /#### `recent\(optsOrN\?\)` — deprecated compatibility alias/);
+  assert.match(ref, /Compatibility alias for `sessions\(optsOrN\?\)`/);
   assert.doesNotMatch(ref, /a\.messages\.length/);
   assert.doesNotMatch(ref, /Rebuilt on each index pass/);
 });
@@ -367,6 +369,7 @@ test('skill routes agents to the right reference document', async () => {
   const skill = await readSkill();
 
   assert.match(skill, /Claude Code, Codex, Kimi Code, Kiro, OMP, and Pi/);
+  assert.doesNotMatch(skill, /\brecent\(/);
   const routes = [
     ['references/schema.md', /raw SQL/i],
     ['references/api-reference.md', /helper/i],
@@ -384,9 +387,12 @@ test('skill routes agents to the right reference document', async () => {
   // Details belong to the references reached by these routes, not the entry.
   const api = await readApiReference();
   const semantics = await readFile(new URL('../skill-doc/references/retrieval-semantics.md', import.meta.url), 'utf8');
+  const pitfalls = await readFile(new URL('../skill-doc/references/pitfalls.md', import.meta.url), 'utf8');
   assert.match(api, /'claude'.*'codex'.*'deepseek'.*'kimi'.*'omp'.*'pi'/s);
   assert.match(semantics, /Pi and OMP can preserve.*visibility='inactive'/s);
   assert.match(semantics, /build the candidate session set from X first.*Y only inside that\s+set/s);
+  assert.doesNotMatch(pitfalls, /\brecent\(/);
+  assert.match(pitfalls, /unscoped `sessions\(\)`/);
 });
 
 test('extractContentType maps Claude content blocks to the message evidence type', () => {

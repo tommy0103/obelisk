@@ -842,9 +842,9 @@ function createQueryApi(
     });
   };
 
-  const sessions = (optsOrN?: QueryOptions | number | string) => {
+  const querySessions = (optsOrN?: QueryOptions | number | string, defaultLimit = 50) => {
     const opts = normalizeOpts(optsOrN, 'sessionId');
-    const { limit = 50, sessionId, sessions: sessionIds, ...filters } = opts;
+    const { limit = defaultLimit, sessionId, sessions: sessionIds, ...filters } = opts;
     assertNonNegativeLimit(limit, 'sessions() limit');
     const { where, params } = buildWhere(filters, { sessionId: 's.id', project: 's.project', timestamp: 's.started_at', branch: 's.git_branch', source: 's.source' });
     const refs = [...(sessionId ? [sessionId] : []), ...(sessionIds ?? [])];
@@ -862,7 +862,10 @@ function createQueryApi(
       .map((row: DbRow) => invokingSessionId && row.id === invokingSessionId ? { ...row, is_invoking: true } : row);
   };
 
-  const recent = (n = 10) => sessions({ limit: n });
+  const sessions = (optsOrN?: QueryOptions | number | string) => querySessions(optsOrN, 50);
+
+  // Deprecated compatibility alias: shares sessions() option grammar with a 10-row default.
+  const recent = (optsOrN: QueryOptions | number | string = 10) => querySessions(optsOrN, 10);
 
   const summaries = (optsOrSid?: QueryOptions | string) => {
     const opts = normalizeOpts(optsOrSid);

@@ -73,7 +73,7 @@ When the user asks for a scoped project/file/session or exact term:
 1. run the scoped query;
 2. return `[]` or compact counts;
 3. say no matching prior result was found;
-4. do not call `recent()`, all-project `summaries()`, or `thread()` as fallback unless the user asks.
+4. do not call unscoped `sessions()`, all-project `summaries()`, or `thread()` as fallback unless the user asks.
 
 ## Counting From Snippets
 
