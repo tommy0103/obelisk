@@ -229,6 +229,13 @@
 }
 .session-link:hover { background: var(--accent-soft); color: var(--accent-2); text-decoration-color: var(--accent-2); }
 .session-link svg { width: 11px; height: 11px; }
+.markdown-body .session-link {
+  max-width: 100%;
+  text-align: left;
+  vertical-align: baseline;
+}
+.markdown-body .session-link svg { flex-shrink: 0; }
+.markdown-body .session-link span { overflow-wrap: anywhere; }
 
 .markdown-section { margin: 28px 0 8px; }
 .markdown-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
