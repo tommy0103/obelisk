@@ -101,6 +101,140 @@ test('scrolling that starts during IPC defers the loaded snapshot commit', async
   assert.deepEqual(commits, ['loaded-before-scroll-ended']);
 });
 
+test('scrolling starting after an async commit begins defers mutation and retains the snapshot', async () => {
+  let scrolling = false;
+  let releaseLoad;
+  let releaseCommit;
+  let loads = 0;
+  let commitAttempts = 0;
+  const events = [];
+  const loadGate = new Promise(resolve => { releaseLoad = resolve; });
+  const commitGate = new Promise(resolve => { releaseCommit = resolve; });
+
+  const coordinator = createSessionLiveReloadCoordinator({
+    isScrolling: () => scrolling,
+    load: async () => {
+      loads++;
+      await loadGate;
+      events.push('loaded');
+      return { id: loads };
+    },
+    commit: async (snapshot, { canCommit }) => {
+      commitAttempts++;
+      events.push(`commit-start:${commitAttempts}`);
+      if (commitAttempts === 1) await commitGate;
+      if (!canCommit()) {
+        events.push(`commit-deferred:${snapshot.id}`);
+        return false;
+      }
+      events.push(`committed:${snapshot.id}:while-scrolling=${scrolling}`);
+      return true;
+    },
+  });
+
+  const pendingRequest = coordinator.request();
+  releaseLoad();
+  while (!events.includes('commit-start:1')) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  scrolling = true;
+  events.push('scroll-start');
+  releaseCommit();
+  await pendingRequest;
+
+  assert.deepEqual(events, [
+    'loaded',
+    'commit-start:1',
+    'scroll-start',
+    'commit-deferred:1',
+  ]);
+
+  scrolling = false;
+  await coordinator.flush();
+  assert.equal(loads, 1, 'deferred commit reuses the already-loaded snapshot');
+  assert.deepEqual(events, [
+    'loaded',
+    'commit-start:1',
+    'scroll-start',
+    'commit-deferred:1',
+    'commit-start:2',
+    'committed:1:while-scrolling=false',
+  ]);
+});
+
+test('deferred full-reload fallback does not advance patch baseline before visible commit', async t => {
+  const sessionId = 'deferred-fallback-session';
+  const previousSessions = state.sessions;
+  t.after(() => {
+    state.sessions = previousSessions;
+    state.sessionTitleOverrides.delete(sessionId);
+    delete globalThis.window;
+  });
+
+  let rows = [
+    { uuid: 'message-1', type: 'user', timestamp: '2026-07-14T00:00:01Z', text: 'one' },
+  ];
+  globalThis.window = {
+    obelisk: {
+      getSessions: async ({ sessionId: id }) => state.sessions.filter(session => session.id === id),
+      getSessionMessages: async () => rows,
+      getSessionToolCalls: async () => [],
+      getSessionToolResults: async () => [],
+      getSessionSubagents: async () => [],
+      getSessionWorkflows: async () => [],
+      getSessionSummaries: async () => [],
+    },
+  };
+  state.sessions = [{ id: sessionId, title: 'Initial', message_count: 1, messages: [] }];
+  await loadSessionDetail(sessionId);
+
+  rows = [
+    ...rows,
+    { uuid: 'message-2', type: 'assistant', timestamp: '2026-07-14T00:00:02Z', text: 'two' },
+  ];
+  const fallbackRequest = await fetchSessionDetailPatch(sessionId);
+  const fallbackLatest = await materializeSessionDetailPatch(fallbackRequest);
+
+  // Simulate scroll starting before commitSessionSnapshot runs: acceptMessagePatch
+  // has not been called, so the cached baseline must remain at message-1.
+  assert.deepEqual(
+    getCachedSessionDetail(sessionId).messages.map(message => message.uuid),
+    ['message-1'],
+    'unaccepted fallback materialization leaves the cached baseline at the visible timeline',
+  );
+
+  // A subsequent update arrives and commits after scroll settles.
+  rows = [
+    ...rows,
+    { uuid: 'message-3', type: 'assistant', timestamp: '2026-07-14T00:00:03Z', text: 'three' },
+  ];
+  globalThis.window.obelisk.getSessionPatch = async (_id, encodedCursor) => {
+    const cursor = typeof encodedCursor === 'string' ? JSON.parse(encodedCursor) : encodedCursor;
+    return {
+      ...createSessionPatch({
+        messages: assembleSessionDetail({
+          messages: rows,
+          toolCalls: [],
+          toolResults: [],
+          subagents: [],
+          workflows: [],
+        }).messages,
+        workflows: [],
+      }, cursor),
+      session: { id: sessionId, title: 'Initial', message_count: rows.length },
+    };
+  };
+
+  const nextLatest = await materializeSessionDetailPatch(await fetchSessionDetailPatch(sessionId));
+  assert.deepEqual(
+    nextLatest.messagePatch.changedIds,
+    ['message-2', 'message-3'],
+    'the next patch includes both the deferred message and the new message',
+  );
+  assert.equal(nextLatest.acceptMessagePatch(), true);
+  assert.equal(fallbackLatest.acceptMessagePatch(), false, 'stale fallback cannot overwrite newer accepted baseline');
+});
+
 test('a skipped live patch does not advance the visible patch baseline', async t => {
   const sessionId = 'coalesced-patch-session';
   const previousSessions = state.sessions;

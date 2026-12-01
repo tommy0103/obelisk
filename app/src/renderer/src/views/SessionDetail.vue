@@ -79,6 +79,7 @@ const {
   virtualRows,
   totalSize,
   measureElement,
+  syncUpdatedItems,
   settleAfterUserScroll,
   waitForStableLayout,
 } = timelineViewport;
@@ -121,7 +122,9 @@ async function prepareReaderState(messageUuids) {
   disclosures.restore(pendingReaderState.disclosures, messageUuids);
   const expandedIds = pendingReaderState.expandedMessageIds
     .filter(messageUuid => messageUuids.has(messageUuid));
-  await Promise.all(expandedIds.map(messageUuid => handleLoadFullText(messageUuid)));
+  if (expandedIds.length > 0) {
+    await Promise.all(expandedIds.map(messageUuid => handleLoadFullText(messageUuid)));
+  }
   readerStatePrepared = true;
 }
 
@@ -303,10 +306,16 @@ async function commitLiveSnapshot(snapshot) {
     markSessionDirty(snapshot.sessionId);
     return;
   }
-  const latest = await materializeSessionDetailPatch(snapshot.patchRequest);
+  const latest = snapshot.materialized
+    ? snapshot.materialized
+    : await materializeSessionDetailPatch(snapshot.patchRequest);
   if (snapshot.revision !== loadRevision || snapshot.sessionId !== props.id) {
     markSessionDirty(snapshot.sessionId);
     return;
+  }
+  if (userScroll.isActive()) {
+    snapshot.materialized = latest;
+    return false;
   }
   await commitSessionSnapshot(latest);
   const accepted = latest?.acceptMessagePatch?.() ?? true;
@@ -352,7 +361,7 @@ async function commitSessionSnapshot(latest) {
       for (const uuid of expandedMessageText.keys()) {
         if (!retainedMessageUuids.has(uuid)) expandedMessageText.delete(uuid);
       }
-      await prepareReaderState(retainedMessageUuids);
+      if (pendingReaderState) await prepareReaderState(retainedMessageUuids);
     }
   }
 
@@ -363,8 +372,13 @@ async function commitSessionSnapshot(latest) {
   }
 
   await nextTick();
+  if (reconciliation.updatedIds.length > 0 && !userScroll.isActive()) {
+    syncUpdatedItems(reconciliation.updatedIds);
+  }
   timelineViewport.completeInitialSnapshot();
-  if (restoreTail) await timelineViewport.scrollToEnd();
+  if (restoreTail && !userScroll.isActive() && !userScroll.hasUpwardIntent()) {
+    await timelineViewport.scrollToEnd();
+  }
   // DOM updates and their forced layout should not share the IPC reply task.
   // Read geometry in the next rendering frame, after Vue has published rows.
   await new Promise(resolve => requestAnimationFrame(resolve));
