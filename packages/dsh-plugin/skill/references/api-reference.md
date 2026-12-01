@@ -64,10 +64,9 @@ overview, sessions, recent, summaries, memories,
 subagents, workflows, workflowTree, fileHistory, failures
 ```
 
-All list helpers accept bounded `limit` options. Many helpers also accept
-`project`, `sessionId`, `sessions`, `after`, `before`, `branch`, and `source`
-when the underlying table can express that scope. Passing a string to many list
-helpers is treated as `sessionId`; passing a number is treated as `limit`.
+See each helper's reference section for its supported options and shorthand forms.
+`search()`, `fileHistory()`, and `thread()` throw a `TypeError` for unsupported
+options.
 
 ### Mutation Helpers
 
@@ -377,8 +376,9 @@ Messages in a session ordered by timestamp.
 | `opts.includeMeta` | `boolean` | Include injected/control-plane rows, default false |
 | `opts.includeInactive` | `boolean` | Include superseded messages, default false |
 
-Returns `Array<message>`. Use `thread()` as a last resort; prefer targeted
-search/context or compact SQL projections.
+Returns `Array<message>` for the complete session. `thread()` rejects `limit`,
+`after`, and `before`. Use `search()` or `sql()` with a limit for bounded
+retrieval.
 
 #### `raw(uuid, opts?)`
 

@@ -58,6 +58,19 @@ interface MessageQueryOptions {
   includeSession?: boolean;
 }
 
+const QUERY_OPTION_KEYS = {
+  search: [
+    'limit', 'sessionId', 'project', 'projectPath', 'after', 'before', 'cwd', 'source',
+    'includeMeta', 'includeInactive', 'contextLimit', 'snippetTokens', 'fallback',
+  ],
+  messages: [
+    'uuid', 'around', 'sessionId', 'relation', 'beforeCount', 'afterCount', 'after', 'before',
+    'limit', 'cursor', 'agentId', 'contentTypes', 'includeMeta', 'includeInactive', 'includeSession',
+  ],
+  thread: ['includeMeta', 'includeInactive'],
+  fileHistory: ['limit', 'after', 'before', 'source', 'includeInactive'],
+} as const;
+
 interface ColumnAliases {
   sessionId: string;
   project: string;
@@ -89,6 +102,52 @@ function normalizeOpts(optsOrScalar: QueryOptions | string | number | null | und
   if (typeof optsOrScalar === 'string') return { [scalarKey]: optsOrScalar };
   if (typeof optsOrScalar === 'number') return { limit: optsOrScalar };
   return optsOrScalar;
+}
+
+// A CLI query runs in a VM with separate intrinsic prototypes.
+const intrinsicOptionPrototypeNames = new Map([
+  Object.prototype,
+  Function.prototype,
+  Object.getPrototypeOf(function* () {}),
+  Object.getPrototypeOf(async function* () {}),
+].map(prototype => [
+  Function.prototype.toString.call(prototype.constructor),
+  new Set(Object.getOwnPropertyNames(prototype)),
+]));
+const callableMetadataNames = new Set(['name', 'length', 'prototype', 'arguments', 'caller']);
+
+function* queryOptionNames(opts: object | null): Iterable<string> {
+  if (opts === null || (typeof opts !== 'object' && typeof opts !== 'function')) {
+    yield* Object.keys(opts ?? {});
+    return;
+  }
+
+  const visited = new Set<object>();
+  for (let owner: object | null = opts; owner !== null;) {
+    if (visited.has(owner)) throw new TypeError('Query options have a cyclic prototype chain');
+    visited.add(owner);
+    const parent: object | null = Object.getPrototypeOf(owner);
+    const constructor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
+    const isConstructorPrototype = owner !== opts && typeof constructor === 'function'
+      && Object.getOwnPropertyDescriptor(constructor, 'prototype')?.value === owner;
+    const intrinsicNames = isConstructorPrototype
+      ? intrinsicOptionPrototypeNames.get(Function.prototype.toString.call(constructor))
+      : undefined;
+    for (const name of Object.getOwnPropertyNames(owner)) {
+      if (isConstructorPrototype && name === 'constructor') continue;
+      const isMetadata = intrinsicNames?.has(name) || (typeof owner === 'function' && callableMetadataNames.has(name));
+      if (isMetadata && !Object.prototype.propertyIsEnumerable.call(owner, name)) continue;
+      yield name;
+    }
+    owner = parent;
+  }
+}
+
+function assertSupportedOptions(helper: keyof typeof QUERY_OPTION_KEYS, keys: Iterable<string>): void {
+  const allowed: readonly string[] = QUERY_OPTION_KEYS[helper];
+  for (const key of keys) {
+    if (!allowed.includes(key)) throw new TypeError(`${helper}() does not support option ${key}`);
+  }
 }
 
 function assertNonNegativeLimit(value: number, label: string): void {
@@ -347,6 +406,7 @@ function createQueryApi(
   };
 
   const search = (text: string, opts: QueryOptions = {}) => {
+    assertSupportedOptions('search', queryOptionNames(opts));
     const {
       limit = 20,
       sessionId,
@@ -508,11 +568,7 @@ function createQueryApi(
     if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
       throw new TypeError('messages() requires uuid, around, or sessionId');
     }
-    const allowed = new Set(['uuid', 'around', 'sessionId', 'relation', 'beforeCount', 'afterCount',
-      'after', 'before', 'limit', 'cursor', 'agentId', 'contentTypes', 'includeMeta', 'includeInactive', 'includeSession']);
-    for (const key of Object.keys(opts)) {
-      if (!allowed.has(key)) throw new TypeError(`messages() does not support option ${key}`);
-    }
+    assertSupportedOptions('messages', Object.keys(opts));
     const locators = ['uuid', 'around', 'sessionId'].filter(key => key in opts);
     if (locators.length !== 1) throw new TypeError('messages() requires exactly one of uuid, around, or sessionId');
     const mode = locators[0];
@@ -650,6 +706,7 @@ function createQueryApi(
   };
 
   const thread = (sid: string, opts: QueryOptions = {}) => {
+    assertSupportedOptions('thread', queryOptionNames(opts));
     const includeMeta = opts?.includeMeta === true;
     const includeInactive = opts?.includeInactive === true;
     const metaClause = includeMeta ? '' : 'AND COALESCE(is_meta,0)=0';
@@ -706,6 +763,7 @@ function createQueryApi(
   };
 
   const fileHistory = (fp: string, opts: QueryOptions = {}) => {
+    assertSupportedOptions('fileHistory', queryOptionNames(opts));
     const { limit = 200, after, before, source, includeInactive = false } = opts;
     assertNonNegativeLimit(limit, 'fileHistory() limit');
     let where = `tc.file_path=? AND ${visibilitySql('m', includeInactive)}`;

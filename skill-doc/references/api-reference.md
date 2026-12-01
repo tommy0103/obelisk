@@ -103,6 +103,7 @@ index writes. It requires an already-initialized index (run any query or
 #### `search(text, opts?)`
 
 Full-text search across all indexed message text using FTS5.
+`search()` throws a `TypeError` for unsupported options.
 
 | Param | Type | Description |
 | --- | --- | --- |
@@ -460,9 +461,10 @@ Messages in a session ordered by timestamp.
 | `opts.includeMeta` | `boolean` | Include injected/control-plane rows, default false |
 | `opts.includeInactive` | `boolean` | Include superseded messages, default false |
 
-Returns `Array<message>` for the complete session. This compatibility helper
-does not apply limit, after, or before. Use messages({ sessionId, limit, after,
-before }) for bounded new queries, and nextCursor for paging.
+Returns `Array<message>` for the complete session. `thread()` throws a `TypeError`
+for unsupported options, including `limit`, `after`, and `before`. Use
+`messages({ sessionId, limit, after, before })` for bounded queries and
+`nextCursor` for paging.
 
 #### `raw(uuid, opts?)`
 
@@ -548,7 +550,8 @@ Returns:
 #### `fileHistory(filePath, opts?)`
 
 Tool calls that touched one file, ordered oldest first. Includes `Read` rows as
-well as `Edit`/`Write`.
+well as `Edit`/`Write`. `fileHistory()` throws a `TypeError` for unsupported
+options.
 
 | Param | Type | Description |
 | --- | --- | --- |
