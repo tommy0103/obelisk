@@ -5,9 +5,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'node:fs';
-import { mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
-import { zstdCompressSync } from 'node:zlib';
+import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 
 import { createCodexParseMetrics, createCodexProvider, parse } from '../packages/core/src/providers/codex.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
@@ -18,9 +20,11 @@ import {
   discoverCodexJsonlFiles,
   isCodexCompressedPath,
   isCodexTranscriptPath,
-  readCodexCompressedBytes,
   readCodexLines,
+  readCodexRolloutInfo,
+  readZstdLines,
 } from '../packages/core/src/parsing.ts';
+import { scanZstdFrames } from '../packages/core/src/vendor/dsh-zstd.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const SCHEMA = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
@@ -111,7 +115,7 @@ test('discoverCodexJsonlFiles discovers both .jsonl and .jsonl.zst and respects 
   assert.equal(files.length, 3);
 });
 
-test('readCodexCompressedBytes and readCodexLines decompress single- and multi-frame rollouts', () => {
+test('readCodexLines decompresses single- and multi-frame rollouts with exact lines and offsets', () => {
   const dir = makeTempDir('obelisk-codex-zst-read-');
   const singlePath = join(dir, 'single.jsonl.zst');
   const multiPath = join(dir, 'multi.jsonl.zst');
@@ -120,25 +124,28 @@ test('readCodexCompressedBytes and readCodexLines decompress single- and multi-f
   const rawText = lines.map(l => JSON.stringify(l)).join('\n') + '\n';
   const buf = Buffer.from(rawText, 'utf8');
 
-  // Single-frame
-  writeCompressedRollout(singlePath, lines);
-  const decompressedSingle = readCodexCompressedBytes(singlePath);
-  assert.deepEqual(decompressedSingle, buf);
+  // Oracle: the same bytes read from an uncompressed file, line by line.
+  const plainPath = join(dir, 'oracle.jsonl');
+  writeFileSync(plainPath, buf);
+  const readAll = (path) => {
+    const seen = [];
+    readCodexLines(path, (line, terminated, endOffset) => {
+      seen.push({ line, terminated, endOffset });
+    });
+    return seen;
+  };
+  const oracle = readAll(plainPath);
+  assert.equal(oracle.length, lines.length);
+  assert.deepEqual(oracle.map(e => e.line), lines.map(l => JSON.stringify(l)));
 
-  // Multi-frame: concatenate two compressed frames
+  writeCompressedRollout(singlePath, lines);
+  assert.deepEqual(readAll(singlePath), oracle, 'single frame');
+
   const half = Math.floor(buf.length / 2);
   const frame1 = zstdCompressSync(buf.subarray(0, half));
   const frame2 = zstdCompressSync(buf.subarray(half));
   writeFileSync(multiPath, Buffer.concat([frame1, frame2]));
-
-  const decompressedMulti = readCodexCompressedBytes(multiPath);
-  assert.deepEqual(decompressedMulti, buf);
-
-  const readLinesArr = [];
-  readCodexLines(multiPath, (line) => {
-    readLinesArr.push(line);
-  });
-  assert.equal(readLinesArr.length, lines.length);
+  assert.deepEqual(readAll(multiPath), oracle, 'two frames split mid-line');
 });
 
 function detailRows(db, sessionId = `codex:${META.id}`) {
@@ -521,4 +528,291 @@ test('reused rollout inode with newer birthtime retains family while child is un
     assert.deepEqual(projection(), initial);
     assert.equal(db.prepare('SELECT count(*) n FROM messages WHERE session_id=?').get(sessionId).n, 80);
   } finally { db.close(); }
+});
+
+
+/** Compress one frame, optionally with a checksum, optionally spoiling that checksum. */
+function checksummedFrame(buf, { spoil = false } = {}) {
+  const frame = zstdCompressSync(buf, { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } });
+  if (!spoil) return frame;
+  const damaged = Buffer.from(frame);
+  damaged[damaged.length - 1] ^= 0xff;
+  return damaged;
+}
+
+function splitRolloutText(lines, at) {
+  const parts = lines.map(l => JSON.stringify(l));
+  return {
+    head: Buffer.from(parts.slice(0, at).join('\n') + '\n', 'utf8'),
+    tail: Buffer.from(parts.slice(at).join('\n') + '\n', 'utf8'),
+  };
+}
+
+test('a damaged tail fails the read even after the callback stopped delivery', () => {
+  const dir = makeTempDir('obelisk-codex-zst-damaged-tail-');
+  const path = join(dir, 'rollout.jsonl.zst');
+  const { head, tail } = splitRolloutText(sampleRolloutLines(), 3);
+  writeFileSync(path, Buffer.concat([zstdCompressSync(head), checksummedFrame(tail, { spoil: true })]));
+
+  const seen = [];
+  assert.throws(
+    () => readCodexLines(path, (line) => { seen.push(line); return false; }),
+    /failed validation/,
+  );
+  assert.equal(seen.length, 1, 'the callback stops delivery, not validation');
+});
+
+test('a torn final frame is reported as incomplete, not as a partial success', () => {
+  const dir = makeTempDir('obelisk-codex-zst-torn-tail-');
+  const path = join(dir, 'rollout.jsonl.zst');
+  const { head, tail } = splitRolloutText(sampleRolloutLines(), 3);
+  const torn = checksummedFrame(tail);
+  writeFileSync(path, Buffer.concat([zstdCompressSync(head), torn.subarray(0, torn.length - 1)]));
+
+  const seen = [];
+  assert.throws(
+    () => readCodexLines(path, (line) => { seen.push(line); }),
+    /Incomplete Zstandard Codex rollout/,
+  );
+  assert.deepEqual(seen, [], 'structure is decided before any line is handed out');
+});
+
+test('a structural tear is reported ahead of a checksum failure in an earlier frame', () => {
+  const dir = makeTempDir('obelisk-codex-zst-double-damage-');
+  const path = join(dir, 'rollout.jsonl.zst');
+  const { head, tail } = splitRolloutText(sampleRolloutLines(), 3);
+  const torn = zstdCompressSync(tail);
+  writeFileSync(path, Buffer.concat([
+    zstdCompressSync(head),
+    checksummedFrame(tail, { spoil: true }),
+    torn.subarray(0, torn.length - 1),
+  ]));
+
+  assert.throws(() => readCodexLines(path, () => {}), /Incomplete Zstandard Codex rollout/);
+});
+
+test('readCodexRolloutInfo keeps the first session identity apart from the guardian meta', () => {
+  const dir = makeTempDir('obelisk-codex-rollout-info-');
+  const firstId = '019e8951-3e7d-7343-a3e3-05bff48a317d';
+  const secondId = '019e8951-3e7d-7343-a3e3-05bff48a9999';
+  const subagentMeta = (id) => ({
+    type: 'session_meta',
+    timestamp: '2026-06-10T10:00:00Z',
+    payload: {
+      id,
+      thread_source: 'subagent',
+      source: { subagent: { thread_spawn: { parent_thread_id: '019e8951-3e7d-7343-a3e3-05bff4800000' } } },
+    },
+  });
+  const path = join(dir, 'rollout.jsonl.zst');
+  writeCompressedRollout(path, [
+    subagentMeta(firstId),
+    subagentMeta(secondId),
+    { type: 'event_msg', payload: { model: 'codex-auto-review' } },
+  ]);
+
+  const info = readCodexRolloutInfo(path);
+  assert.equal(info.meta.id, firstId);
+  assert.equal(info.guardian.threadRawId, secondId);
+  // Classification stops at the auto-review record, not at the meta it keeps.
+  assert.equal(info.guardian.lineNum, 3);
+});
+
+test('a 64 MiB rollout is read and hashed inside a bounded resident set', { skip: process.platform !== 'linux' }, () => {
+  const dir = makeTempDir('obelisk-codex-zst-memory-');
+  const line = 'x'.repeat(1023);
+  const count = 64 * 1024;
+  const text = (line + '\n').repeat(count);
+  const expectedHash = createHash('sha256');
+  for (let i = 0; i < count; i++) expectedHash.update(line).update('\n');
+
+  // A single frame and the same bytes split into 64 frames: the old reader
+  // decoded every frame into an array and concatenated it, so both once grew
+  // with the whole artifact.
+  const single = join(dir, 'single.jsonl.zst');
+  writeFileSync(single, zstdCompressSync(Buffer.from(text, 'utf8')));
+  const chunkBytes = 1024 * 1024;
+  const chunks = [];
+  for (let at = 0; at < text.length; at += chunkBytes) {
+    chunks.push(zstdCompressSync(Buffer.from(text.slice(at, at + chunkBytes), 'utf8')));
+  }
+  const many = join(dir, 'many.jsonl.zst');
+  writeFileSync(many, Buffer.concat(chunks));
+
+  const script = join(dir, 'probe.mjs');
+  const readerUrl = new URL('../packages/core/src/parsing.ts', import.meta.url).pathname;
+  writeFileSync(script, [
+    `import { createHash } from 'node:crypto';`,
+    `import { readFileSync } from 'node:fs';`,
+    `import { readCodexLines } from ${JSON.stringify(readerUrl)};`,
+    `let lines = 0;`,
+    `const startKB = Number(/VmRSS:\\s+(\\d+) kB/.exec(readFileSync('/proc/self/status', 'utf8'))[1]);`,
+    `const hash = createHash('sha256');`,
+    `readCodexLines(process.argv[2], (line) => { lines++; hash.update(line).update('\\n'); });`,
+    `const hwmKB = Number(/VmHWM:\\s+(\\d+) kB/.exec(readFileSync('/proc/self/status', 'utf8'))[1]);`,
+    `console.log(JSON.stringify({ lines, digest: hash.digest('hex'), hwmKB, startKB }));`,
+  ].join('\n'));
+
+  for (const path of [single, many]) {
+    const result = spawnSync(process.execPath, [script, path], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const { lines, digest, hwmKB, startKB } = JSON.parse(result.stdout);
+    assert.equal(lines, count);
+    assert.equal(digest, expectedHash.copy().digest('hex'), 'delivered lines match the source bytes');
+    // Growth during the read rather than an absolute high-water mark: the module
+    // graph alone differs between Node builds.
+    assert.ok(hwmKB - startKB < 120_000, `the read grew the resident set by ${hwmKB - startKB} kB over a 64 MiB rollout`);
+  }
+});
+
+test('a read started from inside a callback keeps its own workspace', () => {
+  const dir = makeTempDir('obelisk-codex-zst-nested-');
+  const outer = join(dir, 'outer.jsonl.zst');
+  const inner = join(dir, 'inner.jsonl.zst');
+  writeFileSync(outer, zstdCompressSync(Buffer.from('1\nOUTER\n', 'utf8')));
+  writeFileSync(inner, zstdCompressSync(Buffer.from('2\nINNER\n', 'utf8')));
+
+  const outerLines = [];
+  const innerLines = [];
+  readCodexLines(outer, (line) => {
+    outerLines.push(line);
+    if (outerLines.length === 1) {
+      readCodexLines(inner, (nested) => { innerLines.push(nested); });
+    }
+  });
+
+  assert.deepEqual(outerLines, ['1', 'OUTER']);
+  assert.deepEqual(innerLines, ['2', 'INNER']);
+});
+
+test('a consumer exception propagates unchanged instead of becoming a validation error', () => {
+  const dir = makeTempDir('obelisk-codex-zst-consumer-');
+  const path = join(dir, 'rollout.jsonl.zst');
+  writeCompressedRollout(path);
+  assert.throws(() => readCodexLines(path, () => { throw new Error('consumer'); }), /consumer/);
+});
+
+test('a reader rejects a descriptor that is not the artifact it was asked for', () => {
+  const dir = makeTempDir('obelisk-codex-zst-identity-');
+  const wanted = join(dir, 'wanted.jsonl.zst');
+  const other = join(dir, 'other.jsonl.zst');
+  writeCompressedRollout(wanted);
+  writeCompressedRollout(other, [
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { ...META, id: '019e8951-3e7d-7343-a3e3-05bff48a0001' } },
+  ]);
+  const wantedStat = fs.statSync(wanted, { bigint: true });
+
+  const seen = [];
+  assert.throws(
+    () => readZstdLines(other, (line) => { seen.push(line); }, {
+      verifyFd: (identity) => {
+        if (identity.ino !== wantedStat.ino || identity.dev !== wantedStat.dev) {
+          throw new Error('descriptor is not the artifact under test');
+        }
+      },
+    }),
+    /descriptor is not the artifact under test/,
+  );
+  assert.deepEqual(seen, []);
+});
+
+test('every scanned frame decodes to the same bytes with a one-shot decoder', () => {
+  const dir = makeTempDir('obelisk-codex-zst-oracle-');
+  const parts = [
+    '{"type":"session_meta"}\n',
+    `second frame, longer: ${'y'.repeat(3000)}\n`,
+    'tail-without-newline',
+  ];
+  const path = join(dir, 'rollout.jsonl.zst');
+  writeFileSync(path, Buffer.concat(parts.map((part) => zstdCompressSync(Buffer.from(part, 'utf8')))));
+  const source = readFileSync(path);
+
+  // The frames come from the scanner; the bytes they claim to cover are decoded
+  // by Node's one-shot decoder, which shares no code with the reader.
+  const scan = scanZstdFrames(source);
+  assert.equal(scan.frames.length, parts.length);
+  const decoded = Buffer.concat(scan.frames.map((frame) => zstdDecompressSync(source.subarray(frame.start, frame.end))));
+  assert.equal(decoded.toString('utf8'), parts.join(''));
+
+  const lines = [];
+  readCodexLines(path, (line, terminated) => { lines.push([line, terminated]); });
+  assert.deepEqual(lines, [
+    ['{"type":"session_meta"}', true],
+    [`second frame, longer: ${'y'.repeat(3000)}`, true],
+    ['tail-without-newline', false],
+  ]);
+});
+
+test('a decoder is never reused after the file changed under the read', () => {
+  const dir = makeTempDir('obelisk-codex-zst-poison-');
+  const changed = join(dir, 'changed.jsonl.zst');
+  const other = join(dir, 'other.jsonl.zst');
+  const firstFrame = zstdCompressSync(Buffer.from('first\n'));
+  writeFileSync(changed, Buffer.concat([firstFrame, zstdCompressSync(Buffer.from('second\n'))]));
+  // A longer frame: the scanned range now ends mid-frame, so the decoder is left
+  // part-way through and must not be handed to the next artifact.
+  const longer = Buffer.concat([
+    firstFrame,
+    zstdCompressSync(Buffer.from('second frame, rewritten while the read was open\n')),
+  ]);
+  writeFileSync(other, zstdCompressSync(Buffer.from('unchanged\n')));
+
+  const seen = [];
+  assert.throws(
+    () => readCodexLines(changed, (line) => {
+      seen.push(line);
+      if (seen.length === 1) writeFileSync(changed, longer);
+    }),
+    (error) => error.name === 'RetryableSourceReadError'
+      && /changed while it was being read/.test(error.message),
+  );
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const lines = [];
+    readCodexLines(other, (line) => { lines.push(line); });
+    assert.deepEqual(lines, ['unchanged'], `read ${attempt + 1} of an untouched artifact`);
+  }
+});
+
+test('a same-size rewrite is rejected by the descriptor version fields', () => {
+  const dir = makeTempDir('obelisk-codex-zst-version-');
+  const changed = join(dir, 'changed.jsonl.zst');
+  const firstFrame = zstdCompressSync(Buffer.from(`${'x'.repeat(100)}\n`));
+  const original = Buffer.concat([firstFrame, zstdCompressSync(Buffer.from('old\n'))]);
+  const rewritten = Buffer.concat([firstFrame, zstdCompressSync(Buffer.from('new\n'))]);
+  // Same size and same frame boundaries, so only the version fields differ.
+  assert.equal(rewritten.length, original.length);
+  writeFileSync(changed, original);
+
+  const seen = [];
+  assert.throws(
+    () => readCodexLines(changed, (line) => {
+      seen.push(line);
+      if (seen.length !== 1) return;
+      writeFileSync(changed, rewritten);
+      // The rewrite keeps the size, so the version fields carry the evidence. A
+      // timestamp is set explicitly because a filesystem's own resolution decides
+      // whether a same-size write moves it.
+      const bumped = new Date(Date.now() + 5000);
+      utimesSync(changed, bumped, bumped);
+    }),
+    (error) => error.name === 'RetryableSourceReadError'
+      && /changed while it was being read/.test(error.message),
+  );
+  assert.ok(seen.length >= 1, 'the callback ran before the version check rejected the read');
+});
+
+test('a frame whose output exactly fills the decode block delivers every line once', () => {
+  const dir = makeTempDir('obelisk-codex-zst-exact-');
+  const line = 'y'.repeat(1023);
+  const count = 1024; // 1024 x 1024 bytes: exactly one 1 MiB output block
+  const text = (line + '\n').repeat(count);
+  const path = join(dir, 'exact.jsonl.zst');
+  writeFileSync(path, zstdCompressSync(Buffer.from(text, 'utf8')));
+
+  const lines = [];
+  readCodexLines(path, (value) => { lines.push(value); });
+  assert.equal(lines.length, count);
+  assert.equal(lines[0], line);
+  assert.equal(lines[count - 1], line);
 });
