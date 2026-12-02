@@ -42,6 +42,9 @@ const channels = [
 let failures = 0;
 let firstSessionListRead = true;
 let nextPatchDelayMs = 0;
+let nextPatchNull = false;
+let nextMessagesDelayMs = 0;
+let notifyMidCommitEntered = null;
 let scrollingContentUuid = null;
 let scrollingContentText = null;
 let stressGlobalCatalogue = false;
@@ -595,7 +598,17 @@ function registerHandlers() {
       .filter(session => !opts.query || session.title.toLowerCase().includes(opts.query.toLowerCase()));
     return { rows: rows.slice(opts.offset, opts.offset + opts.limit), total: rows.length };
   });
-  ipcMain.handle('db:getSessionMessages', () => { ipcReads.messages++; return messages; });
+  ipcMain.handle('db:getSessionMessages', async () => {
+    ipcReads.messages++;
+    const delayMs = nextMessagesDelayMs;
+    nextMessagesDelayMs = 0;
+    if (delayMs > 0) {
+      notifyMidCommitEntered?.();
+      notifyMidCommitEntered = null;
+      await delay(delayMs);
+    }
+    return messages;
+  });
   ipcMain.handle('db:getSessionToolCalls', () => { ipcReads.toolCalls++; return toolCalls; });
   ipcMain.handle('db:getSessionToolResults', () => { ipcReads.toolResults++; return toolResults; });
   ipcMain.handle('db:getSessionPatch', async (_event, _sessionId, cursor) => {
@@ -603,6 +616,10 @@ function registerHandlers() {
     const delayMs = nextPatchDelayMs;
     nextPatchDelayMs = 0;
     if (delayMs > 0) await delay(delayMs);
+    if (nextPatchNull) {
+      nextPatchNull = false;
+      return null;
+    }
     const patch = createSessionPatch({
       messages: assembleSessionDetail({ messages, toolCalls, toolResults, subagents: [], workflows: [] }).messages,
       workflows: [],
@@ -627,6 +644,13 @@ function registerHandlers() {
       // Start the live append only after the renderer has begun its gesture.
       setTimeout(() => appendMessage({ webContents: event.sender }, scrollingAppendIndex), 250);
       return [];
+    }
+    if (id === 'mid-commit-scroll-probe') {
+      nextPatchNull = true;
+      nextMessagesDelayMs = 220;
+      const entered = new Promise(resolve => { notifyMidCommitEntered = resolve; });
+      replaceMessageText({ webContents: event.sender }, scrollingContentUuid, scrollingContentText);
+      return entered.then(() => []);
     }
     if (id === 'cold-open-layout-probe') {
       event.sender.send('obelisk:session-updated', { sessionId });
@@ -1638,6 +1662,123 @@ async function run() {
       && ipcReads.patches === timingSamples + stationaryAppendRuns + 3
       && ipcReads.patchMessageRows.every(count => count === 1),
     `live updates use single-message patches after one full snapshot (${JSON.stringify(ipcReads)})`,
+  );
+
+  // Scrolling starting *after* commitLiveSnapshot has entered async materialization
+  // must still defer visible timeline mutations until scrollend.
+  const midCommitUpdatedText = `Mid-commit ${existingUpdateProbe.anchor.uuid} ${'deferred update '.repeat(16)}`;
+  scrollingContentUuid = existingUpdateProbe.anchor.uuid;
+  scrollingContentText = midCommitUpdatedText;
+  const midCommitProbe = await win.webContents.executeJavaScript(`new Promise(resolve => {
+    const wrap = document.querySelector('.detail-wrap');
+    const targetUuid = ${JSON.stringify(existingUpdateProbe.anchor.uuid)};
+    const targetText = ${JSON.stringify(midCommitUpdatedText.slice(0, 40))};
+    const originalScrollTo = wrap.scrollTo.bind(wrap);
+    const blockAutomaticScrollEnd = event => event.stopImmediatePropagation();
+    let programmaticScrolls = 0;
+    let previousGeometry = null;
+    let maxResidualMotion = 0;
+    let residualExample = null;
+    let steps = 0;
+    wrap.addEventListener('scrollend', blockAutomaticScrollEnd, true);
+    wrap.scrollTo = (...args) => {
+      programmaticScrolls++;
+      return originalScrollTo(...args);
+    };
+    // Wait until commitLiveSnapshot has entered materializeSessionDetailPatch
+    // (db:getSessionMessages is actively in-flight) before starting wheel input.
+    void window.obelisk.getSessionSummaries('mid-commit-scroll-probe').then(() => {
+      wrap.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+      const startedAt = performance.now();
+      function frame(now) {
+        if (now - startedAt < 500) wrap.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+        if (now - startedAt >= 120 && steps < 3) {
+          wrap.scrollTop -= 40;
+          steps++;
+        }
+        const wrapRect = wrap.getBoundingClientRect();
+        const scrollTop = wrap.scrollTop;
+        const rows = new Map([...document.querySelectorAll('.virtual-timeline-row')]
+          .map(row => {
+            const rect = row.getBoundingClientRect();
+            const uuid = row.querySelector('[data-uuid]')?.getAttribute('data-uuid');
+            return uuid && rect.bottom > wrapRect.top && rect.top < wrapRect.bottom
+              ? [uuid, rect.top - wrapRect.top]
+              : null;
+          })
+          .filter(Boolean));
+        if (previousGeometry) {
+          for (const [uuid, top] of rows) {
+            if (!previousGeometry.rows.has(uuid)) continue;
+            const screenDelta = top - previousGeometry.rows.get(uuid);
+            const scrollDelta = scrollTop - previousGeometry.scrollTop;
+            const residual = screenDelta + scrollDelta;
+            if (Math.abs(residual) > Math.abs(maxResidualMotion)) {
+              maxResidualMotion = residual;
+              residualExample = { uuid, screenDelta, scrollDelta, residual };
+            }
+          }
+        }
+        previousGeometry = { rows, scrollTop };
+        if (now - startedAt < 500) {
+          requestAnimationFrame(frame);
+          return;
+        }
+        const anchorRow = [...document.querySelectorAll('.virtual-timeline-row')]
+          .find(row => {
+            const rect = row.getBoundingClientRect();
+            return rect.bottom > wrapRect.top && rect.top < wrapRect.bottom;
+          });
+        const anchorElement = anchorRow?.querySelector('[data-uuid]');
+        const targetVisibleBeforeScrollEnd = Boolean(
+          document.querySelector('[data-uuid="' + targetUuid + '"]')?.textContent.includes(targetText),
+        );
+        wrap.scrollTo = originalScrollTo;
+        wrap.removeEventListener('scrollend', blockAutomaticScrollEnd, true);
+        wrap.dispatchEvent(new Event('scrollend'));
+        resolve({
+          targetVisibleBeforeScrollEnd,
+          programmaticScrolls,
+          maxResidualMotion,
+          residualExample,
+          anchor: anchorElement && {
+            uuid: anchorElement.getAttribute('data-uuid'),
+            offset: anchorRow.getBoundingClientRect().top - wrapRect.top,
+          },
+        });
+      }
+      requestAnimationFrame(frame);
+    });
+  })`, true);
+  await waitFor(
+    win.webContents,
+    `document.querySelector('[data-uuid=${JSON.stringify(existingUpdateProbe.anchor.uuid)}]')?.textContent.includes(${JSON.stringify(midCommitUpdatedText.slice(0, 40))})`,
+    'deferred mid-commit message update after scrollend',
+  );
+  await waitForStationaryLayout(win);
+  const midCommitSettled = await win.webContents.executeJavaScript(`(() => {
+    const wrap = document.querySelector('.detail-wrap');
+    const anchorElement = document.querySelector(
+      ${JSON.stringify(`[data-uuid="${midCommitProbe.anchor?.uuid}"]`)},
+    );
+    const anchorRow = anchorElement?.closest('.virtual-timeline-row');
+    return {
+      anchor: anchorElement && {
+        uuid: anchorElement.getAttribute('data-uuid'),
+        offset: anchorRow.getBoundingClientRect().top - wrap.getBoundingClientRect().top,
+      },
+    };
+  })()`, true);
+  assert(!midCommitProbe.targetVisibleBeforeScrollEnd, 'scrolling started mid-commit keeps update out of the timeline until scrollend');
+  assert(midCommitProbe.programmaticScrolls === 0, 'mid-commit deferred update performs no programmatic scroll during the gesture');
+  assert(
+    Math.abs(midCommitProbe.maxResidualMotion) < 1.5,
+    `mid-commit deferred update keeps visible messages fixed to scroll input (${JSON.stringify(midCommitProbe.residualExample)})`,
+  );
+  assert(
+    midCommitProbe.anchor?.uuid === midCommitSettled.anchor?.uuid
+      && Math.abs(midCommitProbe.anchor.offset - midCommitSettled.anchor.offset) < 2,
+    `mid-commit deferred update preserves reader anchor ${midCommitProbe.anchor?.uuid} (${midCommitProbe.anchor?.offset}px -> ${midCommitSettled.anchor?.offset}px)`,
   );
 
   await win.webContents.executeJavaScript(`document.querySelector('button[title="Last"]')?.click()`, true);

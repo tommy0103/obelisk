@@ -14,10 +14,11 @@ import {
   SESSION_IMAGE_SETTLED_EVENT,
 } from './session-image-contract.js';
 
-// How long after an image settles its row still counts as "grew because media
-// finished" rather than "grew because the estimate was wrong". Covers the
-// remeasurement that follows the final state change.
+// How long after an image settles or a live message updates its row still counts
+// as "grew because content changed" rather than "grew because the estimate was
+// wrong". Covers the remeasurement that follows the final state change.
 const MEDIA_SETTLE_WINDOW_MS = 1_000;
+const CONTENT_SETTLE_WINDOW_MS = 1_000;
 
 function estimatedTextHeight(text = '') {
   return Math.min(560, Math.ceil(String(text).length / 72) * 20);
@@ -184,6 +185,7 @@ export function useSessionTimelineViewport({
   // until the last of them is done.
   const mediaPending = new Map();
   const mediaSettledAt = new Map();
+  const contentSettledAt = new Map();
 
   function rowKeyFor(event) {
     const row = event.target?.closest?.('.virtual-timeline-row');
@@ -226,6 +228,52 @@ export function useSessionTimelineViewport({
     return true;
   }
 
+  function isContentSettling(key) {
+    const at = contentSettledAt.get(key);
+    if (at === undefined) return false;
+    if (performance.now() - at > CONTENT_SETTLE_WINDOW_MS) {
+      contentSettledAt.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  function syncUpdatedItems(messageUuids = []) {
+    if (!messageUuids.length) return;
+    const uuidSet = new Set(messageUuids);
+    const updatedKeys = new Set();
+    const indexByKey = new Map();
+    const now = performance.now();
+    for (const [settledKey, at] of contentSettledAt) {
+      if (now - at > CONTENT_SETTLE_WINDOW_MS) contentSettledAt.delete(settledKey);
+    }
+    for (const [index, item] of items.value.entries()) {
+      const key = item?.key || index;
+      indexByKey.set(key, index);
+      if (item?.messageUuid && uuidSet.has(item.messageUuid)) {
+        updatedKeys.add(key);
+        contentSettledAt.set(key, now);
+      }
+    }
+    const instance = virtualizer.value;
+    if (!instance || updatedKeys.size === 0) return;
+    const measurements = [];
+    for (const key of updatedKeys) {
+      const row = instance.elementsCache.get(key);
+      if (!row?.isConnected) continue;
+      const index = indexByKey.get(key);
+      if (index === undefined) continue;
+      const size = Math.round(row.getBoundingClientRect().height);
+      if (size <= 0) continue;
+      const cachedSize = instance.itemSizeCache.get(key)
+        ?? instance.options.estimateSize(index);
+      if (cachedSize !== size) measurements.push({ index, size });
+    }
+    for (const { index, size } of measurements) {
+      instance.resizeItem(index, size);
+    }
+  }
+
   // Bound to the document rather than to the timeline element, because rows
   // announce their images while mounting -- before a ref-driven listener would
   // be in place to hear the first one.
@@ -244,7 +292,7 @@ export function useSessionTimelineViewport({
     // Never measured before: the estimate is what placed the reader, so the
     // estimate-to-actual difference always has to be taken out.
     if (!instance.itemSizeCache.has(item.key)) return true;
-    if (isMediaSettling(item.key)) return true;
+    if (isMediaSettling(item.key) || isContentSettling(item.key)) return true;
     return instance.scrollDirection !== 'backward';
   };
 
@@ -347,9 +395,10 @@ export function useSessionTimelineViewport({
     settlementActive = true;
     try {
       // Replace any pending scrollToIndex reconciliation with the reader's
-      // current offset. The policy suppresses the physical write here; using
-      // the public API also lets virtual-core retire the old navigation target.
+      // current offset, then clear scrollState so reconcileScroll does not
+      // poll against this pre-settlement offset.
       instance.scrollToOffset(scrollOffset, { behavior: 'auto' });
+      instance.scrollState = null;
       // Publish the coalesced live patch inside the same geometry transaction.
       // Real row sizes remain live throughout; only scrollTop corrections are
       // suppressed until the reader anchor can be reconciled once.
@@ -502,6 +551,7 @@ export function useSessionTimelineViewport({
     if (targetWindow) {
       await new Promise(resolve => targetWindow.requestAnimationFrame(resolve));
     }
+    if (userScroll?.isActive() || userScroll?.hasUpwardIntent()) return;
     const scroll = () => {
       scrollPolicy.runExplicit(() => {
         const element = scrollElement.value;
@@ -554,6 +604,7 @@ export function useSessionTimelineViewport({
     virtualRows,
     totalSize,
     measureElement,
+    syncUpdatedItems,
     settleAfterUserScroll,
     indexAtViewportEnd,
     scrollToIndex,

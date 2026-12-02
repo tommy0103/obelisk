@@ -28,7 +28,17 @@ export function createSessionLiveReloadCoordinator({ isScrolling, load, commit }
       // A newer update arrived while this snapshot loaded. Skip the stale
       // intermediate commit and loop once more for the latest snapshot.
       if (pending) continue;
-      if (snapshot !== null && snapshot !== undefined) await commit(snapshot);
+      if (snapshot !== null && snapshot !== undefined) {
+        const committed = await commit(snapshot, {
+          canCommit: () => !stopped && !isScrolling() && !pending,
+        });
+        if (stopped) return;
+        if (committed === false) {
+          if (!pending) loadedSnapshot = snapshot;
+          if (isScrolling()) return;
+          continue;
+        }
+      }
     }
   }
 

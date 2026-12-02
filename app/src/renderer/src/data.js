@@ -72,13 +72,7 @@ export function commitInitialData({ rawMemories, stats, projects }) {
   state.loaded = true;
 }
 
-/**
- * Load full detail for a session: messages with inline tool_calls (each with
- * result), summaries, subagents, and workflow data.
- *
- * Returns the assembled session object (also updates state.sessions entry).
- */
-export async function loadSessionDetail(sessionId) {
+async function fetchFullSessionSnapshot(sessionId) {
   // A direct route can open before the catalogue loads or while its refresh is
   // deferred. Resolve metadata by exact ID instead of requiring list membership.
   const metadata = sessionMetadata((await window.obelisk.getSessions({ source: 'all', sessionId, limit: 1 }))[0]);
@@ -97,12 +91,31 @@ export async function loadSessionDetail(sessionId) {
     workflows: detail.workflows,
     summaries: detail.summaries,
   };
-  rememberSessionMessageSnapshot(sessionId, {
+  return {
     snapshot,
     cursor: createSessionPatchCursor(snapshot),
-    session: metadata,
+    metadata,
+  };
+}
+
+/**
+ * Load full detail for a session: messages with inline tool_calls (each with
+ * result), summaries, subagents, and workflow data.
+ *
+ * Returns the assembled session object (also updates state.sessions entry).
+ */
+export async function loadSessionDetail(sessionId) {
+  const entry = await fetchFullSessionSnapshot(sessionId);
+  if (!entry) return null;
+  rememberSessionMessageSnapshot(sessionId, {
+    snapshot: entry.snapshot,
+    cursor: entry.cursor,
+    session: entry.metadata,
   });
-  return commitSessionDetail(sessionId, snapshot, { updateStore: true, metadata });
+  return commitSessionDetail(sessionId, entry.snapshot, {
+    updateStore: true,
+    metadata: entry.metadata,
+  });
 }
 
 export async function fetchSessionDetailPatch(sessionId) {
@@ -118,7 +131,28 @@ export async function fetchSessionDetailPatch(sessionId) {
 }
 
 export async function materializeSessionDetailPatch({ sessionId, current, patch }) {
-  if (!current || !patch) return loadSessionDetail(sessionId);
+  if (!current || !patch) {
+    const baseline = sessionMessageSnapshots.get(sessionId) ?? null;
+    const entry = await fetchFullSessionSnapshot(sessionId);
+    if (!entry) return null;
+    const latest = commitSessionDetail(sessionId, entry.snapshot, {
+      updateStore: false,
+      metadata: entry.metadata,
+    });
+    latest.acceptMessagePatch = () => {
+      if ((sessionMessageSnapshots.get(sessionId) ?? null) !== baseline) {
+        return false;
+      }
+      rememberSessionMessageSnapshot(sessionId, {
+        snapshot: entry.snapshot,
+        cursor: entry.cursor,
+        session: entry.metadata,
+      });
+      commitStoredSessionMetadata(sessionId, entry.metadata);
+      return true;
+    };
+    return latest;
+  }
   const next = applySessionPatch(current.snapshot, current.cursor, patch);
   const metadata = sessionMetadata(patch.session) || current.session;
   const latest = commitSessionDetail(sessionId, next.snapshot, {
