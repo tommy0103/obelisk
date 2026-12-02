@@ -4,6 +4,11 @@
 import DOMPurify from 'dompurify';
 import { state } from './store.js';
 import { markFileReferences, mayContainFileReference } from './file-references.mjs';
+import {
+  collectSessionReferenceCandidatesFromRoot,
+  markSessionReferences,
+  mayContainSessionReference,
+} from './session-references.mjs';
 import { isSafeImageSource, sessionMarked } from './markdown-image-renderer.js';
 import { SESSION_IMAGE_TAG } from './session-image-contract.js';
 
@@ -55,8 +60,10 @@ export function highlightPlain(text, query) {
 // through. DOMPurify's default allowlist strips scripts, handlers and
 // javascript: URLs; the session image element keeps the sources the Markdown
 // image renderer accepts, which DOMPurify's URI check would drop (file:, blob:).
-// A separate instance keeps this hook off the update-notes sanitizer. Built on
-// first use: Node tests import this module without a DOM.
+// The hook also strips forged session-link classes and data-session-id
+// attributes from untrusted markup. A separate instance keeps this hook off the
+// update-notes sanitizer. Built on first use: Node tests import this module
+// without a DOM.
 let purify = null;
 function sanitizeMarkdown(html) {
   if (!purify) {
@@ -64,6 +71,20 @@ function sanitizeMarkdown(html) {
     purify.addHook('uponSanitizeAttribute', (node, data) => {
       if (node.nodeName.toLowerCase() === SESSION_IMAGE_TAG && data.attrName === 'src') {
         data.forceKeepAttr = isSafeImageSource(data.attrValue);
+        return;
+      }
+      if (data.attrName === 'data-session-id') {
+        data.keepAttr = false;
+        return;
+      }
+      if (data.attrName === 'class') {
+        const classes = data.attrValue.split(/\s+/).filter(Boolean);
+        if (classes.includes('session-link')) {
+          const kept = classes.filter(token => token !== 'session-link');
+          if (kept.length) data.attrValue = kept.join(' ');
+          else data.keepAttr = false;
+        }
+        return;
       }
     });
   }
@@ -100,19 +121,34 @@ function highlightTextNodes(rootEl, query) {
   }
 }
 
-export function renderMarkdown(text, opts = {}) {
-  if (text == null) return '';
-  const html = sessionMarked.parse(text, { async: false });
-  const cls = opts.variant === 'msg' ? 'markdown-msg'
-            : opts.variant === 'compact' ? 'markdown-compact'
+function parseSanitizedMarkdown(html, variant = 'body') {
+  const cls = variant === 'msg' ? 'markdown-msg'
+            : variant === 'compact' ? 'markdown-compact'
             : 'markdown-body';
   const container = document.createElement('div');
   container.className = cls;
   container.append(sanitizeMarkdown(html));
+  return container;
+}
+
+export function collectSessionCandidatesFromMarkdown(text) {
+  if (text == null) return [];
+  const html = sessionMarked.parse(text, { async: false });
+  if (!mayContainSessionReference(html)) return [];
+  return collectSessionReferenceCandidatesFromRoot(parseSanitizedMarkdown(html));
+}
+
+export function renderMarkdown(text, opts = {}) {
+  if (text == null) return '';
+  const html = sessionMarked.parse(text, { async: false });
+  const container = parseSanitizedMarkdown(html, opts.variant);
   // Without a cwd or session to resolve against, a reference could never be opened — leaving it
   // unmarked keeps it from looking actionable.
   if ((opts.cwd || opts.sessionId) && mayContainFileReference(html)) {
     markFileReferences(container, { cwd: opts.cwd, sessionId: opts.sessionId });
+  }
+  if (opts.sessionReferences?.size && mayContainSessionReference(html)) {
+    markSessionReferences(container, opts.sessionReferences);
   }
   if (opts.query) highlightTextNodes(container, opts.query.trim());
   return container.outerHTML;

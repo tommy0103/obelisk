@@ -21,6 +21,7 @@ import type {
   ActivitySessionsOptions,
   SessionsQueryOptions,
   SourceQueryOptions,
+  SessionReferenceSummary,
 } from '../shared/ipc-types.ts';
 import type {
   SessionDetailAssemblyInput,
@@ -33,6 +34,7 @@ import type {
 } from '../shared/session-detail-types.ts';
 import { createSessionPatch } from '../shared/session-patch.mjs';
 import { assembleSessionDetail } from '../shared/session-detail-assembly.mjs';
+import { normalizeSessionReferenceIds } from '../shared/session-references.ts';
 
 type AppDb = Database.Database;
 
@@ -165,6 +167,25 @@ function querySessionMetadata(db: AppDb | null, sessionId: string): SessionMetad
   return (
     db.prepare(`SELECT ${SESSION_METADATA_COLUMNS} FROM sessions WHERE id = ?`).get(sessionId) as SessionMetadata | undefined
   ) || null;
+}
+
+const SESSION_REF_BATCH_SIZE = 200;
+
+function resolveSessionReferences(db: AppDb | null, ids: unknown): SessionReferenceSummary[] {
+  if (!db) return [];
+  const normalized = normalizeSessionReferenceIds(ids);
+  if (normalized.length === 0) return [];
+  const rows: SessionReferenceSummary[] = [];
+  for (let offset = 0; offset < normalized.length; offset += SESSION_REF_BATCH_SIZE) {
+    const batch = normalized.slice(offset, offset + SESSION_REF_BATCH_SIZE);
+    const placeholders = batch.map(() => '?').join(', ');
+    rows.push(
+      ...db.prepare<string[], SessionReferenceSummary>(
+        `SELECT id, title FROM sessions WHERE id IN (${placeholders})`
+      ).all(...batch),
+    );
+  }
+  return rows;
 }
 
 // Every root this session actually worked in. A reference is only opened if it lands inside
@@ -337,6 +358,10 @@ export function registerSessionQueryHandlers({ ipcMain, getDb, getRuntimePaths, 
              m.summary, m.created_at, m.deleted_at, m.deleted_reason, s.title AS session_title
       FROM memories m LEFT JOIN sessions s ON s.id = m.session_id ORDER BY m.created_at DESC
     `).all();
+  });
+
+  ipcMain.handle('db:resolveSessionReferences', (_event, ids: unknown) => {
+    return resolveSessionReferences(getDb(), ids);
   });
 
   ipcMain.handle('db:getMessageFullText', async (_, uuid) => {

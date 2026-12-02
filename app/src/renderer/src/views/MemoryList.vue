@@ -2,10 +2,18 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 <script setup>
-import { computed, ref, nextTick, onMounted, onUnmounted, watch } from 'vue';
+import { computed, ref, shallowRef, nextTick, onMounted, onUnmounted, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { state, FOLDER_SVG, setSelection, clearSelection } from '../store.js';
-import { highlightPlain, escapeHTML, formatProjectLabel, fmtListTime, fmtRelative, renderMarkdown } from '../utils.js';
+import {
+  highlightPlain,
+  escapeHTML,
+  formatProjectLabel,
+  fmtListTime,
+  fmtRelative,
+  renderMarkdown,
+  collectSessionCandidatesFromMarkdown,
+} from '../utils.js';
 import { loadMemoryMarkdown, archiveMemory, restoreMemory } from '../data.js';
 import { resolveMemoryShortcut } from '../keyboard-shortcuts.mjs';
 
@@ -32,6 +40,7 @@ const showProjectPrefix = computed(() => state.projectFilter === 'all');
 
 const detailMemory = computed(() => props.id ? state.memories.find(memory => memory.id === props.id) : null);
 const detailMarkdown = ref(null);
+const resolvedSessionRefs = shallowRef(new Map());
 const showSource = ref(false);
 const loadingMarkdown = ref(false);
 
@@ -155,13 +164,27 @@ async function loadDetail(memory) {
   const version = ++detailLoadVersion;
   showSource.value = false;
   detailMarkdown.value = null;
+  resolvedSessionRefs.value = new Map();
   loadingMarkdown.value = Boolean(memory);
 
-  if (memory?.markdown == null && memory.path) {
+  if (memory?.markdown == null && memory?.path) {
     memory.markdown = await loadMemoryMarkdown(memory.path);
   }
   if (version !== detailLoadVersion) return;
   detailMarkdown.value = memory?.markdown ?? null;
+  if (detailMarkdown.value != null) {
+    const candidates = collectSessionCandidatesFromMarkdown(detailMarkdown.value);
+    if (candidates.length > 0 && typeof window.obelisk?.resolveSessionReferences === 'function') {
+      try {
+        const rows = await window.obelisk.resolveSessionReferences(candidates);
+        if (version !== detailLoadVersion) return;
+        resolvedSessionRefs.value = new Map((rows || []).map(row => [row.id, row]));
+      } catch (error) {
+        if (version !== detailLoadVersion) return;
+        console.error('Failed to resolve session references in memory body', error);
+      }
+    }
+  }
   loadingMarkdown.value = false;
 }
 
@@ -251,9 +274,23 @@ function detailArchiveRestore() {
 
 const renderedMarkdown = computed(() => {
   if (detailMarkdown.value == null) return null;
-  if (showSource.value) return null; // handled by pre block in template
-  return renderMarkdown(detailMarkdown.value, { variant: 'body' });
+  if (showSource.value) return null;
+  return renderMarkdown(detailMarkdown.value, {
+    variant: 'body',
+    sessionReferences: resolvedSessionRefs.value,
+  });
 });
+
+function onMarkdownClick(event) {
+  const link = event.target instanceof Element
+    ? event.target.closest('button.session-link[data-session-id]')
+    : null;
+  if (!link || link.closest('a')) return;
+  const sessionId = link.getAttribute('data-session-id');
+  if (!sessionId || !resolvedSessionRefs.value.has(sessionId)) return;
+  event.preventDefault();
+  router.push({ name: 'SessionDetail', params: { id: sessionId } });
+}
 
 function onKeydown(e) {
   const tagName = e.target?.tagName;
@@ -344,7 +381,7 @@ onUnmounted(() => {
         </div>
         <pre v-else-if="showSource" class="markdown-source">{{ detailMarkdown }}</pre>
         <!-- eslint-disable-next-line vue/no-v-html -- renderMarkdown() -->
-        <div v-else class="markdown-body" v-html="renderedMarkdown"></div>
+        <div v-else class="markdown-body" v-html="renderedMarkdown" @click="onMarkdownClick"></div>
       </div>
 
       <div v-if="detailMemory.anchors?.length" class="detail-section-divider" id="anchors-section">
@@ -671,16 +708,6 @@ onUnmounted(() => {
 }
 .detail-meta .dot { width: 2px; height: 2px; background: var(--muted-2); border-radius: 50%; flex-shrink: 0; }
 .message-range { font-size: 11px; }
-.session-link {
-  color: var(--accent-2); border: 0; background: transparent;
-  padding: 2px 5px; margin: -2px 0; border-radius: 3px;
-  font: inherit; cursor: pointer; transition: all 0.1s;
-  text-decoration: underline; text-decoration-color: rgba(167,139,250,0.25);
-  text-underline-offset: 3px;
-  display: inline-flex; align-items: center; gap: 5px;
-}
-.session-link:hover { background: rgba(167,139,250,0.12); color: var(--accent-2); text-decoration-color: var(--accent-2); }
-.session-link svg { width: 11px; height: 11px; }
 
 .markdown-section { margin: 28px 0 8px; }
 .markdown-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }

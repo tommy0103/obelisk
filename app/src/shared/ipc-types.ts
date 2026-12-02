@@ -77,3 +77,8 @@ export interface WindowState {
 export interface SessionUpdatedEvent {
   sessionId: string;
 }
+
+export interface SessionReferenceSummary {
+  id: string;
+  title: string | null;
+}

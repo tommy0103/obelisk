@@ -13,6 +13,7 @@ import type {
   WindowControlAction,
   WindowState,
   SessionUpdatedEvent,
+  SessionReferenceSummary,
 } from '../shared/ipc-types.ts';
 
 // The preload bridge without Electron imports, so the renderer can type
@@ -52,6 +53,8 @@ export function createObeliskApi(ipc: IpcBridge, platform: string) {
     getMessageFullText: (uuid: string) => ipc.invoke('db:getMessageFullText', uuid),
     getMemories: () => ipc.invoke('db:getMemories'),
     readMemoryFile: (path: string) => ipc.invoke('db:readMemoryFile', path),
+    resolveSessionReferences: (ids: string[]): Promise<SessionReferenceSummary[]> =>
+      ipc.invoke('db:resolveSessionReferences', ids),
     openFileReference: (ref: { sessionId?: string | null; path: string; cwd?: string | null; line?: number | null; column?: number | null }) =>
       ipc.invoke('file-ref:open', ref),
     archiveMemory: (id: string, reason?: string) => ipc.invoke('db:archiveMemory', id, reason),
