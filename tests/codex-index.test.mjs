@@ -187,43 +187,86 @@ test('codex incremental build heals a touched-but-unchanged rollout', () => {
   assert.equal(c.msgs, 2, 'a second touch converges the same way');
 });
 
-// A torn write completed by a later append becomes a "complete but invalid"
-// JSONL line. The freeze stays fail-closed, but every incremental build must
-// surface the frozen source as a skipped-file warning, and repairing the
-// source resumes indexing.
-test('codex incremental build surfaces a frozen malformed rollout and resumes after repair', () => {
-  const home = makeTempDir('obelisk-codex-malformed-freeze-');
+const TORN_MID_FILE_LINE = '{"timestamp":"2026-11-20T01:21:07.979Z","ordinal":45671,';
+
+// Issue #327 Case A: a newline-terminated torn fragment in the middle of a
+// rollout must not drop the session on first sight or during `--build`.
+test('codex --build indexes a rollout containing a mid-file torn line without dropping it', () => {
+  const home = makeTempDir('obelisk-codex-torn-build-');
   const dir = join(home, '.codex', 'sessions', '2026', '06', '15');
   mkdirSync(dir, { recursive: true });
   const jsonl = join(dir, `rollout-2026-06-15T10-00-00-${ID}.jsonl`);
+  const followupLine = evt('user_message', 'codex followup after torn', '2026-06-15T10:00:05Z');
 
-  writeFileSync(jsonl, [metaLine(), evt('user_message', 'codex hello', '2026-06-15T10:00:01Z'), evt('agent_message', 'codex reply', '2026-06-15T10:00:02Z')].join('\n') + '\n');
-  assert.equal(runRuntime(['--build'], home).status, 0);
-  assert.equal(codexCounts(home).msgs, 2);
-
-  appendFileSync(jsonl, '{not valid json}\n');
-  clearDebounce(home);
-  let c = codexCounts(home);
-  assert.equal(c.msgs, 2, 'the frozen rollout keeps its indexed rows');
-
-  // The same corrupt source keeps surfacing the skipped-file warning on
-  // every incremental build instead of failing silently.
-  clearDebounce(home);
-  const r = runRuntime(['--query', join(home, 'q.mjs')], home);
-  assert.equal(r.status, 0, r.stderr || r.stdout);
-  assert.match(r.stderr, /Malformed JSONL line: incremental indexing is frozen/, 'the CLI surfaces the frozen source');
-
-  // Repair the source: the same prefix plus a valid appended message.
   writeFileSync(jsonl, [
     metaLine(),
     evt('user_message', 'codex hello', '2026-06-15T10:00:01Z'),
     evt('agent_message', 'codex reply', '2026-06-15T10:00:02Z'),
-    evt('user_message', 'followup after repair', '2026-06-15T10:02:00Z'),
+    TORN_MID_FILE_LINE,
+    evt('user_message', 'codex resumed', '2026-06-15T10:00:03Z'),
+    evt('agent_message', 'codex resumed reply', '2026-06-15T10:00:04Z'),
+    followupLine,
+  ].join('\n') + '\n');
+
+  const build = runRuntime(['--build'], home);
+  assert.equal(build.status, 0, build.stderr || build.stdout);
+  assert.doesNotMatch(build.stderr, /Malformed JSONL line/);
+
+  const c = codexCounts(home);
+  assert.equal(c.sessions, 1, 'the session is indexed on --build instead of silently dropped');
+  assert.equal(c.mc, 5, 'all 5 valid messages are counted');
+  assert.equal(c.msgs, 5, 'all 5 valid messages are stored');
+  assert.equal(c.hits, 1, 'messages after the torn line are searchable');
+
+  writeFileSync(join(home, 'raw.mjs'), `return raw(${JSON.stringify(`codex:${ID}:000007`)});`);
+  const rawResult = runRuntime(['--query', join(home, 'raw.mjs')], home);
+  assert.equal(rawResult.status, 0, rawResult.stderr || rawResult.stdout);
+  assert.equal(JSON.parse(rawResult.stdout)?.text, followupLine, 'raw() resolves the exact line past the torn line');
+});
+
+// Issue #327 Case B: appending a newline-terminated torn fragment followed by
+// valid records must skip the torn line and continue incremental indexing
+// instead of freezing the rollout.
+test('codex incremental refresh skips a mid-file torn line and indexes subsequent messages', () => {
+  const home = makeTempDir('obelisk-codex-torn-incremental-');
+  const dir = join(home, '.codex', 'sessions', '2026', '06', '15');
+  mkdirSync(dir, { recursive: true });
+  const jsonl = join(dir, `rollout-2026-06-15T10-00-00-${ID}.jsonl`);
+  const followupLine = evt('user_message', 'followup after torn append', '2026-06-15T10:02:00Z');
+
+  writeFileSync(jsonl, [
+    metaLine(),
+    evt('user_message', 'codex hello', '2026-06-15T10:00:01Z'),
+    evt('agent_message', 'codex reply', '2026-06-15T10:00:02Z'),
+  ].join('\n') + '\n');
+  assert.equal(runRuntime(['--build'], home).status, 0);
+  assert.equal(codexCounts(home).msgs, 2);
+
+  appendFileSync(jsonl, [
+    TORN_MID_FILE_LINE,
+    evt('user_message', 'resumed turn', '2026-06-15T10:01:00Z'),
+    evt('agent_message', 'resumed answer', '2026-06-15T10:01:30Z'),
+    followupLine,
   ].join('\n') + '\n');
   clearDebounce(home);
-  c = codexCounts(home);
-  assert.equal(c.msgs, 3, 'a repaired rollout resumes indexing');
-  assert.equal(c.hits, 1, 'the repaired append is searchable');
+
+  writeFileSync(join(home, 'q.mjs'), `return {
+    sessions: sql("SELECT COUNT(*) c FROM sessions WHERE source='codex'")[0].c,
+    mc: sql("SELECT message_count FROM sessions WHERE source='codex'")[0]?.message_count ?? null,
+    msgs: sql("SELECT COUNT(*) c FROM messages WHERE source='codex'")[0].c,
+    hits: search('followup', { source: 'codex', limit: 5 }).length,
+    rawText: raw(${JSON.stringify(`codex:${ID}:000007`)})?.text ?? null,
+  };`);
+  const r = runRuntime(['--query', join(home, 'q.mjs')], home);
+  assert.equal(r.status, 0, r.stderr || r.stdout);
+  assert.doesNotMatch(r.stderr, /Malformed JSONL line/, 'incremental refresh does not freeze on a torn completed line');
+  assert.deepEqual(JSON.parse(r.stdout), {
+    sessions: 1,
+    mc: 5,
+    msgs: 5,
+    hits: 1,
+    rawText: followupLine,
+  });
 });
 
 // RFC #172: the CLI's pre-query refresh is a full-inventory pass and, for a

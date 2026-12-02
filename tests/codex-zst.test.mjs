@@ -295,28 +295,45 @@ test('replaying unchanged compressed parent preserves child contributions', () =
   db.close();
 });
 
-test('malformed completed line in compressed rollout with prior cursor throws CODEX_MALFORMED_LINE_ERROR', () => {
-  const dir = makeTempDir('obelisk-codex-zst-malformed-');
-  const zstPath = join(dir, 'rollout.jsonl.zst');
+test('malformed completed line in compressed rollout is skipped while indexing surrounding messages', () => {
+  const rootDir = makeTempDir('obelisk-codex-zst-malformed-');
+  const sessDir = join(rootDir, 'sessions', '2026', '06', '10');
+  mkdirSync(sessDir, { recursive: true });
+  const zstPath = join(sessDir, `rollout-2026-06-10T10-00-00-${META.id}.jsonl.zst`);
 
   // Step 1: Initial valid parse
   writeCompressedRollout(zstPath);
   const { ret: cursor } = drain(parse({ key: zstPath, sessionId: '' }, null));
   assert.ok(cursor);
 
-  // Step 2: Replace with valid zstd archive containing a malformed completed JSONL line
-  const badContent = Buffer.from(
-    JSON.stringify({ type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META }) + '\n'
-    + 'this is not valid json\n',
-    'utf8'
-  );
-  writeFileSync(zstPath, zstdCompressSync(badContent));
+  // Step 2: Replace with valid zstd archive containing a mid-file torn line
+  const afterTorn = JSON.stringify({
+    type: 'event_msg', timestamp: '2026-06-10T10:00:02Z', payload: { type: 'agent_message', message: 'after zst torn' },
+  });
+  const content = Buffer.from([
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'before zst torn' } }),
+    '{"timestamp":"2026-11-20T01:21:07.979Z","ordinal":45671,',
+    afterTorn,
+    '',
+  ].join('\n'), 'utf8');
+  writeFileSync(zstPath, zstdCompressSync(content));
 
-  assert.throws(
-    () => drain(parse({ key: zstPath, sessionId: '' }, cursor)),
-    /Malformed JSONL line/,
-    'throws CODEX_MALFORMED_LINE_ERROR when prior cursor exists'
-  );
+  const next = drain(parse({ key: zstPath, sessionId: '' }, cursor));
+  const messages = next.values.filter(record => record.kind === 'message');
+  assert.deepEqual(messages.map(m => ({ uuid: m.uuid, text: m.text })), [
+    { uuid: `codex:${META.id}:000002`, text: 'before zst torn' },
+    { uuid: `codex:${META.id}:000004`, text: 'after zst torn' },
+  ]);
+  assert.equal(next.values.find(record => record.kind === 'session')?.message_count, 2);
+
+  const raw = createCodexProvider({ rootDir }).raw({
+    agentId: null,
+    messageUuid: `codex:${META.id}:000004`,
+    session: { jsonl_path: zstPath },
+  });
+  assert.equal(raw?.text, afterTorn);
+  assert.equal(raw?.messageText, 'after zst torn');
 });
 
 test('rawCodex lookup works on compressed rollouts and resolves plain-to-zst transitions', () => {
@@ -416,13 +433,19 @@ test('Plain to Compressed to Resumed Plaintext atomically preserves unchanged ch
     writeFileSync(archive, zstdCompressSync(bytes));
     unlinkSync(plain);
     writeFileSync(child, childBytes);
-    writeFileSync(child, Buffer.concat([childBytes, Buffer.from('invalid completed line\n')]));
-    assert.throws(() => run([plain, archive, child]), /complete stable snapshot/);
-    assert.deepEqual(projection(), initial, 'real malformed child parsing cannot commit a root-only projection');
-    writeFileSync(child, childBytes);
-    const compressed = run([plain, archive]);
+    const badChildPlan = createProviderIndexPlan(db, registry, { changedPaths: [plain, archive, child], readMode: 'strict' });
+    writeFileSync(child, 'invalid completed line\n');
+    db.exec('BEGIN');
+    assert.throws(() => indexProviderPlanStrict({ db, plan: badChildPlan }), /complete stable snapshot/);
+    db.exec('ROLLBACK');
+    assert.deepEqual(projection(), initial, 'unidentifiable child parsing cannot commit a root-only projection');
+    writeFileSync(child, Buffer.concat([childBytes, Buffer.from('{"timestamp":"2026-11-20T01:21:07.979Z","ordinal":45671,\n')]));
+    const compressed = run([plain, archive, child]);
     assert.equal(compressed.items.length, 2);
     assert.ok(compressed.items.every(item => item.unit.atomicGroup === compressed.items[0].unit.atomicGroup));
+    assert.deepEqual(projection(), initial, 'a torn line in a child rollout is skipped without blocking archive replacement');
+    writeFileSync(child, childBytes);
+    run([child]);
     assert.deepEqual(projection(), initial);
     writeFileSync(plain, bytes); // upstream materializes into a new inode
     unlinkSync(archive);
