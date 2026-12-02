@@ -67,10 +67,11 @@ overview, sessions, search, messages, memories, summaries, sql
 ```
 
 Specialized globals remain available: `fileHistory`, `failures`, `subagents`,
-and `raw`. Compatibility globals remain available with their previous behavior:
-`context`, `thread`, `recent`, `trace`, `workflows`, and `workflowTree`.
-They are not part of the default teaching surface. `recent` is deprecated;
-use `sessions({ limit: n })` instead.
+and `raw`. Compatibility globals remain available (`context`, `thread`,
+`recent`, `trace`, `workflows`, and `workflowTree`; the structural and workflow
+helpers keep their previous behavior). They are not part of the default
+teaching surface. `recent` is a deprecated alias for `sessions()`; use
+`sessions()` directly instead.
 
 Use each list helper's documented `limit` option. Compatibility thread/trace
 return complete sequences; their signatures do not accept a limit. Many helpers also accept
@@ -359,7 +360,7 @@ Session rows ordered by `ended_at` descending. Passing a number is treated as
 | `opts.sessions` | `string[]` | Same resolution per entry; union of matches |
 
 Returns `Array<session_row>`.
-Only `sessions()` resolves fragments; every other helper matches `sessionId`
+Only `sessions()` (and its deprecated `recent()` alias) resolves fragments; every other helper matches `sessionId`
 exactly. Fragments match literally, so `%` and `_` in them are not SQL
 wildcards, and expand to at most the 10 newest containing sessions within the
 requested project/source/time/branch filters; entries
@@ -373,10 +374,11 @@ Antigravity `nativeSessionRef.nativeSessionId` is a separate source identifier.
 records do not increase it. The invoking session row carries
 `is_invoking: true` (see Invocation Identity); other rows omit the field.
 
-#### `recent(n?)` — deprecated compatibility alias
+#### `recent(optsOrN?)` — deprecated compatibility alias
 
-Shorthand for `sessions({ limit: n })`. Default `n` is 10.
-Use sessions directly in new scripts.
+Compatibility alias for `sessions(optsOrN?)`, accepting the same options object,
+string `sessionId`, or numeric `limit`, with `limit` defaulting to 10.
+Use `sessions()` directly in new scripts.
 
 Returns `Array<session_row>`.
 

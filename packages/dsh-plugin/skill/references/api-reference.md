@@ -60,13 +60,14 @@ These globals are available only in `obelisk --query` scripts:
 
 ```js
 sql, search, context, trace, thread, raw,
-overview, sessions, recent, summaries, memories,
+overview, sessions, summaries, memories,
 subagents, workflows, workflowTree, fileHistory, failures
 ```
 
 See each helper's reference section for its supported options and shorthand forms.
 `search()`, `fileHistory()`, and `thread()` throw a `TypeError` for unsupported
-options.
+options. Deprecated compatibility alias `recent` remains exported; use
+`sessions()` directly in new scripts.
 
 ### Mutation Helpers
 
@@ -271,7 +272,7 @@ Session rows ordered by `ended_at` descending. Passing a number is treated as
 | `opts.sessions` | `string[]` | Same resolution per entry; union of matches |
 
 Returns `Array<session_row>`.
-Only `sessions()` resolves fragments; every other helper matches `sessionId`
+Only `sessions()` (and its deprecated `recent()` alias) resolves fragments; every other helper matches `sessionId`
 exactly. Fragments match literally, so `%` and `_` in them are not SQL
 wildcards, and expand to at most the 10 newest containing sessions within the
 requested project/source/time/branch filters; entries
@@ -289,9 +290,11 @@ Passing a string is treated as `sessionId`. An exact canonical ID takes priority
 globally, even if other filters exclude it; no containing session is substituted.
 Unknown references and empty entries in the `sessions` array match nothing.
 
-#### `recent(n?)`
+#### `recent(optsOrN?)` — deprecated compatibility alias
 
-Shorthand for `sessions({ limit: n })`. Default `n` is 10.
+Compatibility alias for `sessions(optsOrN?)`, accepting the same options object,
+string `sessionId`, or numeric `limit`, with `limit` defaulting to 10.
+Use `sessions()` directly in new scripts.
 
 Returns `Array<session_row>`.
 
