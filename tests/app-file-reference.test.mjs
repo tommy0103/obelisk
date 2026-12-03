@@ -78,6 +78,21 @@ test('falls back to the default scheme and encodes spaces', () => {
   assert.equal(buildEditorUrl({ filePath: '/p/a b.ts', line: 1 }), 'vscode://file/p/a%20b.ts:1');
 });
 
+test('builds editor file URIs for Windows drives and UNC shares', () => {
+  assert.equal(
+    buildEditorUrl({ filePath: String.raw`C:\repo\design #1.md`, line: 42, column: 3 }),
+    'vscode://file/C:/repo/design%20%231.md:42:3',
+  );
+  assert.equal(
+    buildEditorUrl({ filePath: String.raw`\\server\share\design.md`, line: 42 }),
+    'vscode://file//server/share/design.md:42',
+  );
+});
+
+test('keeps filename query and fragment characters inside the URI path', () => {
+  assert.equal(buildEditorUrl({ filePath: '/p/a#?.ts', line: 1 }), 'vscode://file/p/a%23%3F.ts:1');
+});
+
 test('ignores a zero or negative line number', () => {
   assert.equal(buildEditorUrl({ filePath: '/p/a.ts', line: 0 }), 'vscode://file/p/a.ts');
   assert.equal(buildEditorUrl({ filePath: '/p/a.ts', line: -3 }), 'vscode://file/p/a.ts');

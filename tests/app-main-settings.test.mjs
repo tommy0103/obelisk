@@ -5,7 +5,8 @@ import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { realpath } from 'node:fs/promises';
 import { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -2555,12 +2556,16 @@ test('Memory file IPC opens at the referenced line and rechecks a target after r
     const ref = { memoryId: 'memory-file-ipc', href };
     assert.deepEqual(await resolve(null, ref.memoryId, [href, '../../docs/missing.md']), [href]);
     assert.equal((await open(null, ref)).opened, true);
-    assert.deepEqual(openedUrls, [`vscode://file${encodeURI(realpathSync(target))}:42`]);
+    assert.equal(openedUrls.length, 1);
+    const url = new URL(openedUrls[0]);
+    assert.equal(url.protocol, 'vscode:');
+    assert.equal(url.host, 'file');
+    assert.equal(url.pathname, `${pathToFileURL(await realpath(target)).pathname}:42`);
     assert.equal((await open(null, { memoryId: 'linked-memory', href: 'design.md:42' })).opened, true);
     assert.equal(openedUrls.at(-1), openedUrls[0]);
     const makefile = await open(null, { memoryId: 'memory-file-ipc', href: 'Makefile:7' });
     assert.equal(makefile.opened, true);
-    assert.equal(openedUrls.at(-1), `vscode://file${encodeURI(makefile.path)}:7`);
+    assert.equal(openedUrls.at(-1), `vscode://file${pathToFileURL(makefile.path).pathname}:7`);
     rmSync(target);
     assert.deepEqual(await open(null, ref), { opened: false });
     assert.equal(openedUrls.length, 3);
