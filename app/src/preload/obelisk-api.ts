@@ -55,8 +55,11 @@ export function createObeliskApi(ipc: IpcBridge, platform: string) {
     readMemoryFile: (path: string) => ipc.invoke('db:readMemoryFile', path),
     resolveSessionReferences: (ids: string[]): Promise<SessionReferenceSummary[]> =>
       ipc.invoke('db:resolveSessionReferences', ids),
+    resolveMemoryFileReferences: (memoryId: string, hrefs: string[]): Promise<string[]> =>
+      ipc.invoke('db:resolveMemoryFileReferences', memoryId, hrefs),
     openFileReference: (ref: { sessionId?: string | null; path: string; cwd?: string | null; line?: number | null; column?: number | null }) =>
       ipc.invoke('file-ref:open', ref),
+    openMemoryFileReference: (ref: { memoryId: string; href: string }) => ipc.invoke('memory-file-ref:open', ref),
     archiveMemory: (id: string, reason?: string) => ipc.invoke('db:archiveMemory', id, reason),
     restoreMemory: (id: string) => ipc.invoke('db:restoreMemory', id),
     getProjects: (opts?: SourceQueryOptions) => ipc.invoke('db:getProjects', opts),

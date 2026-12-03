@@ -16,6 +16,7 @@ import { registerRecapHandlers } from './recap-handlers.ts';
 import { cleanupDbFiles, rebuildTempDbPath, replaceDbWithTemp } from './rebuild-db-files.ts';
 import { isSameDocumentNavigation, isSameOrigin, safeProtocol } from './window-navigation.ts';
 import { buildEditorUrl, DEFAULT_EDITOR_SCHEME, resolveFileReference } from './file-reference.ts';
+import { resolveMemoryFileReference } from './memory-file-reference.ts';
 import { createDeferredQuit } from './quit-teardown.ts';
 import { createUpdateLifecycle } from './update-lifecycle.ts';
 import { createUpdateService } from './update-service.ts';
@@ -567,6 +568,22 @@ ipcMain.handle('file-ref:open', async (_, ref) => {
     return { opened: true, path: filePath };
   } catch {
     return { opened: false, path: filePath };
+  }
+});
+
+ipcMain.handle('memory-file-ref:open', async (_, ref) => {
+  const resolved = await resolveMemoryFileReference(db, ref?.memoryId, ref?.href);
+  if (!resolved) return { opened: false };
+  const { editorScheme } = loadPersistedSettings();
+  try {
+    await shell.openExternal(buildEditorUrl({
+      scheme: typeof editorScheme === 'string' ? editorScheme : undefined,
+      filePath: resolved.filePath,
+      line: resolved.line,
+    }));
+    return { opened: true, path: resolved.filePath };
+  } catch {
+    return { opened: false, path: resolved.filePath };
   }
 });
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import DOMPurify from 'dompurify';
+import { Marked, Renderer } from 'marked';
 import { state } from './store.js';
 import { markFileReferences, mayContainFileReference } from './file-references.mjs';
 import {
@@ -11,6 +12,7 @@ import {
 } from './session-references.mjs';
 import { isSafeImageSource, sessionMarked } from './markdown-image-renderer.js';
 import { SESSION_IMAGE_TAG } from './session-image-contract.js';
+import { isRelativeMemoryHref, splitMemoryFileHref } from '../../shared/memory-file-href.mjs';
 
 function pad2(n) { return String(n).padStart(2, '0'); }
 
@@ -73,14 +75,16 @@ function sanitizeMarkdown(html) {
         data.forceKeepAttr = isSafeImageSource(data.attrValue);
         return;
       }
-      if (data.attrName === 'data-session-id') {
+      if (data.attrName === 'data-session-id' || data.attrName === 'data-memory-file-href'
+        || data.attrName.startsWith('data-file-')) {
         data.keepAttr = false;
         return;
       }
       if (data.attrName === 'class') {
         const classes = data.attrValue.split(/\s+/).filter(Boolean);
-        if (classes.includes('session-link')) {
-          const kept = classes.filter(token => token !== 'session-link');
+        const forgedMarkers = ['session-link', 'file-ref', 'memory-file-ref'];
+        if (classes.some(token => forgedMarkers.includes(token))) {
+          const kept = classes.filter(token => !forgedMarkers.includes(token));
           if (kept.length) data.attrValue = kept.join(' ');
           else data.keepAttr = false;
         }
@@ -138,10 +142,32 @@ export function collectSessionCandidatesFromMarkdown(text) {
   return collectSessionReferenceCandidatesFromRoot(parseSanitizedMarkdown(html));
 }
 
+export function collectMemoryFileCandidatesFromMarkdown(text) {
+  if (text == null) return [];
+  const html = memoryMarked.parse(text, { async: false });
+  const container = parseSanitizedMarkdown(html);
+  return [...new Set([...container.querySelectorAll('a[href]')]
+    .map(anchor => anchor.getAttribute('href'))
+    .filter(href => splitMemoryFileHref(href)))].slice(0, 100);
+}
+
 export function renderMarkdown(text, opts = {}) {
   if (text == null) return '';
-  const html = sessionMarked.parse(text, { async: false });
+  const html = opts.memoryId ? memoryMarked.parse(text, { async: false }) : sessionMarked.parse(text, { async: false });
   const container = parseSanitizedMarkdown(html, opts.variant);
+  if (opts.memoryFileReferences instanceof Set && opts.memoryId) {
+    for (const anchor of container.querySelectorAll('a[href]')) {
+      const href = anchor.getAttribute('href');
+      if (isRelativeMemoryHref(href)) {
+        if (opts.memoryFileReferences.has(href)) {
+          anchor.classList.add('file-ref', 'memory-file-ref');
+          anchor.setAttribute('data-memory-file-href', href);
+        } else {
+          anchor.replaceWith(...anchor.childNodes);
+        }
+      }
+    }
+  }
   // Without a cwd or session to resolve against, a reference could never be opened — leaving it
   // unmarked keeps it from looking actionable.
   if ((opts.cwd || opts.sessionId) && mayContainFileReference(html)) {
@@ -153,6 +179,17 @@ export function renderMarkdown(text, opts = {}) {
   if (opts.query) highlightTextNodes(container, opts.query.trim());
   return container.outerHTML;
 }
+
+const memoryRenderer = new Renderer();
+const renderMarkdownLink = Renderer.prototype.link;
+memoryRenderer.link = function (token) {
+  const ref = splitMemoryFileHref(token.href);
+  const href = ref?.line && !ref.target.startsWith('./') && !ref.target.startsWith('../')
+    ? './' + token.href : token.href;
+  return renderMarkdownLink.call(this, { ...token, href });
+};
+memoryRenderer.image = sessionMarked.defaults.renderer.image;
+const memoryMarked = new Marked({ renderer: memoryRenderer });
 
 export function fmtDuration(ms) {
   if (!ms) return '—';

@@ -35,6 +35,7 @@ import type {
 import { createSessionPatch } from '../shared/session-patch.mjs';
 import { assembleSessionDetail } from '../shared/session-detail-assembly.mjs';
 import { normalizeSessionReferenceIds } from '../shared/session-references.ts';
+import { resolveMemoryFileReferences } from './memory-file-reference.ts';
 
 type AppDb = Database.Database;
 
@@ -362,6 +363,10 @@ export function registerSessionQueryHandlers({ ipcMain, getDb, getRuntimePaths, 
 
   ipcMain.handle('db:resolveSessionReferences', (_event, ids: unknown) => {
     return resolveSessionReferences(getDb(), ids);
+  });
+
+  ipcMain.handle('db:resolveMemoryFileReferences', async (_event, memoryId: unknown, hrefs: unknown) => {
+    return resolveMemoryFileReferences(getDb(), memoryId, hrefs);
   });
 
   ipcMain.handle('db:getMessageFullText', async (_, uuid) => {

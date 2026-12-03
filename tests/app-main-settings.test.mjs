@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { acquireWriterLease } from '../packages/core/src/writer-lease.ts';
@@ -2522,6 +2522,48 @@ test('opening a file reference surfaces an index failure instead of refusing sil
     breakIndex('DROP TABLE messages');
     await assert.rejects(() => ipcHandlers.get('file-ref:open')(null, ref), /no such table: messages/);
     assert.equal(openedUrls.length, 1, 'nothing is opened on a failed lookup');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Memory file IPC opens at the referenced line and rechecks a target after rendering', async () => {
+  const href = '../../docs/design.md:42';
+  let target;
+  const { ipcHandlers, openedUrls, cleanup } = await loadMainOverRealIndex((setup, home) => {
+    const project = join(home, 'project');
+    const alias = join(home, 'project-alias');
+    const memoryDir = join(project, '.obelisk', 'memories');
+    const memoryPath = join(memoryDir, 'note.md');
+    target = join(project, 'docs', 'design.md');
+    mkdirSync(memoryDir, { recursive: true });
+    mkdirSync(join(project, 'docs'), { recursive: true });
+    symlinkSync(project, alias, 'junction');
+    writeFileSync(memoryPath, '[design](../../docs/design.md:42)');
+    writeFileSync(target, 'design');
+    writeFileSync(join(memoryDir, 'Makefile'), 'all:');
+    writeFileSync(join(project, 'docs', 'linked.md'), 'linked');
+    setup.prepare('INSERT INTO sessions (id, project_path) VALUES (?, ?)').run('project-session', alias);
+    setup.prepare('INSERT INTO memories (id, path) VALUES (?, ?)').run('memory-file-ipc', memoryPath);
+    setup.prepare('INSERT INTO memories (id, path, session_id) VALUES (?, ?, ?)').run(
+      'linked-memory', join(project, 'docs', 'linked.md'), 'project-session',
+    );
+  });
+  try {
+    const resolve = ipcHandlers.get('db:resolveMemoryFileReferences');
+    const open = ipcHandlers.get('memory-file-ref:open');
+    const ref = { memoryId: 'memory-file-ipc', href };
+    assert.deepEqual(await resolve(null, ref.memoryId, [href, '../../docs/missing.md']), [href]);
+    assert.equal((await open(null, ref)).opened, true);
+    assert.deepEqual(openedUrls, [`vscode://file${encodeURI(realpathSync(target))}:42`]);
+    assert.equal((await open(null, { memoryId: 'linked-memory', href: 'design.md:42' })).opened, true);
+    assert.equal(openedUrls.at(-1), openedUrls[0]);
+    const makefile = await open(null, { memoryId: 'memory-file-ipc', href: 'Makefile:7' });
+    assert.equal(makefile.opened, true);
+    assert.equal(openedUrls.at(-1), `vscode://file${encodeURI(makefile.path)}:7`);
+    rmSync(target);
+    assert.deepEqual(await open(null, ref), { opened: false });
+    assert.equal(openedUrls.length, 3);
   } finally {
     await cleanup();
   }
