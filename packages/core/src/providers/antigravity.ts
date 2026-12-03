@@ -1,7 +1,9 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Native Google Antigravity CLI conversations (`agy`).
+// Native Google Antigravity conversations. The desktop app
+// (~/.gemini/antigravity) and the CLI `agy` (~/.gemini/antigravity-cli) write
+// the same layout under separate data roots; each root is its own source.
 //
 // Each session lives at:
 //   <root>/brain/<conversationId>/.system_generated/logs/transcript_full.jsonl
@@ -26,11 +28,26 @@ import type {
   RawLookup, RawRecord, TranscriptRecord, WatchTarget,
 } from './types.ts';
 
-const name = 'antigravity-cli';
-const ANTIGRAVITY_CLI_CANONICAL_TRANSCRIPT_MARKER = '__antigravity_cli_canonical_transcript_v1__';
-export type AntigravityCliDatabaseOpener = (path: string) => SqliteDb;
+export type AntigravityDatabaseOpener = (path: string) => SqliteDb;
 
-const CURSOR_TAG = 'antigravity-cli-snapshot-v1';
+interface Product {
+  readonly name: string;
+  readonly label: string;
+  readonly dataDir: string;
+  readonly cursorTag: string;
+  readonly indexVersionMarker: string;
+  readonly color: string;
+}
+
+const DESKTOP: Product = {
+  name: 'antigravity', label: 'Antigravity', dataDir: 'antigravity', cursorTag: 'antigravity-snapshot-v1',
+  indexVersionMarker: '__antigravity_canonical_transcript_v1__', color: '#1a73e8',
+};
+const CLI: Product = {
+  name: 'antigravity-cli', label: 'Antigravity CLI', dataDir: 'antigravity-cli', cursorTag: 'antigravity-cli-snapshot-v1',
+  indexVersionMarker: '__antigravity_cli_canonical_transcript_v1__', color: '#4f8cff',
+};
+
 const BRAIN_DIR = 'brain';
 const LOG_SUBPATH = join('.system_generated', 'logs');
 const TRANSCRIPT_FILES = ['transcript_full.jsonl', 'transcript.jsonl'] as const;
@@ -120,8 +137,13 @@ function hasMedia(step: JsonObject): boolean {
 }
 
 /** @internal Exported for tests. */
+export function antigravitySessionId(conversationId: string): string {
+  return `${DESKTOP.name}:${conversationId}`;
+}
+
+/** @internal Exported for tests. */
 export function antigravityCliSessionId(conversationId: string): string {
-  return `${name}:${conversationId}`;
+  return `${CLI.name}:${conversationId}`;
 }
 
 function workspacePath(uri: unknown): string | null {
@@ -135,7 +157,7 @@ function workspacePath(uri: unknown): string | null {
   }
 }
 
-function readSummaries(rootDir: string, openDatabase: AntigravityCliDatabaseOpener): SummariesReadResult {
+function readSummaries(rootDir: string, openDatabase: AntigravityDatabaseOpener): SummariesReadResult {
   const path = join(rootDir, SUMMARY_DB);
   const out = new Map<string, ConversationMeta>();
   if (!existsSync(path)) return { ok: true, summaries: out };
@@ -199,10 +221,10 @@ function encodeMeta(meta: ConversationMeta): string {
   return Buffer.from(JSON.stringify([meta.title, meta.cwd, meta.startedByAgent ? 1 : 0])).toString('base64url');
 }
 
-function decodeCursorMeta(cursor: Cursor | undefined): ConversationMeta | null {
+function decodeCursorMeta(cursor: Cursor | undefined, cursorTag: string): ConversationMeta | null {
   if (typeof cursor !== 'string') return null;
   const parts = cursor.split(':');
-  if (parts.length < 7 || parts[2] !== CURSOR_TAG) return null;
+  if (parts.length < 7 || parts[2] !== cursorTag) return null;
   try {
     const parsed: unknown = JSON.parse(Buffer.from(parts[6], 'base64url').toString('utf8'));
     if (!Array.isArray(parsed) || parsed.length < 3) return null;
@@ -222,8 +244,8 @@ function fileFingerprint(stat: Stats): string {
 
 // mtime + ctime + size + inode + encoded metadata so a rewrite or summary
 // update triggers re-projection, while DB locks preserve prior metadata.
-function cursorFor(stat: Stats, meta: ConversationMeta): string {
-  return `${stat.mtimeMs}:0:${CURSOR_TAG}:${stat.ctimeMs}:${stat.size}:${stat.ino}:${encodeMeta(meta)}`;
+function cursorFor(stat: Stats, meta: ConversationMeta, cursorTag: string): string {
+  return `${stat.mtimeMs}:0:${cursorTag}:${stat.ctimeMs}:${stat.size}:${stat.ino}:${encodeMeta(meta)}`;
 }
 
 // Node's SQLite binding truncates TEXT at embedded NULs; escape them in
@@ -240,12 +262,12 @@ type TranscriptValidation =
 // history or certifying an empty inventory.
 function validateTranscriptBuffer(buffer: Buffer): TranscriptValidation {
   if (buffer.length === 0) {
-    return { ok: false, reason: 'Antigravity CLI transcript is empty' };
+    return { ok: false, reason: 'Antigravity transcript is empty' };
   }
   const end = buffer.lastIndexOf(0x0a);
   const trailing = (end < 0 ? buffer : buffer.subarray(end + 1)).toString('utf8');
   if (trailing.trim().length > 0) {
-    return { ok: false, reason: 'Antigravity CLI transcript has an incomplete trailing line' };
+    return { ok: false, reason: 'Antigravity transcript has an incomplete trailing line' };
   }
   const body = end < 0 ? '' : buffer.subarray(0, end + 1).toString('utf8');
   const lines = body.length > 0 ? body.split('\n').slice(0, -1) : [];
@@ -255,15 +277,15 @@ function validateTranscriptBuffer(buffer: Buffer): TranscriptValidation {
     try {
       const step = object(JSON.parse(line));
       if (step === null || typeof step.type !== 'string') {
-        return { ok: false, reason: 'Antigravity CLI transcript contains a non-step JSON line' };
+        return { ok: false, reason: 'Antigravity transcript contains a non-step JSON line' };
       }
       validSteps++;
     } catch {
-      return { ok: false, reason: 'Antigravity CLI transcript contains invalid JSON' };
+      return { ok: false, reason: 'Antigravity transcript contains invalid JSON' };
     }
   }
   if (validSteps === 0) {
-    return { ok: false, reason: 'Antigravity CLI transcript has no steps' };
+    return { ok: false, reason: 'Antigravity transcript has no steps' };
   }
   return { ok: true, lines };
 }
@@ -391,7 +413,7 @@ function pairOutputs(steps: readonly ParsedLine[], id: string): Map<number, stri
   return outputs;
 }
 
-function projectedRecords(snapshot: TranscriptSnapshot, id: string): TranscriptRecord[] {
+function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: string): TranscriptRecord[] {
   const out: TranscriptRecord[] = [];
   const cwd = snapshot.cwd;
   let parent: string | null = null;
@@ -426,7 +448,7 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string): TranscriptR
       timestamp, role, text: body === null ? null : trunc(escapeNul(body)), content_type: contentType,
       is_meta: isMeta, harness_kind: harnessKind, visibility: 'visible',
       model: null, is_sidechain: 0, agent_id: null, input_tokens: inputTokens, output_tokens: outputTokens,
-      cwd, skill: null, source: name,
+      cwd, skill: null, source,
     };
     out.push(message);
     parent = uuid;
@@ -520,7 +542,7 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string): TranscriptR
       kind: 'message', uuid: `${id}:workspace`, session_id: id, type: 'system', parent_uuid: null,
       timestamp: firstAt, role: 'system', text: null, content_type: 'unknown', is_meta: 1,
       harness_kind: 'other', visibility: 'hidden', model: null, is_sidechain: 0, agent_id: null,
-      input_tokens: null, output_tokens: null, cwd, skill: null, source: name,
+      input_tokens: null, output_tokens: null, cwd, skill: null, source,
     });
   }
   const fallbackTitle = firstUserText
@@ -530,17 +552,31 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string): TranscriptR
   out.push({
     kind: 'session', id, title: rawTitle === null ? null : trunc(escapeNul(rawTitle)), project: projectSlugFromPath(cwd),
     started_at: firstAt, ended_at: lastAt, git_branch: null, version: null,
-    message_count: messageCount, countMode: 'total', jsonl_path: snapshot.path, source: name,
+    message_count: messageCount, countMode: 'total', jsonl_path: snapshot.path, source,
     started_by: snapshot.startedByAgent ? 'agent' : null,
   });
   return out;
 }
 
-export function createAntigravityCliProvider({
+interface ProviderOptions {
+  rootDir?: string;
+  homeDir?: string;
+  openDatabase?: AntigravityDatabaseOpener;
+}
+
+export function createAntigravityProvider(options: ProviderOptions = {}): ProviderAdapter {
+  return createProvider(DESKTOP, options);
+}
+
+export function createAntigravityCliProvider(options: ProviderOptions = {}): ProviderAdapter {
+  return createProvider(CLI, options);
+}
+
+function createProvider(product: Product, {
   homeDir = homedir(),
-  rootDir = join(homeDir, '.gemini', 'antigravity-cli'),
+  rootDir = join(homeDir, '.gemini', product.dataDir),
   openDatabase = defaultOpenDatabase,
-}: { rootDir?: string; homeDir?: string; openDatabase?: AntigravityCliDatabaseOpener } = {}): ProviderAdapter {
+}: ProviderOptions): ProviderAdapter {
   const brainRoot = join(rootDir, BRAIN_DIR);
 
   function discover(ctx: DiscoverContext): IndexUnit[] {
@@ -572,7 +608,7 @@ export function createAntigravityCliProvider({
         ctx.reportIncompleteInventory?.(sourceInventoryIssue(path, error));
       });
       if (file === null) continue;
-      const id = antigravityCliSessionId(entry.name);
+      const id = `${product.name}:${entry.name}`;
       const prior = indexedById.get(id);
       // Never downgrade a session previously indexed from transcript_full.jsonl
       // to the truncated transcript.jsonl fallback; retain it until full returns.
@@ -592,11 +628,12 @@ export function createAntigravityCliProvider({
         ctx.previousCursor?.(key)
         ?? ctx.lastCursor(key)
         ?? (priorKey && priorKey !== key ? (ctx.previousCursor?.(priorKey) ?? ctx.lastCursor(priorKey)) : null),
+        product.cursorTag,
       );
       const meta = summariesResult.ok
         ? (summariesResult.summaries.get(entry.name) ?? NO_META)
         : (priorMeta ?? NO_META);
-      const cursor = cursorFor(stat, meta);
+      const cursor = cursorFor(stat, meta, product.cursorTag);
       if (ctx.lastCursor(key) === cursor) {
         live.add(id);
         continue;
@@ -644,10 +681,10 @@ export function createAntigravityCliProvider({
       try {
         current = statSync(meta.path);
       } catch (error) {
-        throw new RetryableSourceReadError(meta.path, 'Antigravity CLI transcript is unavailable', { cause: error });
+        throw new RetryableSourceReadError(meta.path, 'Antigravity transcript is unavailable', { cause: error });
       }
       if (fileFingerprint(current) !== meta.expectedFingerprint) {
-        throw new RetryableSourceReadError(meta.path, 'Antigravity CLI transcript changed during indexing');
+        throw new RetryableSourceReadError(meta.path, 'Antigravity transcript changed during indexing');
       }
       return current;
     };
@@ -657,15 +694,15 @@ export function createAntigravityCliProvider({
       buffer = readFileSync(meta.path);
     } catch (error) {
       assertStable();
-      throw new RetryableSourceReadError(meta.path, 'Antigravity CLI transcript is unavailable', { cause: error });
+      throw new RetryableSourceReadError(meta.path, 'Antigravity transcript is unavailable', { cause: error });
     }
     assertStable();
     const validation = validateTranscriptBuffer(buffer);
     if (!validation.ok) {
       throw new RetryableSourceReadError(meta.path, validation.reason);
     }
-    yield* projectedRecords({ ...meta, lines: validation.lines }, unit.sessionId);
-    return cursorFor(before, meta);
+    yield* projectedRecords({ ...meta, lines: validation.lines }, unit.sessionId, product.name);
+    return cursorFor(before, meta, product.cursorTag);
   }
 
   function raw(input: RawLookup): RawRecord | null {
@@ -703,9 +740,9 @@ export function createAntigravityCliProvider({
   }
 
   return {
-    name,
-    descriptor: { id: name, name: 'Antigravity CLI', vendor: 'Google', defaultRoot: rootDir, color: '#4f8cff' },
-    indexVersionMarker: ANTIGRAVITY_CLI_CANONICAL_TRANSCRIPT_MARKER,
+    name: product.name,
+    descriptor: { id: product.name, name: product.label, vendor: 'Google', defaultRoot: rootDir, color: product.color },
+    indexVersionMarker: product.indexVersionMarker,
     watchTargets: (configuredRoot: string): WatchTarget[] => [
       { kind: 'tree', path: join(configuredRoot, BRAIN_DIR), fileNames: [...TRANSCRIPT_FILES] },
       // Titles and workspaces can update in SQLite without a transcript append.

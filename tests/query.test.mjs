@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { antigravityCliSessionId } from '../packages/core/src/providers/antigravity-cli.ts';
+import { antigravityCliSessionId, antigravitySessionId } from '../packages/core/src/providers/antigravity.ts';
 import { codexhostAntigravitySessionId } from '../packages/core/src/providers/codexhost-antigravity.ts';
 import { hermesSessionId } from '../packages/core/src/providers/hermes.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
@@ -776,6 +776,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   const rawHermes = '20260101_120000_aaaaaa';
   const rawAntigravity = '88888888-8888-4888-8888-888888888888';
   const rawAntigravityCli = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const rawNativeAntigravity = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const rawDevin = 'brave-otter';
   const rawMinimax = 'mvs_88888888888848888888888888888888';
   const kiroHeader = JSON.parse(readFileSync(new URL('./fixtures/kiro/v3/session.json', import.meta.url), 'utf8'));
@@ -796,6 +797,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   const canonicalAntigravityA = codexhostAntigravitySessionId(rawAntigravity, '/Users/me/antigravity-a');
   const canonicalAntigravityB = codexhostAntigravitySessionId(rawAntigravity, '/Users/me/antigravity-b');
   const canonicalAntigravityCli = antigravityCliSessionId(rawAntigravityCli);
+  const canonicalNativeAntigravity = antigravitySessionId(rawNativeAntigravity);
   const canonicalOpencode = opencodeSessionId(rawOpencode, '/Users/me/opencode/db.sqlite');
   const canonicalDevin = devinSessionId('/Users/me/.local/share/devin/cli/sessions.db', rawDevin);
   const canonicalMinimax = minimaxSessionId(rawMinimax);
@@ -820,6 +822,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   insertSession.run(canonicalAntigravityA, 'Antigravity A', '-Users-me-antigravity-a', '/Users/me/antigravity-a', '2026-09-18T00:10:00Z', '2026-09-18T00:20:00Z', null, 1, 'codexhost-antigravity');
   insertSession.run(canonicalAntigravityB, 'Antigravity B', '-Users-me-antigravity-b', '/Users/me/antigravity-b', '2026-09-18T00:10:00Z', '2026-09-18T00:21:00Z', null, 1, 'codexhost-antigravity');
   insertSession.run(canonicalAntigravityCli, 'Antigravity CLI', '-Users-me-antigravity-cli', '/Users/me/antigravity-cli', '2026-09-18T00:10:00Z', '2026-09-18T00:22:00Z', null, 1, 'antigravity-cli');
+  insertSession.run(canonicalNativeAntigravity, 'Antigravity', '-Users-me-antigravity', '/Users/me/antigravity', '2026-09-18T00:10:00Z', '2026-09-18T00:23:00Z', null, 1, 'antigravity');
   const insertMessage = db.prepare(`
     INSERT INTO messages (uuid, session_id, type, role, timestamp, content_type, text)
     VALUES (?, ?, 'user', 'user', ?, 'text', 'resolution check')
@@ -833,6 +836,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
 
   // Every registered provider has an exercised native-ID lookup case.
   const lookups = {
+    antigravity: [rawNativeAntigravity, [canonicalNativeAntigravity]],
     'antigravity-cli': [rawAntigravityCli, [canonicalAntigravityCli]],
     claude: [rawClaude, [rawClaude]],
     codex: [rawCodex, [canonicalCodex]],
@@ -904,6 +908,7 @@ test('every provider embeds the native session id verbatim in its canonical id',
   const piHeader = { type: 'session', id: native, cwd: '/Users/me/obelisk' };
   const canonical = {
     // claude has no namespacing step: the canonical id is the native uuid.
+    antigravity: antigravitySessionId(native),
     'antigravity-cli': antigravityCliSessionId(native),
     claude: native,
     hermes: hermesSessionId(native, 'default', '/Users/me/.hermes/state.db'),

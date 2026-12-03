@@ -11,17 +11,17 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { buildIndex } from '../app/src/main/indexer.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
-import { antigravityCliSessionId } from '../packages/core/src/providers/antigravity-cli.ts';
+import { antigravityCliSessionId, antigravitySessionId } from '../packages/core/src/providers/antigravity.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const requireFromApp = createRequire(new URL('../app/package.json', import.meta.url));
 const BetterSqlite = requireFromApp('better-sqlite3');
 
-function isolatedSettings(antigravityCliRoot) {
+function isolatedSettings(source, root) {
   const providerRoots = Object.fromEntries(
     createBuiltinProviderRegistry().catalog().map((descriptor) => [descriptor.id, '']),
   );
-  providerRoots['antigravity-cli'] = antigravityCliRoot;
+  providerRoots[source] = root;
   return { providerRoots };
 }
 
@@ -80,26 +80,26 @@ function queryRows(dbPath, sql, ...params) {
   }
 }
 
-test('app indexer indexes antigravity-cli via better-sqlite3, preserves metadata under lock, and retains deleted transcripts', () => {
-  const home = makeTempDir('obelisk-app-ag-cli-');
-  const cliRoot = join(home, 'antigravity-cli');
+for (const [source, sessionIdOf] of [['antigravity', antigravitySessionId], ['antigravity-cli', antigravityCliSessionId]]) test(`app indexer indexes ${source} via better-sqlite3, preserves metadata under lock, and retains deleted transcripts`, () => {
+  const home = makeTempDir(`obelisk-app-${source}-`);
+  const sourceRoot = join(home, source);
   const workspaceDir = join(home, 'repo-one');
-  mkdirSync(cliRoot, { recursive: true });
+  mkdirSync(sourceRoot, { recursive: true });
   mkdirSync(workspaceDir, { recursive: true });
 
   const convId = '66666666-6666-4666-8666-666666666666';
-  const sessionId = antigravityCliSessionId(convId);
+  const sessionId = sessionIdOf(convId);
   const dbPath = join(home, '.obelisk', 'obelisk.sqlite');
-  const providerSettings = isolatedSettings(cliRoot);
+  const providerSettings = isolatedSettings(source, sourceRoot);
 
-  const summaryDbPath = seedSummaryDb(cliRoot, [
+  const summaryDbPath = seedSummaryDb(sourceRoot, [
     {
       id: convId,
       title: 'App Initial Title',
       workspaceUris: [pathToFileURL(workspaceDir).href],
     },
   ]);
-  const transcriptPath = seedTranscript(cliRoot, convId, [
+  const transcriptPath = seedTranscript(sourceRoot, convId, [
     {
       step_index: 0,
       source: 'USER_EXPLICIT',
@@ -140,7 +140,7 @@ test('app indexer indexes antigravity-cli via better-sqlite3, preserves metadata
   )[0];
   const initialSession = readSession();
   assert.equal(initialSession.title, 'App Initial Title');
-  assert.equal(initialSession.source, 'antigravity-cli');
+  assert.equal(initialSession.source, source);
   assert.equal(initialSession.message_count, 2);
   assert.ok(initialSession.project);
   const expectedProject = initialSession.project;
@@ -151,7 +151,7 @@ test('app indexer indexes antigravity-cli via better-sqlite3, preserves metadata
   try {
     const locked = runBuild(false);
     assert.equal(locked.complete, false);
-    assert.equal(locked.incompleteProviders.includes('antigravity-cli'), true);
+    assert.deepEqual(locked.incompleteProviders, [source]);
     assert.equal(readSession().title, 'App Initial Title');
     assert.equal(readSession().project, expectedProject);
 
