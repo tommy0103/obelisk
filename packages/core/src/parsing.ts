@@ -176,6 +176,8 @@ function isDir(p: string): boolean { try { return statSync(p).isDirectory(); } c
 interface ReadLinesOptions {
   start?: number;
   onBytesRead?: (bytes: number) => void;
+  /** The chunk is only valid for the duration of the callback. */
+  onChunk?: (chunk: Buffer) => void;
 }
 
 interface LineSplitter {
@@ -244,7 +246,7 @@ function createLineSplitter(
 function readLines(
   filePath: string,
   callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
-  { start = 0, onBytesRead }: ReadLinesOptions = {},
+  { start = 0, onBytesRead, onChunk }: ReadLinesOptions = {},
 ): void {
   const fd = openSync(filePath, 'r');
   const bufSize = 64 * 1024;
@@ -256,7 +258,9 @@ function readLines(
     while ((bytesRead = readSync(fd, buf, 0, bufSize, position)) > 0) {
       onBytesRead?.(bytesRead);
       position += bytesRead;
-      if (!splitter.push(buf.subarray(0, bytesRead))) return;
+      const chunk = buf.subarray(0, bytesRead);
+      onChunk?.(chunk);
+      if (!splitter.push(chunk)) return;
     }
     splitter.end();
   } finally {

@@ -7,6 +7,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { appendFileSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -275,7 +276,16 @@ test('real sanitized Codex prefix plus append selects the identity-gated read pl
   const fullPath = join(makeTempDir('obelisk-codex-real-full-'), 'rollout.jsonl');
   copyFileSync(REAL_FIXTURE, fullPath);
   const dbFull = freshDb();
-  persist(dbFull, { key: fullPath, sessionId: '', meta: { source: 'codex', guardian: false } }, parse({ key: fullPath, sessionId: '', meta: { source: 'codex', guardian: false } }, null));
+  const fullUnit = { key: fullPath, sessionId: '', meta: { source: 'codex', guardian: false } };
+  const snapshotMetrics = createCodexParseMetrics();
+  const fullCursor = persist(dbFull, fullUnit, parse(fullUnit, null, snapshotMetrics));
+  const state = JSON.parse(Buffer.from(fullCursor.split(':')[5], 'base64url').toString('utf8'));
+  const expectedHash = createHash('sha256').update(readFileSync(fullPath)).digest('base64url');
+  assert.deepEqual(state.chunkHashes, [expectedHash], 'the stored hash retains the existing cursor encoding');
+  assert.equal(snapshotMetrics.plan, 'snapshot');
+  assert.equal(snapshotMetrics.sourceBytesRead, statSync(fullPath).size,
+    'a snapshot within the staging budget projects its records from the pre-scan');
+  assert.equal(snapshotMetrics.jsonLinesParsed, readFileSync(fullPath, 'utf8').split('\n').filter(Boolean).length);
 
   const path = join(makeTempDir('obelisk-codex-real-split-'), 'rollout.jsonl');
   copyFileSync(REAL_PREFIX_FIXTURE, path);
@@ -293,6 +303,52 @@ test('real sanitized Codex prefix plus append selects the identity-gated read pl
   assert.deepEqual(dumpDb(dbSplit), dumpDb(dbFull));
   dbFull.close();
   dbSplit.close();
+});
+
+test('Codex snapshot exceeding the staging budget rereads the source without changing records', () => {
+  const path = join(makeTempDir('obelisk-codex-snapshot-budget-'), 'rollout.jsonl');
+  copyFileSync(REAL_FIXTURE, path);
+  const unit = { key: path, sessionId: '' };
+  const before = drain(parse(unit, null));
+
+  // Pad a retained record without changing anything it projects.
+  appendFileSync(path, JSON.stringify({ type: 'turn_context', payload: {}, padding: 'x'.repeat(13 * 1024 * 1024) }) + '\n');
+  const metrics = createCodexParseMetrics();
+  const after = drain(parse(unit, null, metrics));
+
+  assert.equal(metrics.plan, 'snapshot');
+  assert.equal(metrics.sourceBytesRead, statSync(path).size * 2);
+  assert.deepEqual(after.values, before.values);
+});
+
+test('Codex snapshot does not stage developer-role response messages', () => {
+  const path = join(makeTempDir('obelisk-codex-snapshot-developer-'), 'rollout.jsonl');
+  copyFileSync(REAL_FIXTURE, path);
+  const unit = { key: path, sessionId: '' };
+  const before = drain(parse(unit, null));
+
+  appendFileSync(path, JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'x'.repeat(13 * 1024 * 1024) }] },
+  }) + '\n');
+  const metrics = createCodexParseMetrics();
+  const after = drain(parse(unit, null, metrics));
+
+  assert.equal(metrics.plan, 'snapshot');
+  assert.equal(metrics.sourceBytesRead, statSync(path).size);
+  assert.deepEqual(after.values, before.values);
+});
+
+test('Codex staged snapshot rejects a source changed after the pre-scan', () => {
+  const path = join(makeTempDir('obelisk-codex-staged-mutation-'), 'rollout.jsonl');
+  copyFileSync(REAL_FIXTURE, path);
+  const unit = { key: path, sessionId: '' };
+  const result = drain(parse(unit, null, undefined, {
+    afterScan: () => appendFileSync(path, '\n'),
+  }));
+
+  assert.equal(result.ret, null);
+  assert.deepEqual(result.values, []);
 });
 
 // Line 64 splits a real duplicate pair (an assistant message whose two
