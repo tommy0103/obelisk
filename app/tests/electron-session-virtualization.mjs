@@ -873,6 +873,15 @@ async function probeColdOpen(win, probe, signal) {
   }
 
   try {
+    // The layout can become visible before Chromium delivers the next frame.
+    // Keep the probe running until it has compared visible rows.
+    try {
+      await waitFor(win.webContents, 'window.__coldOpenOverlapProbe?.comparableFrames > 0',
+        'a cold-open frame with two visible message rows', 3000, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof WaitForTimeout)) throw error;
+    }
     await delay(100, undefined, { signal });
     const coldOpenOverlap = await win.webContents.executeJavaScript(`(() => {
       const probe = window.__coldOpenOverlapProbe;
@@ -883,7 +892,7 @@ async function probeColdOpen(win, probe, signal) {
     })()`, true);
     signal.throwIfAborted();
     if (!coldOpenOverlap?.comparableFrames) {
-      assert(false, 'Cold-open overlap check had no frame with two visible message rows');
+      assert(false, `Cold-open overlap check had no frame with two visible message rows (${JSON.stringify(coldOpenOverlap)})`);
     } else {
       assert(
         coldOpenOverlap.maxOverlaps === 0,
