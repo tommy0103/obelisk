@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   antigravityCliSessionId,
   createAntigravityCliProvider,
-} from '../packages/core/src/providers/antigravity-cli.ts';
+} from '../packages/core/src/providers/antigravity.ts';
 import { RetryableSourceReadError } from '../packages/core/src/providers/source-read-error.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { createProviderIndexPlan, indexProviderPlan } from '../packages/core/src/provider-indexing.ts';
