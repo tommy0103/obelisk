@@ -367,11 +367,14 @@ test('real sanitized Codex split straddling a duplicate pair falls back to snaps
   const dbSplit = freshDb();
   const prefixUnit = { key: path, sessionId: '', meta: { source: 'codex', guardian: false } };
   const cursor = persist(dbSplit, prefixUnit, parse(prefixUnit, null));
+  const prefixBytes = statSync(path).size;
   appendFileSync(path, `${lines.slice(64).join('\n')}\n`);
   const metrics = createCodexParseMetrics();
   persist(dbSplit, { key: path, sessionId: '', meta: { source: 'codex', guardian: false } }, parse({ key: path, sessionId: '', meta: { source: 'codex', guardian: false } }, cursor, metrics));
 
   assert.equal(metrics.plan, 'snapshot', 'a straddled duplicate pair must fall back to the exact full replay');
+  assert.equal(metrics.sourceBytesRead, statSync(path).size * 2 - prefixBytes,
+    'a cross-boundary snapshot reads the suffix and one complete source pass');
   assert.deepEqual(dumpDb(dbSplit), dumpDb(dbFull));
   dbFull.close();
   dbSplit.close();

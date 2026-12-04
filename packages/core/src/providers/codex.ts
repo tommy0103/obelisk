@@ -1745,6 +1745,10 @@ export function* parse(
     metaRecord = null;
     sawAutoReviewModel = false;
     sawUserMessageEvent = false;
+    // The suffix exposed an ambiguity, so the next full scan is a snapshot.
+    // Retain its projected records within the same budget as a direct snapshot.
+    stagedSnapshot = compressed ? null : [];
+    stagedBytes = 0;
     scanResult = scan(0, false);
     if (!sameStat(stat, codexStatSync(unit.key))) return _cursor;
   }
