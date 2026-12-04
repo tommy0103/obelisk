@@ -269,6 +269,42 @@ test('codex incremental refresh skips a mid-file torn line and indexes subsequen
   });
 });
 
+test('codex CLI refresh retains its cursor and rows when staged snapshot projection throws', () => {
+  const home = makeTempDir('obelisk-codex-projection-throw-');
+  const dir = join(home, '.codex', 'sessions', '2026', '06', '15');
+  mkdirSync(dir, { recursive: true });
+  const jsonl = join(dir, `rollout-2026-06-15T10-00-00-${ID}.jsonl`);
+  const initial = [
+    metaLine(),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-06-15T10:00:01Z', payload: {
+      type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer' }],
+    } }),
+  ];
+  writeFileSync(jsonl, `${initial.join('\n')}\n`);
+  assert.equal(runRuntime(['--build'], home).status, 0);
+
+  const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
+  const beforeCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(jsonl).cursor;
+  const beforeRows = db.prepare('SELECT uuid, parent_uuid, content_type FROM messages ORDER BY uuid').all();
+  appendFileSync(jsonl, [
+    TORN_MID_FILE_LINE,
+    evt('agent_message', 'answer', '2026-06-15T10:00:02Z'),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-06-15T10:00:03Z', payload: {
+      type: 'function_call', name: 'tool', call_id: { toString: null },
+    } }),
+    evt('user_message', 'after', '2026-06-15T10:00:04Z'),
+  ].join('\n') + '\n');
+  clearDebounce(home);
+  writeFileSync(join(home, 'q.mjs'), 'return sql("SELECT count(*) AS count FROM messages")[0].count;');
+  const refresh = runRuntime(['--query', join(home, 'q.mjs')], home);
+  assert.equal(refresh.status, 0, refresh.stderr || refresh.stdout);
+  assert.match(refresh.stderr, /Warning:.*codex/i, 'the failed unit is surfaced to the caller');
+  assert.equal(Number(JSON.parse(refresh.stdout)), beforeRows.length);
+  assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(jsonl).cursor, beforeCursor);
+  assert.deepEqual(db.prepare('SELECT uuid, parent_uuid, content_type FROM messages ORDER BY uuid').all(), beforeRows);
+  db.close();
+});
+
 // RFC #172: the CLI's pre-query refresh is a full-inventory pass and, for a
 // CLI-only user, their reconciliation — there is no watcher to reconcile
 // against. It must select strict read mode, so an append is verified rather

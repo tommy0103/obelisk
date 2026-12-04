@@ -1990,9 +1990,7 @@ export function* parse(
   let currentLine = fast ? prior!.lineCount : 0;
   if (stagedSnapshot !== null) {
     for (const { line, obj } of stagedSnapshot) {
-      try {
-        processRecord(line, obj);
-      } catch { /* preserve handling of records rejected during projection */ }
+      processRecord(line, obj);
     }
     currentLine = lineNum;
     stagedSnapshot = null;

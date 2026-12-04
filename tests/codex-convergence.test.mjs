@@ -351,6 +351,35 @@ test('Codex staged snapshot rejects a source changed after the pre-scan', () => 
   assert.deepEqual(result.values, []);
 });
 
+test('Codex snapshot propagates projection errors in staged, overflow, and cross-boundary paths', () => {
+  const badCall = {
+    type: 'response_item', timestamp: META.timestamp,
+    payload: { type: 'function_call', name: 'tool', call_id: { toString: null } },
+  };
+  for (const overflow of [false, true]) {
+    const path = join(makeTempDir('obelisk-codex-projection-error-'), 'rollout.jsonl');
+    writeJsonl(path, [
+      { type: 'session_meta', timestamp: META.timestamp, payload: META },
+      badCall,
+      { type: 'event_msg', timestamp: META.timestamp, payload: { type: 'agent_message', message: 'after' } },
+      ...(overflow ? [{ type: 'turn_context', padding: 'x'.repeat(13 * 1024 * 1024) }] : []),
+    ]);
+    const metrics = createCodexParseMetrics();
+    assert.throws(() => drain(parse({ key: path, sessionId: '' }, null, metrics)), TypeError);
+    assert.equal(metrics.plan, 'snapshot');
+  }
+
+  const lines = readFileSync(REAL_FIXTURE, 'utf8').split('\n').filter(Boolean);
+  const path = join(makeTempDir('obelisk-codex-fallback-projection-error-'), 'rollout.jsonl');
+  writeFileSync(path, `${lines.slice(0, 64).join('\n')}\n`);
+  const sourceUnit = { key: path, sessionId: '', meta: { source: 'codex', guardian: false } };
+  const cursor = drain(parse(sourceUnit, null)).ret;
+  appendFileSync(path, `${lines.slice(64).join('\n')}\n${JSON.stringify(badCall)}\n`);
+  const metrics = createCodexParseMetrics();
+  assert.throws(() => drain(parse(sourceUnit, cursor, metrics)), TypeError);
+  assert.equal(metrics.plan, 'snapshot');
+});
+
 // Line 64 splits a real duplicate pair (an assistant message whose two
 // representations land on opposite sides of the boundary), so the
 // cross-boundary Bloom check must conservatively select the snapshot path —
