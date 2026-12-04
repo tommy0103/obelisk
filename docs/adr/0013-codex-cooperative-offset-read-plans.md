@@ -49,17 +49,22 @@ conservatively replay and never qualify for offset resumption.
 
 The parser stages records until source stability has been checked after scanning
 and after emitting. A read-time mutation or invalid boundary returns the old
-cursor without yielding a mixed projection. A malformed completed JSONL line
-fails closed the same way, with one distinction: when a prior checkpoint
-exists, the adapter throws so the build's per-unit skipped-file diagnostics
-surface the frozen source (the rollback preserves the old cursor); a source
-without a checkpoint — a force rebuild or a first sight — stays silent so a
-single corrupt archive file cannot block a whole-snapshot rebuild. A same-size
-source whose fingerprint just verified (a `cp -p`/`rsync -a` style touch)
-refreshes the cursor's stat legs instead of returning a cursor whose signature
-can never heal, so one verified pass — not every build — pays the O(N)
-fingerprint. Records and the new cursor commit through the existing per-unit
-transaction, preserving the at-least-once recovery contract.
+cursor without yielding a mixed projection. An unterminated partial tail never
+advances `completeLineOffset`, so once completed the next pass indexes it
+without skipping (replaying a full snapshot whenever `terminated: false` was
+checkpointed). A newline-terminated line that fails `JSON.parse` is finalized in
+an append-only rollout (Codex itself skips unparseable lines in
+`RolloutRecorder::load_rollout_items` and continues appending after restart), so
+the parser skips the torn line while still counting its non-empty line slot
+(`readLines` numbering) and advancing `completeLineOffset`. This keeps
+subsequent message UUIDs and `raw()` line mappings stable on first sight, force
+rebuild, incremental append, and snapshot fallback without freezing or dropping
+sessions. A same-size source whose fingerprint just verified (a
+`cp -p`/`rsync -a` style touch) refreshes the cursor's stat legs instead of
+returning a cursor whose signature can never heal, so one verified pass — not
+every build — pays the O(N) fingerprint. Records and the new cursor commit
+through the existing per-unit transaction, preserving the at-least-once recovery
+contract.
 
 `meta.guardian === true` is an explicit source invalidation. It bypasses noop,
 cooperative, and verified fast paths, then performs a complete scan and emits a
@@ -72,13 +77,14 @@ session and root/sibling contributions.
 - Direct canonical assembly equals the SQLite round-trip (ADR-0007).
 - A final-source snapshot equals prefix snapshot plus either incremental plan,
   including messages, tool calls/results, subagents, usage, and duration fields.
-- Legacy cursor, same-mtime rewrite, replacement/truncation, partial and
-  malformed tails, read-time mutation, cross-boundary dedup, bounded cursor
-  state, and guardian reclassification all fail closed or converge.
+- Legacy cursor, same-mtime rewrite, replacement/truncation, partial tails,
+  newline-terminated malformed lines, read-time mutation, cross-boundary dedup,
+  bounded cursor state, and guardian reclassification all fail closed or
+  converge.
 - A ctime-only touch heals the cursor signature after one verified pass and
-  becomes a no-op; a malformed-line freeze surfaces as a skipped-file
-  diagnostic on every incremental build and stays silent on whole-snapshot
-  builds; a repaired source resumes indexing and clears the freeze.
+  becomes a no-op; a newline-terminated torn line is skipped on first sight,
+  force rebuild, incremental append, and snapshot fallback while keeping
+  non-empty line numbers aligned for `raw()`.
 - Convergence tests run in CI.
 - Cooperative and verified measurements use the same real-rollout append
   workload and report workload size, variation, and remaining costs honestly.

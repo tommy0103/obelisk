@@ -410,6 +410,80 @@ test('Codex prefix snapshot plus identity-gated append converges SQLite projecti
   dbSplit.close();
 });
 
+test('Codex prefix plus append across a mid-file torn line converges and round-trips canonically', () => {
+  const torn = '{"timestamp":"2026-11-20T01:21:07.979Z","ordinal":45671,';
+  const finalPath = join(makeTempDir('obelisk-codex-torn-final-'), 'rollout.jsonl');
+  writeFileSync(finalPath, [
+    ...prefixLines().map(line => JSON.stringify(line)),
+    torn,
+    ...suffixLines().map(line => JSON.stringify(line)),
+    '',
+  ].join('\n'));
+  const finalUnit = unit(finalPath);
+  const direct = assembleSessionDetail(drain(parse(finalUnit, null)).values);
+  const dbFinal = freshDb();
+  persist(dbFinal, finalUnit, parse(finalUnit, null));
+  assert.deepEqual(assembleSessionDetail(detailRows(dbFinal)), direct, 'direct assembly equals SQLite round-trip with a mid-file torn line');
+
+  const splitPath = join(makeTempDir('obelisk-codex-torn-split-'), 'rollout.jsonl');
+  writeJsonl(splitPath, prefixLines());
+  const dbSplit = freshDb();
+  const cursor = persist(dbSplit, unit(splitPath), parse(unit(splitPath), null));
+  const appended = `${[torn, ...suffixLines().map(line => JSON.stringify(line))].join('\n')}\n`;
+  appendFileSync(splitPath, appended);
+
+  const metrics = createCodexParseMetrics();
+  persist(dbSplit, unit(splitPath), parse(unit(splitPath), cursor, metrics));
+  const splitStat = statSync(splitPath, { bigint: true });
+  const expectedPlan = splitStat.dev > 0n && splitStat.ino > 0n ? 'cooperative-append' : 'verified-append';
+  assertNormalAppendReads(metrics, statSync(splitPath), Buffer.byteLength(appended), expectedPlan);
+  assert.deepEqual(dumpDb(dbSplit), dumpDb(dbFinal));
+
+  dbFinal.close();
+  dbSplit.close();
+});
+
+test('Codex cross-boundary snapshot fallback succeeds when the prefix contains a historic torn line', () => {
+  const torn = '{"timestamp":"2026-11-20T01:21:07.979Z","ordinal":45671,';
+  const prefix = [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META }),
+    torn,
+    JSON.stringify({
+      type: 'response_item', timestamp: '2026-06-15T10:00:01Z',
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'boundary answer' }] },
+    }),
+  ];
+  const suffix = [
+    JSON.stringify({
+      type: 'event_msg', timestamp: '2026-06-15T10:00:02Z',
+      payload: { type: 'agent_message', message: 'boundary answer' },
+    }),
+    JSON.stringify({
+      type: 'event_msg', timestamp: '2026-06-15T10:00:03Z',
+      payload: { type: 'user_message', message: 'after fallback' },
+    }),
+  ];
+
+  const finalPath = join(makeTempDir('obelisk-codex-torn-fb-final-'), 'rollout.jsonl');
+  writeFileSync(finalPath, `${[...prefix, ...suffix].join('\n')}\n`);
+  const dbFinal = freshDb();
+  persist(dbFinal, unit(finalPath), parse(unit(finalPath), null));
+
+  const splitPath = join(makeTempDir('obelisk-codex-torn-fb-split-'), 'rollout.jsonl');
+  writeFileSync(splitPath, `${prefix.join('\n')}\n`);
+  const dbSplit = freshDb();
+  const cursor = persist(dbSplit, unit(splitPath), parse(unit(splitPath), null));
+  appendFileSync(splitPath, `${suffix.join('\n')}\n`);
+
+  const metrics = createCodexParseMetrics();
+  persist(dbSplit, unit(splitPath), parse(unit(splitPath), cursor, metrics));
+  assert.equal(metrics.plan, 'snapshot', 'cross-boundary duplicate forces full replay across the historic torn line');
+  assert.deepEqual(dumpDb(dbSplit), dumpDb(dbFinal));
+
+  dbFinal.close();
+  dbSplit.close();
+});
+
 // A zero identity still verifies the prefix. Exact identities above Number's
 // precision, including the uint64 high bit, can use cooperative append.
 for (const [identityName, inode, expectedPlan] of [

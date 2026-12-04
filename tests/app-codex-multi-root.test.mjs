@@ -506,18 +506,38 @@ test('shared-ID scope-migration + bare-reclaim is a single atomic transaction on
     assert.equal(runBuild([defaultCodex]).complete, true);
     assert.equal(runBuild(customCodex).complete, true);
 
-    // 2. Append a malformed completed line to customChildFile so discover() still plans
-    //    both parent and child inside the SAME atomicGroup, and parse() throws
-    //    CODEX_MALFORMED_LINE_ERROR on the child. Because scope-migration and
-    //    bare-reclaim share ONE atomicGroup, the entire transaction rolls back
-    //    cleanly without letting defaultCodex commit a partial reclaim.
-    const customChildFile = join(customCodex, 'sessions', '2026', '06', '15', `rollout-${childId}.jsonl`);
-    const originalChildContent = readFileSync(customChildFile, 'utf8');
-    appendFileSync(customChildFile, '{broken-json-line\n');
-    const brokenMtime = statSync(customChildFile).mtimeMs / 1000 + 5;
-    utimesSync(customChildFile, brokenMtime, brokenMtime);
+    // 2. Inject a transient write failure when persisting the migrated child
+    //    inside the SAME atomicGroup. Because scope-migration and bare-reclaim
+    //    share ONE atomicGroup, the entire transaction rolls back cleanly
+    //    without letting defaultCodex commit a partial reclaim.
+    const scopeCustom = codexRootScope(customCodex, home);
+    const scopedId = `codex:${scopeCustom}:${sharedId}`;
+    class FailOnChildWriteDatabase extends TestDatabase {
+      prepare(sql) {
+        const stmt = super.prepare(sql);
+        if (sql.includes('INSERT INTO subagents')) {
+          return {
+            run: (...args) => {
+              if (typeof args[0] === 'string' && args[0].includes(childId) && args[1] === scopedId) {
+                throw new Error('simulated transient child persistence failure');
+              }
+              return stmt.run(...args);
+            },
+            get: (...args) => stmt.get(...args),
+            all: (...args) => stmt.all(...args),
+          };
+        }
+        return stmt;
+      }
+    }
 
-    const failedMigration = runBuild([defaultCodex, customCodex]);
+    const failedMigration = buildAppIndex({
+      dbPath,
+      claudeDir: emptyOthers.claude,
+      providerSettings: { providerRoots: { ...emptyOthers, codex: [defaultCodex, customCodex] } },
+      DatabaseImpl: FailOnChildWriteDatabase,
+      LockDatabaseImpl: TestDatabase,
+    });
     assert.equal(failedMigration.complete, false);
     assert.equal(failedMigration.skipped > 0, true);
     let db = new DatabaseSync(dbPath);
@@ -528,15 +548,9 @@ test('shared-ID scope-migration + bare-reclaim is a single atomic transaction on
     assert.equal(db.prepare('SELECT COUNT(*) c FROM subagents WHERE session_id=?').get(`codex:${sharedId}`).c, 1);
     db.close();
 
-    // 3. Repair customChildFile and retry incremental refresh -> both defaultCodex (bare)
+    // 3. Retry incremental refresh cleanly -> both defaultCodex (bare)
     //    and customCodex (scoped) converge atomically with both subagent trees intact.
-    writeFileSync(customChildFile, originalChildContent);
-    const fixedMtime = statSync(customChildFile).mtimeMs / 1000 + 10;
-    utimesSync(customChildFile, fixedMtime, fixedMtime);
-
     assert.equal(runBuild([defaultCodex, customCodex]).complete, true);
-    const scopeCustom = codexRootScope(customCodex, home);
-    const scopedId = `codex:${scopeCustom}:${sharedId}`;
     db = new DatabaseSync(dbPath);
     const finalRows = db.prepare("SELECT id, jsonl_path FROM sessions WHERE source='codex' ORDER BY id").all()
       .map((r) => ({ id: r.id, jsonl_path: r.jsonl_path }));
