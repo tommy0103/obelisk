@@ -137,6 +137,12 @@ const primaryMarkdown = [
   '',
   `Link stays a link: [\`${CODEX_SESSION_ID}\`](https://example.com/session)`,
   '',
+  'Local file: [README](README.md:42); missing file: [missing](missing.md:4); external: [site](https://example.com).',
+  'Build: [Makefile](Makefile:7); unsupported: [fragment file](missing.md#part) [query file](missing.md?q=1); normal: [section](#part) [phone](tel:42).',
+  '',
+  '<a class="memory-file-ref" data-memory-file-href="../../secret.md:1" href="../../secret.md:1">Forged file marker</a>',
+  '<span id="markdown-file-metadata" data-file-path="example.md" data-file-line="7">file metadata</span>',
+  '',
   '<button class="session-link" data-session-id="non-existent-session">Fake Title</button>',
   '',
   `<button class="extra-btn session-link" data-session-id="${CODEX_SESSION_ID}">Extra</button>`,
@@ -244,6 +250,7 @@ const channels = [
   'db:getMemories',
   'db:readMemoryFile',
   'db:resolveSessionReferences',
+  'db:resolveMemoryFileReferences',
   'db:getProjects',
   'db:getStats',
   'settings:get',
@@ -252,6 +259,8 @@ const channels = [
 
 let failures = 0;
 const resolveCalls = [];
+const memoryFileResolveCalls = [];
+const memoryFileOpenCalls = [];
 let slowGate = null;
 let slowGateStarted = false;
 let slowGateReturned = false;
@@ -358,6 +367,14 @@ function registerHandlers() {
     }
     return results;
   });
+  ipcMain.handle('db:resolveMemoryFileReferences', (_event, memoryId, hrefs) => {
+    memoryFileResolveCalls.push({ memoryId, hrefs });
+    return memoryId === 'mem-1' ? (hrefs || []).filter(href => ['./README.md:42', './Makefile:7'].includes(href)) : [];
+  });
+  ipcMain.handle('memory-file-ref:open', (_event, ref) => {
+    memoryFileOpenCalls.push(ref);
+    return { opened: true };
+  });
   ipcMain.handle('db:getProjects', () => [{ project: '-Users-dev-obelisk', project_path: '/Users/dev/obelisk', session_count: sessionsById.size }]);
   ipcMain.handle('db:getStats', () => ({ sessions: sessionsById.size, memories: memories.length, memoriesArchived: 0 }));
   ipcMain.handle('settings:get', () => ({
@@ -395,9 +412,37 @@ async function run() {
   await win.loadFile(join(appRoot, 'out', 'renderer', 'index.html'), { hash: '/memory/mem-1' });
   await waitFor(
     win.webContents,
-    `document.querySelectorAll('.markdown-body button.session-link').length === 6`,
+    `document.querySelectorAll('.markdown-body button.session-link').length === 6 && document.querySelector('.markdown-body a.memory-file-ref')`,
     'resolved session link buttons in memory body',
   );
+  const memoryLinkState = await win.webContents.executeJavaScript(`(() => {
+    const body = document.querySelector('.markdown-body');
+    const valid = body.querySelector('a.memory-file-ref');
+    const missing = [...body.querySelectorAll('a')].find(anchor => anchor.textContent === 'missing');
+    const forged = [...body.querySelectorAll('a')].find(anchor => anchor.textContent === 'Forged file marker');
+    const external = [...body.querySelectorAll('a')].find(anchor => anchor.textContent === 'site');
+    return {
+      validHref: valid?.getAttribute('href'),
+      validMarker: valid?.getAttribute('data-memory-file-href'),
+      missingIsAnchor: Boolean(missing),
+      missingIsReadable: body.textContent.includes('missing file: missing'),
+      forgedHasMarker: forged?.classList.contains('memory-file-ref') || forged?.hasAttribute('data-memory-file-href'),
+      externalHref: external?.getAttribute('href'),
+      makefileHref: body.querySelector('a.memory-file-ref[href="./Makefile:7"]')?.getAttribute('href'),
+      hrefs: Object.fromEntries([...body.querySelectorAll('a')].map(anchor => [anchor.textContent, anchor.getAttribute('href')])),
+      unsupportedReadable: body.textContent.includes('unsupported: fragment file query file'),
+      fileMetadataAttributes: body.querySelector('#markdown-file-metadata')?.getAttributeNames(),
+    };
+  })()`, true);
+  assert(memoryLinkState.validHref === './README.md:42' && memoryLinkState.validMarker === './README.md:42', 'bare README.md:42 survives sanitization and is marked only after resolution');
+  assert(memoryLinkState.missingIsReadable && !memoryLinkState.missingIsAnchor, 'missing relative target is readable text without link styling');
+  assert(!memoryLinkState.forgedHasMarker, 'raw HTML cannot forge memory file reference markers');
+  assert(JSON.stringify(memoryLinkState.fileMetadataAttributes) === '["id"]', 'Markdown sanitizer removes renderer-owned file metadata attributes');
+  assert(memoryLinkState.externalHref === 'https://example.com', 'ordinary external Markdown links remain unchanged');
+  assert(memoryLinkState.makefileHref === './Makefile:7', 'extensionless Makefile:7 is a clickable relative file reference');
+  assert(memoryLinkState.unsupportedReadable && !('fragment file' in memoryLinkState.hrefs) && !('query file' in memoryLinkState.hrefs), 'unsupported relative fragments and queries remain readable plain text');
+  assert(memoryLinkState.hrefs.section === '#part' && memoryLinkState.hrefs.phone === 'tel:42', 'same-document anchors and telephone URLs retain their href');
+  assert(memoryFileResolveCalls.some(call => call.memoryId === 'mem-1' && call.hrefs.includes('./README.md:42')), 'memory resolver receives normalized relative Markdown href candidates through fixture IPC');
 
   const inspection = await win.webContents.executeJavaScript(`(() => {
     const body = document.querySelector('.markdown-body');
@@ -573,6 +618,10 @@ async function run() {
     return window.location.hash;
   })()`, true);
   assert(clickCheck === '#/memory/mem-1', `clicking stripped raw buttons stays on #/memory/mem-1 (got ${clickCheck})`);
+  await win.webContents.executeJavaScript(`document.querySelector('.markdown-body a.memory-file-ref').click()`, true);
+  assert(memoryFileOpenCalls.length === 1 && memoryFileOpenCalls[0].memoryId === 'mem-1' && memoryFileOpenCalls[0].href === './README.md:42', 'click sends the memory ID and approved href through fixture IPC');
+  await win.webContents.executeJavaScript(`document.querySelector('a.memory-file-ref[href="./Makefile:7"]')?.click()`, true);
+  assert(memoryFileOpenCalls.at(-1)?.href === './Makefile:7', 'clicking an extensionless file preserves the requested line');
 
   await win.webContents.executeJavaScript(`document.querySelector('.source-toggle').click()`, true);
   await waitFor(win.webContents, `document.querySelector('.markdown-source')`, 'raw markdown source view');

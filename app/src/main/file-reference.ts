@@ -3,6 +3,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const EDITOR_SCHEMES: Record<string, string> = {
   vscode: 'vscode',
@@ -74,7 +75,9 @@ function resolveFileReference(query: FileReferenceQuery): string | null {
 
 function buildEditorUrl({ scheme, filePath, line, column }: EditorUrlOptions): string {
   const resolved = EDITOR_SCHEMES[String(scheme || '')] || DEFAULT_EDITOR_SCHEME;
-  let target = `${resolved}://file${encodeURI(filePath)}`;
+  const fileUrl = pathToFileURL(filePath, { windows: !path.posix.isAbsolute(filePath) });
+  const networkRoot = fileUrl.host ? `//${fileUrl.host}` : '';
+  let target = `${resolved}://file${networkRoot}${fileUrl.pathname}`;
   const lineNumber = Number(line);
   if (Number.isInteger(lineNumber) && lineNumber > 0) {
     target += `:${lineNumber}`;
