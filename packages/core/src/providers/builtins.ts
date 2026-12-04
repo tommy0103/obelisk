@@ -3,7 +3,7 @@
 
 import { join } from 'node:path';
 
-import { createAntigravityCliProvider, type AntigravityCliDatabaseOpener } from './antigravity-cli.ts';
+import { createAntigravityCliProvider, createAntigravityProvider, type AntigravityDatabaseOpener } from './antigravity.ts';
 import { createClaudeProvider } from './claude.ts';
 import { createCodexProvider } from './codex.ts';
 import { createCodexHostAntigravityProvider } from './codexhost-antigravity.ts';
@@ -39,7 +39,7 @@ export function createBuiltinProviderRegistry(
     openMinimaxDatabase,
     openOpencodeDatabase,
     openDevinDatabase,
-    openAntigravityCliDatabase,
+    openAntigravityDatabase,
   }: {
     homeDir?: string;
     codexHomeDir?: string;
@@ -55,7 +55,7 @@ export function createBuiltinProviderRegistry(
     openMinimaxDatabase?: MinimaxDatabaseOpener;
     openOpencodeDatabase?: OpencodeDatabaseOpener;
     openDevinDatabase?: DevinDatabaseOpener;
-    openAntigravityCliDatabase?: AntigravityCliDatabaseOpener;
+    openAntigravityDatabase?: AntigravityDatabaseOpener;
   } = {},
 ): ProviderRegistry {
   const fallbackClaudeDefault = homeDir ? join(homeDir, '.claude') : undefined;
@@ -63,7 +63,8 @@ export function createBuiltinProviderRegistry(
     ? (claudeDefaultRoot ?? fallbackClaudeDefault ?? roots['claude'])
     : (roots['claude'] ?? claudeDefaultRoot ?? fallbackClaudeDefault);
   return createProviderRegistry([
-    createAntigravityCliProvider({ rootDir: roots['antigravity-cli'], homeDir, openDatabase: openAntigravityCliDatabase }),
+    createAntigravityProvider({ rootDir: roots['antigravity'], homeDir, openDatabase: openAntigravityDatabase }),
+    createAntigravityCliProvider({ rootDir: roots['antigravity-cli'], homeDir, openDatabase: openAntigravityDatabase }),
     createClaudeProvider({
       rootDir: claudeRootDir,
       sourceRoots: claudeSourceRoots,

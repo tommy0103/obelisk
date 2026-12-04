@@ -321,7 +321,85 @@ test('codex parse() does not publish a suffix mutated after pre-scan', () => {
   assert.equal(second.ret, first.ret);
 });
 
-test('codex parse() fails closed on a malformed complete line and surfaces the freeze', () => {
+const TORN_MID_FILE_LINE = '{"timestamp":"2026-11-20T01:21:07.979Z","ordinal":45671,';
+
+function hasUsableSourceIdentity(path) {
+  const stat = statSync(path, { bigint: true });
+  return stat.dev > 0n && stat.ino > 0n;
+}
+
+test('codex parse() skips a mid-file torn line on first sight and indexes all valid messages', () => {
+  const dir = makeTempDir('obelisk-codex-torn-first-');
+  const path = join(dir, 'rollout.jsonl');
+  writeFileSync(path, [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'msg 1' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:02Z', payload: { type: 'agent_message', message: 'msg 2' } }),
+    TORN_MID_FILE_LINE,
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:03Z', payload: { type: 'user_message', message: 'msg 3' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:04Z', payload: { type: 'agent_message', message: 'msg 4' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:05Z', payload: { type: 'user_message', message: 'msg 5' } }),
+    '',
+  ].join('\n'));
+
+  const result = drain(parse({ key: path, sessionId: '' }, null));
+  const messages = result.values.filter(record => record.kind === 'message');
+  const session = result.values.find(record => record.kind === 'session');
+
+  assert.deepEqual(messages.map(m => m.text), ['msg 1', 'msg 2', 'msg 3', 'msg 4', 'msg 5']);
+  assert.deepEqual(
+    messages.map(m => m.uuid),
+    [2, 3, 5, 6, 7].map(n => `codex:${META.id}:${String(n).padStart(6, '0')}`),
+    'the torn line keeps its non-empty line slot so subsequent message UUIDs stay stable',
+  );
+  assert.equal(messages[2].parent_uuid, `codex:${META.id}:000003`, 'parent chain bridges across the skipped torn line');
+  assert.equal(session?.message_count, 5);
+  assert.equal(cursorState(result.ret).completeLineOffset, statSync(path).size);
+  assert.equal(cursorState(result.ret).terminated, true);
+});
+
+test('codex parse() skips a torn line appended after a checkpoint across cooperative and strict plans', () => {
+  for (const readMode of ['normal', 'strict']) {
+    const path = writeFixture([
+      { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META },
+      { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'msg 1' } },
+      { type: 'event_msg', timestamp: '2026-06-10T10:00:02Z', payload: { type: 'agent_message', message: 'msg 2' } },
+    ]);
+    const first = drain(parse({ key: path, sessionId: '' }, null));
+    appendFileSync(path, [
+      TORN_MID_FILE_LINE,
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:03Z', payload: { type: 'user_message', message: 'msg 3' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:04Z', payload: { type: 'agent_message', message: 'msg 4' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:05Z', payload: { type: 'user_message', message: 'msg 5' } }),
+      '',
+    ].join('\n'));
+
+    const metrics = createCodexParseMetrics();
+    const unit = readMode === 'strict'
+      ? { key: path, sessionId: '', meta: { readMode: 'strict' } }
+      : { key: path, sessionId: '' };
+    const second = drain(parse(unit, first.ret, metrics));
+    const messages = second.values.filter(record => record.kind === 'message');
+    const session = second.values.find(record => record.kind === 'session');
+
+    assert.equal(second.values.some(record => record.kind === 'delete-session'), false);
+    assert.deepEqual(messages.map(m => m.text), ['msg 3', 'msg 4', 'msg 5']);
+    assert.deepEqual(
+      messages.map(m => m.uuid),
+      [5, 6, 7].map(n => `codex:${META.id}:${String(n).padStart(6, '0')}`),
+      `incremental ${readMode} append counts the skipped torn line`,
+    );
+    assert.equal(messages[0].parent_uuid, `codex:${META.id}:000003`);
+    assert.equal(session?.message_count, 5);
+    if (readMode === 'strict') {
+      assert.equal(metrics.plan, 'verified-append');
+    } else {
+      assert.equal(metrics.plan, hasUsableSourceIdentity(path) ? 'cooperative-append' : 'verified-append');
+    }
+  }
+});
+
+test('codex parse() advances past a trailing newline-terminated malformed line and stays a no-op', () => {
   const path = writeFixture([
     { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META },
     { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'valid prefix' } },
@@ -329,34 +407,96 @@ test('codex parse() fails closed on a malformed complete line and surfaces the f
   const first = drain(parse({ key: path, sessionId: '' }, null));
   appendFileSync(path, '{not valid json}\n');
 
-  // A prior checkpoint exists: the throw surfaces the frozen source through
-  // the build's skipped-file diagnostics, and the per-unit rollback keeps the
-  // old cursor so the freeze semantics are unchanged. Typical cause: a torn
-  // write later completed by an append into a "complete but invalid" line.
-  assert.throws(
-    () => drain(parse({ key: path, sessionId: '' }, first.ret)),
-    /Malformed JSONL line: incremental indexing is frozen/,
-  );
+  const second = drain(parse({ key: path, sessionId: '' }, first.ret));
+  assert.deepEqual(second.values.filter(r => r.kind === 'message'), []);
+  assert.equal(second.ret.split(':')[1], '3', 'the terminated malformed line advances the line count');
+  assert.equal(cursorState(second.ret).completeLineOffset, statSync(path).size);
 
-  // The source is still corrupt: every rebuild keeps surfacing the defect
-  // instead of silently skipping it.
-  assert.throws(
-    () => drain(parse({ key: path, sessionId: '' }, first.ret)),
-    /Malformed JSONL line: incremental indexing is frozen/,
+  const metrics = createCodexParseMetrics();
+  const third = drain(parse({ key: path, sessionId: '' }, second.ret, metrics));
+  assert.deepEqual(third.values, []);
+  assert.equal(third.ret, second.ret);
+  assert.equal(metrics.plan, hasUsableSourceIdentity(path) ? 'noop' : 'verified-append');
+
+  appendFileSync(path, `${JSON.stringify({
+    type: 'event_msg', timestamp: '2026-06-10T10:00:02Z', payload: { type: 'agent_message', message: 'after trailing torn' },
+  })}\n`);
+  const fourth = drain(parse({ key: path, sessionId: '' }, third.ret));
+  const messages = fourth.values.filter(r => r.kind === 'message');
+  assert.deepEqual(messages.map(m => ({ uuid: m.uuid, text: m.text })), [
+    { uuid: `codex:${META.id}:000004`, text: 'after trailing torn' },
+  ]);
+});
+
+test('codex parse() skips a torn line followed by an unterminated partial tail and completes on snapshot', () => {
+  const path = writeFixture([
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'complete prefix' } },
+  ]);
+  const first = drain(parse({ key: path, sessionId: '' }, null));
+  const tornWithNewline = `${TORN_MID_FILE_LINE}\n`;
+  const offsetAfterTorn = statSync(path).size + Buffer.byteLength(tornWithNewline);
+  const partialPrefix = '{"type":"event_msg","timestamp":"2026-06-10T10:00:03Z","payload":{"type":"agent_message","message":"partial after torn"';
+  appendFileSync(path, `${tornWithNewline}${partialPrefix}`);
+
+  const second = drain(parse({ key: path, sessionId: '' }, first.ret));
+  assert.deepEqual(second.values.filter(r => r.kind === 'message'), [], 'unterminated partial tail is not emitted early');
+  assert.equal(cursorState(second.ret).completeLineOffset, offsetAfterTorn, 'checkpoint advances past the finalized torn line only');
+  assert.equal(cursorState(second.ret).sourceSize, statSync(path).size);
+  assert.equal(cursorState(second.ret).terminated, false);
+
+  appendFileSync(path, '}}\n');
+  const metrics = createCodexParseMetrics();
+  const third = drain(parse({ key: path, sessionId: '' }, second.ret, metrics));
+  assert.equal(metrics.plan, 'snapshot', 'completing an unterminated tail forces a snapshot replay');
+  assert.deepEqual(
+    third.values.filter(r => r.kind === 'message').map(m => ({ uuid: m.uuid, text: m.text })),
+    [
+      { uuid: `codex:${META.id}:000002`, text: 'complete prefix' },
+      { uuid: `codex:${META.id}:000004`, text: 'partial after torn' },
+    ],
   );
 });
 
-test('codex parse() stays silent on a malformed source without a prior checkpoint', () => {
-  // Whole-snapshot builds (force rebuild, first sight) have no prior cursor:
-  // one corrupt archive file must not block the rebuild.
-  const path = writeFixture([
-    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META },
-    { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'valid line' } },
+test('codex parse() skips torn lines and non-object JSON before session_meta and maps raw() lines accurately', () => {
+  const root = makeTempDir('obelisk-codex-raw-torn-');
+  const dir = join(root, 'sessions', '2026', '06', '10');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, `rollout-${META.id}.jsonl`);
+  const afterTornRecord = JSON.stringify({
+    type: 'event_msg', timestamp: '2026-06-10T10:00:02Z', payload: { type: 'agent_message', message: 'after torn' },
+  });
+  writeFileSync(path, [
+    '{"timestamp":"2026-11-20T01:21:07.979Z","ordinal":1,',
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'before torn' } }),
+    '',
+    'null',
+    TORN_MID_FILE_LINE,
+    afterTornRecord,
+    '',
+  ].join('\n'));
+
+  const provider = createCodexProvider({ rootDir: root });
+  const units = provider.discover({ lastCursor: () => null });
+  assert.equal(units.length, 1);
+  assert.equal(units[0].sessionId, `codex:${META.id}`);
+
+  const { values } = drain(provider.parse(units[0], null));
+  const messages = values.filter(r => r.kind === 'message');
+  assert.deepEqual(messages.map(m => ({ uuid: m.uuid, text: m.text })), [
+    { uuid: `codex:${META.id}:000003`, text: 'before torn' },
+    { uuid: `codex:${META.id}:000006`, text: 'after torn' },
   ]);
-  appendFileSync(path, '{not valid json}\n');
-  const result = drain(parse({ key: path, sessionId: '' }, null));
-  assert.deepEqual(result.values, []);
-  assert.equal(result.ret, null, 'no checkpoint is published for a corrupt first sight');
+
+  const raw = provider.raw({
+    source: 'codex',
+    messageUuid: `codex:${META.id}:000006`,
+    session: { jsonl_path: path },
+    agentId: null,
+  });
+  assert.equal(raw?.text, afterTornRecord);
+  assert.equal(raw?.messageText, 'after torn');
 });
 
 test('codex parse() heals a touched-but-unchanged source instead of re-fingerprinting forever', () => {

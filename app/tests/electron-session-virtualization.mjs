@@ -13,6 +13,7 @@ const appRoot = join(here, '..');
 const sessionId = 'test-session';
 const messageCount = Number(process.env.OBELISK_TIMELINE_MESSAGE_COUNT || 2000);
 const coldOpenOnly = process.argv.includes('--cold-open-only');
+const coldOpenPatchText = 'Cold-open live update applied';
 const focusMessageIndex = Math.floor(messageCount * 0.75);
 const focusMessageUuid = `message-${focusMessageIndex}`;
 // Samples per renderer timing budget; each budget holds for their median.
@@ -49,7 +50,8 @@ let scrollingContentUuid = null;
 let scrollingContentText = null;
 let stressGlobalCatalogue = false;
 let currentSessionTitle = 'Virtualized timeline integration';
-const ipcReads = {
+let coldOpenProbe = null;
+const createIpcReads = () => ({
   messages: 0,
   toolCalls: 0,
   toolResults: 0,
@@ -58,7 +60,8 @@ const ipcReads = {
   summaries: 0,
   patches: 0,
   patchMessageRows: [],
-};
+});
+let ipcReads = createIpcReads();
 const globalReads = {
   sessions: 0,
   memories: 0,
@@ -150,14 +153,22 @@ function assert(condition, message) {
   }
 }
 
-async function waitFor(webContents, expression, message, timeoutMs = 8000) {
+class WaitForTimeout extends Error {}
+
+async function waitFor(webContents, expression, message, timeoutMs = 8000, signal) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await webContents.executeJavaScript(`Boolean(${expression})`, true)) return;
-    await delay(40);
+    signal?.throwIfAborted();
+    const matched = await webContents.executeJavaScript(`Boolean(${expression})`, true);
+    signal?.throwIfAborted();
+    if (matched) return;
+    await delay(40, undefined, { signal });
   }
-  console.error('TIMELINE TIMEOUT', message, JSON.stringify({ ipcReads, scrollingContentUuid, storedText: messages.find(row => row.uuid === scrollingContentUuid)?.text, renderer: await webContents.executeJavaScript(`({ scrollTop: document.querySelector('.detail-wrap')?.scrollTop, rows: [...document.querySelectorAll('.virtual-timeline-row [data-uuid]')].map(row => ({ uuid: row.dataset.uuid, text: row.textContent.slice(0, 80) })) })`) }));
-  throw new Error(`Timed out waiting for ${message}`);
+  signal?.throwIfAborted();
+  const renderer = await webContents.executeJavaScript(`({ scrollTop: document.querySelector('.detail-wrap')?.scrollTop, rows: [...document.querySelectorAll('.virtual-timeline-row [data-uuid]')].map(row => ({ uuid: row.dataset.uuid, text: row.textContent.slice(0, 80) })) })`);
+  signal?.throwIfAborted();
+  console.error('TIMELINE TIMEOUT', message, JSON.stringify({ ipcReads, scrollingContentUuid, storedText: messages.find(row => row.uuid === scrollingContentUuid)?.text, renderer }));
+  throw new WaitForTimeout(`Timed out waiting for ${message}`);
 }
 
 async function probeOrdinaryScrollGeometry(win, { startIndex, direction }) {
@@ -611,8 +622,11 @@ function registerHandlers() {
   });
   ipcMain.handle('db:getSessionToolCalls', () => { ipcReads.toolCalls++; return toolCalls; });
   ipcMain.handle('db:getSessionToolResults', () => { ipcReads.toolResults++; return toolResults; });
-  ipcMain.handle('db:getSessionPatch', async (_event, _sessionId, cursor) => {
-    ipcReads.patches++;
+  ipcMain.handle('db:getSessionPatch', async (event, requestedSessionId, cursor) => {
+    const reads = ipcReads;
+    const probe = coldOpenProbe;
+    const coldPatch = probe?.notified && probe.sender === event.sender && requestedSessionId === sessionId;
+    reads.patches++;
     const delayMs = nextPatchDelayMs;
     nextPatchDelayMs = 0;
     if (delayMs > 0) await delay(delayMs);
@@ -620,11 +634,14 @@ function registerHandlers() {
       nextPatchNull = false;
       return null;
     }
+    const patchMessages = coldPatch
+      ? [{ ...messages[0], text: coldOpenPatchText }, ...messages.slice(1)]
+      : messages;
     const patch = createSessionPatch({
-      messages: assembleSessionDetail({ messages, toolCalls, toolResults, subagents: [], workflows: [] }).messages,
+      messages: assembleSessionDetail({ messages: patchMessages, toolCalls, toolResults, subagents: [], workflows: [] }).messages,
       workflows: [],
     }, cursor);
-    ipcReads.patchMessageRows.push(patch.changes.messages.length);
+    reads.patchMessageRows.push(patch.changes.messages.length);
     return { ...patch, session: sessionSummary() };
   });
   ipcMain.handle('db:getSessionSubagents', () => { ipcReads.subagents++; return []; });
@@ -653,7 +670,10 @@ function registerHandlers() {
       return entered.then(() => []);
     }
     if (id === 'cold-open-layout-probe') {
-      event.sender.send('obelisk:session-updated', { sessionId });
+      if (coldOpenProbe?.sender === event.sender) {
+        event.sender.send('obelisk:session-updated', { sessionId });
+        coldOpenProbe.notified = true;
+      }
       return [];
     }
     ipcReads.summaries++; return [];
@@ -701,9 +721,8 @@ function replaceToolInput(win, toolUseId, input, { notify = true } = {}) {
   if (notify) win.webContents.send('obelisk:session-updated', { sessionId });
 }
 
-async function run() {
-  registerHandlers();
-  const win = new BrowserWindow({
+function createWindow() {
+  return new BrowserWindow({
     show: false,
     width: 1200,
     height: 800,
@@ -715,25 +734,44 @@ async function run() {
       backgroundThrottling: false,
     },
   });
+}
 
+async function openSessionList(win, { reportMotion = true, signal } = {}) {
   await win.loadFile(join(appRoot, 'out', 'renderer', 'index.html'), {
     hash: '/sessions',
   });
   await waitFor(
     win.webContents,
     `document.body.textContent.includes('Virtualized timeline integration')`,
-    'the session list before cold open',
+    'the session list before opening session detail',
+    undefined,
+    signal,
   );
   // This suite asserts the full-motion flap transition; do not inherit a CI
   // host's accessibility setting. Keep the emulation session through traces.
   win.webContents.debugger.attach('1.3');
   await win.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
-  assert(!await win.webContents.executeJavaScript(`matchMedia('(prefers-reduced-motion: reduce)').matches`), 'the animation fixture runs with explicit full-motion preference');
+  signal?.throwIfAborted();
+  if (reportMotion) {
+    const reducedMotion = await win.webContents.executeJavaScript(`matchMedia('(prefers-reduced-motion: reduce)').matches`);
+    signal?.throwIfAborted();
+    assert(!reducedMotion, 'the animation fixture runs with explicit full-motion preference');
+  }
+}
+
+const coldLayoutVisible = `(() => {
+  const timeline = document.querySelector('.virtual-timeline');
+  return timeline && getComputedStyle(timeline).visibility === 'visible' && !document.querySelector('.first-open-loading');
+})()`;
+
+async function probeColdOpen(win, probe, signal) {
+  signal.throwIfAborted();
   await win.webContents.executeJavaScript(`(() => {
     const probe = {
       maxOverlaps: 0,
       framesWithOverlap: 0,
       samples: 0,
+      comparableFrames: 0,
       examples: [],
       stop: false,
     };
@@ -741,12 +779,14 @@ async function run() {
     function sample() {
       if (probe.stop) return;
       const timeline = document.querySelector('.virtual-timeline');
-      const rows = timeline && getComputedStyle(timeline).visibility !== 'hidden'
+      const rows = timeline && getComputedStyle(timeline).visibility === 'visible'
         ? [...timeline.querySelectorAll('.virtual-timeline-row')]
+        .filter(row => getComputedStyle(row).visibility === 'visible')
         .map(row => row.getBoundingClientRect())
         .filter(rect => rect.height > 0)
         : [];
       let overlaps = 0;
+      if (rows.length >= 2) probe.comparableFrames++;
       for (let index = 1; index < rows.length; index++) {
         if (rows[index].top < rows[index - 1].bottom - 1) overlaps++;
       }
@@ -782,68 +822,125 @@ async function run() {
     coldObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-label'] });
     window.location.hash = ${JSON.stringify(`/sessions/${sessionId}`)};
   })()`, true);
-  await waitFor(
-    win.webContents,
-    `document.querySelector('.flap-number')?.getAttribute('aria-label') === '${messageCount}'`,
-    'the cold-start session snapshot',
-  );
-  // The notification and patch cross IPC and the renderer's reload queue.
-  // Wait for that event with the same bounded deadline as the DOM probe.
-  const coldPatchDeadline = Date.now() + 8000;
-  while (ipcReads.patches === 0 && Date.now() < coldPatchDeadline) {
-    await delay(40);
+  let patchApplied = false;
+  try {
+    // Only the matching patch response contains this text. The initial snapshot
+    // can become visible before the live update reaches the renderer.
+    await waitFor(win.webContents,
+      `document.querySelector('[data-uuid="message-0"]')?.textContent.includes(${JSON.stringify(coldOpenPatchText)})`,
+      'the cold-open session patch to appear in the renderer', undefined, signal);
+    patchApplied = true;
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!(error instanceof WaitForTimeout)) throw error;
+    assert(false, probe.notified
+      ? 'Cold-open stimulus was sent, but the renderer did not apply the session patch'
+      : 'Cold-open layout stimulus was not sent');
   }
-  await waitFor(win.webContents, `(() => {
-    const timeline = document.querySelector('.virtual-timeline');
-    return timeline && getComputedStyle(timeline).visibility === 'visible' && !document.querySelector('.first-open-loading');
-  })()`, 'cold-open layout recovery');
-  const coldOpenPatchReads = ipcReads.patches;
-  const coldOpenVisibility = await win.webContents.executeJavaScript(`(() => {
-    const header = document.querySelector('.session-header');
-    const timeline = document.querySelector('.virtual-timeline');
-    return {
-      total: Number(document.querySelector('.flap-number')?.getAttribute('aria-label')),
-      loading: Boolean(document.querySelector('.first-open-loading')),
-      headerVisibility: header ? getComputedStyle(header).visibility : null,
-      timelineVisibility: timeline ? getComputedStyle(timeline).visibility : null,
-      visibleRows: [...document.querySelectorAll('.virtual-timeline-row')]
-        .filter(row => getComputedStyle(row).visibility !== 'hidden').length,
-      patchReads: ${coldOpenPatchReads},
-      notificationVisibility: window.__coldUpdateVisibility,
-    };
-  })()`, true);
-  const coldOpenRecovered = coldOpenVisibility.total === messageCount
-    && coldOpenVisibility.patchReads > 0
-    && coldOpenVisibility.notificationVisibility === 'hidden'
-    && !coldOpenVisibility.loading
-    && coldOpenVisibility.headerVisibility === 'visible'
-    && coldOpenVisibility.timelineVisibility === 'visible'
-    && coldOpenVisibility.visibleRows > 0;
-  assert(
-    coldOpenRecovered,
-    `a live update during cold-open layout cannot strand populated session content hidden (${JSON.stringify(coldOpenVisibility)})`,
-  );
-  if (!coldOpenRecovered) {
-    win.destroy();
-    return;
+  if (patchApplied) {
+    let recoveryError;
+    try {
+      await waitFor(win.webContents, coldLayoutVisible, 'cold-open layout recovery', undefined, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof WaitForTimeout)) throw error;
+      recoveryError = error.message;
+    }
+    const coldOpenVisibility = await win.webContents.executeJavaScript(`(() => {
+      const header = document.querySelector('.session-header');
+      const timeline = document.querySelector('.virtual-timeline');
+      return {
+        total: Number(document.querySelector('.flap-number')?.getAttribute('aria-label')),
+        loading: Boolean(document.querySelector('.first-open-loading')),
+        headerVisibility: header ? getComputedStyle(header).visibility : null,
+        timelineVisibility: timeline ? getComputedStyle(timeline).visibility : null,
+        visibleRows: [...document.querySelectorAll('.virtual-timeline-row')]
+          .filter(row => getComputedStyle(row).visibility !== 'hidden').length,
+        notificationVisibility: window.__coldUpdateVisibility,
+      };
+    })()`, true);
+    signal.throwIfAborted();
+    const coldOpenRecovered = !recoveryError && coldOpenVisibility?.total === messageCount
+      && coldOpenVisibility.notificationVisibility === 'hidden'
+      && !coldOpenVisibility.loading
+      && coldOpenVisibility.headerVisibility === 'visible'
+      && coldOpenVisibility.timelineVisibility === 'visible'
+      && coldOpenVisibility.visibleRows > 0;
+    assert(
+      coldOpenRecovered,
+      `a live update during cold-open layout cannot strand populated session content hidden (${JSON.stringify({ ...coldOpenVisibility, recoveryError })})`,
+    );
   }
-  ipcReads.patches = 0;
-  ipcReads.patchMessageRows.length = 0;
+
+  try {
+    // The layout can become visible before Chromium delivers the next frame.
+    // Keep the probe running until it has compared visible rows.
+    try {
+      await waitFor(win.webContents, 'window.__coldOpenOverlapProbe?.comparableFrames > 0',
+        'a cold-open frame with two visible message rows', 3000, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof WaitForTimeout)) throw error;
+    }
+    await delay(100, undefined, { signal });
+    const coldOpenOverlap = await win.webContents.executeJavaScript(`(() => {
+      const probe = window.__coldOpenOverlapProbe;
+      if (!probe) return null;
+      probe.stop = true;
+      delete window.__coldOpenOverlapProbe;
+      return probe;
+    })()`, true);
+    signal.throwIfAborted();
+    if (!coldOpenOverlap?.comparableFrames) {
+      assert(false, `Cold-open overlap check had no frame with two visible message rows (${JSON.stringify(coldOpenOverlap)})`);
+    } else {
+      assert(
+        coldOpenOverlap.maxOverlaps === 0,
+        `cold-open timeline never paints intersecting message rows (${JSON.stringify(coldOpenOverlap)})`,
+      );
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    assert(false, `cold-open overlap probe could not report: ${error.message}`);
+  }
+}
+
+async function run() {
+  registerHandlers();
+  const coldWin = createWindow();
+  const coldAbort = new AbortController();
+  const { signal } = coldAbort;
+  const probe = { sender: coldWin.webContents, notified: false };
+  coldOpenProbe = probe;
+  let coldDeadline;
+  try {
+    await Promise.race([
+      openSessionList(coldWin, { reportMotion: coldOpenOnly, signal })
+        .then(() => probeColdOpen(coldWin, probe, signal)),
+      new Promise((_, reject) => {
+        coldDeadline = setTimeout(() => {
+          const error = new Error('Cold-open renderer did not finish');
+          coldAbort.abort(error);
+          reject(error);
+        }, 26000);
+      }),
+    ]);
+  } catch (error) {
+    assert(false, error.message);
+  } finally {
+    clearTimeout(coldDeadline);
+    coldAbort.abort();
+    coldOpenProbe = null;
+    if (!coldWin.isDestroyed()) coldWin.destroy();
+  }
+  if (coldOpenOnly) return;
+
+  ipcReads = createIpcReads();
+  const win = createWindow();
+  await openSessionList(win);
+  await win.webContents.executeJavaScript(`window.location.hash = ${JSON.stringify(`/sessions/${sessionId}`)}`, true);
+  await waitFor(win.webContents, coldLayoutVisible, 'the session detail for timeline scenarios');
   await delay(100);
-  const coldOpenOverlap = await win.webContents.executeJavaScript(`(() => {
-    const probe = window.__coldOpenOverlapProbe;
-    probe.stop = true;
-    delete window.__coldOpenOverlapProbe;
-    return probe;
-  })()`, true);
-  assert(
-    coldOpenOverlap.maxOverlaps === 0,
-    `cold-open timeline never paints intersecting message rows (${JSON.stringify(coldOpenOverlap)})`,
-  );
-  if (coldOpenOnly) {
-    win.destroy();
-    return;
-  }
 
   const initial = await win.webContents.executeJavaScript(`(() => ({
     current: Number(document.querySelector('.msg-nav-current')?.textContent),
@@ -1882,6 +1979,9 @@ async function run() {
   win.destroy();
 }
 
+// The cold-open fixture closes before the timeline fixture creates its window.
+// Keep the test process alive until every requested assertion has reported.
+app.on('window-all-closed', () => {});
 app.whenReady()
   .then(run)
   .catch(error => {

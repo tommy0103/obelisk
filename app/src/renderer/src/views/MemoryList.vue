@@ -13,6 +13,7 @@ import {
   fmtRelative,
   renderMarkdown,
   collectSessionCandidatesFromMarkdown,
+  collectMemoryFileCandidatesFromMarkdown,
 } from '../utils.js';
 import { loadMemoryMarkdown, archiveMemory, restoreMemory } from '../data.js';
 import { resolveMemoryShortcut } from '../keyboard-shortcuts.mjs';
@@ -43,6 +44,7 @@ const detailMarkdown = ref(null);
 const resolvedSessionRefs = shallowRef(new Map());
 const showSource = ref(false);
 const loadingMarkdown = ref(false);
+const resolvedMemoryFileRefs = ref(new Set());
 
 const showDetail = computed(() => Boolean(props.id));
 
@@ -165,6 +167,7 @@ async function loadDetail(memory) {
   showSource.value = false;
   detailMarkdown.value = null;
   resolvedSessionRefs.value = new Map();
+  resolvedMemoryFileRefs.value = new Set();
   loadingMarkdown.value = Boolean(memory);
 
   if (memory?.markdown == null && memory?.path) {
@@ -182,6 +185,17 @@ async function loadDetail(memory) {
       } catch (error) {
         if (version !== detailLoadVersion) return;
         console.error('Failed to resolve session references in memory body', error);
+      }
+    }
+    const fileCandidates = collectMemoryFileCandidatesFromMarkdown(detailMarkdown.value);
+    if (fileCandidates.length > 0 && typeof window.obelisk?.resolveMemoryFileReferences === 'function') {
+      try {
+        const hrefs = await window.obelisk.resolveMemoryFileReferences(memory.id, fileCandidates);
+        if (version !== detailLoadVersion) return;
+        resolvedMemoryFileRefs.value = new Set(hrefs || []);
+      } catch (error) {
+        if (version !== detailLoadVersion) return;
+        console.error('Failed to resolve file references in memory body', error);
       }
     }
   }
@@ -278,10 +292,24 @@ const renderedMarkdown = computed(() => {
   return renderMarkdown(detailMarkdown.value, {
     variant: 'body',
     sessionReferences: resolvedSessionRefs.value,
+    memoryId: detailMemory.value?.id,
+    memoryFileReferences: resolvedMemoryFileRefs.value,
   });
 });
 
 function onMarkdownClick(event) {
+  const fileAnchor = event.target instanceof Element
+    ? event.target.closest('a.memory-file-ref[data-memory-file-href]')
+    : null;
+  if (fileAnchor) {
+    const href = fileAnchor.getAttribute('data-memory-file-href');
+    const memoryId = detailMemory.value?.id;
+    if (href && memoryId && resolvedMemoryFileRefs.value.has(href)) {
+      event.preventDefault();
+      void window.obelisk?.openMemoryFileReference?.({ memoryId, href });
+    }
+    return;
+  }
   const link = event.target instanceof Element
     ? event.target.closest('button.session-link[data-session-id]')
     : null;
