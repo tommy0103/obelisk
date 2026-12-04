@@ -969,6 +969,15 @@ const CODEX_DEDUP_BLOOM_PROBES = 6;
 // the next verification request; cooperative append still remains available.
 const CODEX_MAX_CURSOR_CHUNK_HASHES = 128;
 const CODEX_MAX_OPEN_CALLS = 4096;
+// This limits estimated retained staging data, in addition to the parser's
+// existing record buffer and the transient allocation for a single JSON line.
+const CODEX_SNAPSHOT_STAGING_BYTES = 24 * 1024 * 1024;
+const CODEX_TOOL_RESULT_TYPES = ['function_call_output', 'custom_tool_call_output', 'tool_search_output'];
+const CODEX_TOOL_CALL_TYPES = ['function_call', 'custom_tool_call', 'tool_search_call', 'web_search_call'];
+const CODEX_PROJECTED_EVENT_TYPES = [
+  'user_message', 'agent_message', 'agent_reasoning', 'collab_agent_spawn_end',
+  'task_complete', 'token_count', 'thread_name_updated',
+];
 
 interface CodexCursorState {
   v: number;
@@ -1261,8 +1270,69 @@ function sha256(bytes: string | Buffer): string {
   return createHash('sha256').update(bytes).digest('base64url');
 }
 
+function isProjectedResponseMessage(payload: { type?: unknown; role?: unknown }): boolean {
+  return payload.type === 'message' && payload.role !== 'developer';
+}
+
 function visibleMessageDigest(role: unknown, text: unknown): string {
   return sha256(codexVisibleMessageKey(role, text));
+}
+
+function createCodexFingerprint(size: number, prior: DecodedCodexCursor | null) {
+  const chunkHashes: string[] = [];
+  const chunkSize = CODEX_FINGERPRINT_CHUNK_BYTES;
+  // Hash the source bytes, including any unterminated tail beyond the restart offset.
+  const priorSourceSize = prior?.sourceSize ?? prior?.size ?? 0;
+  const completePriorChunks = Math.floor(priorSourceSize / chunkSize);
+  const priorTailBytes = priorSourceSize % chunkSize;
+  const maxBytes = CODEX_MAX_CURSOR_CHUNK_HASHES * chunkSize;
+  let prefixMatches = prior !== null && priorSourceSize <= size
+    && prior.chunkHashes.length === Math.ceil(priorSourceSize / chunkSize);
+  let position = 0;
+  let chunkBytes = 0;
+  let hash = createHash('sha256');
+
+  const finishChunk = () => {
+    const digest = hash.digest('base64url');
+    const index = chunkHashes.length;
+    if (prior !== null && prefixMatches && index < completePriorChunks) {
+      prefixMatches = digest === prior.chunkHashes[index];
+    }
+    chunkHashes.push(digest);
+    chunkBytes = 0;
+  };
+
+  return {
+    push(bytes: Buffer): void {
+      const hashable = Math.min(bytes.length, Math.max(0, maxBytes - position));
+      position += bytes.length;
+      let start = 0;
+      while (start < hashable) {
+        const end = Math.min(hashable, start + chunkSize - chunkBytes);
+        // Compare an old partial chunk before adding any bytes appended to it.
+        if (prior !== null && prefixMatches && chunkHashes.length === completePriorChunks
+          && chunkBytes < priorTailBytes && chunkBytes + end - start >= priorTailBytes) {
+          const tailEnd = start + priorTailBytes - chunkBytes;
+          hash.update(bytes.subarray(start, tailEnd));
+          prefixMatches = hash.copy().digest('base64url') === prior.chunkHashes[completePriorChunks];
+          chunkBytes += tailEnd - start;
+          start = tailEnd;
+        }
+        hash.update(bytes.subarray(start, end));
+        chunkBytes += end - start;
+        start = end;
+        if (chunkBytes === chunkSize) {
+          finishChunk();
+          hash = createHash('sha256');
+        }
+      }
+    },
+    finish() {
+      if (chunkBytes > 0) finishChunk();
+      const complete = position <= maxBytes;
+      return { chunkHashes, prefixMatches: complete && prefixMatches && position === size, bytesRead: position, complete };
+    },
+  };
 }
 
 function fingerprintCodexFile(
@@ -1270,58 +1340,23 @@ function fingerprintCodexFile(
   size: number,
   prior: DecodedCodexCursor | null,
   metrics?: CodexParseMetrics,
-): { chunkHashes: string[]; prefixMatches: boolean; bytesRead: number; complete: boolean } {
+) {
   const fd = openSync(filePath, 'r');
   const buffer = Buffer.allocUnsafe(CODEX_FINGERPRINT_CHUNK_BYTES);
-  const chunkHashes: string[] = [];
-  let fingerprintBounded = true;
-  // `size` is the restart offset for strengthened v4. Fingerprints, however,
-  // cover the source bytes that produced the checkpoint, including an
-  // unterminated tail; use sourceSize when available.
-  const priorSourceSize = prior === null ? 0 : (prior.sourceSize ?? prior.size);
-  const priorChunks = prior === null ? 0 : Math.ceil(priorSourceSize / CODEX_FINGERPRINT_CHUNK_BYTES);
-  const completePriorChunks = prior === null ? 0 : Math.floor(priorSourceSize / CODEX_FINGERPRINT_CHUNK_BYTES);
-  const priorTailBytes = prior === null ? 0 : priorSourceSize % CODEX_FINGERPRINT_CHUNK_BYTES;
-  let prefixMatches = prior !== null && priorSourceSize <= size && prior.chunkHashes.length === priorChunks;
-  let position = 0;
+  const fingerprint = createCodexFingerprint(size, prior);
   try {
+    let position = 0;
     while (position < size) {
-      const wanted = Math.min(buffer.length, size - position);
-      let filled = 0;
-      while (filled < wanted) {
-        const count = readSync(fd, buffer, filled, wanted - filled, position + filled);
-        if (count === 0) break;
-        filled += count;
-        if (metrics) metrics.sourceBytesRead += count;
-      }
-      if (filled === 0) break;
-      const index = chunkHashes.length;
-      const bytes = buffer.subarray(0, filled);
-      if (index >= CODEX_MAX_CURSOR_CHUNK_HASHES) {
-        fingerprintBounded = false;
-        position += filled;
-        continue;
-      }
-      const digest = sha256(bytes);
-      chunkHashes.push(digest);
-      if (prior !== null && prefixMatches) {
-        if (index < completePriorChunks) {
-          prefixMatches = digest === prior.chunkHashes[index];
-        } else if (index === completePriorChunks && priorTailBytes > 0) {
-          prefixMatches = sha256(bytes.subarray(0, priorTailBytes)) === prior.chunkHashes[index];
-        }
-      }
-      position += filled;
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, size - position), position);
+      if (count === 0) break;
+      if (metrics) metrics.sourceBytesRead += count;
+      fingerprint.push(buffer.subarray(0, count));
+      position += count;
     }
   } finally {
     closeSync(fd);
   }
-  return {
-    chunkHashes,
-    prefixMatches: fingerprintBounded && prefixMatches && position === size,
-    bytesRead: position,
-    complete: fingerprintBounded,
-  };
+  return fingerprint.finish();
 }
 
 export function* parse(
@@ -1389,7 +1424,7 @@ export function* parse(
 
   const readSourceLines = (
     callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
-    options: { start?: number; onBytesRead?: (bytes: number) => void } = {},
+    options: NonNullable<Parameters<typeof readLines>[2]> = {},
   ): void => {
     if (compressed) {
       if ((options.start ?? 0) !== 0) {
@@ -1486,20 +1521,7 @@ export function* parse(
     });
   }
   const cooperativeAppend = !compressed && cooperativeCandidate && stat.size > prior.size;
-  const fingerprint = compressed
-    ? { chunkHashes: [], prefixMatches: false, bytesRead: stat.size, complete: false }
-    : (cooperativeAppend
-      ? {
-        chunkHashes: prior!.chunkHashes,
-        prefixMatches: false,
-        bytesRead: 0,
-        complete: stat.size <= CODEX_MAX_CURSOR_CHUNK_HASHES * CODEX_FINGERPRINT_CHUNK_BYTES,
-      }
-      : fingerprintCodexFile(unit.key, stat.size, prior, metrics));
-  const afterFingerprint = codexStatSync(unit.key);
-  if ((!cooperativeAppend && (fingerprint.bytesRead !== stat.size || !sameStat(stat, afterFingerprint)))
-    || (cooperativeAppend && !sameSource(stat, afterFingerprint))) return _cursor;
-  const appendCandidate = !compressed && !guardianInvalidation && (cooperativeAppend || (prior !== null
+  const verifiedCandidate = !compressed && !guardianInvalidation && prior !== null
     && trustedCursorIdentity(prior)
     && (prior.rootScope ?? null) === rootScope
     && prior.verifiedPrefix === true
@@ -1510,8 +1532,28 @@ export function* parse(
     && prior.terminated
     && prior.stateComplete !== false
     && prior.completeLineOffset !== undefined
-    && prior.completeLineOffset === prior.size
-    && fingerprint.prefixMatches));
+    && prior.completeLineOffset === prior.size;
+  // If the snapshot has already been selected, hash the bytes as the scan reads
+  // them. An append candidate still needs verification before seeking past the prefix.
+  const scanFingerprint = !compressed && !cooperativeAppend && !verifiedCandidate
+    ? createCodexFingerprint(stat.size, prior)
+    : null;
+  const fingerprint = compressed
+    ? { chunkHashes: [], prefixMatches: false, bytesRead: stat.size, complete: false }
+    : cooperativeAppend
+      ? {
+        chunkHashes: prior!.chunkHashes,
+        prefixMatches: false,
+        bytesRead: 0,
+        complete: stat.size <= CODEX_MAX_CURSOR_CHUNK_HASHES * CODEX_FINGERPRINT_CHUNK_BYTES,
+      }
+      : scanFingerprint === null ? fingerprintCodexFile(unit.key, stat.size, prior, metrics) : null;
+  if (fingerprint !== null) {
+    const afterFingerprint = codexStatSync(unit.key);
+    if ((!cooperativeAppend && (fingerprint.bytesRead !== stat.size || !sameStat(stat, afterFingerprint)))
+      || (cooperativeAppend && !sameSource(stat, afterFingerprint))) return _cursor;
+  }
+  const appendCandidate = cooperativeAppend || (verifiedCandidate && fingerprint?.prefixMatches === true);
   const eventMessageKeys = new Set<string>();
   const appendedEventMessageKeys = new Set<string>();
   const appendedUserPromptKeys = new Set<string>();
@@ -1521,7 +1563,9 @@ export function* parse(
     : { lineNum: 1, obj: { timestamp: prior.startedAt, payload: prior.meta } };
   let sawAutoReviewModel = false;
   let sawUserMessageEvent = false;
-  const scan = (start: number, collectAppendedResponses: boolean): {
+  let stagedSnapshot: { line: number; obj: Record<string, any> }[] | null = scanFingerprint === null ? null : [];
+  let stagedBytes = 0;
+  const scan = (start: number, collectAppendedResponses: boolean, onChunk?: (chunk: Buffer) => void): {
     lineCount: number; completeLineCount: number; completeLineOffset: number; terminated: boolean;
   } => {
     let scannedLineNum = start === 0 ? 0 : (appendCandidate ? prior!.lineCount : 0);
@@ -1567,12 +1611,46 @@ export function* parse(
           }
         }
       } else if (collectAppendedResponses && obj.type === 'response_item'
-        && payload.type === 'message' && payload.role !== 'developer') {
+        && isProjectedResponseMessage(payload)) {
         const text = codexMessagePayloadText(payload);
         if (text !== null) appendedResponseMessageKeys.add(visibleMessageDigest(payload.role || 'assistant', text));
       }
+      if (stagedSnapshot === null || !isRecord(obj)) return;
+      const resultType = obj.type === 'response_item' ? CODEX_TOOL_RESULT_TYPES.find(type => type === payload.type) : undefined;
+      if (obj.type !== 'session_meta' && obj.type !== 'turn_context'
+        && !(obj.type === 'event_msg' && CODEX_PROJECTED_EVENT_TYPES.includes(payload.type))
+        && !(obj.type === 'response_item' && (resultType !== undefined || isProjectedResponseMessage(payload)
+          || CODEX_TOOL_CALL_TYPES.includes(payload.type)))) return;
+
+      let stagedRecord = obj;
+      let estimatedBytes = 256 + line.length * 2;
+      if (resultType !== undefined && typeof payload.call_id === 'string' && payload.call_id
+        && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
+        // V8 slices can retain the full line or result. Own the retained
+        // strings in the staging buffer and preserve their UTF-16 code units.
+        const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
+        let content: string;
+        try {
+          content = copy(trunc(codexToolOutput(payload) || ''));
+        } catch {
+          // Let the normal projector apply its per-record error handling.
+          stagedSnapshot = null;
+          return;
+        }
+        const timestamp = obj.timestamp === undefined ? undefined : copy(obj.timestamp);
+        const callId = copy(payload.call_id);
+        stagedRecord = {
+          type: 'response_item', timestamp,
+          payload: { type: resultType, call_id: callId, is_error: Boolean(payload.is_error), output: content },
+        };
+        estimatedBytes = 256 + ((timestamp?.length ?? 0) + callId.length + content.length) * 2;
+      }
+      stagedBytes += estimatedBytes;
+      if (stagedBytes > CODEX_SNAPSHOT_STAGING_BYTES) stagedSnapshot = null;
+      else stagedSnapshot.push({ line: scannedLineNum, obj: stagedRecord });
     }, {
       start,
+      onChunk,
       onBytesRead: (bytes) => {
         if (metrics) {
           metrics.sourceBytesRead += bytes;
@@ -1588,12 +1666,15 @@ export function* parse(
     };
   };
   testHooks?.beforeScan?.();
-  let scanResult = scan(appendCandidate ? prior.size : 0, appendCandidate);
+  let scanResult = scan(appendCandidate ? prior.size : 0, appendCandidate, scanFingerprint?.push);
+  const checkpointFingerprint = scanFingerprint?.finish() ?? fingerprint;
   testHooks?.afterScan?.();
   const afterScan = codexStatSync(unit.key);
   // A read-time mutation is transient: keep the old cursor and let the next
   // build retry.
-  if (!sameStat(stat, afterScan)) return _cursor;
+  if (checkpointFingerprint === null
+    || (scanFingerprint !== null && checkpointFingerprint.bytesRead !== stat.size)
+    || !sameStat(stat, afterScan)) return _cursor;
   const priorCompleteLineOffset = appendCandidate ? prior!.completeLineOffset! : null;
   if (priorCompleteLineOffset !== null && (afterScan.size < prior!.size || scanResult.completeLineOffset < priorCompleteLineOffset)) return _cursor;
   if (priorCompleteLineOffset !== null && scanResult.completeLineOffset === priorCompleteLineOffset) {
@@ -1664,6 +1745,10 @@ export function* parse(
     metaRecord = null;
     sawAutoReviewModel = false;
     sawUserMessageEvent = false;
+    // The suffix exposed an ambiguity, so the next full scan is a snapshot.
+    // Retain its projected records within the same budget as a direct snapshot.
+    stagedSnapshot = compressed ? null : [];
+    stagedBytes = 0;
     scanResult = scan(0, false);
     if (!sameStat(stat, codexStatSync(unit.key))) return _cursor;
   }
@@ -1856,7 +1941,7 @@ export function* parse(
     }
     if (obj.type !== 'response_item') return;
     const payload = obj.payload || {};
-    if (payload.type === 'message' && payload.role !== 'developer') {
+    if (isProjectedResponseMessage(payload)) {
       const text = codexMessagePayloadText(payload);
       const role = payload.role || 'assistant';
       const key = text === null ? null : visibleMessageDigest(role, text);
@@ -1882,7 +1967,7 @@ export function* parse(
       }
       return;
     }
-    if (['function_call', 'custom_tool_call', 'tool_search_call', 'web_search_call'].includes(payload.type) && payload.call_id) {
+    if (CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
       const uuid = insertMessage({ uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
       const name = payload.name || payload.tool || payload.type.replace(/_call$/, '');
       const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
@@ -1891,7 +1976,7 @@ export function* parse(
       rememberOpenCall(toolId, uuid);
       return;
     }
-    if (['function_call_output', 'custom_tool_call_output', 'tool_search_output'].includes(payload.type) && payload.call_id) {
+    if (CODEX_TOOL_RESULT_TYPES.includes(payload.type) && payload.call_id) {
       const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
       const messageUuid = callMessageUuids.get(toolId) || '';
       // Preserve the source result even when malformed input has no matching
@@ -1903,32 +1988,39 @@ export function* parse(
   };
 
   let currentLine = fast ? prior!.lineCount : 0;
-  const emitStart = fast ? prior!.size : 0;
-  readSourceLines((line: string, lineTerminated: boolean) => {
-    if (!lineTerminated) return;
-    currentLine++;
-    let obj: unknown;
-    try {
-      obj = JSON.parse(line);
-      if (metrics) metrics.jsonLinesParsed++;
-    } catch {
-      // Skip finalized malformed lines while keeping currentLine aligned with
-      // scan() and raw().
-      return;
+  if (stagedSnapshot !== null) {
+    for (const { line, obj } of stagedSnapshot) {
+      processRecord(line, obj);
     }
-    processRecord(currentLine, obj);
-  }, {
-    start: emitStart,
-    onBytesRead: (bytes) => {
-      if (metrics) {
-        metrics.sourceBytesRead += bytes;
-        if (emitStart > 0) metrics.suffixBytesRead += bytes;
+    currentLine = lineNum;
+    stagedSnapshot = null;
+  } else {
+    const emitStart = fast ? prior!.size : 0;
+    readSourceLines((line: string, lineTerminated: boolean) => {
+      if (!lineTerminated) return;
+      currentLine++;
+      let obj: unknown;
+      try {
+        obj = JSON.parse(line);
+        if (metrics) metrics.jsonLinesParsed++;
+      } catch {
+        // Preserve the physical line number for message IDs and raw().
+        return;
       }
-    },
-  });
+      processRecord(currentLine, obj);
+    }, {
+      start: emitStart,
+      onBytesRead: (bytes) => {
+        if (metrics) {
+          metrics.sourceBytesRead += bytes;
+          if (emitStart > 0) metrics.suffixBytesRead += bytes;
+        }
+      },
+    });
+  }
   const afterParse = codexStatSync(unit.key);
-  // `out` is only a staging buffer. If the source changed during the second
-  // pass, abandon before adding aggregates or yielding anything; returning an
+  // `out` is only a staging buffer. If the source changed during projection,
+  // abandon before adding aggregates or yielding anything; returning an
   // old cursor after emitting a mixed view would split source and projection.
   if (currentLine !== lineNum || !sameStat(stat, afterParse)) return _cursor;
 
@@ -1966,14 +2058,14 @@ export function* parse(
         // append keeps the old hashes only as stale metadata and must not claim
         // that the enlarged prefix was verified.
         verifiedPrefix: !cooperativeCandidate
-          && fingerprint.complete
-          && (prior === null || fingerprint.prefixMatches),
-        verifiedSourceSize: !cooperativeCandidate && fingerprint.complete && (prior === null || fingerprint.prefixMatches)
+          && checkpointFingerprint.complete
+          && (prior === null || checkpointFingerprint.prefixMatches),
+        verifiedSourceSize: !cooperativeCandidate && checkpointFingerprint.complete && (prior === null || checkpointFingerprint.prefixMatches)
           ? stat.size
           : cooperativeAppend
             ? prior?.verifiedSourceSize ?? (prior?.verifiedPrefix ? prior.sourceSize : undefined)
             : undefined,
-        verifiedCompleteLineOffset: !cooperativeCandidate && fingerprint.complete && (prior === null || fingerprint.prefixMatches)
+        verifiedCompleteLineOffset: !cooperativeCandidate && checkpointFingerprint.complete && (prior === null || checkpointFingerprint.prefixMatches)
           ? checkpointSize
           : cooperativeAppend
             ? prior?.verifiedCompleteLineOffset ?? (prior?.verifiedPrefix ? prior.completeLineOffset : undefined)
@@ -1982,7 +2074,7 @@ export function* parse(
         userMessageEvents,
         indexedTitle: indexedMeta?.indexedTitle,
         indexedUpdatedAt: indexedMeta?.indexedUpdatedAt ?? undefined,
-        chunkHashes: fingerprint.chunkHashes,
+        chunkHashes: checkpointFingerprint.chunkHashes,
         eventMessageBloom: eventMessageBloom.toString('base64url'),
         responseMessageBloom: responseMessageBloom.toString('base64url'),
         openCallMessageUuids: Object.fromEntries(openCallMessageUuids),
