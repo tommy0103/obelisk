@@ -22,6 +22,8 @@
 // straddling the checkpoint) fall back from cooperative-append. Real
 // write-event batch boundaries are unknowable from the final file, so the
 // cadence is swept; the mix is an approximation, not a trace of real builds.
+// --replay-start-line chooses an exact prefix boundary when a real captured
+// sequence has a known cross-boundary fallback (for example, a fixture).
 //
 // Main baseline: the same script can run inside a worktree checked out at
 // origin/main. Copy it into that tree's scripts/ directory and pass
@@ -31,7 +33,7 @@
 //
 //   node --experimental-strip-types scripts/bench-codex-cooperative-offset.mjs \
 //     --source /path/to/30mb-rollout.jsonl --source /path/to/177mb-rollout.jsonl \
-//     [--samples 7] [--verified] [--replay [--replay-builds 200]]
+//     [--samples 7] [--verified] [--replay [--replay-builds 200] [--replay-start-line 64]]
 //
 // All measurements are warm-cache, in-memory SQLite, single machine. The
 // cooperative path fails the run if its source I/O grows beyond two suffix
@@ -56,7 +58,7 @@ const sources = args.flatMap((arg, index) => arg === '--source' ? [args[index + 
 const samplesFlag = args.findIndex(arg => arg === '--samples');
 const SAMPLES = samplesFlag >= 0
   ? (() => {
-    const value = Number.parseInt(args[samplesFlag + 1] ?? '', 10);
+    const value = Number(args[samplesFlag + 1]);
     if (!Number.isInteger(value) || value < 2) throw new Error('--samples must be an integer >= 2');
     return value;
   })()
@@ -67,11 +69,19 @@ const diagnosticVerifiedOnly = args.includes('--verified');
 const replayBuildsFlag = args.findIndex(arg => arg === '--replay-builds');
 const REPLAY_BUILD_CAP = replayBuildsFlag >= 0
   ? (() => {
-    const value = Number.parseInt(args[replayBuildsFlag + 1] ?? '', 10);
+    const value = Number(args[replayBuildsFlag + 1]);
     if (!Number.isInteger(value) || value < 2) throw new Error('--replay-builds must be an integer >= 2');
     return value;
   })()
   : 200;
+const replayStartFlag = args.findIndex(arg => arg === '--replay-start-line');
+const REPLAY_START_LINE = replayStartFlag >= 0
+  ? (() => {
+    const value = Number(args[replayStartFlag + 1]);
+    if (!Number.isInteger(value) || value < 1) throw new Error('--replay-start-line must be an integer >= 1');
+    return value;
+  })()
+  : null;
 if (sources.length === 0) throw new Error('usage: add one or more --source <rollout.jsonl> arguments');
 if (args.includes('--cooperative-only')) throw new Error('--cooperative-only is obsolete; benchmark cooperative, verified, and snapshot paths');
 if (mainCompat && replayMode) throw new Error('--main-compat and --replay are separate benchmarks; run them separately');
@@ -129,11 +139,12 @@ const fx = (value, digits = 2) => value.toFixed(digits);
 
 if (replayMode) {
   const REPLAY_BATCHES = [1, 8, 64];
-  console.log('replay\tsource\tsizeMiB\tbatch\tbuilds\twindow\tplanMix\tmedMsPerPlan\tweightedMs');
+  console.log('replay\tsource\tsizeMiB\tbatch\tbuilds\twindow\tplanMix\tmedReadMiBPerPlan\tmedMsPerPlan\tweightedMs');
   for (const { source, stat: sourceStat } of sourceStats) {
     const lines = readFileSync(source, 'utf8').split('\n').filter(Boolean);
-    const prefixEnd = Math.floor(lines.length / 2);
-    if (prefixEnd < 1 || lines.length - prefixEnd < REPLAY_BATCHES[REPLAY_BATCHES.length - 1]) {
+    const prefixEnd = REPLAY_START_LINE ?? Math.floor(lines.length / 2);
+    if (prefixEnd >= lines.length || (REPLAY_START_LINE === null
+      && lines.length - prefixEnd < REPLAY_BATCHES[REPLAY_BATCHES.length - 1])) {
       throw new Error(`${basename(source)} has ${lines.length} lines, too few to replay`);
     }
     for (const batch of REPLAY_BATCHES) {
@@ -149,33 +160,34 @@ if (replayMode) {
         const builds = Math.min(Math.ceil(suffixLines.length / batch), REPLAY_BUILD_CAP);
         const counts = new Map();
         const elapsed = new Map();
+        const readBytes = new Map();
         for (let build = 0; build < builds; build++) {
           appendFileSync(path, `${suffixLines.slice(build * batch, (build + 1) * batch).join('\n')}\n`);
-          const metrics = createCodexParseMetrics !== null ? createCodexParseMetrics() : null;
-          let plan = 'malformed-frozen';
-          let total = 0;
-          try {
-            const parsed = ms(() => drain(parse(unit, cursor, metrics ?? undefined)));
-            const persisted = ms(() => persist(db, unit, replay(parsed.value.values, parsed.value.cursor)));
-            cursor = parsed.value.cursor;
-            plan = metrics !== null && metrics.plan !== null ? metrics.plan : 'unplanned';
-            total = parsed.elapsed + persisted.elapsed;
-          } catch {
-            // A malformed line freezes the unit; the real indexer keeps the
-            // old cursor, so the replay does too and continues.
-          }
+          if (createCodexParseMetrics === null) throw new Error('plan-mix replay requires Codex parse metrics');
+          const metrics = createCodexParseMetrics();
+          const parsed = ms(() => drain(parse(unit, cursor, metrics)));
+          const persisted = ms(() => persist(db, unit, replay(parsed.value.values, parsed.value.cursor)));
+          cursor = parsed.value.cursor;
+          if (metrics.plan === null) throw new Error(`${basename(source)} build ${build} selected no read plan`);
+          const plan = metrics.plan;
+          const total = parsed.elapsed + persisted.elapsed;
           counts.set(plan, (counts.get(plan) ?? 0) + 1);
           const perPlan = elapsed.get(plan) ?? [];
           perPlan.push(total);
           elapsed.set(plan, perPlan);
+          const perPlanReads = readBytes.get(plan) ?? [];
+          perPlanReads.push(metrics.sourceBytesRead);
+          readBytes.set(plan, perPlanReads);
         }
         const mix = [...counts.entries()].map(([plan, count]) => `${plan}:${count}`).sort().join(',');
+        const reads = [...readBytes.entries()]
+          .map(([plan, values]) => `${plan}:${fx(stats(values).median / 1024 / 1024, 3)}`).sort().join(',');
         const medians = [...elapsed.entries()]
           .map(([plan, values]) => `${plan}:${fx(stats(values).median, 1)}`).sort().join(',');
         const weighted = [...elapsed.entries()]
           .reduce((acc, [plan, values]) => acc + ((counts.get(plan) ?? 0) / builds) * stats(values).median, 0);
         console.log(['replay', basename(source), fx(sourceStat.size / 1024 / 1024, 1), String(batch), String(builds),
-          `lines[${prefixEnd}..${prefixEnd + builds * batch})`, mix, medians, fx(weighted, 1)].join('\t'));
+          `lines[${prefixEnd}..${Math.min(prefixEnd + builds * batch, lines.length)})`, mix, reads, medians, fx(weighted, 1)].join('\t'));
       } finally {
         db.close();
         rmSync(dir, { recursive: true, force: true });

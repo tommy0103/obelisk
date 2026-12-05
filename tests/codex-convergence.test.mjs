@@ -7,6 +7,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { appendFileSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -275,7 +276,16 @@ test('real sanitized Codex prefix plus append selects the identity-gated read pl
   const fullPath = join(makeTempDir('obelisk-codex-real-full-'), 'rollout.jsonl');
   copyFileSync(REAL_FIXTURE, fullPath);
   const dbFull = freshDb();
-  persist(dbFull, { key: fullPath, sessionId: '', meta: { source: 'codex', guardian: false } }, parse({ key: fullPath, sessionId: '', meta: { source: 'codex', guardian: false } }, null));
+  const fullUnit = { key: fullPath, sessionId: '', meta: { source: 'codex', guardian: false } };
+  const snapshotMetrics = createCodexParseMetrics();
+  const fullCursor = persist(dbFull, fullUnit, parse(fullUnit, null, snapshotMetrics));
+  const state = JSON.parse(Buffer.from(fullCursor.split(':')[5], 'base64url').toString('utf8'));
+  const expectedHash = createHash('sha256').update(readFileSync(fullPath)).digest('base64url');
+  assert.deepEqual(state.chunkHashes, [expectedHash], 'the stored hash retains the existing cursor encoding');
+  assert.equal(snapshotMetrics.plan, 'snapshot');
+  assert.equal(snapshotMetrics.sourceBytesRead, statSync(fullPath).size,
+    'a snapshot within the staging budget projects its records from the pre-scan');
+  assert.equal(snapshotMetrics.jsonLinesParsed, readFileSync(fullPath, 'utf8').split('\n').filter(Boolean).length);
 
   const path = join(makeTempDir('obelisk-codex-real-split-'), 'rollout.jsonl');
   copyFileSync(REAL_PREFIX_FIXTURE, path);
@@ -295,6 +305,81 @@ test('real sanitized Codex prefix plus append selects the identity-gated read pl
   dbSplit.close();
 });
 
+test('Codex snapshot exceeding the staging budget rereads the source without changing records', () => {
+  const path = join(makeTempDir('obelisk-codex-snapshot-budget-'), 'rollout.jsonl');
+  copyFileSync(REAL_FIXTURE, path);
+  const unit = { key: path, sessionId: '' };
+  const before = drain(parse(unit, null));
+
+  // Pad a retained record without changing anything it projects.
+  appendFileSync(path, JSON.stringify({ type: 'turn_context', payload: {}, padding: 'x'.repeat(13 * 1024 * 1024) }) + '\n');
+  const metrics = createCodexParseMetrics();
+  const after = drain(parse(unit, null, metrics));
+
+  assert.equal(metrics.plan, 'snapshot');
+  assert.equal(metrics.sourceBytesRead, statSync(path).size * 2);
+  assert.deepEqual(after.values, before.values);
+});
+
+test('Codex snapshot does not stage developer-role response messages', () => {
+  const path = join(makeTempDir('obelisk-codex-snapshot-developer-'), 'rollout.jsonl');
+  copyFileSync(REAL_FIXTURE, path);
+  const unit = { key: path, sessionId: '' };
+  const before = drain(parse(unit, null));
+
+  appendFileSync(path, JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'x'.repeat(13 * 1024 * 1024) }] },
+  }) + '\n');
+  const metrics = createCodexParseMetrics();
+  const after = drain(parse(unit, null, metrics));
+
+  assert.equal(metrics.plan, 'snapshot');
+  assert.equal(metrics.sourceBytesRead, statSync(path).size);
+  assert.deepEqual(after.values, before.values);
+});
+
+test('Codex staged snapshot rejects a source changed after the pre-scan', () => {
+  const path = join(makeTempDir('obelisk-codex-staged-mutation-'), 'rollout.jsonl');
+  copyFileSync(REAL_FIXTURE, path);
+  const unit = { key: path, sessionId: '' };
+  const result = drain(parse(unit, null, undefined, {
+    afterScan: () => appendFileSync(path, '\n'),
+  }));
+
+  assert.equal(result.ret, null);
+  assert.deepEqual(result.values, []);
+});
+
+test('Codex snapshot propagates projection errors in staged, overflow, and cross-boundary paths', () => {
+  const badCall = {
+    type: 'response_item', timestamp: META.timestamp,
+    payload: { type: 'function_call', name: 'tool', call_id: { toString: null } },
+  };
+  for (const overflow of [false, true]) {
+    const path = join(makeTempDir('obelisk-codex-projection-error-'), 'rollout.jsonl');
+    writeJsonl(path, [
+      { type: 'session_meta', timestamp: META.timestamp, payload: META },
+      badCall,
+      { type: 'event_msg', timestamp: META.timestamp, payload: { type: 'agent_message', message: 'after' } },
+      ...(overflow ? [{ type: 'turn_context', padding: 'x'.repeat(13 * 1024 * 1024) }] : []),
+    ]);
+    const metrics = createCodexParseMetrics();
+    assert.throws(() => drain(parse({ key: path, sessionId: '' }, null, metrics)), TypeError);
+    assert.equal(metrics.plan, 'snapshot');
+  }
+
+  const lines = readFileSync(REAL_FIXTURE, 'utf8').split('\n').filter(Boolean);
+  const path = join(makeTempDir('obelisk-codex-fallback-projection-error-'), 'rollout.jsonl');
+  writeFileSync(path, `${lines.slice(0, 64).join('\n')}\n`);
+  const sourceUnit = { key: path, sessionId: '', meta: { source: 'codex', guardian: false } };
+  const cursor = drain(parse(sourceUnit, null)).ret;
+  appendFileSync(path, `${lines.slice(64).join('\n')}\n${JSON.stringify(badCall)}\n`);
+  const metrics = createCodexParseMetrics();
+  assert.throws(() => drain(parse(sourceUnit, cursor, metrics)), TypeError);
+  assert.equal(metrics.plan, 'snapshot');
+});
+
 // Line 64 splits a real duplicate pair (an assistant message whose two
 // representations land on opposite sides of the boundary), so the
 // cross-boundary Bloom check must conservatively select the snapshot path —
@@ -311,11 +396,14 @@ test('real sanitized Codex split straddling a duplicate pair falls back to snaps
   const dbSplit = freshDb();
   const prefixUnit = { key: path, sessionId: '', meta: { source: 'codex', guardian: false } };
   const cursor = persist(dbSplit, prefixUnit, parse(prefixUnit, null));
+  const prefixBytes = statSync(path).size;
   appendFileSync(path, `${lines.slice(64).join('\n')}\n`);
   const metrics = createCodexParseMetrics();
   persist(dbSplit, { key: path, sessionId: '', meta: { source: 'codex', guardian: false } }, parse({ key: path, sessionId: '', meta: { source: 'codex', guardian: false } }, cursor, metrics));
 
   assert.equal(metrics.plan, 'snapshot', 'a straddled duplicate pair must fall back to the exact full replay');
+  assert.equal(metrics.sourceBytesRead, statSync(path).size * 2 - prefixBytes,
+    'a cross-boundary snapshot reads the suffix and one complete source pass');
   assert.deepEqual(dumpDb(dbSplit), dumpDb(dbFull));
   dbFull.close();
   dbSplit.close();
