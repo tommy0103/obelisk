@@ -164,6 +164,24 @@ test('messages() rejects ambiguous selectors, unsupported modes, and unbounded c
   assert.throws(() => api.messages({ around: 'a', beforeCount: 300, afterCount: 300 }), RangeError);
 });
 
+test('messages() rejects inherited and non-enumerable unsupported option names', t => {
+  const { api } = relationalDb(t);
+  const inherited = Object.assign(Object.create({ branch: 'main' }), { sessionId: 's' });
+  const nonEnumerable = Object.defineProperty({ sessionId: 's' }, 'projectPath', {
+    value: '/missing',
+    enumerable: false,
+  });
+
+  assert.throws(() => api.messages(inherited), {
+    name: 'TypeError',
+    message: 'messages() does not support option branch',
+  });
+  assert.throws(() => api.messages(nonEnumerable), {
+    name: 'TypeError',
+    message: 'messages() does not support option projectPath',
+  });
+});
+
 test('messages() reports hidden parent cycles without returning partial evidence', t => {
   const { api } = relationalDb(t);
   assert.throws(() => api.messages({ around: 'cycle-target', relation: 'parents' }), /cyclic parent path/);
