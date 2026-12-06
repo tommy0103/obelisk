@@ -568,7 +568,7 @@ function createQueryApi(
     if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
       throw new TypeError('messages() requires uuid, around, or sessionId');
     }
-    assertSupportedOptions('messages', Object.keys(opts));
+    assertSupportedOptions('messages', queryOptionNames(opts));
     const locators = ['uuid', 'around', 'sessionId'].filter(key => key in opts);
     if (locators.length !== 1) throw new TypeError('messages() requires exactly one of uuid, around, or sessionId');
     const mode = locators[0];
