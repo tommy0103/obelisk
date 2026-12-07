@@ -12,6 +12,8 @@
 // non-bundled tsc output. Core source lives in the @obelisk/core workspace.
 
 import { createContext, runInNewContext } from 'node:vm';
+import { types as utilTypes } from 'node:util';
+import { QUERY_CONTRACT } from './query-contract.ts';
 
 import { DB_PATH, openAttuneDb, openReadDb, probeAttuneMemoryLayer } from './db.ts';
 import { buildIndex, ensureReadableSchema } from './indexer.ts';
@@ -443,6 +445,28 @@ export async function executeQuery(scriptContent: string, invocation?: Invocatio
     try {
       return await runCodeActScript(createQueryApi(db, { providerRegistry, invokingSessionId }), scriptContent);
     } catch (error) {
+      // Restrict classification to scripts whose first executable operation is
+      // resolving the call target. Arbitrary scripts can forge VM error stacks.
+      const directCall = /^\s*(?:await\s+Promise\.resolve\(\)\s*;\s*)?return\s+([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;?\s*$/s.exec(scriptContent);
+      const assignedCall = /^\s*(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;\s*return\s+\1\s*;?\s*$/s.exec(scriptContent);
+      const calledName = directCall?.[1] ?? assignedCall?.[2];
+      if (calledName && utilTypes.isNativeError(error) && error.name === 'ReferenceError') {
+        const missing = /^([A-Za-z_$][\w$]*) is not defined$/.exec(error.message)?.[1];
+        if (missing && missing === calledName && missing.length >= 3) {
+          const candidates = Object.keys(QUERY_CONTRACT).filter(name => {
+            if (Math.abs(name.length - missing.length) > 1) return false;
+            for (let i = 0; i < Math.max(name.length, missing.length); i++) {
+              if (name[i] !== missing[i]) return name.slice(i + 1) === missing.slice(i + 1) || name.slice(i) === missing.slice(i + 1) || name.slice(i + 1) === missing.slice(i) || (name[i] === missing[i + 1] && name[i + 1] === missing[i] && name.slice(i + 2) === missing.slice(i + 2));
+            }
+            return false;
+          });
+          if (candidates.length === 1) {
+            const stack = error.stack;
+            error.message += `; if you meant ${candidates[0]}(), see help('${candidates[0]}')`;
+            error.stack = stack;
+          }
+        }
+      }
       return rethrowUnlessSchemaBlocked(error);
     }
   } finally {

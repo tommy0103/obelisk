@@ -24,3 +24,8 @@ and enforce it," not "write a new contract doc."
 **Consequences.** Behavior is preserved across the TS/module refactor by
 construction: the golden and contract tests fail if any observable shape moves.
 The cost is that helper shapes can no longer be reshaped casually mid-migration.
+
+**Amendment (issue #96).** `help()` is an intentional additive query-only
+global. It exposes helper contracts and allowlisted SQLite table metadata;
+attune remains unchanged. Recognized query errors may append repair guidance
+while retaining the original error and stack and the existing envelope.

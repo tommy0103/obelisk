@@ -13,6 +13,7 @@ import type { ProviderRegistry } from './providers/registry.ts';
 import type { SqliteDb, SqliteRow, SqliteStatement } from './sqlite-types.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import { PUBLIC_TABLES, QUERY_CONTRACT } from './query-contract.ts';
 
 type DbRow = SqliteRow;
 
@@ -57,32 +58,6 @@ interface MessageQueryOptions {
   includeInactive?: boolean;
   includeSession?: boolean;
 }
-
-const SESSION_SCOPE_KEYS = ['sessionId', 'sessions', 'project', 'after', 'before', 'branch', 'source'] as const;
-const LIST_OPTION_KEYS = [...SESSION_SCOPE_KEYS, 'limit'] as const;
-const QUERY_OPTION_KEYS = {
-  search: [
-    'limit', 'sessionId', 'project', 'projectPath', 'after', 'before', 'cwd', 'source',
-    'includeMeta', 'includeInactive', 'contextLimit', 'snippetTokens', 'fallback',
-  ],
-  messages: [
-    'uuid', 'around', 'sessionId', 'relation', 'beforeCount', 'afterCount', 'after', 'before',
-    'limit', 'cursor', 'agentId', 'contentTypes', 'includeMeta', 'includeInactive', 'includeSession',
-  ],
-  thread: ['includeMeta', 'includeInactive'],
-  fileHistory: ['limit', 'after', 'before', 'source', 'includeInactive'],
-  sessions: LIST_OPTION_KEYS,
-  recent: LIST_OPTION_KEYS,
-  memories: [...LIST_OPTION_KEYS, 'query'],
-  overview: ['project', 'limit', 'projectLimit', 'memoryLimit'],
-  subagents: LIST_OPTION_KEYS,
-  workflows: LIST_OPTION_KEYS,
-  failures: [...LIST_OPTION_KEYS, 'includeInactive'],
-  summaries: [...LIST_OPTION_KEYS, 'includeInactive'],
-  context: ['includeInactive'],
-  trace: ['includeInactive'],
-  raw: ['offset', 'limit', 'includeInactive'],
-} as const;
 
 interface ColumnAliases {
   sessionId: string;
@@ -156,20 +131,31 @@ function* queryOptionNames(opts: object | null): Iterable<string> {
   }
 }
 
-function assertSupportedOptions(helper: keyof typeof QUERY_OPTION_KEYS, keys: Iterable<string>): void {
-  const allowed: readonly string[] = QUERY_OPTION_KEYS[helper];
+function assertSupportedOptions(helper: keyof typeof QUERY_CONTRACT, keys: Iterable<string>): void {
+  const allowed: readonly string[] = QUERY_CONTRACT[helper].options;
   for (const key of keys) {
-    if (!allowed.includes(key)) throw new TypeError(`${helper}() does not support option ${key}`);
+    if (!allowed.includes(key)) throw new TypeError(`${helper}() does not support option ${key}; see help('${helper}') for supported options`);
   }
 }
 
-function assertHelperOptions(helper: keyof typeof QUERY_OPTION_KEYS, opts: object | null): void {
-  if (Array.isArray(opts)) throw new TypeError(`${helper}() does not support array options`);
+function assertHelperOptions(helper: keyof typeof QUERY_CONTRACT, opts: object | null): void {
+  if (Array.isArray(opts)) throw new TypeError(`${helper}() does not support array options; see help('${helper}') for supported options`);
   assertSupportedOptions(helper, queryOptionNames(opts));
 }
 
 function assertNonNegativeLimit(value: number, label: string): void {
   if (value < 0) throw new RangeError(`${label} must be non-negative (got ${value})`);
+}
+
+function rethrowArgumentError(error: unknown, name: string, nullOptions: boolean, missingArgument: boolean): never {
+  const knownNull = nullOptions && error instanceof TypeError && /^Cannot (?:read|destructure)/.test(error.message);
+  const knownMissing = missingArgument && error instanceof Error && /cannot be bound to SQLite parameter 1/i.test(error.message);
+  if ((knownNull || knownMissing) && error instanceof Error) {
+    const stack = error.stack;
+    error.message += `; see help('${name}')`;
+    error.stack = stack;
+  }
+  throw error;
 }
 
 function buildWhere(opts: QueryOptions, aliases: ColumnAliases) {
@@ -413,7 +399,38 @@ function createQueryApi(
   const q = (sql: string, ...p: any[]) => {
     const text = String(sql || '');
     assertReadOnlySqlPrefix(text);
-    return prepareReadOnlyStatement(db, text).all(...p);
+    try {
+      return prepareReadOnlyStatement(db, text).all(...p);
+    } catch (error) {
+      if (error instanceof Error && /^no such (table|column): /.test(error.message)) {
+        const stack = error.stack;
+        error.message += "; inspect help('tables') and help('table:<name>')";
+        error.stack = stack;
+      }
+      throw error;
+    }
+  };
+
+  const help = (target?: string) => {
+    if (target === undefined) return { helpers: Object.keys(QUERY_CONTRACT), usage: ["help('<helper>')", "help('tables')", "help('table:<name>')"] };
+    if (target === 'tables') {
+      const rows = db.prepare("SELECT name FROM main.sqlite_master WHERE type = 'table'").all();
+      const names = new Set(rows.map(row => row.name));
+      return PUBLIC_TABLES.filter(name => names.has(name));
+    }
+    if (typeof target === 'string' && target.startsWith('table:')) {
+      const name = target.slice(6);
+      if (!PUBLIC_TABLES.includes(name) || !db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(name)) {
+        throw new Error("Unknown or unavailable public table; see help('tables')");
+      }
+      const columns = db.prepare('SELECT name, type, "notnull", pk FROM pragma_table_info(?, ?)').all(name, 'main');
+      return { name, columns };
+    }
+    if (typeof target === 'string' && Object.hasOwn(QUERY_CONTRACT, target)) {
+      const contract = QUERY_CONTRACT[target as keyof typeof QUERY_CONTRACT];
+      return { name: target, ...contract, options: [...contract.options] };
+    }
+    throw new Error("Unknown help target; see help() or help('tables')");
   };
 
   const normalizeOverviewOpts = (optsOrScalar: QueryOptions | string | number | null | undefined): QueryOptions => {
@@ -424,6 +441,7 @@ function createQueryApi(
   };
 
   const search = (text: string, opts: QueryOptions = {}) => {
+    try {
     assertSupportedOptions('search', queryOptionNames(opts));
     const {
       limit = 20,
@@ -579,16 +597,19 @@ function createQueryApi(
         context: ctx,
       };
     });
+    } catch (error) {
+      return rethrowArgumentError(error, 'search', opts === null, false);
+    }
   };
 
   const messages = (input: MessageQueryOptions | string) => {
     const opts = typeof input === 'string' ? { uuid: input } : input;
     if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
-      throw new TypeError('messages() requires uuid, around, or sessionId');
+      throw new TypeError("messages() requires uuid, around, or sessionId; see help('messages')");
     }
     assertSupportedOptions('messages', Object.keys(opts));
     const locators = ['uuid', 'around', 'sessionId'].filter(key => key in opts);
-    if (locators.length !== 1) throw new TypeError('messages() requires exactly one of uuid, around, or sessionId');
+    if (locators.length !== 1) throw new TypeError("messages() requires exactly one of uuid, around, or sessionId; see help('messages')");
     const mode = locators[0];
     const locator = opts[mode as 'uuid' | 'around' | 'sessionId'];
     if (typeof locator !== 'string' || !locator.trim()) throw new TypeError(`messages() ${mode} must be a non-empty string`);
@@ -701,8 +722,20 @@ function createQueryApi(
   // Compatibility helpers retain their full-chain/full-session behavior.
   const context = (uuid: string, opts: QueryOptions = {}) => {
     assertHelperOptions('context', opts);
-    const includeInactive = opts.includeInactive === true;
-    const msg = db.prepare('SELECT * FROM messages WHERE uuid=?').get(uuid);
+    let includeInactive: boolean;
+    try {
+      includeInactive = opts.includeInactive === true;
+    } catch (error) {
+      return rethrowArgumentError(error, 'context', opts === null, false);
+    }
+    const statement = db.prepare('SELECT * FROM messages WHERE uuid=?');
+    let msg: DbRow | undefined;
+    try {
+      msg = statement.get(uuid);
+    } catch (error) {
+      return rethrowArgumentError(error, 'context', false, uuid === undefined);
+    }
+
     if (!isQueryableMessage(msg, includeInactive)) return null;
     const message = withVisibility(msg);
     const session = db.prepare('SELECT * FROM sessions WHERE id=?').get(msg.session_id);
@@ -719,8 +752,20 @@ function createQueryApi(
 
   const trace = (uuid: string, opts: QueryOptions = {}) => {
     assertHelperOptions('trace', opts);
-    const includeInactive = opts.includeInactive === true;
-    const message = db.prepare('SELECT * FROM messages WHERE uuid=?').get(uuid);
+    let includeInactive: boolean;
+    try {
+      includeInactive = opts.includeInactive === true;
+    } catch (error) {
+      return rethrowArgumentError(error, 'trace', opts === null, false);
+    }
+    const statement = db.prepare('SELECT * FROM messages WHERE uuid=?');
+    let message: DbRow | undefined;
+    try {
+      message = statement.get(uuid);
+    } catch (error) {
+      return rethrowArgumentError(error, 'trace', false, uuid === undefined);
+    }
+
     if (!isQueryableMessage(message, includeInactive)) return [];
     return walkParentChain(db, message, { includeInactive, includeStart: true });
   };
@@ -730,12 +775,19 @@ function createQueryApi(
     const includeMeta = opts?.includeMeta === true;
     const includeInactive = opts?.includeInactive === true;
     const metaClause = includeMeta ? '' : 'AND COALESCE(is_meta,0)=0';
-    return db.prepare(`
+    const statement = db.prepare(`
       SELECT * FROM messages
       WHERE session_id=? ${metaClause}
         AND ${visibilitySql('messages', includeInactive)}
       ORDER BY timestamp
-    `).all(sid).map(withVisibility);
+    `);
+    let rows: DbRow[];
+    try {
+      rows = statement.all(sid);
+    } catch (error) {
+      return rethrowArgumentError(error, 'thread', false, sid === undefined);
+    }
+    return rows.map(withVisibility);
   };
 
   const subagents = (optsOrSid?: QueryOptions | string) => {
@@ -773,7 +825,12 @@ function createQueryApi(
   };
 
   const workflowTree = (runId: string) => {
-    const wf = db.prepare('SELECT * FROM workflows WHERE run_id=?').get(runId);
+    let wf: DbRow | undefined;
+    try {
+      wf = db.prepare('SELECT * FROM workflows WHERE run_id=?').get(runId);
+    } catch (error) {
+      return rethrowArgumentError(error, 'workflowTree', false, runId === undefined);
+    }
     if (!wf) return null;
     let result = null;
     try { result = JSON.parse(wf.result_json); } catch { /* keep the raw result nullable */ }
@@ -785,6 +842,7 @@ function createQueryApi(
   };
 
   const fileHistory = (fp: string, opts: QueryOptions = {}) => {
+    try {
     assertSupportedOptions('fileHistory', queryOptionNames(opts));
     const { limit = 200, after, before, source, includeInactive = false } = opts;
     assertNonNegativeLimit(limit, 'fileHistory() limit');
@@ -794,7 +852,7 @@ function createQueryApi(
     if (before) { where += ' AND m.timestamp < ?'; params.push(before); }
     if (source && source !== 'all') { where += " AND COALESCE(s.source, 'claude') = ?"; params.push(source); }
     params.push(limit);
-    return db.prepare(
+    const statement = db.prepare(
       `SELECT tc.*,s.title as s_title,s.project as s_project,m.timestamp as ts,
               COALESCE(m.visibility,'visible') AS visibility
        FROM tool_calls tc
@@ -803,12 +861,22 @@ function createQueryApi(
        WHERE ${where}
        ORDER BY m.timestamp, m.uuid, tc.rowid
        LIMIT ?`
-    ).all(...params).map((r: DbRow) => ({
+    );
+    let rows: DbRow[];
+    try {
+      rows = statement.all(...params);
+    } catch (error) {
+      return rethrowArgumentError(error, 'fileHistory', false, fp === undefined);
+    }
+    return rows.map((r: DbRow) => ({
       toolCall: { id: r.id, message_uuid: r.message_uuid, name: r.name, input_json: r.input_json },
       session: { id: r.session_id, title: r.s_title, project: r.s_project },
       timestamp: r.ts,
       visibility: normalizedVisibility(r.visibility),
     }));
+    } catch (error) {
+      return rethrowArgumentError(error, 'fileHistory', opts === null, false);
+    }
   };
 
   const failures = (optsOrSid?: QueryOptions | string) => {
@@ -1097,10 +1165,17 @@ function createQueryApi(
     opts: { offset?: number; limit?: number; includeInactive?: boolean } = {},
   ) => {
     assertHelperOptions('raw', opts);
+    try {
     const { offset = 0, limit = 10000, includeInactive = false } = opts;
     assertNonNegativeLimit(limit, 'raw() limit');
     assertNonNegativeLimit(offset, 'raw() offset');
-    const message = db.prepare('SELECT * FROM messages WHERE uuid=?').get(messageUuid);
+    const statement = db.prepare('SELECT * FROM messages WHERE uuid=?');
+    let message: DbRow | undefined;
+    try {
+      message = statement.get(messageUuid);
+    } catch (error) {
+      return rethrowArgumentError(error, 'raw', false, messageUuid === undefined);
+    }
     if (!isQueryableMessage(message, includeInactive)) return null;
     const session = db.prepare('SELECT * FROM sessions WHERE id=?').get(message.session_id) ?? null;
     const subagent = message.agent_id
@@ -1130,6 +1205,9 @@ function createQueryApi(
       hasMore: offset + limit < totalLength,
       visibility: normalizedVisibility(message.visibility),
     };
+    } catch (error) {
+      return rethrowArgumentError(error, 'raw', opts === null, false);
+    }
   };
 
   const memories = (optsOrSid?: QueryOptions | string) => {
@@ -1168,7 +1246,7 @@ function createQueryApi(
     `).all(...params);
   };
 
-  return { sql: q, search, messages, context, trace, thread, subagents, workflows, workflowTree, fileHistory, failures, sessions, recent, summaries, raw, memories, overview };
+  return { help, sql: q, search, messages, context, trace, thread, subagents, workflows, workflowTree, fileHistory, failures, sessions, recent, summaries, raw, memories, overview };
 }
 
 function createAttuneApi(db: SqliteDb, runMutation: <T>(work: () => T) => T = (work) => work()) {

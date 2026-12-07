@@ -72,6 +72,12 @@ The shared list options are `sessionId`, `sessions`, `project`, `after`,
 `project`, `limit`, `projectLimit`, and `memoryLimit`. `context` and `trace`
 accept `includeInactive`; `raw` accepts `offset`, `limit`, and `includeInactive`.
 
+Use `help()` for compact runtime orientation or recovery, `help('search')` for
+a helper contract, `help('tables')` for public tables present in the index, and
+`help('table:messages')` for column metadata. This reads schema metadata, not
+rows. The CLI may refresh the index before running the script. The full contracts
+below remain authoritative; discovery does not replace JavaScript queries.
+
 The default retrieval surface in CLI 0.3.0+ is available only in
 `obelisk --query` scripts:
 
@@ -83,7 +89,7 @@ Specialized globals remain available: `fileHistory`, `failures`, `subagents`,
 and `raw`. Compatibility globals remain available (`context`, `thread`,
 `recent`, `trace`, `workflows`, and `workflowTree`; the structural and workflow
 helpers keep their previous behavior). They are not part of the default
-teaching surface. `recent` is a deprecated alias for `sessions()`; use
+teaching surface. Deprecated compatibility alias `recent` remains exported; use
 `sessions()` directly instead.
 
 Use each list helper's documented `limit` option. Compatibility thread/trace
@@ -93,6 +99,29 @@ when the underlying table can express that scope. Passing a string to many list
 helpers is treated as `sessionId`; passing a number is treated as `limit`.
 Limits must be non-negative; passing a negative limit throws a `RangeError`
 whose message names the helper and the offending value.
+
+<!-- query-help-options:start -->
+| Helper | Signature | Options |
+| --- | --- | --- |
+| `help` | `help(target?)` | — |
+| `sql` | `sql(statement, ...params)` | — |
+| `search` | `search(text, opts?)` | `limit`, `sessionId`, `project`, `projectPath`, `after`, `before`, `cwd`, `source`, `includeMeta`, `includeInactive`, `contextLimit`, `snippetTokens`, `fallback` |
+| `messages` | `messages(optsOrUuid)` | `uuid`, `around`, `sessionId`, `relation`, `beforeCount`, `afterCount`, `after`, `before`, `limit`, `cursor`, `agentId`, `contentTypes`, `includeMeta`, `includeInactive`, `includeSession` |
+| `context` | `context(uuid, opts?)` | `includeInactive` |
+| `trace` | `trace(uuid, opts?)` | `includeInactive` |
+| `thread` | `thread(sessionId, opts?)` | `includeMeta`, `includeInactive` |
+| `subagents` | `subagents(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit` |
+| `workflows` | `workflows(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit` |
+| `workflowTree` | `workflowTree(runId)` | — |
+| `fileHistory` | `fileHistory(filePath, opts?)` | `limit`, `after`, `before`, `source`, `includeInactive` |
+| `failures` | `failures(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `includeInactive` |
+| `sessions` | `sessions(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit` |
+| `recent` | `recent(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit` |
+| `summaries` | `summaries(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `includeInactive` |
+| `raw` | `raw(uuid, opts?)` | `offset`, `limit`, `includeInactive` |
+| `memories` | `memories(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `query` |
+| `overview` | `overview(optsOrProjectOrLimit?)` | `project`, `limit`, `projectLimit`, `memoryLimit` |
+<!-- query-help-options:end -->
 
 ### Mutation Helpers
 

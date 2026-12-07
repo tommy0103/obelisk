@@ -476,3 +476,10 @@ See `references/query-patterns.md` for longer recipes.
 - DB location: `~/.obelisk/obelisk.sqlite`; old `~/.claude/obelisk.sqlite` is copied forward if needed.
 - Query scripts run in a `node:vm` context with only the documented API exposed. The VM is not an isolated sandbox — scripts run with the privileges of the CLI process. Only run trusted scripts.
 - Indexed text and stored tool inputs/results are truncated to 10k chars. Use `raw(uuid, { offset, limit })` for specific JSONL windows.
+
+## Runtime discovery
+
+Within `obelisk --query`, use `help()` to discover helpers and `help('tables')`
+or `help('table:messages')` to inspect public schema metadata. Use this for
+orientation or recovery; continue to write JavaScript queries and consult the
+API reference for complete contracts.

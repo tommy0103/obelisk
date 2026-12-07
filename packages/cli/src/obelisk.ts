@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { types as utilTypes } from 'node:util';
 
 import {
   DB_PATH,
@@ -18,7 +19,8 @@ import {
 async function main() {
   const args = process.argv.slice(2);
   const fail = (value: unknown): void => {
-    const error = value instanceof Error ? value : new Error(String(value));
+    const error = value instanceof Error || (args[0] === '--query' && utilTypes.isNativeError(value))
+      ? value : new Error(String(value));
     process.stdout.write(JSON.stringify({ error: error.message, stack: error.stack }) + '\n');
     process.exitCode = 1;
   };
