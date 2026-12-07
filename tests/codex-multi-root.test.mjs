@@ -1589,6 +1589,12 @@ test('force snapshot removes a retargeted alias from the still-selected old root
   } finally { afterExclude.close(); }
 });
 
+function hasSafeLegacyIdentity(filePath) {
+  const stat = statSync(filePath, { bigint: true });
+  return stat.dev > 0n && stat.dev <= BigInt(Number.MAX_SAFE_INTEGER)
+    && stat.ino > 0n && stat.ino <= BigInt(Number.MAX_SAFE_INTEGER);
+}
+
 test('built CLI recovers legacy 0.3.2 and fresh Codex checkpoints from device-only renumbering across repeated shifts', t => {
   const storeTag = ':codex-store-v1:';
   const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
@@ -1624,6 +1630,7 @@ test('built CLI recovers legacy 0.3.2 and fresh Codex checkpoints from device-on
     const id3 = '019ed000-0000-7000-8000-000000000903';
     const id4 = '019ed000-0000-7000-8000-000000000904';
     const file1 = writeRollout(root, { id: id1, userText: 'r353alpha' });
+    if (mode.startsWith('legacy') && !hasSafeLegacyIdentity(file1)) continue;
     assert.equal(runCli(['--build'], { home }).status, 0);
 
     const dbPath = join(home, '.obelisk', 'obelisk.sqlite');
@@ -2368,6 +2375,10 @@ test('built CLI recovers mixed exact and shifted store-less 0.3.2 checkpoints in
     const idNew = '019ed000-0000-7000-8000-000000000954';
     const shiftedFile = writeRollout(root, { id: idShifted, userText: 'legacy shifted msg' });
     const exactFile = writeRollout(root, { id: idExact, userText: 'legacy exact msg' });
+    if (!hasSafeLegacyIdentity(shiftedFile) || !hasSafeLegacyIdentity(exactFile)) {
+      t.skip('host filesystem assigned identity > Number.MAX_SAFE_INTEGER for store-less 0.3.2 cursor');
+      return;
+    }
     assert.equal(runCli(['--build'], { home }).status, 0);
     if (explicitArray) {
       writeFileSync(join(home, '.obelisk', 'settings.json'), JSON.stringify({ providerRoots: { codex: [root] } }));
@@ -2398,7 +2409,8 @@ test('built CLI recovers mixed exact and shifted store-less 0.3.2 checkpoints in
     };`);
     const q = runCli(['--query', queryPath], { home });
     assert.equal(q.status, 0, q.stderr);
-    assert.doesNotMatch(q.stderr, /Codex store no longer matches/);
+    const diag = `${shiftedFile} dev=${statSync(shiftedFile, { bigint: true }).dev} ino=${statSync(shiftedFile, { bigint: true }).ino}`;
+    assert.doesNotMatch(q.stderr, /Codex store no longer matches/, diag);
     const out = JSON.parse(q.stdout);
     assert.deepEqual(out.ids, [`codex:${idShifted}`, `codex:${idExact}`, `codex:${idNew}`]);
     assert.equal(out.appended, 1);
@@ -2422,6 +2434,119 @@ test('built CLI recovers mixed exact and shifted store-less 0.3.2 checkpoints in
     renameSync(tmp, replacedPath);
     assert.notEqual(runCli(['--build'], { home }).status, 0);
     assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND role='user'").get('codex:019ed000-0000-7000-8000-000000000955').text, 'to be replaced');
+  }
+});
+
+test('mixed exact and shifted store-less 0.3.2 checkpoints recover deterministically with safe mocked identities', async t => {
+  const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const inoByPath = new Map();
+  let nextIno = 2001n;
+  const assignedIno = (target) => {
+    const key = String(target);
+    let ino = inoByPath.get(key);
+    if (ino === undefined) {
+      ino = nextIno++;
+      inoByPath.set(key, ino);
+    }
+    return ino;
+  };
+  let scopedHome = '';
+  const fdToPath = new Map();
+  const patchStat = (target, result, options) => {
+    if (!scopedHome || !String(target).startsWith(scopedHome)) return result;
+    const ino = assignedIno(target);
+    return Object.assign(result, {
+      dev: options?.bigint ? 100n : 100,
+      ino: options?.bigint ? ino : Number(ino),
+    });
+  };
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      closeSync: (fd) => { fdToPath.delete(fd); return closeSync(fd); },
+      existsSync,
+      fstatSync: (fd, options) => {
+        const result = fstatSync(fd, options);
+        const target = fdToPath.get(fd);
+        return target === undefined ? result : patchStat(target, result, options);
+      },
+      lstatSync,
+      openSync: (target, flags, mode) => {
+        const fd = openSync(target, flags, mode);
+        if (scopedHome && String(target).startsWith(scopedHome)) fdToPath.set(fd, String(target));
+        return fd;
+      },
+      readdirSync,
+      readSync,
+      realpathSync,
+      statSync: (target, options) => patchStat(target, statSync(target, options), options),
+    },
+  });
+  t.after(() => fsMock.restore());
+  const mockParsing = await import('../packages/core/src/parsing.ts?mixed-032-safe-ino');
+  const parsingMock = t.mock.module(new URL('../packages/core/src/parsing.ts', import.meta.url).href, {
+    namedExports: { ...mockParsing },
+  });
+  t.after(() => parsingMock.restore());
+  const { createCodexProvider: createMockCodex } = await import('../packages/core/src/providers/codex.ts?mixed-032-safe-ino');
+
+  for (const explicitArray of [false, true]) {
+    const home = makeTempDir(`obelisk-codex-353-mocked-032-${explicitArray ? 'array' : 'default'}-`);
+    scopedHome = home;
+    const root = join(home, '.codex');
+    const idShifted = '019ed000-0000-7000-8000-000000000956';
+    const idExact = '019ed000-0000-7000-8000-000000000957';
+    const idNew = '019ed000-0000-7000-8000-000000000958';
+    const idReplaced = '019ed000-0000-7000-8000-000000000959';
+    const shiftedFile = writeRollout(root, { id: idShifted, userText: 'mocked legacy shifted msg' });
+    const exactFile = writeRollout(root, { id: idExact, userText: 'mocked legacy exact msg' });
+    const db = freshDb();
+    t.after(() => db.close());
+    const provider = createMockCodex(explicitArray ? { roots: [root], homeDir: home } : { homeDir: home });
+    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+
+    for (const [file, shiftDev] of [[shiftedFile, true], [exactFile, false]]) {
+      const [base] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor.split(':codex-store-v1:');
+      const parts = base.split(':');
+      const data = decodePart(parts[5]);
+      delete data.sourceIdentityEncoding;
+      delete data.sourceBirthtimeNs;
+      if (shiftDev) data.dev = String(BigInt(data.dev) + 7n);
+      parts[5] = encodePart(data);
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(parts.join(':'), file);
+    }
+
+    appendFileSync(shiftedFile, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'mocked mixed legacy appended' } })}\n`);
+    writeRollout(root, { id: idNew, userText: 'mocked mixed legacy disjoint' });
+
+    const plan = planCodex(db, provider);
+    assert.equal(plan.incompleteProviders.has('codex'), false);
+    assert.equal(indexProviderPlanStrict({ db, plan }).complete, true);
+    assert.deepEqual(
+      db.prepare("SELECT id FROM sessions WHERE source='codex' ORDER BY id").all().map(r => r.id),
+      [`codex:${idShifted}`, `codex:${idExact}`, `codex:${idNew}`],
+    );
+    assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='mocked mixed legacy appended'").get().c, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='mocked mixed legacy disjoint'").get().c, 1);
+
+    const replacedPath = writeRollout(root, { id: idReplaced, userText: 'mocked to be replaced' });
+    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+    const [rBase] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(replacedPath).cursor.split(':codex-store-v1:');
+    const rParts = rBase.split(':');
+    const rData = decodePart(rParts[5]);
+    delete rData.sourceIdentityEncoding;
+    delete rData.sourceBirthtimeNs;
+    rData.dev = String(BigInt(rData.dev) + 7n);
+    rParts[5] = encodePart(rData);
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(rParts.join(':'), replacedPath);
+    const tmp = join(home, 'mocked-replaced-032.tmp');
+    writeFileSync(tmp, readFileSync(replacedPath, 'utf8').replace('mocked to be replaced', 'mocked swapped payload'));
+    unlinkSync(replacedPath);
+    renameSync(tmp, replacedPath);
+    inoByPath.set(replacedPath, nextIno++);
+    const failPlan = planCodex(db, provider, { force: true });
+    assert.equal(failPlan.incompleteProviders.has('codex'), true);
+    assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND role='user'").get(`codex:${idReplaced}`).text, 'mocked to be replaced');
   }
 });
 
