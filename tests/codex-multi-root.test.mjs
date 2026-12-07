@@ -11,6 +11,7 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -18,6 +19,7 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   statSync,
   symlinkSync,
@@ -34,7 +36,7 @@ import {
   defaultCodexHome,
 } from '../packages/core/src/providers/codex.ts';
 import { createConfiguredBuiltinProviderRuntime } from '../packages/core/src/provider-settings.ts';
-import { createProviderIndexPlan, indexProviderPlanStrict } from '../packages/core/src/provider-indexing.ts';
+import { createProviderIndexPlan, indexProviderPlan, indexProviderPlanStrict } from '../packages/core/src/provider-indexing.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
@@ -1191,6 +1193,7 @@ test('Windows CopyFileExW copied rollouts (birthtime > ctime) pass alias migrati
       openSync,
       readdirSync,
       readSync,
+      realpathSync,
       statSync: (target, options) => {
         const result = statSync(target, options);
         const inoKey = String(statSync(target, { bigint: true }).ino);
@@ -1584,4 +1587,1795 @@ test('force snapshot removes a retargeted alias from the still-selected old root
   try {
     assert.deepEqual(afterExclude.prepare("SELECT id FROM sessions WHERE source='codex'").all().map(row => row.id), [`codex:${codexRootScope(b, home)}:${idB}`]);
   } finally { afterExclude.close(); }
+});
+
+function hasSafeLegacyIdentity(filePath) {
+  const stat = statSync(filePath, { bigint: true });
+  return stat.dev > 0n && stat.dev <= BigInt(Number.MAX_SAFE_INTEGER)
+    && stat.ino > 0n && stat.ino <= BigInt(Number.MAX_SAFE_INTEGER);
+}
+
+test('built CLI recovers legacy 0.3.2 and fresh Codex checkpoints from device-only renumbering across repeated shifts', t => {
+  const storeTag = ':codex-store-v1:';
+  const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const shiftCursorDev = (cursor, delta, which = 'both') => {
+    const [base, suffix] = cursor.split(storeTag);
+    const parts = base.split(':');
+    const data = decodePart(parts[5]);
+    const shifted = String(BigInt(data.dev) + delta);
+    if (which !== 'directory-only') {
+      data.dev = shifted;
+      parts[5] = encodePart(data);
+    }
+    let next = parts.join(':');
+    if (suffix !== undefined) {
+      const store = decodePart(suffix);
+      if (which !== 'file-only') store.identity = store.identity.replace(/^[^:]+/, String(BigInt(store.identity.split(':')[0]) + delta));
+      next += storeTag + encodePart(store);
+    }
+    return next;
+  };
+
+  for (const [mode, which] of [
+    ['legacy-default', 'both'],
+    ['fresh-default', 'both'],
+    ['fresh-dir-only', 'directory-only'],
+    ['legacy-array', 'both'],
+  ]) {
+    const home = makeTempDir(`obelisk-codex-353-cli-${mode}-`);
+    const root = join(home, '.codex');
+    const id1 = '019ed000-0000-7000-8000-000000000901';
+    const id2 = '019ed000-0000-7000-8000-000000000902';
+    const id3 = '019ed000-0000-7000-8000-000000000903';
+    const id4 = '019ed000-0000-7000-8000-000000000904';
+    const file1 = writeRollout(root, { id: id1, userText: 'r353alpha' });
+    if (mode.startsWith('legacy') && !hasSafeLegacyIdentity(file1)) continue;
+    assert.equal(runCli(['--build'], { home }).status, 0);
+
+    const dbPath = join(home, '.obelisk', 'obelisk.sqlite');
+    if (mode === 'legacy-array') {
+      writeFileSync(join(home, '.obelisk', 'settings.json'), JSON.stringify({ providerRoots: { codex: [root] } }));
+    }
+    const db = new DatabaseSync(dbPath);
+    t.after(() => db.close());
+    let stored = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file1).cursor;
+    if (mode.startsWith('legacy')) {
+      const [base] = stored.split(storeTag);
+      const parts = base.split(':');
+      const data = decodePart(parts[5]);
+      delete data.sourceIdentityEncoding;
+      delete data.sourceBirthtimeNs;
+      parts[5] = encodePart(data);
+      stored = parts.join(':');
+    }
+    const shifted = shiftCursorDev(stored, 2n, which);
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(shifted, file1);
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+
+    const queryPath = join(home, 'query.mjs');
+    writeFileSync(queryPath, `return {
+      sessions: sessions({ source: 'codex' }).map(s => s.id).sort(),
+      alpha: search('r353alpha', { source: 'codex' }).length,
+      beta: search('r353beta', { source: 'codex' }).length,
+      gamma: search('r353gamma', { source: 'codex' }).length,
+      delta: search('r353delta', { source: 'codex' }).length,
+      append: search('r353append', { source: 'codex' }).length,
+      rawAlpha: raw(${JSON.stringify(`codex:${id1}:000002`)})?.text ?? null,
+    };`);
+
+    const beta = writeRollout(root, { id: id2, userText: 'r353beta' });
+    const q1 = runCli(['--query', queryPath], { home });
+    assert.equal(q1.status, 0, `${mode} q1: ${q1.stderr}`);
+    assert.doesNotMatch(q1.stderr, /Codex (?:store|alias) no longer matches|Codex default home changed/);
+    const out1 = JSON.parse(q1.stdout);
+    assert.deepEqual(out1.sessions, [`codex:${id1}`, `codex:${id2}`], `${mode} keeps bare IDs`);
+    assert.equal(out1.alpha, 1);
+    assert.equal(out1.beta, 1);
+    assert.match(out1.rawAlpha ?? '', /r353alpha/);
+
+    appendFileSync(file1, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:00:05Z', payload: { type: 'user_message', message: 'r353append' } })}\n`);
+    unlinkSync(beta);
+    writeRollout(root, { id: id3, userText: 'r353gamma' });
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+
+    const q2 = runCli(['--query', queryPath], { home });
+    assert.equal(q2.status, 0, `${mode} q2: ${q2.stderr}`);
+    assert.doesNotMatch(q2.stderr, /Codex (?:store|alias) no longer matches|Codex default home changed/);
+    const out2 = JSON.parse(q2.stdout);
+    assert.deepEqual(out2.sessions, [`codex:${id1}`, `codex:${id2}`, `codex:${id3}`]);
+    assert.equal(out2.append, 1);
+    assert.equal(out2.gamma, 1);
+
+    const buildRes = runCli(['--build'], { home });
+    assert.equal(buildRes.status, 0, `${mode} force build: ${buildRes.stderr || buildRes.stdout}`);
+    const afterForceRows = db.prepare("SELECT jsonl_path, cursor, replay_required FROM index_state WHERE jsonl_path LIKE '%.jsonl' ORDER BY jsonl_path").all();
+    assert.equal(afterForceRows.length, 2);
+    assert.ok(afterForceRows.every(r => r.replay_required === 0));
+    const liveDev = String(statSync(file1, { bigint: true }).dev);
+    const liveRootDev = String(statSync(root, { bigint: true }).dev);
+    for (const row of afterForceRows) {
+      const [base, suffix] = row.cursor.split(storeTag);
+      const parts = base.split(':');
+      const data = decodePart(parts[5]);
+      assert.equal(data.dev, liveDev);
+      assert.equal(data.sourceIdentityEncoding, 'uint64-decimal-v1');
+      assert.equal(Number(parts[2]), statSync(row.jsonl_path).size);
+      assert.equal(decodePart(suffix).identity.split(':')[0], liveRootDev);
+    }
+
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+    const qRepeat = runCli(['--query', queryPath], { home });
+    assert.equal(qRepeat.status, 0, qRepeat.stderr);
+    assert.deepEqual(JSON.parse(qRepeat.stdout).sessions, [`codex:${id1}`, `codex:${id3}`]);
+
+    // Second renumbering: shift settled cursors again and index a fourth rollout.
+    for (const row of db.prepare("SELECT jsonl_path, cursor FROM index_state WHERE jsonl_path LIKE '%.jsonl'").all()) {
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(shiftCursorDev(row.cursor, 4n), row.jsonl_path);
+    }
+    writeRollout(root, { id: id4, userText: 'r353delta' });
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+    const qSecondShift = runCli(['--query', queryPath], { home });
+    assert.equal(qSecondShift.status, 0, `${mode} second shift: ${qSecondShift.stderr}`);
+    assert.doesNotMatch(qSecondShift.stderr, /Codex (?:store|alias) no longer matches/);
+    const outSecond = JSON.parse(qSecondShift.stdout);
+    assert.deepEqual(outSecond.sessions, [`codex:${id1}`, `codex:${id3}`, `codex:${id4}`]);
+    assert.equal(outSecond.delta, 1);
+  }
+});
+
+test('Codex mocked live device renumbering recovers real fixture families via verified-append, handles second shift, and matches fresh rebuild', async t => {
+  let devOffset = 0n;
+  const home = makeTempDir('obelisk-codex-353-live-shift-');
+  const root = join(home, '.codex');
+  const fdInHome = new Set();
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      closeSync: (fd) => { fdInHome.delete(fd); return closeSync(fd); },
+      existsSync,
+      fstatSync: (fd, options) => {
+        const result = fstatSync(fd, options);
+        if (devOffset === 0n || !fdInHome.has(fd)) return result;
+        if (options?.bigint) return Object.assign(result, { dev: result.dev + devOffset });
+        return Object.assign(result, { dev: result.dev + Number(devOffset) });
+      },
+      lstatSync,
+      openSync: (target, flags, mode) => {
+        const fd = openSync(target, flags, mode);
+        if (String(target).startsWith(home)) fdInHome.add(fd);
+        return fd;
+      },
+      readdirSync,
+      readSync,
+      realpathSync,
+      statSync: (target, options) => {
+        const result = statSync(target, options);
+        if (devOffset === 0n || !String(target).startsWith(home)) return result;
+        if (options?.bigint) return Object.assign(result, { dev: result.dev + devOffset });
+        return Object.assign(result, { dev: result.dev + Number(devOffset) });
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+  const mockParsing = await import('../packages/core/src/parsing.ts?live-dev-renumber');
+  const parsingMock = t.mock.module(new URL('../packages/core/src/parsing.ts', import.meta.url).href, {
+    namedExports: { ...mockParsing },
+  });
+  t.after(() => parsingMock.restore());
+  const { createCodexParseMetrics, createCodexProvider: createMockCodex } = await import('../packages/core/src/providers/codex.ts?live-dev-renumber');
+
+  const parentId = realRolloutId();
+  const childId = '019ed000-0000-7000-8000-000000000912';
+  const zstId = '019ed000-0000-7000-8000-000000000913';
+  const parentDir = join(root, 'sessions', '2026', '06', '15');
+  mkdirSync(parentDir, { recursive: true });
+  const parentPath = join(parentDir, `rollout-${parentId}.jsonl`);
+  copyFileSync(REAL_PREFIX_FIXTURE, parentPath);
+  const childPath = writeRollout(root, { id: childId, parentThreadId: parentId, userText: 'child initial' });
+  const zstPath = writeRollout(root, { id: zstId, subdir: 'archived_sessions', compressed: true, userText: 'archived zst' });
+
+  const db = freshDb();
+  t.after(() => db.close());
+  const provider = createMockCodex({ roots: [root], homeDir: home });
+  const registry = createProviderRegistry([provider]);
+  assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+
+  // Shift live dev from D1 -> D2, append real suffix to parent and line to child, plus new rollout.
+  devOffset = 2n;
+  const suffix = readFileSync(REAL_FIXTURE, 'utf8').split('\n').slice(60).filter(Boolean);
+  appendFileSync(parentPath, `${suffix.join('\n')}\n`);
+  appendFileSync(childPath, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'child appended' } })}\n`);
+  const newId = '019ed000-0000-7000-8000-000000000914';
+  writeRollout(root, { id: newId, userText: 'new after shift' });
+
+  const parentRowBefore = db.prepare('SELECT * FROM sessions WHERE id=?').get(`codex:${parentId}`);
+  const parentCursorBefore = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor;
+  assert.match(provider.raw({
+    source: 'codex', messageUuid: `codex:${parentId}:000007`, agentId: null, session: parentRowBefore, cursor: parentCursorBefore,
+  })?.text ?? '', /user_message/, 'raw lookup verifies prefixed bytes across dev shift before refresh');
+
+  const recoverPlan = planCodex(db, provider, { readMode: 'normal' });
+  assert.equal(recoverPlan.incompleteProviders.has('codex'), false);
+  assert.equal(recoverPlan.retainedSessions.length, 0);
+  for (const item of recoverPlan.items) {
+    if (item.unit.key === parentPath || item.unit.key === childPath) {
+      const metrics = createCodexParseMetrics();
+      const gen = item.provider.parse(item.unit, item.cursor, metrics);
+      const records = [];
+      let step = gen.next();
+      while (!step.done) { records.push(step.value); step = gen.next(); }
+      assert.equal(metrics.plan, 'verified-append', `${basename(item.unit.key)} must use verified-append, never cooperative-append or destructive snapshot`);
+      assert.equal(records.some(r => r.kind === 'delete-session'), false);
+    }
+  }
+  assert.equal(indexProviderPlanStrict({ db, plan: recoverPlan }).complete, true);
+  assert.equal(planCodex(db, provider).items.length, 0, 'settled cursors converge to noop');
+
+  // After settling at D2, normal append uses cooperative-append fast path.
+  appendFileSync(parentPath, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:06:00Z', payload: { type: 'user_message', message: 'post settle coop' } })}\n`);
+  const coopMetrics = createCodexParseMetrics();
+  const coopPlan = planCodex(db, provider, { changedPaths: [parentPath], readMode: 'normal' });
+  assert.equal(coopPlan.items.length, 1);
+  drain(provider.parse(coopPlan.items[0].unit, coopPlan.items[0].cursor, coopMetrics));
+  assert.equal(coopMetrics.plan, 'cooperative-append');
+  assert.equal(indexProviderPlanStrict({ db, plan: coopPlan }).complete, true);
+
+  // Second renumber D2 -> D3.
+  devOffset = 4n;
+  appendFileSync(parentPath, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:07:00Z', payload: { type: 'user_message', message: 'second renumber append' } })}\n`);
+  const secondPlan = planCodex(db, provider, { readMode: 'strict' });
+  assert.equal(secondPlan.incompleteProviders.has('codex'), false);
+  assert.equal(indexProviderPlanStrict({ db, plan: secondPlan }).complete, true);
+  assert.equal(planCodex(db, provider).items.length, 0);
+
+  // Verify zst cursor also settled to D3.
+  const zstCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(zstPath).cursor;
+  assert.equal(zstCursor.split(':codex-store-v1:')[0].split(':')[6], String(statSync(zstPath, { bigint: true }).dev + devOffset));
+
+  const fresh = freshDb();
+  t.after(() => fresh.close());
+  assert.equal(indexProviderPlanStrict({ db: fresh, plan: createProviderIndexPlan(fresh, registry) }).complete, true);
+  assert.deepEqual(dumpCodexState(db), dumpCodexState(fresh), 'recovered DB matches fresh trusted rebuild');
+});
+
+test('confirmed Codex root quarantines unreadable, replaced, truncated, prefix-mismatched, missing-parent, and unverified members while disjoint rollouts index', async t => {
+  let devOffset = 0n;
+  const birthOverrides = new Map();
+  const home = makeTempDir('obelisk-codex-353-quarantine-');
+  const root = join(home, '.codex');
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync,
+      statSync: (target, options) => {
+        const result = statSync(target, options);
+        const targetStr = String(target);
+        const customBirth = birthOverrides.get(targetStr);
+        const applyDev = targetStr.startsWith(home) && devOffset !== 0n;
+        if (!applyDev && customBirth === undefined) return result;
+        if (options?.bigint) {
+          return Object.assign(result, {
+            ...(applyDev ? { dev: result.dev + devOffset } : {}),
+            ...(customBirth !== undefined ? { birthtimeNs: customBirth, birthtimeMs: Number(customBirth / 1_000_000n) } : {}),
+          });
+        }
+        return Object.assign(result, {
+          ...(applyDev ? { dev: result.dev + Number(devOffset) } : {}),
+          ...(customBirth !== undefined ? { birthtimeMs: Number(customBirth / 1_000_000n), birthtime: new Date(Number(customBirth / 1_000_000n)) } : {}),
+        });
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+  const { createCodexProvider: createMockCodex } = await import('../packages/core/src/providers/codex.ts?quarantine-353');
+
+  const idWitness = '019ed000-0000-7000-8000-000000000921';
+  const idWitnessChild = '019ed000-0000-7000-8000-000000000922';
+  const idReplaced = '019ed000-0000-7000-8000-000000000923';
+  const idTamperParent = '019ed000-0000-7000-8000-000000000924';
+  const idTamperChild = '019ed000-0000-7000-8000-000000000925';
+  const idTruncated = '019ed000-0000-7000-8000-000000000926';
+  const idMissingParent = '019ed000-0000-7000-8000-000000000927';
+  const idSurvivingChild = '019ed000-0000-7000-8000-000000000928';
+  const idPartialTail = '019ed000-0000-7000-8000-000000000929';
+  const idUnreadable = '019ed000-0000-7000-8000-00000000092a';
+  const idDisjointNew = '019ed000-0000-7000-8000-00000000092b';
+
+  const witnessPath = writeRollout(root, { id: idWitness, userText: 'witness ok' });
+  writeRollout(root, { id: idWitnessChild, parentThreadId: idWitness, userText: 'witness child ok' });
+  const replacedPath = writeRollout(root, { id: idReplaced, userText: 'original replaced' });
+  const tamperParentPath = writeRollout(root, { id: idTamperParent, userText: 'original tamper parent alpha' });
+  const tamperChildPath = writeRollout(root, { id: idTamperChild, parentThreadId: idTamperParent, userText: 'original tamper child' });
+  const truncatedPath = writeRollout(root, { id: idTruncated, userText: 'original before truncation line' });
+  const missingParentPath = writeRollout(root, { id: idMissingParent, userText: 'missing parent cached' });
+  const survivingChildPath = writeRollout(root, { id: idSurvivingChild, parentThreadId: idMissingParent, userText: 'surviving child cached' });
+  const partialTailPath = writeRollout(root, { id: idPartialTail, userText: 'partial tail base' });
+  const unreadablePath = writeRollout(root, { id: idUnreadable, userText: 'unreadable cached' });
+
+  const db = freshDb();
+  t.after(() => db.close());
+  const provider = createMockCodex({ rootDir: root, homeDir: home });
+  const registry = createProviderRegistry([provider]);
+  assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+
+  const beforeCursorOf = path => db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor;
+  const savedCursors = {
+    replaced: beforeCursorOf(replacedPath),
+    tamperParent: beforeCursorOf(tamperParentPath),
+    tamperChild: beforeCursorOf(tamperChildPath),
+    truncated: beforeCursorOf(truncatedPath),
+    missingParent: beforeCursorOf(missingParentPath),
+    survivingChild: beforeCursorOf(survivingChildPath),
+    unreadable: beforeCursorOf(unreadablePath),
+  };
+
+  // Shift dev and introduce quarantined member anomalies + disjoint new rollout + collision file.
+  devOffset = 2n;
+  // 1) Genuine file replacement on replacedPath (new inode & newer birthtime).
+  const tmpReplaced = join(home, 'replaced.tmp');
+  writeFileSync(tmpReplaced, readFileSync(replacedPath, 'utf8').replace('original replaced', 'malicious swapped'));
+  unlinkSync(replacedPath);
+  renameSync(tmpReplaced, replacedPath);
+  birthOverrides.set(replacedPath, statSync(replacedPath, { bigint: true }).birthtimeNs + 5_000_000_000n);
+
+  // 2) Same-size prefix mismatch on tamperParentPath (same inode, preserved mtime).
+  const tamperStat = statSync(tamperParentPath);
+  writeFileSync(tamperParentPath, readFileSync(tamperParentPath, 'utf8').replace('original tamper parent alpha', 'original tamper parent omega'));
+  utimesSync(tamperParentPath, tamperStat.atime, tamperStat.mtime);
+  // Also add colliding duplicate rollout claiming idTamperParent.
+  writeRollout(root, {
+    id: idTamperParent,
+    subdir: join('sessions', '2026', '06', '16'),
+    filename: `rollout-collision-${idTamperParent}.jsonl`,
+    userText: 'colliding tamper parent overwrite',
+  });
+  appendFileSync(tamperChildPath, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'tamper child append must wait' } })}\n`);
+
+  // 3) Truncated member.
+  const truncLines = readFileSync(truncatedPath, 'utf8').split('\n').filter(Boolean);
+  writeFileSync(truncatedPath, `${truncLines.slice(0, 2).join('\n')}\n`);
+
+  // 4) Missing parent with surviving child.
+  unlinkSync(missingParentPath);
+
+  // 5) Verified member with incomplete unterminated tail appended after valid line.
+  const tailCompleted = `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'tail completed line' } })}\n`;
+  appendFileSync(partialTailPath, `${tailCompleted}{"type":"event_msg","partial":`);
+
+  // 6) Unreadable member (POSIX non-root).
+  const canChmod = process.platform !== 'win32' && process.getuid?.() !== 0;
+  if (canChmod) {
+    chmodSync(unreadablePath, 0o000);
+    t.after(() => { try { chmodSync(unreadablePath, 0o644); } catch { /* cleanup best-effort */ } });
+  }
+
+  // 7) Disjoint new rollout + witness append.
+  appendFileSync(witnessPath, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'witness appended' } })}\n`);
+  writeRollout(root, { id: idDisjointNew, userText: 'disjoint new rollout indexed' });
+
+  const plan = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+  assert.equal(plan.incompleteProviders.has('codex'), true);
+  const plannedKeys = new Set(plan.items.map(i => i.unit.key));
+  assert.equal(plannedKeys.has(witnessPath), true);
+  assert.equal(plannedKeys.has(partialTailPath), true);
+  assert.equal(plannedKeys.has(join(root, 'sessions', '2026', '06', '15', `rollout-2026-06-15T10-00-00-${idDisjointNew}.jsonl`)), true);
+  for (const quarantinedKey of [replacedPath, tamperParentPath, tamperChildPath, truncatedPath, survivingChildPath, ...(canChmod ? [unreadablePath] : [])]) {
+    assert.equal(plannedKeys.has(quarantinedKey), false, `quarantined member ${basename(quarantinedKey)} must not be planned`);
+  }
+  assert.equal(plan.items.some(i => i.unit.sessionId === `codex:${idTamperParent}`), false, 'colliding duplicate and family child must stay withheld');
+
+  const outcome = indexProviderPlan({
+    db,
+    plan,
+    runTransaction: (_label, work) => {
+      db.exec('BEGIN IMMEDIATE');
+      try { const res = work(); db.exec('COMMIT'); return res; } catch (e) { db.exec('ROLLBACK'); throw e; }
+    },
+    onError: (e) => { throw e; },
+  });
+  assert.equal(outcome.failedItems.length, 0);
+
+  // Witness append & disjoint new rollout & partialTail complete line are persisted.
+  assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='witness appended'").get().c, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='disjoint new rollout indexed'").get().c, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='tail completed line'").get().c, 1);
+  const partialCursor = beforeCursorOf(partialTailPath);
+  const partialParts = partialCursor.split(':codex-store-v1:')[0].split(':');
+  assert.ok(Number(partialParts[2]) < statSync(partialTailPath).size, 'incomplete tail must not advance completeLineOffset to EOF');
+
+  // Quarantined members retain old projection & safe cursor & reject raw rebinding.
+  assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND role='user'").get(`codex:${idReplaced}`).text, 'original replaced');
+  assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='malicious swapped'").get().c, 0);
+  assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND agent_id IS NULL AND role='user'").get(`codex:${idTamperParent}`).text, 'original tamper parent alpha');
+  assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='tamper child append must wait'").get().c, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='colliding tamper parent overwrite'").get().c, 0);
+  assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND role='user'").get(`codex:${idTruncated}`).text, 'original before truncation line');
+  assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND agent_id IS NULL AND role='user'").get(`codex:${idMissingParent}`).text, 'missing parent cached');
+  assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND agent_id IS NOT NULL AND role='user'").get(`codex:${idMissingParent}`).text, 'surviving child cached');
+  if (canChmod) {
+    assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND role='user'").get(`codex:${idUnreadable}`).text, 'unreadable cached');
+    assert.equal(beforeCursorOf(unreadablePath), savedCursors.unreadable);
+  }
+  for (const [k, p] of [
+    ['replaced', replacedPath], ['tamperParent', tamperParentPath], ['tamperChild', tamperChildPath],
+    ['truncated', truncatedPath], ['missingParent', missingParentPath], ['survivingChild', survivingChildPath],
+  ]) {
+    assert.equal(beforeCursorOf(p), savedCursors[k], `${k} retains safe cursor`);
+  }
+
+  const query = createQueryApi(db, { providerRegistry: registry });
+  assert.match(query.raw(`codex:${idWitness}:000002`)?.text ?? '', /witness ok/);
+  assert.match(query.raw(`codex:${idWitnessChild}:000002`)?.text ?? '', /witness child ok/);
+  assert.equal(query.raw(`codex:${idReplaced}:000002`), null);
+  assert.equal(query.raw(`codex:${idTamperParent}:000002`), null);
+  assert.equal(query.raw(`codex:${idTruncated}:000002`), null);
+
+  // Force plan refuses incomplete inventory and retains all quarantined sessions.
+  const forcePlan = createProviderIndexPlan(db, registry, { force: true });
+  assert.equal(forcePlan.incompleteProviders.has('codex'), true);
+  assert.ok(forcePlan.retainedSessions.some(s => s.sessionId === `codex:${idReplaced}`));
+  assert.ok(forcePlan.retainedSessions.some(s => s.sessionId === `codex:${idTamperParent}`));
+});
+
+test('Codex device-shift recovery fails closed on missing root, replaced directory, cross-volume lookalikes, and conflicted evidence', async t => {
+  // 1. Cross-volume lookalike with zero dir birthtime fails closed.
+  {
+    let zeroDirBirth = false;
+    let devOffset = 0n;
+    const home = makeTempDir('obelisk-codex-353-zero-dirbirth-');
+    const root = join(home, '.codex');
+    const fsMock = t.mock.module('node:fs', {
+      namedExports: {
+        closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync,
+        statSync: (target, options) => {
+          const result = statSync(target, options);
+          if (String(target) !== root && !String(target).startsWith(root)) return result;
+          const patchBirth = zeroDirBirth && String(target) === root;
+          if (options?.bigint) {
+            return Object.assign(result, {
+              dev: result.dev + devOffset,
+              ...(patchBirth ? { birthtimeNs: 0n, birthtimeMs: 0 } : {}),
+            });
+          }
+          return Object.assign(result, {
+            dev: result.dev + Number(devOffset),
+            ...(patchBirth ? { birthtimeMs: 0, birthtime: new Date(0) } : {}),
+          });
+        },
+      },
+    });
+    const { createCodexProvider: createMock } = await import('../packages/core/src/providers/codex.ts?zero-dir-birth');
+    const id = '019ed000-0000-7000-8000-000000000931';
+    writeRollout(root, { id, userText: 'zero birth original' });
+    const db = freshDb();
+    const provider = createMock({ rootDir: root, homeDir: home });
+    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+    zeroDirBirth = true;
+    devOffset = 2n;
+    writeRollout(root, { id: '019ed000-0000-7000-8000-000000000932', userText: 'lookalike new' });
+    const plan = planCodex(db, provider, { force: true });
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(plan.items.length, 0);
+    db.close();
+    fsMock.restore();
+  }
+
+  // 2. Hard-linked legacy witness (nlink === 2) and symlinked witness fail closed across dev shift.
+  {
+    let devOffset = 0n;
+    const home = makeTempDir('obelisk-codex-353-hardlink-witness-');
+    const root = join(home, '.codex');
+    const fsMock = t.mock.module('node:fs', {
+      namedExports: {
+        closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync,
+        statSync: (target, options) => {
+          const result = statSync(target, options);
+          if (devOffset === 0n || !String(target).startsWith(home)) return result;
+          return Object.assign(result, { dev: options?.bigint ? result.dev + devOffset : result.dev + Number(devOffset) });
+        },
+      },
+    });
+    const { createCodexProvider: createMock } = await import('../packages/core/src/providers/codex.ts?hardlink-witness');
+    const id = '019ed000-0000-7000-8000-000000000933';
+    const file = writeRollout(root, { id, userText: 'hardlinked witness' });
+    const db = freshDb();
+    const provider = beforeStoreCheckpoints(createMock({ rootDir: root, homeDir: home }));
+    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+    linkSync(file, join(home, 'hardlink-backup.jsonl'));
+    devOffset = 2n;
+    writeRollout(root, { id: '019ed000-0000-7000-8000-000000000934', userText: 'should not index' });
+    const plan = planCodex(db, createMock({ rootDir: root, homeDir: home }));
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(plan.items.length, 0);
+    db.close();
+    fsMock.restore();
+  }
+
+  // 3. Conflicted evidence: two fresh checkpoints claiming distinct directory inodes, and two legacy checkpoints claiming distinct old devs.
+  {
+    const home = makeTempDir('obelisk-codex-353-conflict-');
+    const root = join(home, '.codex');
+    const idA = '019ed000-0000-7000-8000-000000000935';
+    const idB = '019ed000-0000-7000-8000-000000000936';
+    const fileA = writeRollout(root, { id: idA, userText: 'conflict a' });
+    const fileB = writeRollout(root, { id: idB, userText: 'conflict b' });
+    const db = freshDb();
+    t.after(() => db.close());
+    const provider = createCodexProvider({ rootDir: root, homeDir: home });
+    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+
+    const cursorB = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(fileB).cursor;
+    const [baseB, suffixB] = cursorB.split(':codex-store-v1:');
+    const storeB = JSON.parse(Buffer.from(suffixB, 'base64url').toString('utf8'));
+    const [devB, inoB, birthB] = storeB.identity.split(':');
+    storeB.identity = `${BigInt(devB) + 2n}:${BigInt(inoB) + 99n}:${birthB}`;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?')
+      .run(`${baseB}:codex-store-v1:${Buffer.from(JSON.stringify(storeB)).toString('base64url')}`, fileB);
+    writeRollout(root, { id: '019ed000-0000-7000-8000-000000000937', userText: 'blocked new rollout' });
+    const conflictFreshPlan = planCodex(db, provider, { force: true });
+    assert.equal(conflictFreshPlan.incompleteProviders.has('codex'), true);
+    assert.equal(conflictFreshPlan.items.length, 0);
+
+    // Legacy conflicted devs (D+2 vs D+4 against live D).
+    for (const [f, delta] of [[fileA, 2n], [fileB, 4n]]) {
+      const [base] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(f).cursor.split(':codex-store-v1:');
+      const parts = base.split(':');
+      const data = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+      data.dev = String(BigInt(statSync(f, { bigint: true }).dev) + delta);
+      delete data.sourceIdentityEncoding;
+      delete data.sourceBirthtimeNs;
+      parts[5] = Buffer.from(JSON.stringify(data)).toString('base64url');
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(parts.join(':'), f);
+    }
+    const conflictLegacyPlan = planCodex(db, provider, { force: true });
+    assert.equal(conflictLegacyPlan.incompleteProviders.has('codex'), true);
+    assert.equal(conflictLegacyPlan.items.length, 0);
+  }
+
+  // 4. Cross-volume cp -p lookalike against legacy 0.3.2 checkpoint fails closed (including forged inode with newer birthtime and displaced default copy).
+  {
+    const home = makeTempDir('obelisk-codex-353-legacy-lookalike-');
+    const root = join(home, '.codex');
+    const id = '019ed000-0000-7000-8000-000000000938';
+    const orig = writeRollout(root, { id, userText: 'lookalike source' });
+    const origStat = statSync(orig);
+    const db = freshDb();
+    t.after(() => db.close());
+    const legacy = beforeStoreCheckpoints(createCodexProvider({ rootDir: root, homeDir: home }));
+    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, legacy) }).complete, true);
+
+    const copyDir = makeTempDir('obelisk-codex-353-copy-root-');
+    const copyFile = join(copyDir, 'sessions', '2026', '06', '15', basename(orig));
+    mkdirSync(join(copyDir, 'sessions', '2026', '06', '15'), { recursive: true });
+    copyFileSync(orig, copyFile);
+    utimesSync(copyFile, origStat.atime, origStat.mtime);
+    writeRollout(copyDir, { id: '019ed000-0000-7000-8000-000000000939', userText: 'copied new rollout' });
+    // Even with root empty/recreated alongside copyDir, cp -p lookalike must not inherit bare ID ownership.
+    unlinkSync(orig);
+    const displacedPlan = planCodex(db, createCodexProvider({ roots: [root, copyDir], homeDir: home }));
+    assert.equal(displacedPlan.incompleteProviders.has('codex'), true);
+    assert.equal(displacedPlan.items.some(item => item.unit.sessionId === `codex:${id}`), false);
+    assert.ok(displacedPlan.retainedSessions.some(s => s.sessionId === `codex:${id}`));
+    // Replacing orig in place on same or shifted dev with cp -p fails closed.
+    copyFileSync(copyFile, orig);
+    utimesSync(orig, origStat.atime, origStat.mtime);
+    const inPlaceCopyPlan = planCodex(db, createCodexProvider({ rootDir: root, homeDir: home }));
+    assert.equal(inPlaceCopyPlan.incompleteProviders.has('codex'), true);
+    assert.equal(inPlaceCopyPlan.items.length, 0);
+
+    // Same-inode forged lookalike on shifted dev whose birthtime/ctime are newer than checkpoint fails closed.
+    let fakeDevOffset = 0n;
+    let forceIno = null;
+    let forceBirth = null;
+    const fsMock = t.mock.module('node:fs', {
+      namedExports: {
+        closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync,
+        statSync: (target, options) => {
+          const res = statSync(target, options);
+          if (!String(target).startsWith(home)) return res;
+          if (options?.bigint) {
+            return Object.assign(res, {
+              dev: res.dev + fakeDevOffset,
+              ...(forceIno !== null && String(target) === orig ? { ino: BigInt(forceIno) } : {}),
+              ...(forceBirth !== null && String(target) === orig ? { birthtimeNs: forceBirth, birthtimeMs: Number(forceBirth / 1_000_000n) } : {}),
+            });
+          }
+          return Object.assign(res, {
+            dev: res.dev + Number(fakeDevOffset),
+            ...(forceIno !== null && String(target) === orig ? { ino: Number(forceIno) } : {}),
+            ...(forceBirth !== null && String(target) === orig ? { birthtimeMs: Number(forceBirth / 1_000_000n), birthtime: new Date(Number(forceBirth / 1_000_000n)) } : {}),
+          });
+        },
+      },
+    });
+    t.after(() => fsMock.restore());
+    const { createCodexProvider: createLookalikeMock } = await import('../packages/core/src/providers/codex.ts?lookalike-353');
+    const savedRow = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(orig);
+    const savedParts = savedRow.cursor.split(':');
+    forceIno = savedParts[4];
+    forceBirth = (BigInt(Math.trunc(Number(savedParts[3]))) + 10_000n) * 1_000_000n;
+    fakeDevOffset = 2n;
+    const lookalikePlan = planCodex(db, createLookalikeMock({ rootDir: root, homeDir: home }));
+    assert.equal(lookalikePlan.incompleteProviders.has('codex'), true);
+    assert.equal(lookalikePlan.items.length, 0);
+  }
+});
+
+test('Codex device renumbering converges across interruption, mixed migrated/unmigrated cursors, replay_required, and multi-root memory migration', async t => {
+  let devOffset = 0n;
+  const home = makeTempDir('obelisk-codex-353-interrupted-');
+  const defaultRoot = join(home, '.codex');
+  const customRoot = join(home, 'custom-codex');
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync,
+      statSync: (target, options) => {
+        const result = statSync(target, options);
+        if (devOffset === 0n || !String(target).startsWith(home)) return result;
+        return Object.assign(result, { dev: options?.bigint ? result.dev + devOffset : result.dev + Number(devOffset) });
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+  const { createCodexProvider: createMock } = await import('../packages/core/src/providers/codex.ts?interrupted-353');
+
+  const id1 = '019ed000-0000-7000-8000-000000000941';
+  const id2 = '019ed000-0000-7000-8000-000000000942';
+  const idCustomParent = '019ed000-0000-7000-8000-000000000943';
+  const idCustomChild = '019ed000-0000-7000-8000-000000000944';
+  const file1 = writeRollout(defaultRoot, { id: id1, userText: 'default first' });
+  const file2 = writeRollout(defaultRoot, { id: id2, userText: 'default second' });
+
+  const db = freshDb();
+  t.after(() => db.close());
+  const singleProvider = createMock({ rootDir: defaultRoot, homeDir: home });
+  assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, singleProvider) }).complete, true);
+
+  // Simulate pre-fix failure state: dev shifts to D2 AND replay_required=1 was set on file2, while file1 updates first and unit 2 aborts.
+  devOffset = 2n;
+  db.prepare('UPDATE index_state SET replay_required=1 WHERE jsonl_path=?').run(file2);
+  appendFileSync(file1, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:02:00Z', payload: { type: 'user_message', message: 'default first appended' } })}\n`);
+  const partialPlan = planCodex(db, singleProvider, { readMode: 'strict' });
+  assert.equal(partialPlan.items.length, 2);
+  let seen = 0;
+  assert.throws(() => indexProviderPlan({
+    db,
+    plan: {
+      ...partialPlan,
+      items: partialPlan.items.map(item => ({
+        ...item,
+        provider: {
+          ...item.provider,
+          *parse(u, c) {
+            seen++;
+            if (seen === 2) throw new Error('injected crash before unit 2 commits');
+            return yield* item.provider.parse(u, c);
+          },
+        },
+      })),
+    },
+    runTransaction: (_label, work) => {
+      db.exec('BEGIN IMMEDIATE');
+      try { const r = work(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
+    },
+    onError: (e) => { throw e; },
+  }), /injected crash/);
+
+  // Now DB has mixed cursors: one settled at D2 (replay=0), one still at D1 (replay=1).
+  // Trigger a second renumber D2 -> D3 while still mixed!
+  devOffset = 4n;
+  const secondShiftPlan = planCodex(db, singleProvider, { readMode: 'strict' });
+  assert.equal(secondShiftPlan.incompleteProviders.has('codex'), false);
+  assert.equal(indexProviderPlanStrict({ db, plan: secondShiftPlan }).complete, true);
+  assert.equal(db.prepare('SELECT COUNT(*) c FROM index_state WHERE replay_required=1').get().c, 0);
+
+  // Test bare->scoped custom-root migration + reordered roots + memories across another dev shift.
+  const customDb = freshDb();
+  t.after(() => customDb.close());
+  writeRollout(customRoot, { id: idCustomParent, userText: 'custom parent' });
+  writeRollout(customRoot, { id: idCustomChild, parentThreadId: idCustomParent, userText: 'custom child' });
+  writeRollout(defaultRoot, { id: idCustomParent, userText: 'default same uuid' });
+  const customSingle = beforeStoreCheckpoints(createMock({ rootDir: customRoot, homeDir: home }));
+  assert.equal(indexProviderPlanStrict({ db: customDb, plan: planCodex(customDb, customSingle) }).complete, true);
+  customDb.prepare(`INSERT INTO memories (id, session_id, project, message_start, message_end, path, summary, created_at)
+    VALUES ('mem-353', ?, 'proj', ?, ?, 'note.md', 'custom memory', '2026-06-15T10:00:00Z')`)
+    .run(`codex:${idCustomParent}`, `codex:${idCustomParent}:000002`, `codex:${idCustomChild}:000002`);
+
+  devOffset = 6n;
+  const reorderedMulti = createMock({ roots: [customRoot, defaultRoot], homeDir: home });
+  const migratePlan = planCodex(customDb, reorderedMulti, { readMode: 'strict' });
+  assert.equal(migratePlan.incompleteProviders.has('codex'), false);
+  assert.equal(indexProviderPlanStrict({ db: customDb, plan: migratePlan }).complete, true);
+
+  const scopeCustom = codexRootScope(customRoot, home);
+  const mem = customDb.prepare('SELECT session_id, message_start, message_end FROM memories WHERE id=?').get('mem-353');
+  assert.deepEqual({ ...mem }, {
+    session_id: `codex:${scopeCustom}:${idCustomParent}`,
+    message_start: `codex:${scopeCustom}:${idCustomParent}:000002`,
+    message_end: `codex:${scopeCustom}:${idCustomChild}:000002`,
+  });
+
+  const freshCustom = freshDb();
+  t.after(() => freshCustom.close());
+  assert.equal(indexProviderPlanStrict({ db: freshCustom, plan: planCodex(freshCustom, reorderedMulti) }).complete, true);
+  assert.deepEqual(dumpCodexState(customDb), dumpCodexState(freshCustom));
+});
+
+test('built CLI preserves both shifted checkpoint legs across a torn append and converges once newline arrives', t => {
+  const storeTag = ':codex-store-v1:';
+  const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const home = makeTempDir('obelisk-codex-353-torn-append-');
+  const root = join(home, '.codex');
+  const id = '019ed000-0000-7000-8000-000000000951';
+  const file = writeRollout(root, { id, userText: 'retained parent message' });
+  assert.equal(runCli(['--build'], { home }).status, 0);
+
+  const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
+  t.after(() => db.close());
+  const [base, suffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor.split(storeTag);
+  const parts = base.split(':');
+  const data = decodePart(parts[5]);
+  const liveDev = data.dev;
+  const shiftedDev = String(BigInt(liveDev) + 7n);
+  data.dev = shiftedDev;
+  parts[5] = encodePart(data);
+  const store = decodePart(suffix);
+  store.identity = store.identity.replace(/^[^:]+/, shiftedDev);
+  const shiftedCursor = `${parts.join(':')}${storeTag}${encodePart(store)}`;
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(shiftedCursor, file);
+  db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+
+  const tornEvent = `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'appended after torn tail' } })}\n`;
+  appendFileSync(file, tornEvent.slice(0, -1));
+
+  const queryPath = join(home, 'query.mjs');
+  writeFileSync(queryPath, `return {
+    ids: sessions({ source: 'codex' }).map(s => s.id).sort(),
+    rawOld: raw(${JSON.stringify(`codex:${id}:000002`)})?.text ?? null,
+    texts: sql("SELECT text FROM messages WHERE session_id=? AND role='user' ORDER BY uuid", ${JSON.stringify(`codex:${id}`)}).map(r => r.text),
+  };`);
+
+  const q1 = runCli(['--query', queryPath], { home });
+  assert.equal(q1.status, 0, q1.stdout || q1.stderr);
+  const out1 = JSON.parse(q1.stdout);
+  assert.deepEqual(out1.ids, [`codex:${id}`]);
+  assert.match(out1.rawOld ?? '', /retained parent message/);
+  assert.deepEqual(out1.texts, ['retained parent message']);
+
+  const afterTorn = db.prepare('SELECT cursor, replay_required FROM index_state WHERE jsonl_path=?').get(file);
+  assert.equal(afterTorn.replay_required, 0);
+  const [tornBase, tornSuffix] = afterTorn.cursor.split(storeTag);
+  assert.equal(decodePart(tornBase.split(':')[5]).dev, shiftedDev, 'torn append must preserve old file dev leg');
+  assert.equal(decodePart(tornSuffix).identity.split(':')[0], shiftedDev, 'torn append must preserve old store dev leg');
+
+  appendFileSync(file, '\n');
+  db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+  const q2 = runCli(['--query', queryPath], { home });
+  assert.equal(q2.status, 0, q2.stdout || q2.stderr);
+  const out2 = JSON.parse(q2.stdout);
+  assert.deepEqual(out2.texts, ['retained parent message', 'appended after torn tail']);
+  assert.match(out2.rawOld ?? '', /retained parent message/);
+
+  const afterHeal = db.prepare('SELECT cursor, replay_required FROM index_state WHERE jsonl_path=?').get(file);
+  assert.equal(afterHeal.replay_required, 0);
+  const [healedBase, healedSuffix] = afterHeal.cursor.split(storeTag);
+  assert.equal(decodePart(healedBase.split(':')[5]).dev, liveDev);
+  assert.equal(decodePart(healedSuffix).identity.split(':')[0], liveDev);
+  assert.equal(Number(healedBase.split(':')[2]), statSync(file).size);
+});
+
+test('built CLI recovers mixed exact and shifted store-less 0.3.2 checkpoints in default and explicit one-root arrays', t => {
+  const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  for (const explicitArray of [false, true]) {
+    const home = makeTempDir(`obelisk-codex-353-mixed-032-${explicitArray ? 'array' : 'default'}-`);
+    const root = join(home, '.codex');
+    const idShifted = '019ed000-0000-7000-8000-000000000952';
+    const idExact = '019ed000-0000-7000-8000-000000000953';
+    const idNew = '019ed000-0000-7000-8000-000000000954';
+    const shiftedFile = writeRollout(root, { id: idShifted, userText: 'legacy shifted msg' });
+    const exactFile = writeRollout(root, { id: idExact, userText: 'legacy exact msg' });
+    if (!hasSafeLegacyIdentity(shiftedFile) || !hasSafeLegacyIdentity(exactFile)) {
+      t.skip('host filesystem assigned identity > Number.MAX_SAFE_INTEGER for store-less 0.3.2 cursor');
+      return;
+    }
+    assert.equal(runCli(['--build'], { home }).status, 0);
+    if (explicitArray) {
+      writeFileSync(join(home, '.obelisk', 'settings.json'), JSON.stringify({ providerRoots: { codex: [root] } }));
+    }
+    const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
+    t.after(() => db.close());
+
+    for (const [file, shiftDev] of [[shiftedFile, true], [exactFile, false]]) {
+      const [base] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor.split(':codex-store-v1:');
+      const parts = base.split(':');
+      const data = decodePart(parts[5]);
+      delete data.sourceIdentityEncoding;
+      delete data.sourceBirthtimeNs;
+      if (shiftDev) data.dev = String(BigInt(data.dev) + 7n);
+      parts[5] = encodePart(data);
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(parts.join(':'), file);
+    }
+
+    appendFileSync(shiftedFile, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'mixed legacy appended' } })}\n`);
+    writeRollout(root, { id: idNew, userText: 'mixed legacy disjoint' });
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+
+    const queryPath = join(home, 'query.mjs');
+    writeFileSync(queryPath, `return {
+      ids: sessions({ source: 'codex' }).map(s => s.id).sort(),
+      appended: search('mixed legacy appended', { source: 'codex' }).length,
+      disjoint: search('mixed legacy disjoint', { source: 'codex' }).length,
+    };`);
+    const q = runCli(['--query', queryPath], { home });
+    assert.equal(q.status, 0, q.stderr);
+    const diag = `${shiftedFile} dev=${statSync(shiftedFile, { bigint: true }).dev} ino=${statSync(shiftedFile, { bigint: true }).ino}`;
+    assert.doesNotMatch(q.stderr, /Codex store no longer matches/, diag);
+    const out = JSON.parse(q.stdout);
+    assert.deepEqual(out.ids, [`codex:${idShifted}`, `codex:${idExact}`, `codex:${idNew}`]);
+    assert.equal(out.appended, 1);
+    assert.equal(out.disjoint, 1);
+    assert.equal(runCli(['--build'], { home }).status, 0);
+
+    // A genuine replacement alongside an exact witness still fails closed and retains the replaced session.
+    const replacedPath = writeRollout(root, { id: '019ed000-0000-7000-8000-000000000955', userText: 'to be replaced' });
+    assert.equal(runCli(['--build'], { home }).status, 0);
+    const [rBase] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(replacedPath).cursor.split(':codex-store-v1:');
+    const rParts = rBase.split(':');
+    const rData = decodePart(rParts[5]);
+    delete rData.sourceIdentityEncoding;
+    delete rData.sourceBirthtimeNs;
+    rData.dev = String(BigInt(rData.dev) + 7n);
+    rParts[5] = encodePart(rData);
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(rParts.join(':'), replacedPath);
+    const tmp = join(home, 'replaced-032.tmp');
+    writeFileSync(tmp, readFileSync(replacedPath, 'utf8').replace('to be replaced', 'swapped payload'));
+    unlinkSync(replacedPath);
+    renameSync(tmp, replacedPath);
+    assert.notEqual(runCli(['--build'], { home }).status, 0);
+    assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND role='user'").get('codex:019ed000-0000-7000-8000-000000000955').text, 'to be replaced');
+  }
+});
+
+test('mixed exact and shifted store-less 0.3.2 checkpoints recover deterministically with safe mocked identities', async t => {
+  const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const inoByPath = new Map();
+  let nextIno = 2001n;
+  const assignedIno = (target) => {
+    const key = String(target);
+    let ino = inoByPath.get(key);
+    if (ino === undefined) {
+      ino = nextIno++;
+      inoByPath.set(key, ino);
+    }
+    return ino;
+  };
+  let scopedHome = '';
+  const fdToPath = new Map();
+  const patchStat = (target, result, options) => {
+    if (!scopedHome || !String(target).startsWith(scopedHome)) return result;
+    const ino = assignedIno(target);
+    return Object.assign(result, {
+      dev: options?.bigint ? 100n : 100,
+      ino: options?.bigint ? ino : Number(ino),
+    });
+  };
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      closeSync: (fd) => { fdToPath.delete(fd); return closeSync(fd); },
+      existsSync,
+      fstatSync: (fd, options) => {
+        const result = fstatSync(fd, options);
+        const target = fdToPath.get(fd);
+        return target === undefined ? result : patchStat(target, result, options);
+      },
+      lstatSync,
+      openSync: (target, flags, mode) => {
+        const fd = openSync(target, flags, mode);
+        if (scopedHome && String(target).startsWith(scopedHome)) fdToPath.set(fd, String(target));
+        return fd;
+      },
+      readdirSync,
+      readSync,
+      realpathSync,
+      statSync: (target, options) => patchStat(target, statSync(target, options), options),
+    },
+  });
+  t.after(() => fsMock.restore());
+  const mockParsing = await import('../packages/core/src/parsing.ts?mixed-032-safe-ino');
+  const parsingMock = t.mock.module(new URL('../packages/core/src/parsing.ts', import.meta.url).href, {
+    namedExports: { ...mockParsing },
+  });
+  t.after(() => parsingMock.restore());
+  const { createCodexProvider: createMockCodex } = await import('../packages/core/src/providers/codex.ts?mixed-032-safe-ino');
+
+  for (const explicitArray of [false, true]) {
+    const home = makeTempDir(`obelisk-codex-353-mocked-032-${explicitArray ? 'array' : 'default'}-`);
+    scopedHome = home;
+    const root = join(home, '.codex');
+    const idShifted = '019ed000-0000-7000-8000-000000000956';
+    const idExact = '019ed000-0000-7000-8000-000000000957';
+    const idNew = '019ed000-0000-7000-8000-000000000958';
+    const idReplaced = '019ed000-0000-7000-8000-000000000959';
+    const shiftedFile = writeRollout(root, { id: idShifted, userText: 'mocked legacy shifted msg' });
+    const exactFile = writeRollout(root, { id: idExact, userText: 'mocked legacy exact msg' });
+    const db = freshDb();
+    t.after(() => db.close());
+    const provider = createMockCodex(explicitArray ? { roots: [root], homeDir: home } : { homeDir: home });
+    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+
+    for (const [file, shiftDev] of [[shiftedFile, true], [exactFile, false]]) {
+      const [base] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor.split(':codex-store-v1:');
+      const parts = base.split(':');
+      const data = decodePart(parts[5]);
+      delete data.sourceIdentityEncoding;
+      delete data.sourceBirthtimeNs;
+      if (shiftDev) data.dev = String(BigInt(data.dev) + 7n);
+      parts[5] = encodePart(data);
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(parts.join(':'), file);
+    }
+
+    appendFileSync(shiftedFile, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'mocked mixed legacy appended' } })}\n`);
+    writeRollout(root, { id: idNew, userText: 'mocked mixed legacy disjoint' });
+
+    const plan = planCodex(db, provider);
+    assert.equal(plan.incompleteProviders.has('codex'), false);
+    assert.equal(indexProviderPlanStrict({ db, plan }).complete, true);
+    assert.deepEqual(
+      db.prepare("SELECT id FROM sessions WHERE source='codex' ORDER BY id").all().map(r => r.id),
+      [`codex:${idShifted}`, `codex:${idExact}`, `codex:${idNew}`],
+    );
+    assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='mocked mixed legacy appended'").get().c, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) c FROM messages WHERE text='mocked mixed legacy disjoint'").get().c, 1);
+
+    const replacedPath = writeRollout(root, { id: idReplaced, userText: 'mocked to be replaced' });
+    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+    const [rBase] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(replacedPath).cursor.split(':codex-store-v1:');
+    const rParts = rBase.split(':');
+    const rData = decodePart(rParts[5]);
+    delete rData.sourceIdentityEncoding;
+    delete rData.sourceBirthtimeNs;
+    rData.dev = String(BigInt(rData.dev) + 7n);
+    rParts[5] = encodePart(rData);
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(rParts.join(':'), replacedPath);
+    const tmp = join(home, 'mocked-replaced-032.tmp');
+    writeFileSync(tmp, readFileSync(replacedPath, 'utf8').replace('mocked to be replaced', 'mocked swapped payload'));
+    unlinkSync(replacedPath);
+    renameSync(tmp, replacedPath);
+    inoByPath.set(replacedPath, nextIno++);
+    const failPlan = planCodex(db, provider, { force: true });
+    assert.equal(failPlan.incompleteProviders.has('codex'), true);
+    assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND role='user'").get(`codex:${idReplaced}`).text, 'mocked to be replaced');
+  }
+});
+
+test('family recovery checks complete readable inventory for sole missing child and present settled children', t => {
+  const storeTag = ':codex-store-v1:';
+  const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const shiftRow = (db, path, delta) => {
+    const [base, suffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor.split(storeTag);
+    const parts = base.split(':');
+    const data = decodePart(parts[5]);
+    data.dev = String(BigInt(data.dev) + delta);
+    parts[5] = encodePart(data);
+    const store = decodePart(suffix);
+    store.identity = store.identity.replace(/^[^:]+/, String(BigInt(store.identity.split(':')[0]) + delta));
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${parts.join(':')}${storeTag}${encodePart(store)}`, path);
+  };
+
+  // (a) Shifted parent + missing sole child (memberSessionIds.length === 1) must refuse direct --build.
+  {
+    const home = makeTempDir('obelisk-codex-353-sole-child-missing-');
+    const root = join(home, '.codex');
+    const parentId = '019ed000-0000-7000-8000-000000000961';
+    const childId = '019ed000-0000-7000-8000-000000000962';
+    const parentPath = writeRollout(root, { id: parentId, userText: 'sole parent survives' });
+    const childPath = writeRollout(root, { id: childId, parentThreadId: parentId, userText: 'sole child missing' });
+    assert.equal(runCli(['--build'], { home }).status, 0);
+
+    const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
+    t.after(() => db.close());
+    shiftRow(db, parentPath, 7n);
+    shiftRow(db, childPath, 7n);
+    unlinkSync(childPath);
+
+    const buildRes = runCli(['--build'], { home });
+    assert.notEqual(buildRes.status, 0, 'direct --build must fail closed when sole child is missing');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM subagents').get().n, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 6);
+    assert.ok(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath));
+  }
+
+  // (b) Shifted parent with append + two present, settled children converges cleanly.
+  {
+    const home = makeTempDir('obelisk-codex-353-settled-children-');
+    const root = join(home, '.codex');
+    const parentId = '019ed000-0000-7000-8000-000000000963';
+    const c1 = '019ed000-0000-7000-8000-000000000964';
+    const c2 = '019ed000-0000-7000-8000-000000000965';
+    const newId = '019ed000-0000-7000-8000-000000000966';
+    const parentPath = writeRollout(root, { id: parentId, userText: 'mixed family parent' });
+    writeRollout(root, { id: c1, parentThreadId: parentId, userText: 'settled child 1' });
+    writeRollout(root, { id: c2, parentThreadId: parentId, userText: 'settled child 2' });
+    assert.equal(runCli(['--build'], { home }).status, 0);
+
+    const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
+    t.after(() => db.close());
+    shiftRow(db, parentPath, 7n);
+    appendFileSync(parentPath, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'mixed family append' } })}\n`);
+    writeRollout(root, { id: newId, userText: 'mixed family new rollout' });
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+
+    const queryPath = join(home, 'query.mjs');
+    writeFileSync(queryPath, `return {
+      ids: sessions({ source: 'codex' }).map(s => s.id).sort(),
+      msgs: sql("SELECT text FROM messages WHERE session_id=? AND role='user' ORDER BY text", ${JSON.stringify(`codex:${parentId}`)}).map(r => r.text),
+    };`);
+    const q1 = runCli(['--query', queryPath], { home });
+    assert.equal(q1.status, 0, q1.stdout || q1.stderr);
+    assert.doesNotMatch(q1.stderr, /Missing historical Codex family member/);
+    const out1 = JSON.parse(q1.stdout);
+    assert.deepEqual(out1.ids, [`codex:${parentId}`, `codex:${newId}`]);
+    assert.deepEqual(out1.msgs, ['mixed family append', 'mixed family parent', 'settled child 1', 'settled child 2']);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM subagents').get().n, 2);
+  }
+});
+
+test('unwitnessed shifted directory collision and sub-microsecond birthtime mismatch fail closed', async t => {
+  let devOffset = 0n;
+  const overrideDir = new Map();
+  const home = makeTempDir('obelisk-codex-353-dir-collision-');
+  const root = join(home, '.codex');
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync,
+      statSync: (target, options) => {
+        const result = statSync(target, options);
+        const custom = overrideDir.get(String(target));
+        const applyDev = devOffset !== 0n && String(target).startsWith(home);
+        if (!applyDev && custom === undefined) return result;
+        const nextDev = applyDev
+          ? (options?.bigint ? result.dev + devOffset : result.dev + Number(devOffset))
+          : result.dev;
+        if (options?.bigint) {
+          return Object.assign(result, {
+            dev: nextDev,
+            ...(custom ? { ino: custom.ino, birthtimeNs: custom.birthtimeNs, birthtimeMs: Number(custom.birthtimeNs) / 1e6 } : {}),
+          });
+        }
+        return Object.assign(result, {
+          dev: nextDev,
+          ...(custom ? { ino: Number(custom.ino), birthtimeMs: Number(custom.birthtimeNs) / 1e6 } : {}),
+        });
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+  const { createCodexProvider: createMock } = await import('../packages/core/src/providers/codex.ts?dir-collision-353');
+
+  const origId = '019ed000-0000-7000-8000-000000000971';
+  writeRollout(root, { id: origId, userText: 'original witnessed store' });
+  const db = freshDb();
+  t.after(() => db.close());
+  const provider = createMock({ rootDir: root, homeDir: home });
+  assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+
+  const origRootStat = statSync(root, { bigint: true });
+  // Sub-microsecond (+1ns) birthtime mismatch with surviving rollout still fails closed.
+  overrideDir.set(root, { ino: origRootStat.ino, birthtimeNs: origRootStat.birthtimeNs + 1n });
+  devOffset = 7n;
+  const subMicroPlan = planCodex(db, createMock({ rootDir: root, homeDir: home }), { force: true });
+  assert.equal(subMicroPlan.incompleteProviders.has('codex'), true);
+  assert.equal(subMicroPlan.items.length, 0);
+
+  // Exact directory (ino, birthtimeNs) collision on replaced dir with zero surviving witnesses fails closed.
+  overrideDir.clear();
+  devOffset = 0n;
+  renameSync(root, `${root}-offline`);
+  writeRollout(root, { id: '019ed000-0000-7000-8000-000000000972', userText: 'replacement dir rollout' });
+  assert.notEqual(statSync(root, { bigint: true }).ino, origRootStat.ino);
+  overrideDir.set(root, { ino: origRootStat.ino, birthtimeNs: origRootStat.birthtimeNs });
+  devOffset = 7n;
+  const collisionPlan = planCodex(db, createMock({ rootDir: root, homeDir: home }), { force: true });
+  assert.equal(collisionPlan.incompleteProviders.has('codex'), true);
+  assert.equal(collisionPlan.items.length, 0);
+  assert.equal(db.prepare("SELECT text FROM messages WHERE session_id=? AND role='user'").get(`codex:${origId}`).text, 'original witnessed store');
+});
+
+test('multi-root device shift recovers verified historical owner while unwitnessed colliding root fails closed', async t => {
+  let devOffset = 0n;
+  const overrideDir = new Map();
+  const home = makeTempDir('obelisk-codex-353-multi-collision-');
+  const rootA = join(home, 'root-a');
+  const rootB = join(home, 'root-b');
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync,
+      statSync: (target, options) => {
+        const result = statSync(target, options);
+        const custom = overrideDir.get(String(target));
+        const applyDev = devOffset !== 0n && String(target).startsWith(home);
+        if (!applyDev && custom === undefined) return result;
+        const nextDev = applyDev
+          ? (options?.bigint ? result.dev + devOffset : result.dev + Number(devOffset))
+          : result.dev;
+        if (options?.bigint) {
+          return Object.assign(result, {
+            dev: nextDev,
+            ...(custom ? { ino: custom.ino, birthtimeNs: custom.birthtimeNs, birthtimeMs: Number(custom.birthtimeNs) / 1e6 } : {}),
+          });
+        }
+        return Object.assign(result, {
+          dev: nextDev,
+          ...(custom ? { ino: Number(custom.ino), birthtimeMs: Number(custom.birthtimeNs) / 1e6 } : {}),
+        });
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+  const { createCodexProvider: createMock } = await import('../packages/core/src/providers/codex.ts?multi-collision-353');
+
+  const idA = '019ed000-0000-7000-8000-000000000973';
+  const idB = '019ed000-0000-7000-8000-000000000974';
+  writeRollout(rootA, { id: idA, userText: 'root A original' });
+  const fileB = writeRollout(rootB, { id: idB, userText: 'root B original' });
+  const db = freshDb();
+  t.after(() => db.close());
+  assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, createMock({ roots: [rootA, rootB], homeDir: home })) }).complete, true);
+
+  const statA = statSync(rootA, { bigint: true });
+  // Replace rootA with colliding (ino, birthtimeNs) and zero witnesses, while rootB retains verified witness + append.
+  renameSync(rootA, `${rootA}-offline`);
+  writeRollout(rootA, { id: '019ed000-0000-7000-8000-000000000975', userText: 'root A replacement' });
+  overrideDir.set(rootA, { ino: statA.ino, birthtimeNs: statA.birthtimeNs });
+  appendFileSync(fileB, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'root B appended' } })}\n`);
+  devOffset = 7n;
+
+  const multiPlan = planCodex(db, createMock({ roots: [rootA, rootB], homeDir: home }));
+  assert.equal(multiPlan.incompleteProviders.has('codex'), true);
+  assert.deepEqual(multiPlan.items.map(i => i.unit.key), [fileB]);
+  assert.ok(multiPlan.retainedSessions.some(s => s.sessionId.endsWith(idA)));
+});
+
+test('replacing a verified device-shifted rollout between discovery and parse fails closed without rebinding cached UUID', t => {
+  const storeTag = ':codex-store-v1:';
+  const home = makeTempDir('obelisk-codex-353-discovery-race-');
+  const root = join(home, '.codex');
+  const id = '019ed000-0000-7000-8000-000000000981';
+  const path = writeRollout(root, { id, userText: 'original race history' });
+  const db = freshDb();
+  t.after(() => db.close());
+  const provider = createCodexProvider({ rootDir: root, homeDir: home });
+  const registry = createProviderRegistry([provider]);
+  assert.equal(indexProviderPlanStrict({ db, plan: createProviderIndexPlan(db, registry) }).complete, true);
+
+  const [base, suffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor.split(storeTag);
+  const parts = base.split(':');
+  const data = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+  const shiftedDev = String(BigInt(data.dev) + 7n);
+  data.dev = shiftedDev;
+  parts[5] = Buffer.from(JSON.stringify(data)).toString('base64url');
+  const store = JSON.parse(Buffer.from(suffix, 'base64url').toString('utf8'));
+  store.identity = store.identity.replace(/^[^:]+/, shiftedDev);
+  const prior = `${parts.join(':')}${storeTag}${Buffer.from(JSON.stringify(store)).toString('base64url')}`;
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(prior, path);
+
+  const plan = createProviderIndexPlan(db, registry);
+  assert.equal(plan.items.length, 1);
+  assert.ok(plan.items[0].unit.meta.verifiedContinuity);
+
+  const replacement = join(home, 'replacement.jsonl');
+  writeFileSync(replacement, readFileSync(path, 'utf8').replace('original race history', 'injected replacement text'));
+  renameSync(replacement, path);
+
+  assert.throws(() => indexProviderPlanStrict({ db, plan }), error => error.sourceError?.name === 'RetryableSourceReadError');
+  assert.equal(db.prepare('SELECT text FROM messages WHERE uuid=?').get(`codex:${id}:000002`).text, 'original race history');
+  assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor, prior);
+});
+
+test('malformed store suffix fails closed across raw lookup and discovery without falling back to legacy path', t => {
+  const storeTag = ':codex-store-v1:';
+  const home = makeTempDir('obelisk-codex-353-malformed-store-');
+  const root = join(home, '.codex');
+  const id = '019ed000-0000-7000-8000-000000000991';
+  const file = writeRollout(root, { id, userText: 'raw malformed guard' });
+  const { db, reader } = freshFileDb(t);
+  const provider = createCodexProvider({ rootDir: root, homeDir: home });
+  const registry = createProviderRegistry([provider]);
+  assert.equal(indexProviderPlanStrict({ db, plan: createProviderIndexPlan(db, registry) }).complete, true);
+
+  const [base, suffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor.split(storeTag);
+  const parts = base.split(':');
+  const data = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+  const shiftedDev = String(BigInt(data.dev) + 7n);
+  data.dev = shiftedDev;
+  parts[5] = Buffer.from(JSON.stringify(data)).toString('base64url');
+  const shiftedBase = parts.join(':');
+  const store = JSON.parse(Buffer.from(suffix, 'base64url').toString('utf8'));
+  store.identity = store.identity.replace(/^[^:]+/, shiftedDev);
+  const validShifted = `${shiftedBase}${storeTag}${Buffer.from(JSON.stringify(store)).toString('base64url')}`;
+  const badIdentity = `${shiftedBase}${storeTag}${Buffer.from(JSON.stringify({ ...store, identity: 'bad-device' })).toString('base64url')}`;
+  const malformedSuffix = `${shiftedBase}${storeTag}bm90LWpzb24`;
+
+  const uuid = `codex:${id}:000002`;
+  const query = createQueryApi(reader, { providerRegistry: registry });
+  for (const [cursorValue, expectHit] of [
+    [validShifted, true],
+    [shiftedBase, true],
+    [badIdentity, false],
+    [malformedSuffix, false],
+  ]) {
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(cursorValue, file);
+    const raw = query.raw(uuid);
+    if (expectHit) {
+      assert.match(raw?.text ?? '', /raw malformed guard/);
+    } else {
+      assert.equal(raw, null);
+      const plan = createProviderIndexPlan(db, registry);
+      assert.equal(plan.incompleteProviders.has('codex'), true);
+      assert.equal(plan.items.length, 0);
+    }
+  }
+});
+
+test('non-canonical base64url store and state payloads fail closed across raw, discovery, and parse', t => {
+  const storeTag = ':codex-store-v1:';
+  const b64urlAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const home = makeTempDir('obelisk-codex-353-strict-b64url-');
+  const root = join(home, '.codex');
+  const id = '019ed000-0000-7000-8000-000000000992';
+  const childId = '019ed000-0000-7000-8000-000000000993';
+  const file = writeRollout(root, { id, userText: 'strict base64url parent' });
+  const childFile = writeRollout(root, {
+    id: childId,
+    userText: 'strict base64url child',
+    parentThreadId: id,
+  });
+  const { db, reader } = freshFileDb(t);
+  const provider = createCodexProvider({ rootDir: root, homeDir: home });
+  const registry = createProviderRegistry([provider]);
+  assert.equal(indexProviderPlanStrict({ db, plan: createProviderIndexPlan(db, registry) }).complete, true);
+
+  const liveCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor;
+  const childCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childFile).cursor;
+  const [liveBase, liveSuffix] = liveCursor.split(storeTag);
+  assert.ok(liveSuffix, 'expected store checkpoint suffix on head');
+  const liveParts = liveBase.split(':');
+  const liveState = JSON.parse(Buffer.from(liveParts[5], 'base64url').toString('utf8'));
+  const shiftedDev = String(BigInt(liveState.dev) + 7n);
+  const shiftedParts = [...liveParts];
+  shiftedParts[5] = Buffer.from(JSON.stringify({ ...liveState, dev: shiftedDev })).toString('base64url');
+  const shiftedBase = shiftedParts.join(':');
+
+  const liveStore = JSON.parse(Buffer.from(liveSuffix, 'base64url').toString('utf8'));
+  // Ensure at least one unused trailing bit (len % 4 === 2 or 3) so flipping bit 0 keeps decoded JSON identical.
+  const paddedStore = { ...liveStore, aliases: [...liveStore.aliases] };
+  let unalignedAlias = `${root}-pad`;
+  while (Buffer.from(JSON.stringify({ ...paddedStore, aliases: [...paddedStore.aliases, unalignedAlias] })).length % 3 === 0) {
+    unalignedAlias += 'x';
+  }
+  const canonicalUnaligned = Buffer.from(
+    JSON.stringify({ ...paddedStore, aliases: [...paddedStore.aliases, unalignedAlias] }),
+  ).toString('base64url');
+  assert.notEqual(canonicalUnaligned.length % 4, 0);
+  const lastCharIdx = b64urlAlphabet.indexOf(canonicalUnaligned.at(-1));
+  const nonCanonicalBits = `${canonicalUnaligned.slice(0, -1)}${b64urlAlphabet[lastCharIdx ^ 1]}`;
+  assert.equal(
+    Buffer.from(nonCanonicalBits, 'base64url').toString('utf8'),
+    Buffer.from(canonicalUnaligned, 'base64url').toString('utf8'),
+  );
+  const withPadding = `${canonicalUnaligned}${'='.repeat(4 - (canonicalUnaligned.length % 4))}`;
+  const badLengthMod4Eq1 = canonicalUnaligned.length % 4 === 2
+    ? canonicalUnaligned.slice(0, -1)
+    : `${canonicalUnaligned.slice(0, -2)}`;
+  assert.equal(badLengthMod4Eq1.length % 4, 1);
+
+  const shiftedStore = { ...liveStore, identity: liveStore.identity.replace(/^[^:]+/, shiftedDev) };
+  const validShiftedSuffix = Buffer.from(JSON.stringify(shiftedStore)).toString('base64url');
+
+  const invalidSuffixPayloads = [
+    `${liveSuffix}!`,
+    `${validShiftedSuffix}!`,
+    `${liveSuffix.slice(0, 8)} ${liveSuffix.slice(8)}`,
+    `${liveSuffix}\n`,
+    withPadding,
+    badLengthMod4Eq1,
+    nonCanonicalBits,
+    'bm90LWpzb24',
+    '',
+    `${liveSuffix}${storeTag}${liveSuffix}`,
+  ];
+
+  const query = createQueryApi(reader, { providerRegistry: registry });
+  const parentUuid = `codex:${id}:000002`;
+  const childUuid = `codex:${childId}:000002`;
+
+  // Control: storeless (absent suffix) on live device still succeeds.
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(liveBase, file);
+  assert.match(query.raw(parentUuid)?.text ?? '', /strict base64url parent/);
+
+  // Every malformed suffix must fail closed on live-device base cursors (before shifted control).
+  for (const badPayload of invalidSuffixPayloads) {
+    const badCursor = `${liveBase}${storeTag}${badPayload}`;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(badCursor, file);
+    assert.equal(query.raw(parentUuid), null, `raw() must return null for malformed store suffix (${JSON.stringify(badPayload)})`);
+    const plan = createProviderIndexPlan(db, registry);
+    assert.equal(plan.incompleteProviders.has('codex'), true, `discover() must mark codex incomplete for malformed suffix (${JSON.stringify(badPayload)})`);
+    assert.equal(plan.items.length, 0, `discover() must emit no items for malformed suffix (${JSON.stringify(badPayload)})`);
+    assert.throws(
+      () => [...provider.parse({ key: file, sessionId: `codex:${id}`, meta: { source: 'codex' } }, badCursor)],
+      error => error.name === 'RetryableSourceReadError',
+      `provider.parse() must fail closed for malformed suffix (${JSON.stringify(badPayload)})`,
+    );
+  }
+
+  // Control: valid shifted store suffix succeeds, and every malformed suffix fails closed on shifted-device cursors.
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${shiftedBase}${storeTag}${validShiftedSuffix}`, file);
+  assert.match(query.raw(parentUuid)?.text ?? '', /strict base64url parent/);
+
+  for (const badPayload of invalidSuffixPayloads) {
+    const badCursor = `${shiftedBase}${storeTag}${badPayload}`;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(badCursor, file);
+    assert.equal(query.raw(parentUuid), null, `raw() must return null for malformed shifted store suffix (${JSON.stringify(badPayload)})`);
+    const plan = createProviderIndexPlan(db, registry);
+    assert.equal(plan.incompleteProviders.has('codex'), true, `discover() must mark codex incomplete for malformed shifted suffix (${JSON.stringify(badPayload)})`);
+    assert.equal(plan.items.length, 0, `discover() must emit no items for malformed shifted suffix (${JSON.stringify(badPayload)})`);
+    assert.throws(
+      () => [...provider.parse({ key: file, sessionId: `codex:${id}`, meta: { source: 'codex' } }, badCursor)],
+      error => error.name === 'RetryableSourceReadError',
+      `provider.parse() must fail closed for malformed shifted suffix (${JSON.stringify(badPayload)})`,
+    );
+  }
+
+  // Restore parent cursor and verify subagent raw lookup fails closed when child cursor has trailing `!`.
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(liveCursor, file);
+  assert.match(query.raw(childUuid)?.text ?? '', /strict base64url child/);
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${childCursor}!`, childFile);
+  assert.equal(query.raw(childUuid), null, 'subagent raw() must fail closed on trailing ! in child store suffix');
+
+  // Restore child cursor and verify malformed outer state (parts[5] with trailing !) also fails closed.
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(childCursor, childFile);
+  const corruptStateLive = [...liveParts.slice(0, 5), `${liveParts[5]}!`].join(':') + `${storeTag}${liveSuffix}`;
+  const corruptStateShifted = [...shiftedParts.slice(0, 5), `${shiftedParts[5]}!`].join(':') + `${storeTag}${validShiftedSuffix}`;
+  for (const badStateCursor of [corruptStateLive, corruptStateShifted]) {
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(badStateCursor, file);
+    assert.equal(query.raw(parentUuid), null, 'raw() must reject trailing ! in outer cursor state');
+  }
+});
+
+test('built CLI incremental --query retains incomplete family on child EACCES under device shift and converges after chmod restore', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, () => {
+  const storeTag = ':codex-store-v1:';
+  const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const shiftCursor = (cursor, delta) => {
+    const [base, suffix] = cursor.split(storeTag);
+    const parts = base.split(':');
+    const data = decodePart(parts[5]);
+    data.dev = String(BigInt(data.dev) + delta);
+    parts[5] = encodePart(data);
+    const store = decodePart(suffix);
+    store.identity = store.identity.replace(/^[^:]+/, String(BigInt(store.identity.split(':')[0]) + delta));
+    return `${parts.join(':')}${storeTag}${encodePart(store)}`;
+  };
+
+  for (const shiftChild of [true, false]) {
+    const home = makeTempDir(`obelisk-codex-353-eacces-child-${shiftChild ? 'both' : 'parent-only'}-`);
+    const root = join(home, '.codex');
+    const parentId = `019ed000-0000-7000-8000-0000000009a${shiftChild ? '1' : '4'}`;
+    const childId = `019ed000-0000-7000-8000-0000000009a${shiftChild ? '2' : '5'}`;
+    const disjointId = `019ed000-0000-7000-8000-0000000009a${shiftChild ? '3' : '6'}`;
+    const parentPath = writeRollout(root, { id: parentId, userText: 'eacces parent initial' });
+    const childPath = writeRollout(root, { id: childId, parentThreadId: parentId, userText: 'eacces child initial' });
+
+    assert.equal(runCli(['--build'], { home }).status, 0);
+    const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
+    try {
+      const liveParentCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor;
+      const liveChildCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath).cursor;
+      const shiftedParentCursor = shiftCursor(liveParentCursor, 7n);
+      const expectedChildCursor = shiftChild ? shiftCursor(liveChildCursor, 7n) : liveChildCursor;
+
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(shiftedParentCursor, parentPath);
+      if (shiftChild) {
+        db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(expectedChildCursor, childPath);
+      }
+      db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+
+      const queryPath = join(home, 'query.mjs');
+      writeFileSync(queryPath, `return {
+        sessions: sessions({ source: 'codex' }).map(s => s.id).sort(),
+        familyTexts: sql("SELECT text FROM messages WHERE session_id=? AND role='user' ORDER BY uuid", ${JSON.stringify(`codex:${parentId}`)}).map(r => r.text),
+        subagents: sql("SELECT agent_id, session_id FROM subagents WHERE session_id=?", ${JSON.stringify(`codex:${parentId}`)}),
+        disjointTexts: sql("SELECT text FROM messages WHERE session_id=? AND role='user' ORDER BY uuid", ${JSON.stringify(`codex:${disjointId}`)}).map(r => r.text),
+      };`);
+
+      let disjointPath;
+      chmodSync(childPath, 0o000);
+      try {
+        appendFileSync(parentPath, `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'eacces parent appended' } })}\n`);
+        disjointPath = writeRollout(root, { id: disjointId, userText: 'eacces disjoint rollout' });
+
+        const q1 = runCli(['--query', queryPath], { home });
+        assert.equal(q1.status, 0, q1.stdout || q1.stderr);
+        const out1 = JSON.parse(q1.stdout);
+        assert.deepEqual(out1.sessions, [`codex:${parentId}`, `codex:${disjointId}`].sort());
+        assert.deepEqual(out1.familyTexts, ['eacces parent initial', 'eacces child initial']);
+        assert.deepEqual(out1.subagents, [{ agent_id: `codex:${childId}`, session_id: `codex:${parentId}` }]);
+        assert.deepEqual(out1.disjointTexts, ['eacces disjoint rollout']);
+
+        assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor, shiftedParentCursor);
+        assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath).cursor, expectedChildCursor);
+        const disjointCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(disjointPath)?.cursor ?? null;
+        assert.ok(disjointCursor !== null && disjointCursor.includes(storeTag));
+      } finally {
+        chmodSync(childPath, 0o644);
+      }
+
+      db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+      const q2 = runCli(['--query', queryPath], { home });
+      assert.equal(q2.status, 0, q2.stdout || q2.stderr);
+      const out2 = JSON.parse(q2.stdout);
+      assert.deepEqual(out2.sessions, [`codex:${parentId}`, `codex:${disjointId}`].sort());
+      assert.deepEqual(out2.familyTexts, ['eacces parent initial', 'eacces parent appended', 'eacces child initial']);
+      assert.deepEqual(out2.subagents, [{ agent_id: `codex:${childId}`, session_id: `codex:${parentId}` }]);
+
+      const liveDev = String(statSync(parentPath, { bigint: true }).dev);
+      const liveRootDev = String(statSync(root, { bigint: true }).dev);
+      for (const path of [parentPath, childPath]) {
+        const [base, suffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor.split(storeTag);
+        assert.equal(decodePart(base.split(':')[5]).dev, liveDev);
+        assert.equal(decodePart(suffix).identity.split(':')[0], liveRootDev);
+      }
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test('mixed .jsonl and .zst archive family preserves shifted checkpoint legs across torn append and converges on newline', t => {
+  const storeTag = ':codex-store-v1:';
+  const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const shiftAnyCursor = (cursor, delta) => {
+    const [base, suffix] = cursor.split(storeTag);
+    const parts = base.split(':');
+    if (parts[5] === 'codex-zst-v2' || parts[5] === 'codex-basic-v2') {
+      parts[6] = String(BigInt(parts[6]) + delta);
+    } else {
+      const data = decodePart(parts[5]);
+      data.dev = String(BigInt(data.dev) + delta);
+      parts[5] = encodePart(data);
+    }
+    const store = decodePart(suffix);
+    store.identity = store.identity.replace(/^[^:]+/, String(BigInt(store.identity.split(':')[0]) + delta));
+    return `${parts.join(':')}${storeTag}${encodePart(store)}`;
+  };
+
+  // (a) Plain .jsonl parent + compressed .jsonl.zst child: torn append on .jsonl parent preserves both old dev legs.
+  {
+    const home = makeTempDir('obelisk-codex-353-mixed-plain-parent-');
+    const root = join(home, '.codex');
+    const parentId = '019ed000-0000-7000-8000-0000000009b1';
+    const childId = '019ed000-0000-7000-8000-0000000009b2';
+    const parentPath = writeRollout(root, { id: parentId, userText: 'mixed plain parent init' });
+    const childZstPath = writeRollout(root, { id: childId, parentThreadId: parentId, userText: 'mixed zst child init', compressed: true });
+
+    assert.equal(runCli(['--build'], { home }).status, 0);
+    const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
+    t.after(() => db.close());
+
+    const liveDev = String(statSync(parentPath, { bigint: true }).dev);
+    const liveRootDev = String(statSync(root, { bigint: true }).dev);
+    const shiftedParentCursor = shiftAnyCursor(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor, 7n);
+    const shiftedChildCursor = shiftAnyCursor(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childZstPath).cursor, 7n);
+    const shiftedDev = decodePart(shiftedParentCursor.split(storeTag)[0].split(':')[5]).dev;
+    const shiftedRootDev = decodePart(shiftedParentCursor.split(storeTag)[1]).identity.split(':')[0];
+
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(shiftedParentCursor, parentPath);
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(shiftedChildCursor, childZstPath);
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+
+    const tornEvent = `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'mixed parent healed append' } })}\n`;
+    appendFileSync(parentPath, tornEvent.slice(0, -1));
+
+    const queryPath = join(home, 'query.mjs');
+    writeFileSync(queryPath, `return {
+      ids: sessions({ source: 'codex' }).map(s => s.id).sort(),
+      texts: sql("SELECT text FROM messages WHERE session_id=? AND role='user' ORDER BY uuid", ${JSON.stringify(`codex:${parentId}`)}).map(r => r.text),
+      subagents: sql("SELECT agent_id, session_id FROM subagents WHERE session_id=?", ${JSON.stringify(`codex:${parentId}`)}),
+      rawParent: raw(${JSON.stringify(`codex:${parentId}:000002`)})?.text ?? null,
+      rawChild: raw(${JSON.stringify(`codex:${childId}:000002`)})?.text ?? null,
+    };`);
+
+    const q1 = runCli(['--query', queryPath], { home });
+    assert.equal(q1.status, 0, q1.stdout || q1.stderr);
+    const out1 = JSON.parse(q1.stdout);
+    assert.deepEqual(out1.ids, [`codex:${parentId}`]);
+    assert.deepEqual(out1.texts, ['mixed plain parent init', 'mixed zst child init']);
+    assert.deepEqual(out1.subagents, [{ agent_id: `codex:${childId}`, session_id: `codex:${parentId}` }]);
+    assert.match(out1.rawParent ?? '', /mixed plain parent init/);
+    assert.match(out1.rawChild ?? '', /mixed zst child init/);
+
+    const parentRowAfterTorn = db.prepare('SELECT cursor, replay_required FROM index_state WHERE jsonl_path=?').get(parentPath);
+    assert.equal(parentRowAfterTorn.replay_required, 0);
+    const [tornBase, tornSuffix] = parentRowAfterTorn.cursor.split(storeTag);
+    assert.equal(decodePart(tornBase.split(':')[5]).dev, shiftedDev, 'torn append on .jsonl member must preserve old file dev leg');
+    assert.equal(decodePart(tornSuffix).identity.split(':')[0], shiftedRootDev, 'torn append on .jsonl member must preserve old store dev leg');
+
+    appendFileSync(parentPath, '\n');
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+    const q2 = runCli(['--query', queryPath], { home });
+    assert.equal(q2.status, 0, q2.stdout || q2.stderr);
+    const out2 = JSON.parse(q2.stdout);
+    assert.deepEqual(out2.ids, [`codex:${parentId}`]);
+    assert.deepEqual(out2.texts, ['mixed plain parent init', 'mixed parent healed append', 'mixed zst child init']);
+    assert.deepEqual(out2.subagents, [{ agent_id: `codex:${childId}`, session_id: `codex:${parentId}` }]);
+
+    const parentAfterHeal = db.prepare('SELECT cursor, replay_required FROM index_state WHERE jsonl_path=?').get(parentPath);
+    assert.equal(parentAfterHeal.replay_required, 0);
+    const [healedBase, healedSuffix] = parentAfterHeal.cursor.split(storeTag);
+    assert.equal(decodePart(healedBase.split(':')[5]).dev, liveDev);
+    assert.equal(decodePart(healedSuffix).identity.split(':')[0], liveRootDev);
+    assert.equal(Number(healedBase.split(':')[2]), statSync(parentPath).size);
+
+    const childAfterHeal = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childZstPath).cursor;
+    const [zstBase, zstSuffix] = childAfterHeal.split(storeTag);
+    assert.equal(zstBase.split(':')[5], 'codex-zst-v2');
+    assert.equal(zstBase.split(':')[6], String(statSync(childZstPath, { bigint: true }).dev));
+    assert.equal(decodePart(zstSuffix).identity.split(':')[0], liveRootDev);
+  }
+
+  // (b) Compressed .jsonl.zst parent + plain .jsonl child: torn append on .jsonl child heals cleanly without splitting family.
+  {
+    const home = makeTempDir('obelisk-codex-353-mixed-zst-parent-');
+    const root = join(home, '.codex');
+    const parentId = '019ed000-0000-7000-8000-0000000009b3';
+    const childId = '019ed000-0000-7000-8000-0000000009b4';
+    const parentZstPath = writeRollout(root, { id: parentId, userText: 'mixed zst parent init', compressed: true });
+    const childPath = writeRollout(root, { id: childId, parentThreadId: parentId, userText: 'mixed plain child init' });
+
+    assert.equal(runCli(['--build'], { home }).status, 0);
+    const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
+    t.after(() => db.close());
+
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(
+      shiftAnyCursor(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentZstPath).cursor, 7n),
+      parentZstPath,
+    );
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(
+      shiftAnyCursor(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath).cursor, 7n),
+      childPath,
+    );
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+
+    const tornChildEvent = `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'mixed child healed append' } })}\n`;
+    appendFileSync(childPath, tornChildEvent.slice(0, -1));
+
+    const queryPath = join(home, 'query.mjs');
+    writeFileSync(queryPath, `return {
+      ids: sessions({ source: 'codex' }).map(s => s.id).sort(),
+      texts: sql("SELECT text FROM messages WHERE session_id=? AND role='user' ORDER BY uuid", ${JSON.stringify(`codex:${parentId}`)}).map(r => r.text),
+      subagents: sql("SELECT agent_id, session_id FROM subagents WHERE session_id=?", ${JSON.stringify(`codex:${parentId}`)}),
+    };`);
+
+    const q1 = runCli(['--query', queryPath], { home });
+    assert.equal(q1.status, 0, q1.stdout || q1.stderr);
+    const out1 = JSON.parse(q1.stdout);
+    assert.deepEqual(out1.ids, [`codex:${parentId}`]);
+    assert.deepEqual(out1.texts, ['mixed zst parent init', 'mixed plain child init']);
+    assert.deepEqual(out1.subagents, [{ agent_id: `codex:${childId}`, session_id: `codex:${parentId}` }]);
+
+    appendFileSync(childPath, '\n');
+    db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
+    const q2 = runCli(['--query', queryPath], { home });
+    assert.equal(q2.status, 0, q2.stdout || q2.stderr);
+    const out2 = JSON.parse(q2.stdout);
+    assert.deepEqual(out2.ids, [`codex:${parentId}`]);
+    assert.deepEqual(out2.texts, ['mixed zst parent init', 'mixed plain child init', 'mixed child healed append']);
+    assert.deepEqual(out2.subagents, [{ agent_id: `codex:${childId}`, session_id: `codex:${parentId}` }]);
+
+    const [childBase, childSuffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath).cursor.split(storeTag);
+    assert.equal(decodePart(childBase.split(':')[5]).dev, String(statSync(childPath, { bigint: true }).dev));
+    assert.equal(decodePart(childSuffix).identity.split(':')[0], String(statSync(root, { bigint: true }).dev));
+    assert.equal(Number(childBase.split(':')[2]), statSync(childPath).size);
+  }
+});
+
+test('valid base64url JSON payloads with invalid field types or numeric domains fail closed across store, cursor, bloom, raw, discovery, and parse', t => {
+  const storeTag = ':codex-store-v1:';
+  const encodeJson = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const home = makeTempDir('obelisk-codex-353-json-domain-');
+  const root = join(home, '.codex');
+  const id = '019ed000-0000-7000-8000-0000000009c1';
+  const childId = '019ed000-0000-7000-8000-0000000009c2';
+  const file = writeRollout(root, { id, userText: 'json domain parent' });
+  const childFile = writeRollout(root, { id: childId, parentThreadId: id, userText: 'json domain child' });
+  const { db, reader } = freshFileDb(t);
+  const provider = createCodexProvider({ rootDir: root, homeDir: home });
+  const registry = createProviderRegistry([provider]);
+  assert.equal(indexProviderPlanStrict({ db, plan: createProviderIndexPlan(db, registry) }).complete, true);
+
+  const liveCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor;
+  const childCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childFile).cursor;
+  const [liveBase, liveSuffix] = liveCursor.split(storeTag);
+  const liveParts = liveBase.split(':');
+  const liveState = JSON.parse(Buffer.from(liveParts[5], 'base64url').toString('utf8'));
+  const liveStore = JSON.parse(Buffer.from(liveSuffix, 'base64url').toString('utf8'));
+
+  const shiftedDev = String(BigInt(liveState.dev) + 7n);
+  const shiftedParts = [...liveParts];
+  shiftedParts[5] = encodeJson({ ...liveState, dev: shiftedDev });
+  const shiftedBase = shiftedParts.join(':');
+  const shiftedStore = { ...liveStore, identity: liveStore.identity.replace(/^[^:]+/, shiftedDev) };
+
+  const query = createQueryApi(reader, { providerRegistry: registry });
+  const parentUuid = `codex:${id}:000002`;
+  const childUuid = `codex:${childId}:000002`;
+
+  // 1. Valid base64url JSON payloads with invalid field types / numeric domains in :codex-store-v1: (parseCodexStore).
+  const invalidStoreObjects = [
+    null,
+    [],
+    123,
+    'store-string',
+    { ...liveStore, identity: 123 },
+    { ...liveStore, identity: null },
+    { ...liveStore, identity: '-1:10:100' },
+    { ...liveStore, identity: '1.5:10:100' },
+    { ...liveStore, identity: '0:10:100' },
+    { ...liveStore, identity: '1:-2:100' },
+    { ...liveStore, identity: '1:2.5:100' },
+    { ...liveStore, identity: '1:0:100' },
+    { ...liveStore, identity: '1:2:-1' },
+    { ...liveStore, identity: '1:2:NaN' },
+    { ...liveStore, identity: '1:2' },
+    { ...liveStore, aliases: '/tmp/not-array' },
+    { ...liveStore, aliases: null },
+    { ...liveStore, aliases: {} },
+    { ...liveStore, aliases: [123] },
+    { ...liveStore, aliases: [null] },
+    { ...liveStore, aliases: [root, false] },
+    { ...liveStore, defaultOwner: 'true' },
+    { ...liveStore, defaultOwner: 1 },
+    { ...liveStore, defaultOwner: null },
+    { ...liveStore, defaultOwner: [] },
+    { ...liveStore, birthtimeNs: 123456789 },
+    { ...liveStore, birthtimeNs: null },
+    { ...liveStore, birthtimeNs: '' },
+    { ...liveStore, birthtimeNs: '0' },
+    { ...liveStore, birthtimeNs: '-100' },
+    { ...liveStore, birthtimeNs: '12.34' },
+    { ...liveStore, birthtimeNs: 'abc' },
+  ];
+
+  for (const base of [liveBase, shiftedBase]) {
+    for (const badStore of invalidStoreObjects) {
+      const badCursor = `${base}${storeTag}${encodeJson(badStore)}`;
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(badCursor, file);
+      assert.equal(query.raw(parentUuid), null, `rawCodex must fail closed for store payload ${JSON.stringify(badStore)}`);
+      const plan = createProviderIndexPlan(db, registry);
+      assert.equal(plan.incompleteProviders.has('codex'), true, `discover must mark codex incomplete for store payload ${JSON.stringify(badStore)}`);
+      assert.equal(plan.items.some(item => item.unit.key === file), false, `discover must withhold unit for store payload ${JSON.stringify(badStore)}`);
+      assert.ok(plan.retainedSessions.some(s => s.sessionId === `codex:${id}`));
+      assert.throws(
+        () => [...provider.parse({ key: file, sessionId: `codex:${id}`, meta: { source: 'codex' } }, badCursor)],
+        error => error.name === 'RetryableSourceReadError',
+        `provider.parse must fail closed for store payload ${JSON.stringify(badStore)}`,
+      );
+    }
+  }
+
+  // Child store suffix with invalid field types also fails closed on subagent raw().
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(liveCursor, file);
+  const [childBase] = childCursor.split(storeTag);
+  for (const badChildStore of [
+    { ...liveStore, aliases: [42] },
+    { ...liveStore, defaultOwner: 'yes' },
+    { ...liveStore, birthtimeNs: '-9' },
+    { ...liveStore, identity: '1.5:2:3' },
+  ]) {
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${childBase}${storeTag}${encodeJson(badChildStore)}`, childFile);
+    assert.equal(query.raw(childUuid), null);
+  }
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(childCursor, childFile);
+
+  // 2. Valid base64url JSON payloads with invalid field types / numeric domains / blooms in parts[5] (decodeCodexCursor / decodeBloom).
+  const invalidStateObjects = [
+    null,
+    [],
+    'state-string',
+    { ...liveState, v: 3 },
+    { ...liveState, v: '4' },
+    { ...liveState, threadRawId: 123 },
+    { ...liveState, meta: null },
+    { ...liveState, meta: [] },
+    { ...liveState, dev: 123 },
+    { ...liveState, dev: -1 },
+    { ...liveState, dev: 1.5 },
+    { ...liveState, dev: '-1' },
+    { ...liveState, dev: '1.5' },
+    { ...liveState, sourceInode: 123 },
+    { ...liveState, sourceInode: -1 },
+    { ...liveState, sourceInode: 1.5 },
+    { ...liveState, sourceInode: '-1' },
+    { ...liveState, sourceInode: '1.5' },
+    { ...liveState, sourceBirthtimeNs: 12345 },
+    { ...liveState, sourceBirthtimeNs: null },
+    { ...liveState, sourceBirthtimeNs: '0' },
+    { ...liveState, sourceBirthtimeNs: '-5' },
+    { ...liveState, sourceBirthtimeNs: '1.5' },
+    { ...liveState, sourceBirthtimeNs: 'bad' },
+    { ...liveState, sourceIdentityEncoding: 'v2' },
+    { ...liveState, sourceIdentityEncoding: 123 },
+    { ...liveState, completeLineOffset: -1 },
+    { ...liveState, completeLineOffset: 1.5 },
+    { ...liveState, completeLineOffset: '10' },
+    { ...liveState, sourceSize: -1 },
+    { ...liveState, sourceSize: 1.5 },
+    { ...liveState, sourceSize: '10' },
+    { ...liveState, verifiedSourceSize: -1 },
+    { ...liveState, verifiedSourceSize: 1.5 },
+    { ...liveState, verifiedCompleteLineOffset: -1 },
+    { ...liveState, verifiedCompleteLineOffset: 1.5 },
+    { ...liveState, verifiedCompleteLineOffset: liveState.verifiedSourceSize + 1 },
+    { ...liveState, terminated: 'true' },
+    { ...liveState, verifiedPrefix: 1 },
+    { ...liveState, chunkHashes: 'not-array' },
+    { ...liveState, chunkHashes: [123] },
+    { ...liveState, openCallMessageUuids: [] },
+    { ...liveState, openCallMessageUuids: { call1: 123 } },
+    { ...liveState, messageCount: 1.5 },
+    { ...liveState, messageCount: '1' },
+    { ...liveState, totalInputTokens: null },
+    { ...liveState, totalOutputTokens: '0' },
+    { ...liveState, eventMessageBloom: null },
+    { ...liveState, eventMessageBloom: 123 },
+    { ...liveState, eventMessageBloom: '' },
+    { ...liveState, eventMessageBloom: Buffer.alloc(16).toString('base64url') },
+    { ...liveState, eventMessageBloom: Buffer.alloc(32767).toString('base64url') },
+    { ...liveState, eventMessageBloom: Buffer.alloc(32769).toString('base64url') },
+    { ...liveState, eventMessageBloom: `${liveState.eventMessageBloom}!` },
+    { ...liveState, responseMessageBloom: null },
+    { ...liveState, responseMessageBloom: [] },
+    { ...liveState, responseMessageBloom: Buffer.alloc(32767).toString('base64url') },
+    { ...liveState, responseMessageBloom: `${Buffer.alloc(16).toString('base64url')}==` },
+  ];
+
+  // Outer cursor numeric domain invalidations (negative/float inode or float size).
+  const invalidOuterTuples = [
+    [liveParts[0], liveParts[1], liveParts[2], liveParts[3], '-1', liveParts[5]].join(':'),
+    [liveParts[0], liveParts[1], liveParts[2], liveParts[3], '1.5', liveParts[5]].join(':'),
+    [liveParts[0], liveParts[1], '1.5', liveParts[3], liveParts[4], liveParts[5]].join(':'),
+  ];
+  for (const badOuterBase of invalidOuterTuples) {
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${badOuterBase}${storeTag}${liveSuffix}`, file);
+    assert.equal(query.raw(parentUuid), null, `rawCodex must reject malformed outer cursor ${badOuterBase}`);
+
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${badOuterBase}${storeTag}${encodeJson(shiftedStore)}`, file);
+    assert.equal(query.raw(parentUuid), null);
+    const plan = createProviderIndexPlan(db, registry);
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(plan.items.some(item => item.unit.key === file), false);
+    assert.ok(plan.retainedSessions.some(s => s.sessionId === `codex:${id}`));
+  }
+
+  for (const badState of invalidStateObjects) {
+    const encodedState = encodeJson(badState);
+    const badLiveStateCursor = `${[...liveParts.slice(0, 5), encodedState].join(':')}${storeTag}${liveSuffix}`;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(badLiveStateCursor, file);
+    assert.equal(query.raw(parentUuid), null, `rawCodex must fail closed for state payload ${JSON.stringify(badState)}`);
+
+    // Under shifted store, discovery must quarantine the invalid/unverified checkpoint and retain the cached session.
+    const badShiftedStateCursor = `${[...liveParts.slice(0, 5), encodedState].join(':')}${storeTag}${encodeJson(shiftedStore)}`;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(badShiftedStateCursor, file);
+    assert.equal(query.raw(parentUuid), null);
+    const plan = createProviderIndexPlan(db, registry);
+    assert.equal(plan.incompleteProviders.has('codex'), true, `discover must mark codex incomplete for shifted bad state ${JSON.stringify(badState)}`);
+    assert.equal(plan.items.some(item => item.unit.key === file), false);
+    assert.ok(plan.retainedSessions.some(s => s.sessionId === `codex:${id}`));
+  }
 });
