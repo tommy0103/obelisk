@@ -766,3 +766,115 @@ test('legacy cursor without sourceBirthtimeNs or store tag converges after appen
   assert.equal(indexProviderPlanStrict({ db, plan }).complete, true);
   assert.deepEqual(db.prepare('SELECT id FROM sessions').all().map(row => row.id), [`codex:${rawId}`]);
 });
+
+test('Codex direct parse() falls back to snapshot when dev differs without discovery proof and settles dev on verified-append', () => {
+  const path = join(makeTempDir('obelisk-codex-parse-dev-guard-'), 'rollout.jsonl');
+  writeJsonl(path, prefixLines());
+  const db = freshDb();
+  const initialCursor = persist(db, unit(path), parse(unit(path), null));
+  const parts = initialCursor.split(':');
+  const state = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+  const liveDev = state.dev;
+  state.dev = String(BigInt(liveDev) + 2n);
+  const shiftedCursor = `${parts.slice(0, 5).join(':')}:${Buffer.from(JSON.stringify(state)).toString('base64url')}`;
+
+  appendFileSync(path, `${JSON.stringify(suffixLines()[0])}\n`);
+  const unverifiedMetrics = createCodexParseMetrics();
+  const unverifiedRes = drain(parse(unit(path), shiftedCursor, unverifiedMetrics));
+  assert.equal(unverifiedMetrics.plan, 'snapshot', 'unproven dev mismatch in direct parse() must fall back to snapshot');
+  assert.equal(JSON.parse(Buffer.from(unverifiedRes.ret.split(':')[5], 'base64url').toString('utf8')).dev, liveDev);
+
+  // Reset cursor and exercise discovery-verified dev shift with unchanged size (stat heal).
+  const dbVerified = freshDb();
+  const path2 = join(makeTempDir('obelisk-codex-parse-dev-heal-'), 'rollout.jsonl');
+  writeJsonl(path2, prefixLines());
+  const cursor2 = persist(dbVerified, unit(path2), parse(unit(path2), null));
+  const parts2 = cursor2.split(':');
+  const state2 = JSON.parse(Buffer.from(parts2[5], 'base64url').toString('utf8'));
+  const liveDev2 = state2.dev;
+  state2.dev = String(BigInt(liveDev2) + 2n);
+  const shiftedCursor2 = `${parts2.slice(0, 5).join(':')}:${Buffer.from(JSON.stringify(state2)).toString('base64url')}`;
+
+  const verifiedUnit = {
+    ...unit(path2),
+    meta: { ...unit(path2).meta, verifiedDeviceShift: true },
+  };
+  const verifiedMetrics = createCodexParseMetrics();
+  const verifiedRes = drain(parse(verifiedUnit, shiftedCursor2, verifiedMetrics));
+  assert.equal(verifiedMetrics.plan, 'verified-append');
+  assert.deepEqual(verifiedRes.values, []);
+  const settledState = JSON.parse(Buffer.from(verifiedRes.ret.split(':')[5], 'base64url').toString('utf8'));
+  assert.equal(settledState.dev, liveDev2, 'verified-append stat heal updates inner dev leg');
+  assert.equal(settledState.completeLineOffset, Number(parts2[2]));
+  db.close();
+  dbVerified.close();
+});
+
+test('Codex direct parse() and discovery reject trailing non-base64url characters in state and store suffix', () => {
+  const path = join(makeTempDir('obelisk-codex-strict-b64url-'), '.codex', 'sessions', '2026', '06', '15', 'rollout.jsonl');
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeJsonl(path, prefixLines());
+  const db = freshDb();
+  const initialCursor = persist(db, unit(path), parse(unit(path), null));
+  const parts = initialCursor.split(':');
+  const corruptStateCursor = `${parts.slice(0, 5).join(':')}:${parts[5]}!`;
+
+  appendFileSync(path, `${JSON.stringify(suffixLines()[0])}\n`);
+  const metrics = createCodexParseMetrics();
+  const res = drain(parse(unit(path), corruptStateCursor, metrics));
+  assert.equal(metrics.plan, 'snapshot', 'corrupt base64url in parts[5] must not decode as cooperative/verified append');
+  assert.equal(Number(res.ret.split(':')[1]), prefixLines().length + 1);
+
+  const corruptStoreCursor = `${initialCursor}:codex-store-v1:eyJpZGVudGl0eSI6IjE6MToxIiwiYWxpYXNlcyI6W119!`;
+  assert.throws(
+    () => drain(parse(unit(path), corruptStoreCursor)),
+    error => error.name === 'RetryableSourceReadError',
+  );
+  db.close();
+});
+
+test('Codex direct parse() and discovery reject invalid JSON field types, numeric domains, and malformed blooms in state and store suffix', () => {
+  const path = join(makeTempDir('obelisk-codex-json-domain-'), '.codex', 'sessions', '2026', '06', '15', 'rollout.jsonl');
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeJsonl(path, prefixLines());
+  const db = freshDb();
+  const initialCursor = persist(db, unit(path), parse(unit(path), null));
+  const parts = initialCursor.split(':');
+  const baseState = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+  const encodeState = obj => `${parts.slice(0, 5).join(':')}:${Buffer.from(JSON.stringify(obj)).toString('base64url')}`;
+
+  appendFileSync(path, `${JSON.stringify(suffixLines()[0])}\n`);
+
+  const invalidStateCursors = [
+    encodeState({ ...baseState, dev: -1 }),
+    encodeState({ ...baseState, dev: 1.5 }),
+    encodeState({ ...baseState, sourceInode: -1 }),
+    encodeState({ ...baseState, sourceSize: -5 }),
+    encodeState({ ...baseState, completeLineOffset: 1.5 }),
+    encodeState({ ...baseState, sourceBirthtimeNs: '-1' }),
+    encodeState({ ...baseState, terminated: 'true' }),
+    encodeState({ ...baseState, eventMessageBloom: Buffer.alloc(16).toString('base64url') }),
+    encodeState({ ...baseState, responseMessageBloom: null }),
+  ];
+
+  for (const badStateCursor of invalidStateCursors) {
+    const metrics = createCodexParseMetrics();
+    const res = drain(parse(unit(path), badStateCursor, metrics));
+    assert.equal(metrics.plan, 'snapshot', 'invalid JSON field types/blooms in parts[5] must fall back to snapshot');
+    assert.equal(Number(res.ret.split(':')[1]), prefixLines().length + 1);
+  }
+
+  for (const badStoreObj of [
+    { identity: '-1:2:3', aliases: [], defaultOwner: true },
+    { identity: '1:2:3', aliases: [123], defaultOwner: true },
+    { identity: '1:2:3', aliases: [], defaultOwner: 'true' },
+    { identity: '1:2:3', aliases: [], defaultOwner: true, birthtimeNs: -5 },
+  ]) {
+    const badStoreCursor = `${initialCursor}:codex-store-v1:${Buffer.from(JSON.stringify(badStoreObj)).toString('base64url')}`;
+    assert.throws(
+      () => drain(parse(unit(path), badStoreCursor)),
+      error => error.name === 'RetryableSourceReadError',
+    );
+  }
+  db.close();
+});

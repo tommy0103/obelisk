@@ -201,6 +201,62 @@ const CODEX_ZST_LEGACY_CURSOR_TAG = 'codex-zst-v1';
 const CODEX_BASIC_CURSOR_TAG = 'codex-basic-v2';
 const CODEX_STORE_CURSOR_TAG = ':codex-store-v1:';
 
+interface CodexDirectoryIdentity {
+  readonly dev: string;
+  readonly ino: string;
+  readonly birthtimeMs: number;
+}
+
+interface CodexStoreCheckpoint {
+  readonly identity: string;
+  readonly birthtimeNs?: string;
+  readonly aliases: string[];
+  readonly defaultOwner: boolean;
+}
+
+type CodexStoreParseResult =
+  | { status: 'absent' }
+  | { status: 'invalid' }
+  | { status: 'valid'; store: CodexStoreCheckpoint };
+
+function parseCodexDirectoryIdentity(identity: string | null | undefined): CodexDirectoryIdentity | null {
+  if (typeof identity !== 'string') return null;
+  const parts = identity.split(':');
+  if (parts.length !== 3) return null;
+  const [dev, ino, birthtimeStr] = parts;
+  if (!/^[1-9]\d*$/.test(dev!) || !/^[1-9]\d*$/.test(ino!)) return null;
+  const birthtimeMs = Number(birthtimeStr);
+  if (!Number.isFinite(birthtimeMs) || birthtimeMs < 0) return null;
+  return { dev: dev!, ino: ino!, birthtimeMs };
+}
+
+function codexDirectoryContinuity(
+  store: string | CodexStoreCheckpoint | null | undefined,
+  liveDirStat: CodexStats | null,
+): 'exact' | 'device-shifted' | 'mismatch' {
+  if (liveDirStat === null || !liveDirStat.isDirectory() || !usableSourceIdentity(liveDirStat)) return 'mismatch';
+  const storeIdentity = typeof store === 'string' ? store : store?.identity;
+  const storeBirthtimeNs = typeof store === 'string' ? undefined : store?.birthtimeNs;
+  const parsed = parseCodexDirectoryIdentity(storeIdentity);
+  if (parsed === null) return 'mismatch';
+  const birthtimeMatchesExact = storeBirthtimeNs === undefined
+    || (usableBirthtimeNs(liveDirStat.birthtimeNsExact) && storeBirthtimeNs === liveDirStat.birthtimeNsExact);
+  if (!birthtimeMatchesExact) return 'mismatch';
+  if (parsed.dev === liveDirStat.devExact
+    && parsed.ino === liveDirStat.inoExact
+    && parsed.birthtimeMs === liveDirStat.birthtimeMs) {
+    return 'exact';
+  }
+  // A usable directory birth time separates a renumbered volume from a newly
+  // created replacement or cross-volume copy that reuses the inode.
+  if (parsed.ino === liveDirStat.inoExact
+    && (storeBirthtimeNs !== undefined || (parsed.birthtimeMs > 0 && liveDirStat.birthtimeMs > 0))
+    && parsed.birthtimeMs === liveDirStat.birthtimeMs) {
+    return 'device-shifted';
+  }
+  return 'mismatch';
+}
+
 function codexDirectoryIdentity(path: string): string | null {
   try {
     const stat = codexStatSync(path);
@@ -210,22 +266,60 @@ function codexDirectoryIdentity(path: string): string | null {
   } catch { return null; }
 }
 
-function readCodexStore(cursor: Cursor): { identity: string; aliases: string[]; defaultOwner: boolean } | null {
-  const suffix = cursor?.split(CODEX_STORE_CURSOR_TAG)[1];
-  if (suffix === undefined) return null;
-  try {
-    const value: unknown = JSON.parse(Buffer.from(suffix, 'base64url').toString('utf8'));
-    if (isRecord(value) && typeof value.identity === 'string' && Array.isArray(value.aliases)
-      && value.aliases.every((alias: unknown) => typeof alias === 'string')) {
-      return { identity: value.identity, aliases: value.aliases, defaultOwner: value.defaultOwner === true };
-    }
-  } catch { /* malformed checkpoint suffix */ }
-  return null;
+function codexStoreKey(store: CodexStoreCheckpoint): string {
+  return `${store.identity}\0${store.birthtimeNs ?? ''}`;
 }
 
-function codexStoreSuffix(identity: string | null | undefined, aliases: readonly string[], defaultOwner: boolean): string | undefined {
+function decodeStrictBase64Url(payload: unknown): Buffer | null {
+  if (typeof payload !== 'string' || payload.length === 0 || payload.length % 4 === 1) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(payload)) return null;
+  const decoded = Buffer.from(payload, 'base64url');
+  return decoded.toString('base64url') === payload ? decoded : null;
+}
+
+function parseCodexStore(cursor: Cursor): CodexStoreParseResult {
+  if (cursor === null || !cursor.includes(CODEX_STORE_CURSOR_TAG)) return { status: 'absent' };
+  const parts = cursor.split(CODEX_STORE_CURSOR_TAG);
+  if (parts.length !== 2 || parts[1]!.length === 0) return { status: 'invalid' };
+  const decoded = decodeStrictBase64Url(parts[1]!);
+  if (decoded === null) return { status: 'invalid' };
+  try {
+    const value: unknown = JSON.parse(decoded.toString('utf8'));
+    if (!isRecord(value)
+      || typeof value.identity !== 'string'
+      || parseCodexDirectoryIdentity(value.identity) === null
+      || !Array.isArray(value.aliases)
+      || !value.aliases.every((alias: unknown) => typeof alias === 'string')
+      || (value.birthtimeNs !== undefined && !usableBirthtimeNs(value.birthtimeNs))
+      || (value.defaultOwner !== undefined && typeof value.defaultOwner !== 'boolean')) {
+      return { status: 'invalid' };
+    }
+    return {
+      status: 'valid',
+      store: {
+        identity: value.identity,
+        ...(typeof value.birthtimeNs === 'string' ? { birthtimeNs: value.birthtimeNs } : {}),
+        aliases: value.aliases,
+        defaultOwner: value.defaultOwner === true,
+      },
+    };
+  } catch { /* malformed checkpoint suffix */ }
+  return { status: 'invalid' };
+}
+
+function codexStoreSuffix(
+  identity: string | null | undefined,
+  aliases: readonly string[],
+  defaultOwner: boolean,
+  birthtimeNs?: string,
+): string | undefined {
   if (identity == null) return undefined;
-  return CODEX_STORE_CURSOR_TAG + Buffer.from(JSON.stringify({ identity, aliases: [...aliases].sort(), defaultOwner })).toString('base64url');
+  return CODEX_STORE_CURSOR_TAG + Buffer.from(JSON.stringify({
+    identity,
+    ...(usableBirthtimeNs(birthtimeNs) ? { birthtimeNs } : {}),
+    aliases: [...aliases].sort(),
+    defaultOwner,
+  })).toString('base64url');
 }
 
 function encodeCodexZstCursor(stat: CodexStats, completeLines: number, rootScope: string | null = null): string {
@@ -288,17 +382,24 @@ function codexCursorSignatureDiffers(cursor: string, filePath: string, expectedR
   let sourceSize = Number(parts[2]);
   let cursorRootScope: string | null = null;
   let sourceBirthtimeNs: string | null = null;
+  let sourceDev: string | null = null;
   let legacyUnsafeIdentity = true;
   try {
-    const state = JSON.parse(Buffer.from(parts[5]!, 'base64url').toString('utf8'));
-    if (Number.isSafeInteger(state?.sourceSize) && state.sourceSize >= 0) sourceSize = state.sourceSize;
-    if (typeof state?.rootScope === 'string' && state.rootScope.length > 0) cursorRootScope = state.rootScope;
-    if (usableBirthtimeNs(state?.sourceBirthtimeNs)) sourceBirthtimeNs = state.sourceBirthtimeNs;
-    legacyUnsafeIdentity = state?.sourceIdentityEncoding !== 'uint64-decimal-v1'
-      && (!safeLegacyIdentity(state?.dev) || !safeLegacyIdentity(state?.sourceInode ?? parts[4]!));
+    const decodedState = decodeStrictBase64Url(parts[5]!);
+    if (decodedState !== null) {
+      const state = JSON.parse(decodedState.toString('utf8'));
+      if (Number.isSafeInteger(state?.sourceSize) && state.sourceSize >= 0) sourceSize = state.sourceSize;
+      if (typeof state?.rootScope === 'string' && state.rootScope.length > 0) cursorRootScope = state.rootScope;
+      if (usableBirthtimeNs(state?.sourceBirthtimeNs)) sourceBirthtimeNs = state.sourceBirthtimeNs;
+      if (typeof state?.dev === 'string') sourceDev = state.dev;
+      legacyUnsafeIdentity = state?.sourceIdentityEncoding !== 'uint64-decimal-v1'
+        && (!safeLegacyIdentity(state?.dev) || !safeLegacyIdentity(state?.sourceInode ?? parts[4]!));
+    }
   } catch { /* legacy or malformed cursor: force replay */ }
   return cursorRootScope !== expectedRootScope
     || legacyUnsafeIdentity
+    || sourceDev === null
+    || !cursorIntegerMatches(sourceDev, stat.devExact)
     || Number(parts[0]) !== stat.mtimeMs
     || sourceSize !== stat.size
     || Number(parts[3]) !== stat.ctimeMs
@@ -343,6 +444,19 @@ function codexStatSync(path: string): CodexStats {
   };
 }
 
+function inspectCodexPath(
+  path: string,
+  { noFollow = false }: { noFollow?: boolean } = {},
+): { status: 'ok'; stat: CodexStats } | { status: 'missing' } | { status: 'symlink' } | { status: 'error'; error: unknown } {
+  try {
+    if (noFollow && lstatSync(path).isSymbolicLink()) return { status: 'symlink' };
+    return { status: 'ok', stat: codexStatSync(path) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return { status: 'missing' };
+    return { status: 'error', error };
+  }
+}
+
 function cursorIntegerMatches(cursorValue: string, exactValue: string): boolean {
   return cursorValue === exactValue;
 }
@@ -357,8 +471,12 @@ interface CodexFileIdentity {
   readonly inode: string;
   readonly mtime: number;
   readonly ctime: number;
+  readonly size?: number;
   readonly birthtimeNs?: string;
   readonly verifiedCursor?: DecodedCodexCursor | null;
+  readonly decodedCursor?: DecodedCodexCursor | null;
+  readonly compressed?: boolean;
+  readonly basic?: boolean;
   readonly exact: boolean;
 }
 
@@ -368,9 +486,11 @@ function codexFileIdentity(cursor: Cursor): CodexFileIdentity | null {
   const parts = base.split(':');
   const compressed = parts[5] === CODEX_ZST_CURSOR_TAG || parts[5] === CODEX_ZST_LEGACY_CURSOR_TAG;
   if (parts[5] === CODEX_BASIC_CURSOR_TAG) {
+    const size = Number(parts[2]);
     return {
       device: parts[6]!, inode: parts[4]!, mtime: Number(parts[0]),
-      ctime: Number(parts[3]), exact: true,
+      ctime: Number(parts[3]), size: Number.isSafeInteger(size) ? size : undefined,
+      compressed: false, basic: true, exact: true,
     };
   }
   const state = compressed ? null : decodeCodexCursor(base);
@@ -381,49 +501,81 @@ function codexFileIdentity(cursor: Cursor): CodexFileIdentity | null {
       || (safeLegacyIdentity(device) && safeLegacyIdentity(parts[4]!))
     : state?.sourceIdentityEncoding === 'uint64-decimal-v1'
       || (safeLegacyIdentity(device) && safeLegacyIdentity(parts[4]!));
+  const rawSize = compressed ? Number(parts[2]) : (state?.sourceSize ?? state?.size);
   return {
     device,
     inode: parts[4]!,
     mtime: Number(parts[0]),
     ctime: Number(parts[3]),
+    ...(rawSize !== undefined && Number.isSafeInteger(rawSize) && rawSize >= 0 ? { size: rawSize } : {}),
     ...(usableBirthtimeNs(state?.sourceBirthtimeNs) ? { birthtimeNs: state.sourceBirthtimeNs } : {}),
     verifiedCursor: state?.verifiedPrefix ? state : null,
+    decodedCursor: state,
+    compressed,
+    basic: false,
     exact,
   };
 }
 
-function codexPrefixMatchesCursor(filePath: string, fileSize: number, prior: DecodedCodexCursor | null | undefined): boolean {
-  if (!prior?.verifiedPrefix) return false;
-  const priorSourceSize = prior.sourceSize ?? prior.size;
-  if (priorSourceSize <= 0 || fileSize < priorSourceSize) return false;
-  if (prior.chunkHashes.length !== Math.ceil(priorSourceSize / CODEX_FINGERPRINT_CHUNK_BYTES)) return false;
+function codexFileBirthOrMetadataCompatible(
+  identity: CodexFileIdentity,
+  stat: CodexStats,
+  expectedSize?: number,
+): boolean {
+  if (identity.birthtimeNs !== undefined) {
+    return cursorIntegerMatches(identity.birthtimeNs, stat.birthtimeNsExact)
+      || (usableBirthtimeNs(stat.birthtimeNsExact)
+        && BigInt(stat.birthtimeNsExact) <= BigInt(identity.birthtimeNs));
+  }
+  const unchangedMetadata = stat.ctimeMs === identity.ctime
+    && stat.mtimeMs === identity.mtime
+    && (expectedSize === undefined || stat.size === expectedSize);
+  return unchangedMetadata || (stat.birthtimeMs > 0 && stat.birthtimeMs <= identity.ctime);
+}
+
+function verifyCodexPrefix(
+  filePath: string,
+  fileSize: number,
+  prior: DecodedCodexCursor | null | undefined,
+  { allowPartialVerifiedPrefix = false }: { allowPartialVerifiedPrefix?: boolean } = {},
+): { status: 'match' | 'mismatch' } | { status: 'error'; error: unknown } {
+  if (!prior) return { status: 'mismatch' };
+  const priorSourceSize = prior.verifiedPrefix
+    ? (prior.sourceSize ?? prior.size)
+    : (allowPartialVerifiedPrefix ? (prior.verifiedSourceSize ?? 0) : 0);
+  if (priorSourceSize <= 0 || fileSize < priorSourceSize) return { status: 'mismatch' };
+  if (prior.chunkHashes.length !== Math.ceil(priorSourceSize / CODEX_FINGERPRINT_CHUNK_BYTES)) return { status: 'mismatch' };
   try {
-    return fingerprintCodexFile(filePath, priorSourceSize, prior).prefixMatches;
-  } catch {
-    return false;
+    const checkCursor: DecodedCodexCursor = prior.verifiedPrefix
+      ? prior
+      : { ...prior, verifiedPrefix: true, sourceSize: priorSourceSize };
+    return { status: fingerprintCodexFile(filePath, priorSourceSize, checkCursor).prefixMatches ? 'match' : 'mismatch' };
+  } catch (error) {
+    return { status: 'error', error };
   }
 }
 
-function codexFileMatches(
-  identity: CodexFileIdentity | null,
+function codexPrefixMatchesCursor(
   filePath: string,
-  { unshared = false, metadataOnly = false }: { unshared?: boolean; metadataOnly?: boolean } = {},
+  fileSize: number,
+  prior: DecodedCodexCursor | null | undefined,
+  options?: { allowPartialVerifiedPrefix?: boolean },
 ): boolean {
-  if (identity === null || !identity.exact) return false;
-  let stat: CodexStats;
-  try { stat = codexStatSync(filePath); } catch { return false; }
-  if (!stat.isFile() || !usableSourceIdentity(stat) || (unshared && stat.nlink !== 1)) return false;
-  if (!cursorIntegerMatches(identity.device, stat.devExact)
-    || !cursorIntegerMatches(identity.inode, stat.inoExact)) {
-    return false;
-  }
+  return verifyCodexPrefix(filePath, fileSize, prior, options).status === 'match';
+}
+
+function codexExactStatMatches(
+  identity: CodexFileIdentity,
+  filePath: string,
+  stat: CodexStats,
+  { metadataOnly = false }: { metadataOnly?: boolean } = {},
+): boolean {
   if (metadataOnly) {
     const unchangedTimes = stat.ctimeMs === identity.ctime && stat.mtimeMs === identity.mtime;
     if (identity.birthtimeNs !== undefined) {
       return unchangedTimes && cursorIntegerMatches(identity.birthtimeNs, stat.birthtimeNsExact);
     }
-    return unchangedTimes
-      || (stat.birthtimeMs > 0 && stat.birthtimeMs <= identity.ctime);
+    return unchangedTimes || (stat.birthtimeMs > 0 && stat.birthtimeMs <= identity.ctime);
   }
   if (identity.birthtimeNs !== undefined) {
     // Birthtime can be clamped by ordinary append on APFS. Keep it as an exact
@@ -441,6 +593,22 @@ function codexFileMatches(
   return (stat.ctimeMs === identity.ctime && stat.mtimeMs === identity.mtime)
     || (stat.birthtimeMs > 0 && stat.birthtimeMs <= identity.ctime)
     || codexPrefixMatchesCursor(filePath, stat.size, identity.verifiedCursor);
+}
+
+function codexFileMatches(
+  identity: CodexFileIdentity | null,
+  filePath: string,
+  { unshared = false, metadataOnly = false }: { unshared?: boolean; metadataOnly?: boolean } = {},
+): boolean {
+  if (identity === null || !identity.exact) return false;
+  let stat: CodexStats;
+  try { stat = codexStatSync(filePath); } catch { return false; }
+  if (!stat.isFile() || !usableSourceIdentity(stat) || (unshared && stat.nlink !== 1)) return false;
+  if (!cursorIntegerMatches(identity.device, stat.devExact)
+    || !cursorIntegerMatches(identity.inode, stat.inoExact)) {
+    return false;
+  }
+  return codexExactStatMatches(identity, filePath, stat, { metadataOnly });
 }
 
 function cursorIdentifiesCodexFile(cursor: Cursor, path: string, options?: { unshared?: boolean; metadataOnly?: boolean }): boolean {
@@ -488,6 +656,185 @@ function checkDirStatus(dirPath: string): 'exists' | 'missing' | { error: unknow
   }
 }
 
+function isWithinCodexTranscriptBoundary(rootDir: string, filePath: string): boolean {
+  const sourceDir = codexTranscriptDirs(rootDir).find(dir => pathInside(dir, filePath));
+  if (sourceDir === undefined) return false;
+  const physicalDir = codexTryRealpath(sourceDir);
+  const physicalPath = codexTryRealpath(filePath);
+  if (physicalDir === null || physicalPath === null) return false;
+  const useWin32 = process.platform === 'win32' || (isWindowsCodexPath(sourceDir) && isWindowsCodexPath(filePath));
+  const pathImpl = useWin32 ? win32 : posix;
+  const expected = normalizeCodexPath(pathImpl.join(physicalDir, pathImpl.relative(codexPathKey(sourceDir), codexPathKey(filePath))));
+  return codexPathKey(physicalPath) === codexPathKey(expected);
+}
+
+type CodexMemberContinuity =
+  | { status: 'exact'; stat: CodexStats; identity: CodexFileIdentity }
+  | {
+    status: 'device-shifted';
+    stat: CodexStats;
+    identity: CodexFileIdentity;
+    rolloutInfo?: ReturnType<typeof readCodexRolloutInfo>;
+  }
+  | {
+    status: 'mismatch';
+    reason: 'missing' | 'symlink' | 'error' | 'invalid-cursor' | 'unverified';
+    error?: unknown;
+  };
+
+function verifyCodexMemberContinuity(
+  filePath: string,
+  cursor: Cursor,
+  expectedSessionId: string | null,
+  expectedRootScope: string | null,
+  {
+    rootDir,
+    allowDeviceShift,
+    requireUnshared = false,
+    rolloutInfo: cachedRolloutInfo,
+  }: {
+    rootDir: string;
+    allowDeviceShift: boolean;
+    requireUnshared?: boolean;
+    rolloutInfo?: ReturnType<typeof readCodexRolloutInfo>;
+  },
+): CodexMemberContinuity {
+  const identity = codexFileIdentity(cursor);
+  if (identity === null || !identity.exact) return { status: 'mismatch', reason: 'invalid-cursor' };
+  const inspected = inspectCodexPath(filePath, { noFollow: true });
+  if (inspected.status === 'missing') return { status: 'mismatch', reason: 'missing' };
+  if (inspected.status === 'symlink') return { status: 'mismatch', reason: 'symlink' };
+  if (inspected.status === 'error') return { status: 'mismatch', reason: 'error', error: inspected.error };
+  const stat = inspected.stat;
+  if (!stat.isFile() || !usableSourceIdentity(stat)) return { status: 'mismatch', reason: 'unverified' };
+  if (!isWithinCodexTranscriptBoundary(rootDir, filePath)) return { status: 'mismatch', reason: 'symlink' };
+  if (requireUnshared && stat.nlink !== 1) return { status: 'mismatch', reason: 'unverified' };
+
+  const storeParsed = parseCodexStore(cursor);
+  if (storeParsed.status === 'invalid') return { status: 'mismatch', reason: 'invalid-cursor' };
+  const store = storeParsed.status === 'valid' ? storeParsed.store : null;
+  if (cursorIntegerMatches(identity.device, stat.devExact) && cursorIntegerMatches(identity.inode, stat.inoExact)) {
+    if (codexExactStatMatches(identity, filePath, stat)) {
+      return { status: 'exact', stat, identity };
+    }
+    return { status: 'mismatch', reason: 'unverified' };
+  }
+  if (!allowDeviceShift || stat.nlink !== 1 || !cursorIntegerMatches(identity.inode, stat.inoExact)) {
+    return { status: 'mismatch', reason: 'unverified' };
+  }
+
+  const verifyRolloutThread = (
+    info: ReturnType<typeof readCodexRolloutInfo>,
+    priorThreadRawId: string | null,
+    priorParentId: string | null,
+    priorScope: string | null,
+  ): boolean => {
+    const rawId = info.meta ? codexRawId(info.meta.id) : null;
+    if (rawId === null) return false;
+    if (priorThreadRawId !== null && rawId !== priorThreadRawId) return false;
+    const parentId = info.meta ? codexParentThreadId(info.meta) : null;
+    if (priorThreadRawId !== null && parentId !== priorParentId) return false;
+    if (info.guardian !== null && priorThreadRawId !== null && info.guardian.threadRawId !== priorThreadRawId) return false;
+    if (expectedSessionId !== null && info.guardian === null) {
+      const dbWithPriorScope = codexDbId(parentId || rawId, priorScope);
+      const dbWithExpectedScope = codexDbId(parentId || rawId, expectedRootScope);
+      if (dbWithPriorScope !== expectedSessionId && dbWithExpectedScope !== expectedSessionId) return false;
+    }
+    return true;
+  };
+
+  if (identity.compressed) {
+    // Legacy compressed checkpoints have neither directory identity nor chunk
+    // hashes; require a confirmed store checkpoint before crossing devices.
+    if (store === null) return { status: 'mismatch', reason: 'unverified' };
+    if (identity.size === undefined || stat.size !== identity.size
+      || stat.ctimeMs !== identity.ctime || stat.mtimeMs !== identity.mtime
+      || (stat.birthtimeMs > 0 && stat.birthtimeMs > identity.ctime)) {
+      return { status: 'mismatch', reason: 'unverified' };
+    }
+    let info: ReturnType<typeof readCodexRolloutInfo>;
+    try {
+      info = cachedRolloutInfo ?? readCodexRolloutInfo(filePath);
+    } catch (error) {
+      return { status: 'mismatch', reason: 'error', error };
+    }
+    if (!verifyRolloutThread(info, null, null, expectedRootScope)) {
+      return { status: 'mismatch', reason: 'unverified' };
+    }
+    return { status: 'device-shifted', stat, identity, rolloutInfo: info };
+  }
+
+  const prior = identity.decodedCursor;
+  if (!prior || !trustedCursorIdentity(prior) || identity.basic) {
+    return { status: 'mismatch', reason: 'unverified' };
+  }
+  if (!cursorIntegerMatches(prior.inode, stat.inoExact)
+    || (prior.sourceInode !== undefined && !cursorIntegerMatches(prior.sourceInode, stat.inoExact))) {
+    return { status: 'mismatch', reason: 'unverified' };
+  }
+  if (!codexFileBirthOrMetadataCompatible(identity, stat, prior.sourceSize ?? prior.size)) {
+    return { status: 'mismatch', reason: 'unverified' };
+  }
+  const prefixResult = verifyCodexPrefix(filePath, stat.size, prior, { allowPartialVerifiedPrefix: true });
+  if (prefixResult.status === 'error') return { status: 'mismatch', reason: 'error', error: prefixResult.error };
+  if (prefixResult.status !== 'match') return { status: 'mismatch', reason: 'unverified' };
+
+  let info: ReturnType<typeof readCodexRolloutInfo>;
+  try {
+    info = cachedRolloutInfo ?? readCodexRolloutInfo(filePath);
+  } catch (error) {
+    return { status: 'mismatch', reason: 'error', error };
+  }
+  if (!verifyRolloutThread(info, prior.threadRawId, codexParentThreadId(prior.meta), prior.rootScope ?? expectedRootScope)) {
+    return { status: 'mismatch', reason: 'unverified' };
+  }
+  return { status: 'device-shifted', stat, identity, rolloutInfo: info };
+}
+
+interface CodexVerifiedContinuityToken {
+  readonly dev: string;
+  readonly inode: string;
+  readonly birthtimeNs: string;
+  readonly priorCursor: string;
+  readonly rootDir: string;
+  readonly expectedSessionId: string | null;
+  readonly expectedRootScope: string | null;
+}
+
+function assertCodexContinuityToken(
+  filePath: string,
+  token: CodexVerifiedContinuityToken,
+  { revalidateFull }: { revalidateFull: boolean },
+): void {
+  const inspected = inspectCodexPath(filePath, { noFollow: true });
+  if (inspected.status !== 'ok'
+    || !inspected.stat.isFile()
+    || !usableSourceIdentity(inspected.stat)
+    || inspected.stat.nlink !== 1
+    || !isWithinCodexTranscriptBoundary(token.rootDir, filePath)
+    || inspected.stat.devExact !== token.dev
+    || inspected.stat.inoExact !== token.inode
+    || inspected.stat.birthtimeNsExact !== token.birthtimeNs) {
+    throw new RetryableSourceReadError(filePath, 'Codex rollout changed during device-shift recovery');
+  }
+  if (revalidateFull) {
+    const continuity = verifyCodexMemberContinuity(
+      filePath,
+      token.priorCursor,
+      token.expectedSessionId,
+      token.expectedRootScope,
+      {
+        rootDir: token.rootDir,
+        allowDeviceShift: true,
+        requireUnshared: true,
+      },
+    );
+    if (continuity.status !== 'device-shifted') {
+      throw new RetryableSourceReadError(filePath, 'Codex rollout changed during device-shift recovery');
+    }
+  }
+}
+
 function discoverAtRoot(
   rootDir: string,
   rootScope: string | null,
@@ -499,11 +846,22 @@ function discoverAtRoot(
     recoveredRoots = new Map<string, string>(),
     retainedBareRoots = new Set<string>(),
     confirmedGuardians = new Map<string, { sessionId: string; mtime: number }>(),
+    verifiedStoreIdentities = new Set<string>(),
+    dirContinuity = 'exact',
+    allowLegacyDeviceShift = false,
+    quarantinedSessionIds: initialQuarantinedSessionIds = new Set<string>(),
+    isCensusPass = false,
     storeSuffix,
   }: {
     usesRootSet?: boolean; aliases?: readonly string[]; homeDir?: string; recoveredRoots?: ReadonlyMap<string, string>;
     retainedBareRoots?: ReadonlySet<string>;
-    confirmedGuardians?: ReadonlyMap<string, { sessionId: string; mtime: number }>; storeSuffix?: string;
+    confirmedGuardians?: ReadonlyMap<string, { sessionId: string; mtime: number }>;
+    verifiedStoreIdentities?: ReadonlySet<string>;
+    dirContinuity?: 'exact' | 'device-shifted' | 'mismatch';
+    allowLegacyDeviceShift?: boolean;
+    quarantinedSessionIds?: ReadonlySet<string>;
+    isCensusPass?: boolean;
+    storeSuffix?: string;
   } = {},
 ): IndexUnit[] {
   const [sessionsDir, archivedSessionsDir] = codexTranscriptDirs(rootDir);
@@ -611,7 +969,15 @@ function discoverAtRoot(
   const unmigratedSessionsInRoot: typeof indexedList[number][] = [];
   const unmigratedByRawParentId = new Map<string, string[]>();
   const defaultCodexKey = codexPathKey(join(homeDir, '.codex'));
-  const rootIdentity = usesRootSet ? codexDirectoryIdentity(rootDir) : null;
+  const inspectedRoot = inspectCodexPath(rootDir);
+  const liveRootStat = inspectedRoot.status === 'ok' && inspectedRoot.stat.isDirectory() && usableSourceIdentity(inspectedRoot.stat)
+    ? inspectedRoot.stat
+    : null;
+  const storeMatchesRoot = (store: CodexStoreCheckpoint | null): boolean => (
+    store !== null
+    && (verifiedStoreIdentities.has(codexStoreKey(store))
+      || codexDirectoryContinuity(store, liveRootStat) === 'exact')
+  );
   for (const session of indexedList) {
     const scopeMismatch = rootScope !== null
       ? !session.sessionId.startsWith(`codex:${rootScope}:`)
@@ -638,10 +1004,12 @@ function discoverAtRoot(
     const mappedPath = normalize(join(rootDir, relative(priorRoot, session.jsonlPath)));
     if (existsSync(mappedPath)) continue;
     const cursor = ctx.previousCursor?.(session.jsonlPath) ?? ctx.lastCursor(session.jsonlPath);
-    const store = readCodexStore(cursor);
+    const storeParsed = parseCodexStore(cursor);
+    if (storeParsed.status === 'invalid') continue;
+    const store = storeParsed.status === 'valid' ? storeParsed.store : null;
     const eligibleAliasOrphan = store !== null
       ? (!store.defaultOwner || (recoveredRoot !== undefined && codexPathKey(recoveredRoot) === codexPathKey(rootDir)))
-        && store.identity === rootIdentity
+        && storeMatchesRoot(store)
       : codexPathKey(priorRoot) !== defaultCodexKey;
     if (!eligibleAliasOrphan) continue;
     unmigratedSessionsInRoot.push(session);
@@ -650,7 +1018,7 @@ function discoverAtRoot(
     ids.push(session.sessionId);
     unmigratedByRawParentId.set(rawParentId, ids);
   }
-  const historicalAliasesByPath = new Map<string, { sessionId: string; cursor: string; path: string }[]>();
+  const historicalAliasesByPath = new Map<string, { sessionId: string; cursor: string; path: string; verifiedDeviceShift: boolean }[]>();
   if (usesRootSet) {
     const priorRoots = new Map<string, { physicalRoot: string | null; legacyScope: string | null; canonicalScope: string | null }>();
     for (const session of indexedList) {
@@ -670,14 +1038,22 @@ function discoverAtRoot(
       const sessionScope = /^codex:([^:]+):[^:]+$/.exec(session.sessionId)?.[1] ?? null;
       const path = normalize(join(rootDir, relative(priorRoot, session.jsonlPath)));
       const cursor = ctx.previousCursor?.(session.jsonlPath) ?? ctx.lastCursor(session.jsonlPath);
-      const store = readCodexStore(cursor);
+      const storeParsed = parseCodexStore(cursor);
+      if (storeParsed.status === 'invalid') {
+        ctx.retainSession?.(session.sessionId);
+        if (sessionScope === rootScope || ctx.snapshotRequired) {
+          ctx.reportIncompleteInventory?.({ path: session.jsonlPath, error: 'Codex alias no longer matches its historical source' });
+        }
+        continue;
+      }
+      const store = storeParsed.status === 'valid' ? storeParsed.store : null;
       if (sessionScope !== null) {
         if (sessionScope !== prior.legacyScope && sessionScope !== prior.canonicalScope) continue;
       } else {
         const eligibleBareMigration = (recoveredRoot !== undefined && codexPathKey(recoveredRoot) === codexPathKey(rootDir))
           || (!retainedBareRoots.has(rootDir) && (
             store !== null
-              ? !store.defaultOwner && store.identity === rootIdentity
+              ? !store.defaultOwner && storeMatchesRoot(store)
               : codexPathKey(priorRoot) !== defaultCodexKey
                 && prior.physicalRoot !== null
                 && codexPathKey(prior.physicalRoot) === codexPathKey(rootDir)
@@ -685,13 +1061,26 @@ function discoverAtRoot(
         if (!eligibleBareMigration) continue;
       }
 
-      if (codexPathKey(prior.physicalRoot ?? '') !== codexPathKey(rootDir) && (store !== null ? store.identity !== rootIdentity
+      const storeMatch = storeMatchesRoot(store);
+      const aliasAllowShift = store !== null
+        ? storeMatch && codexDirectoryContinuity(store, liveRootStat) === 'device-shifted'
+        : allowLegacyDeviceShift;
+      if (codexPathKey(prior.physicalRoot ?? '') !== codexPathKey(rootDir) && (store !== null ? !storeMatch
         : cursorIdentifiesCodexFile(cursor, session.jsonlPath)
-          || !cursorIdentifiesCodexFile(cursor, path, { unshared: true }))) continue;
+          || verifyCodexMemberContinuity(path, cursor, session.sessionId, sessionScope, {
+            rootDir,
+            allowDeviceShift: aliasAllowShift,
+            requireUnshared: true,
+          }).status === 'mismatch')) continue;
+      const aliasContinuity = cursor === null || (store !== null && !storeMatch)
+        ? { status: 'mismatch' as const, reason: 'unverified' as const }
+        : verifyCodexMemberContinuity(path, cursor, session.sessionId, sessionScope, {
+          rootDir,
+          allowDeviceShift: aliasAllowShift,
+        });
       // A live symlink only identifies today's target. Require a historical
       // source checkpoint before transferring ownership across root paths.
-      if (cursor === null || (store !== null && store.identity !== rootIdentity)
-        || tryRealpath(path) !== path || !cursorIdentifiesCodexFile(cursor, path)) {
+      if (aliasContinuity.status === 'mismatch') {
         ctx.retainSession?.(session.sessionId);
         if (sessionScope === rootScope || ctx.snapshotRequired) {
           ctx.reportIncompleteInventory?.({ path: session.jsonlPath, error: 'Codex alias no longer matches its historical source' });
@@ -700,23 +1089,40 @@ function discoverAtRoot(
       }
       const key = canonical(path);
       const previous = historicalAliasesByPath.get(key) ?? [];
-      previous.push({ sessionId: session.sessionId, cursor, path });
+      previous.push({ sessionId: session.sessionId, cursor: cursor!, path, verifiedDeviceShift: aliasContinuity.status === 'device-shifted' });
       historicalAliasesByPath.set(key, previous);
     }
   }
-  const discovered: IndexUnit[] = codexTranscriptDirs(rootDir).flatMap((transcriptDir) => (
+  const quarantinedSessionIds = new Set<string>(initialQuarantinedSessionIds);
+  const quarantineSession = (sessionIds: Iterable<string>, issue: { path: string; error: string }): void => {
+    for (const id of sessionIds) {
+      if (!id) continue;
+      quarantinedSessionIds.add(id);
+      ctx.retainSession?.(id);
+    }
+    ctx.reportIncompleteInventory?.(issue);
+  };
+  const verifiedShiftPaths = new Set<string>();
+  const unchangedInventory: { path: string; cursor: Cursor }[] = [];
+  const openedPaths = new Set<string>();
+  const verifiedContinuityByKey = new Map<string, CodexVerifiedContinuityToken>();
+  const rawDiscovered: IndexUnit[] = codexTranscriptDirs(rootDir).flatMap((transcriptDir) => (
     discoverCodexJsonlFiles(transcriptDir, ctx.reportIncompleteInventory).flatMap<IndexUnit>((file) => {
       const fileChanged = changedFiles.has(normalize(file.path));
       const scopeMigration = forcedMigrationPaths.has(canonical(file.path)) || historicalAliasesByPath.has(canonical(file.path));
       if (ctx.changedPaths !== undefined && !sessionIndexChanged && !fileChanged && !scopeMigration
         && unmigratedSessionsInRoot.length === 0) return [];
       const cursor = ctx.lastCursor(file.path);
+      const priorCursor = isCensusPass ? null : (ctx.previousCursor?.(file.path) ?? cursor);
       const unchangedSource = cursor !== null && !codexCursorSignatureDiffers(cursor, file.path, rootScope);
-      const unchangedStore = storeSuffix === undefined || !cursor?.includes(CODEX_STORE_CURSOR_TAG) || cursor.endsWith(storeSuffix);
+      const cursorStoreStatus = parseCodexStore(cursor).status;
+      const unchangedStore = cursorStoreStatus !== 'invalid'
+        && (storeSuffix === undefined || !cursor?.includes(CODEX_STORE_CURSOR_TAG) || cursor.endsWith(storeSuffix));
       const indexedSessionId = indexedByPath.get(file.path);
       if (unchangedSource && !scopeMigration && !sessionIndexChanged && !fileChanged && indexedSessionId !== undefined
-        && storeSuffix !== undefined && !cursor.includes(CODEX_STORE_CURSOR_TAG)
+        && storeSuffix !== undefined && cursorStoreStatus === 'absent'
         && cursorIdentifiesCodexFile(cursor, file.path, { unshared: true })) {
+        if (!isCensusPass && ctx.changedPaths === undefined) unchangedInventory.push({ path: file.path, cursor });
         return [{ key: file.path, sessionId: indexedSessionId, meta: { rootScope, storeSuffix, storeOnly: true } }];
       }
       // A session-index-only refresh must update the aggregate, but a
@@ -746,32 +1152,115 @@ function discoverAtRoot(
       // matches cannot have changed status. Pre-v3 databases may still hold
       // guardian session rows; the v3 marker bump forces one full replay that
       // retracts them.
-      if (!sessionIndexChanged && !fileChanged && !scopeMigration && unchangedSource && unchangedStore) return [];
+      if (!sessionIndexChanged && !fileChanged && !scopeMigration && unchangedSource && unchangedStore) {
+        if (!isCensusPass && ctx.changedPaths === undefined) unchangedInventory.push({ path: file.path, cursor });
+        return [];
+      }
+      const priorDecoded = priorCursor === null ? null : decodeCodexCursor(priorCursor);
+      const fallbackRawParent = priorDecoded ? (codexParentThreadId(priorDecoded.meta) || priorDecoded.threadRawId) : null;
+      const fallbackSessionIds = new Set<string>([
+        ...(indexedSessionId !== undefined ? [indexedSessionId] : []),
+        ...(fallbackRawParent ? [
+          codexDbId(fallbackRawParent, priorDecoded?.rootScope ?? rootScope) ?? '',
+          codexDbId(fallbackRawParent, rootScope) ?? '',
+        ] : []),
+      ]);
       let guardian: { threadRawId: string; lineNum: number } | null;
       let meta: any;
       try {
         const info = readCodexRolloutInfo(file.path);
+        openedPaths.add(file.path);
         guardian = info.guardian;
         meta = info.meta;
       } catch (error) {
-        ctx.reportIncompleteInventory?.({
-          path: file.path,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        if (!isCensusPass && priorCursor !== null) {
+          quarantineSession(fallbackSessionIds, sourceInventoryIssue(file.path, error));
+        } else {
+          ctx.reportIncompleteInventory?.(sourceInventoryIssue(file.path, error));
+        }
         return [];
       }
       const rawId = meta ? codexRawId(meta.id) : null;
-      if (rawId === null && guardian === null
-        && (ctx.previousCursor?.(file.path) ?? ctx.lastCursor(file.path)) !== null) {
-        ctx.reportIncompleteInventory?.({ path: file.path, error: 'Previously indexed rollout has no readable session identity' });
+      if (rawId === null && guardian === null && priorCursor !== null) {
+        quarantineSession(fallbackSessionIds, { path: file.path, error: 'Previously indexed rollout has no readable session identity' });
         return [];
       }
       const parentId = meta ? codexParentThreadId(meta) : null;
       const indexed = rawId ? sessionIndex.get(rawId) : undefined;
       const legacyGuardian = guardian !== null && rootScope !== null ? confirmedGuardians.get(file.path) : undefined;
+      const unitSessionId = guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '';
+      let verifiedDeviceShift = false;
+      let verifiedContinuity: CodexVerifiedContinuityToken | undefined;
+      if (!isCensusPass && priorCursor !== null && (!unchangedSource || !unchangedStore) && legacyGuardian === undefined) {
+        const memberStoreParsed = parseCodexStore(priorCursor);
+        if (cursorStoreStatus === 'invalid' || memberStoreParsed.status === 'invalid') {
+          quarantineSession([...fallbackSessionIds, ...(unitSessionId ? [unitSessionId] : [])], {
+            path: file.path,
+            error: 'Codex store checkpoint is invalid',
+          });
+          return [];
+        }
+        const memberStore = memberStoreParsed.status === 'valid' ? memberStoreParsed.store : null;
+        if (!unchangedSource) {
+          const memberDirContinuity = memberStore !== null
+            ? (verifiedStoreIdentities.has(codexStoreKey(memberStore)) || storeMatchesRoot(memberStore)
+              ? codexDirectoryContinuity(memberStore, liveRootStat)
+              : 'mismatch')
+            : 'exact';
+          const memberAllowDeviceShift = memberStore !== null
+            ? memberDirContinuity === 'device-shifted'
+            : allowLegacyDeviceShift;
+          const memberIdentity = codexFileIdentity(priorCursor);
+          const priorExpectedScope = priorDecoded?.rootScope ?? (indexedSessionId !== undefined
+            ? (/^codex:([^:]+):[^:]+$/.exec(indexedSessionId)?.[1] ?? null)
+            : rootScope);
+          const continuity = verifyCodexMemberContinuity(
+            file.path,
+            priorCursor,
+            indexedSessionId ?? (unitSessionId || null),
+            priorExpectedScope,
+            {
+              rootDir,
+              allowDeviceShift: memberAllowDeviceShift,
+              rolloutInfo: { guardian, meta },
+            },
+          );
+          if (continuity.status === 'device-shifted') {
+            verifiedDeviceShift = true;
+            verifiedShiftPaths.add(file.path);
+            verifiedContinuity = {
+              dev: continuity.stat.devExact,
+              inode: continuity.stat.inoExact,
+              birthtimeNs: continuity.stat.birthtimeNsExact,
+              priorCursor,
+              rootDir,
+              expectedSessionId: indexedSessionId ?? (unitSessionId || null),
+              expectedRootScope: priorExpectedScope,
+            };
+            verifiedContinuityByKey.set(file.path, verifiedContinuity);
+          } else if (continuity.status === 'mismatch') {
+            let memberDevDiffers = false;
+            if (memberIdentity !== null) {
+              const inspected = inspectCodexPath(file.path, { noFollow: true });
+              memberDevDiffers = inspected.status === 'ok' && !cursorIntegerMatches(memberIdentity.device, inspected.stat.devExact);
+            }
+            const quarantinedByShiftOrError = continuity.reason === 'error'
+              || continuity.reason === 'symlink'
+              || dirContinuity === 'device-shifted'
+              || memberDevDiffers;
+            if (quarantinedByShiftOrError) {
+              const issue = continuity.reason === 'error'
+                ? sourceInventoryIssue(file.path, continuity.error)
+                : { path: file.path, error: 'Codex rollout no longer matches its historical source' };
+              quarantineSession([...fallbackSessionIds, ...(unitSessionId ? [unitSessionId] : [])], issue);
+              return [];
+            }
+          }
+        }
+      }
       return [{
         key: file.path,
-        sessionId: guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '',
+        sessionId: unitSessionId,
         ...(legacyGuardian === undefined ? {} : {
           atomicGroup: `guardian-replay:${legacyGuardian.sessionId}`,
           retractSessionIds: [legacyGuardian.sessionId],
@@ -783,15 +1272,136 @@ function discoverAtRoot(
           threadRawId: rawId,
           rootScope,
           storeSuffix,
+          ...(verifiedDeviceShift ? { verifiedDeviceShift: true, verifiedContinuity } : {}),
           legacyGuardian,
           indexedTitle: indexed?.title,
           indexedUpdatedAt: indexed?.updatedAt,
           sessionIndexChanged,
-          guardChildProjection: (indexedBySessionId.get(codexDbId(parentId || rawId, rootScope) ?? '')?.memberSessionIds?.length ?? 0) > 0,
+          guardChildProjection: (indexedBySessionId.get(unitSessionId)?.memberSessionIds?.length ?? 0) > 0,
         },
       }];
     })
   ));
+  if (!isCensusPass) {
+    const readableRootIds = new Set<string>();
+    const readableRawMembersBySession = new Map<string, Set<string>>();
+    const unopenedDiscoveredBySession = new Map<string, { path: string; rawId: string; parentId: string | null }[]>();
+    const recordReadableMember = (sessionId: string, rawId: string | null | undefined, parentId: string | null | undefined) => {
+      if (!sessionId || quarantinedSessionIds.has(sessionId)) return;
+      if (!parentId) readableRootIds.add(sessionId);
+      if (rawId) {
+        const set = readableRawMembersBySession.get(sessionId) ?? new Set<string>();
+        set.add(rawId);
+        readableRawMembersBySession.set(sessionId, set);
+      }
+    };
+    for (const unit of rawDiscovered) {
+      if (!unit.sessionId || quarantinedSessionIds.has(unit.sessionId)) continue;
+      const meta = unit.meta as { parentThreadId?: string | null; threadRawId?: string | null; storeOnly?: boolean };
+      if (meta.storeOnly) continue;
+      recordReadableMember(unit.sessionId, meta.threadRawId, meta.parentThreadId);
+      if (!openedPaths.has(unit.key) && meta.threadRawId) {
+        const list = unopenedDiscoveredBySession.get(unit.sessionId) ?? [];
+        list.push({ path: unit.key, rawId: meta.threadRawId, parentId: meta.parentThreadId ?? null });
+        unopenedDiscoveredBySession.set(unit.sessionId, list);
+      }
+    }
+    const unchangedMembersBySession = new Map<string, { path: string; rawId: string; parentId: string | null }[]>();
+    const unchangedOpaquePaths: string[] = [];
+    for (const { path, cursor } of unchangedInventory) {
+      const checkpoint = decodeCodexCursor(cursor);
+      if (checkpoint !== null) {
+        const rawId = checkpoint.threadRawId;
+        const parentId = codexParentThreadId(checkpoint.meta);
+        const sessionId = codexDbId(parentId || rawId, rootScope) ?? '';
+        if (!sessionId || quarantinedSessionIds.has(sessionId)) continue;
+        recordReadableMember(sessionId, rawId, parentId);
+        const list = unchangedMembersBySession.get(sessionId) ?? [];
+        list.push({ path, rawId, parentId });
+        unchangedMembersBySession.set(sessionId, list);
+      } else {
+        unchangedOpaquePaths.push(path);
+      }
+    }
+    // Missing parent with surviving child on disk: retain projection & safe cursor
+    // for the whole family instead of letting orphan child updates detach it.
+    const survivingChildren: { sessionId: string; parentId: string | null }[] = [
+      ...rawDiscovered.flatMap(unit => {
+        if (!unit.sessionId || quarantinedSessionIds.has(unit.sessionId)) return [];
+        const meta = unit.meta as { parentThreadId?: string | null; storeOnly?: boolean };
+        return !meta.storeOnly && meta.parentThreadId ? [{ sessionId: unit.sessionId, parentId: meta.parentThreadId }] : [];
+      }),
+      ...(ctx.changedPaths === undefined && (dirContinuity === 'device-shifted' || verifiedShiftPaths.size > 0)
+        ? [...unchangedMembersBySession.entries()].flatMap(([sessionId, entries]) =>
+          entries.filter(e => e.parentId !== null).map(e => ({ sessionId, parentId: e.parentId })))
+        : []),
+    ];
+    for (const child of survivingChildren) {
+      if (!child.parentId || readableRootIds.has(child.sessionId) || quarantinedSessionIds.has(child.sessionId)) continue;
+      const previous = indexedBySessionId.get(child.sessionId);
+      if (previous !== undefined && existingCodexRepresentation(previous.jsonlPath) === null
+        && !historicalAliasesByPath.has(canonical(previous.jsonlPath))) {
+        quarantineSession([child.sessionId], {
+          path: previous.jsonlPath,
+          error: 'Missing contributor during Codex session reconciliation',
+        });
+      }
+    }
+    // Missing or unreadable historical child after device shift when full root is scanned: retain family.
+    if (ctx.changedPaths === undefined && (dirContinuity === 'device-shifted' || verifiedShiftPaths.size > 0)) {
+      for (const path of unchangedOpaquePaths) {
+        try {
+          const info = readCodexRolloutInfo(path);
+          openedPaths.add(path);
+          if (info.guardian !== null) continue;
+          const rawId = info.meta ? codexRawId(info.meta.id) : null;
+          if (rawId === null) continue;
+          const parentId = info.meta ? codexParentThreadId(info.meta) : null;
+          const sessionId = codexDbId(parentId || rawId, rootScope) ?? '';
+          recordReadableMember(sessionId, rawId, parentId);
+        } catch {
+          /* unreadable opaque contributor stays excluded from readable inventory */
+        }
+      }
+      for (const session of indexedList) {
+        if (!readableRootIds.has(session.sessionId) || quarantinedSessionIds.has(session.sessionId)) continue;
+        if ((session.memberSessionIds?.length ?? 0) === 0) continue;
+        const presentRaw = readableRawMembersBySession.get(session.sessionId) ?? new Set<string>();
+        const unverifiedEntries = [
+          ...(unchangedMembersBySession.get(session.sessionId) ?? []),
+          ...(unopenedDiscoveredBySession.get(session.sessionId) ?? []),
+        ];
+        let unreadableMember = false;
+        for (const entry of unverifiedEntries) {
+          if (openedPaths.has(entry.path)) continue;
+          try {
+            const info = readCodexRolloutInfo(entry.path);
+            openedPaths.add(entry.path);
+            const rawId = info.meta ? codexRawId(info.meta.id) : null;
+            const parentId = info.meta ? codexParentThreadId(info.meta) : null;
+            if (info.guardian !== null || rawId !== entry.rawId || parentId !== entry.parentId) {
+              presentRaw.delete(entry.rawId);
+              if (entry.parentId === null) unreadableMember = true;
+            }
+          } catch {
+            presentRaw.delete(entry.rawId);
+            if (entry.parentId === null) unreadableMember = true;
+          }
+        }
+        const missingChild = (session.memberSessionIds ?? []).some(memberId => {
+          const rawMemberId = memberId.slice(memberId.lastIndexOf(':') + 1);
+          return !presentRaw.has(rawMemberId);
+        });
+        if (unreadableMember || missingChild) {
+          quarantineSession([session.sessionId], {
+            path: session.jsonlPath,
+            error: 'Missing historical Codex family member during recovery',
+          });
+        }
+      }
+    }
+  }
+  const discovered = rawDiscovered.filter(unit => !quarantinedSessionIds.has(unit.sessionId));
   // Switching archive representation or root identity scope can replace or
   // rename the root while leaving unchanged child cursors behind. A root
   // snapshot retracts its whole session, so publish every contributor in one
@@ -828,9 +1438,11 @@ function discoverAtRoot(
       const prior = decodeCodexCursor(cursor);
       const stat = codexStatSync(unit.key);
       const hasKnownChildren = (previous.memberSessionIds?.length ?? 0) > 0;
+      const verifiedDeviceShift = (unit.meta as { verifiedDeviceShift?: boolean }).verifiedDeviceShift === true;
       const rootReplaced = cursor !== null && !isCodexCompressedPath(unit.key)
         && (prior === null || !trustedCursorIdentity(prior)
-          || prior.inode !== stat.inoExact || prior.dev !== stat.devExact
+          || prior.inode !== stat.inoExact
+          || (!verifiedDeviceShift && prior.dev !== stat.devExact)
           || (usableBirthtimeNs(prior.sourceBirthtimeNs)
             && usableBirthtimeNs(stat.birthtimeNsExact)
             && BigInt(stat.birthtimeNsExact) > BigInt(prior.sourceBirthtimeNs))
@@ -840,6 +1452,7 @@ function discoverAtRoot(
             && !codexPrefixMatchesCursor(unit.key, stat.size, prior)));
       if (rootReplaced) rootReplacedSessions.add(unit.sessionId);
       archiveTransition = normalize(previous.jsonlPath) !== normalize(unit.key) || rootReplaced
+        || (hasKnownChildren && verifiedDeviceShift && !isCodexCompressedPath(unit.key) && prior?.verifiedPrefix !== true)
         || (isCodexCompressedPath(unit.key) && cursor !== null && codexCursorSignatureDiffers(cursor, unit.key, rootScope));
     }
     if (retractions.length === 0 && !archiveTransition && aliasIds.length === 0) continue;
@@ -852,12 +1465,15 @@ function discoverAtRoot(
   if (transitions.size === 0) return discovered;
   let censusComplete = true;
   const complete = discoverAtRoot(rootDir, rootScope, {
-    ...ctx, changedPaths: undefined, lastCursor: () => null, indexedSessions: () => [],
+    ...ctx, changedPaths: undefined, lastCursor: () => null, previousCursor: undefined, indexedSessions: () => [],
     reportIncompleteInventory: issue => {
       censusComplete = false;
       ctx.reportIncompleteInventory?.(issue);
     },
-  }, { usesRootSet, aliases, homeDir, retainedBareRoots, storeSuffix });
+  }, {
+    usesRootSet, aliases, homeDir, retainedBareRoots, verifiedStoreIdentities,
+    dirContinuity, allowLegacyDeviceShift, isCensusPass: true, storeSuffix,
+  });
   const remaining = discovered.filter(unit => !transitions.has(unit.sessionId));
   const families = new Map<string, IndexUnit[]>();
   for (const unit of complete) {
@@ -882,7 +1498,7 @@ function discoverAtRoot(
       const meta = unit.meta as { parentThreadId?: string | null; threadRawId?: string };
       return meta.parentThreadId && meta.threadRawId ? [[meta.threadRawId, unit.key]] : [];
     }));
-    const aliasEvidence = new Map<string, { sessionId: string; cursor: string; path: string }[]>();
+    const aliasEvidence = new Map<string, { sessionId: string; cursor: string; path: string; verifiedDeviceShift: boolean }[]>();
     let knownFamily = true;
     const aliasParents = historicalAliasesByPath.get(canonical(root.key)) ?? [];
     for (const oldId of new Set([...retractSessionIds, ...aliasParents.map(alias => alias.sessionId)])) {
@@ -895,13 +1511,25 @@ function discoverAtRoot(
         const memberPath = memberPaths.get(wireId);
         const oldPath = memberPath === undefined ? null : join(oldRoot, relative(rootDir, memberPath));
         const cursor = oldPath === null ? null : ctx.previousCursor?.(oldPath) ?? ctx.lastCursor(oldPath);
-        if (memberPath === undefined || cursor === null || tryRealpath(memberPath) !== memberPath
-          || !cursorIdentifiesCodexFile(cursor, memberPath)) {
+        const memberStoreParsed = parseCodexStore(cursor);
+        const memberStore = memberStoreParsed.status === 'valid' ? memberStoreParsed.store : null;
+        const memberContinuity = memberPath === undefined || cursor === null || memberStoreParsed.status === 'invalid'
+          ? { status: 'mismatch' as const, reason: 'unverified' as const }
+          : verifyCodexMemberContinuity(memberPath, cursor, oldId, rootScope, {
+            rootDir,
+            allowDeviceShift: memberStore !== null
+              ? storeMatchesRoot(memberStore) && codexDirectoryContinuity(memberStore, liveRootStat) === 'device-shifted'
+              : allowLegacyDeviceShift,
+          });
+        if (memberPath === undefined || memberContinuity.status === 'mismatch') {
           knownFamily = false;
           break;
         }
         const key = canonical(memberPath);
-        aliasEvidence.set(key, [...aliasEvidence.get(key) ?? [], { sessionId: oldId, cursor, path: memberPath }]);
+        aliasEvidence.set(key, [...aliasEvidence.get(key) ?? [], {
+          sessionId: oldId, cursor: cursor!, path: memberPath,
+          verifiedDeviceShift: memberContinuity.status === 'device-shifted',
+        }]);
       }
     }
     if (!knownFamily) {
@@ -910,7 +1538,8 @@ function discoverAtRoot(
       ctx.reportIncompleteInventory?.({ path: root.key, error: 'Codex alias family no longer matches its historical sources' });
       continue;
     }
-    if (rootReplacedSessions.has(sessionId)) {
+    const archivedUnitVerifiedShift = verifiedContinuityByKey.has(root.key);
+    if (rootReplacedSessions.has(sessionId) || archivedUnitVerifiedShift) {
       const previous = indexed.get(sessionId);
       const availableIds = new Set(family.flatMap(unit => {
         const meta = unit.meta as { threadRawId?: string };
@@ -931,6 +1560,7 @@ function discoverAtRoot(
     for (const [index, unit] of family.entries()) {
       const isRootUnit = unit.key === root.key;
       const isFinalUnit = index === family.length - 1;
+      const unitContinuity = verifiedContinuityByKey.get(unit.key);
       remaining.push({
         ...unit,
         atomicGroup: retractSessionIds.size > 0 ? `scope-migration:${sessionId}` : `archive-transition:${sessionId}`,
@@ -945,6 +1575,7 @@ function discoverAtRoot(
           ...(unit.meta as object),
           forceSnapshot: true,
           replaceSnapshot: isRootUnit,
+          ...(unitContinuity === undefined ? {} : { verifiedDeviceShift: true, verifiedContinuity: unitContinuity }),
           historicalAliases: [
             ...historicalAliasesByPath.get(canonical(unit.key)) ?? [],
             ...aliasEvidence.get(canonical(unit.key)) ?? [],
@@ -1021,6 +1652,7 @@ interface CodexCursorState {
 }
 
 interface DecodedCodexCursor extends CodexCursorState {
+  mtimeMs: number;
   lineCount: number;
   size: number;
   ctimeMs: number;
@@ -1096,13 +1728,8 @@ function usableSourceIdentity(stat: CodexStats): boolean {
 }
 
 function decodeBloom(value: unknown): Buffer | null {
-  if (typeof value !== 'string') return null;
-  try {
-    const filter = Buffer.from(value, 'base64url');
-    return filter.length === CODEX_DEDUP_BLOOM_BYTES ? filter : null;
-  } catch {
-    return null;
-  }
+  const filter = decodeStrictBase64Url(value);
+  return filter !== null && filter.length === CODEX_DEDUP_BLOOM_BYTES ? filter : null;
 }
 
 function emptyBloom(): Buffer {
@@ -1159,14 +1786,18 @@ function decodeCodexCursor(cursor: Cursor): DecodedCodexCursor | null {
   if (cursor === null) return null;
   const parts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
   if (parts.length < 6) return null;
+  const mtimeMs = Number(parts[0]);
   const lineCount = Number(parts[1]);
   const size = Number(parts[2]);
   const ctimeMs = Number(parts[3]);
   const inode = parts[4]!;
-  if (!Number.isSafeInteger(lineCount) || !Number.isSafeInteger(size)
+  if (!Number.isFinite(mtimeMs) || !Number.isSafeInteger(lineCount) || lineCount < 0
+    || !Number.isSafeInteger(size) || size < 0
     || !Number.isFinite(ctimeMs) || !/^\d+$/.test(inode)) return null;
+  const decoded = decodeStrictBase64Url(parts[5]!);
+  if (decoded === null) return null;
   try {
-    const value: unknown = JSON.parse(Buffer.from(parts[5]!, 'base64url').toString('utf8'));
+    const value: unknown = JSON.parse(decoded.toString('utf8'));
     if (!isRecord(value)
       || value.v !== CODEX_CURSOR_STATE_VERSION
       || typeof value.threadRawId !== 'string'
@@ -1177,8 +1808,8 @@ function decodeCodexCursor(cursor: Cursor): DecodedCodexCursor | null {
       || (value.verifiedSourceSize !== undefined && (!Number.isSafeInteger(value.verifiedSourceSize) || value.verifiedSourceSize < 0))
       || (value.verifiedCompleteLineOffset !== undefined && (!Number.isSafeInteger(value.verifiedCompleteLineOffset)
         || value.verifiedCompleteLineOffset < 0 || (value.verifiedSourceSize !== undefined && value.verifiedCompleteLineOffset > value.verifiedSourceSize)))
-      || (value.dev !== undefined && typeof value.dev !== 'string')
-      || (value.sourceInode !== undefined && typeof value.sourceInode !== 'string')
+      || (value.dev !== undefined && (typeof value.dev !== 'string' || !/^\d+$/.test(value.dev)))
+      || (value.sourceInode !== undefined && (typeof value.sourceInode !== 'string' || !/^\d+$/.test(value.sourceInode)))
       || (value.sourceBirthtimeNs !== undefined && !usableBirthtimeNs(value.sourceBirthtimeNs))
       || (value.sourceIdentityEncoding !== undefined && value.sourceIdentityEncoding !== 'uint64-decimal-v1')
       || (value.verifiedPrefix !== undefined && typeof value.verifiedPrefix !== 'boolean')
@@ -1213,6 +1844,7 @@ function decodeCodexCursor(cursor: Cursor): DecodedCodexCursor | null {
     // identity and therefore cannot enter cooperative mode.
     return {
       ...(value as unknown as CodexCursorState),
+      mtimeMs,
       lineCount,
       size,
       ctimeMs,
@@ -1232,6 +1864,8 @@ function encodeCodexCursor(
   const { sourceBirthtimeNs: _priorBirthtimeNs, ...restState } = state;
   const encoded = Buffer.from(JSON.stringify({
     ...restState,
+    dev: stat.devExact,
+    sourceInode: stat.inoExact,
     ...(usableBirthtimeNs(stat.birthtimeNsExact) ? { sourceBirthtimeNs: stat.birthtimeNsExact } : {}),
     sourceIdentityEncoding: 'uint64-decimal-v1',
   })).toString('base64url');
@@ -1365,6 +1999,9 @@ export function* parse(
   metrics?: CodexParseMetrics,
   testHooks?: CodexParseTestHooks,
 ): Generator<TranscriptRecord, Cursor> {
+  if (parseCodexStore(_cursor).status === 'invalid') {
+    throw new RetryableSourceReadError(unit.key, 'Codex store checkpoint is invalid');
+  }
   const stat = codexStatSync(unit.key);
   const compressed = isCodexCompressedPath(unit.key);
   const sourceMeta = unit.meta as {
@@ -1373,9 +2010,17 @@ export function* parse(
     forceSnapshot?: boolean;
     replaceSnapshot?: boolean;
     rootScope?: string | null;
-    historicalAliases?: { cursor: string; path: string }[];
+    verifiedDeviceShift?: boolean;
+    verifiedContinuity?: CodexVerifiedContinuityToken;
+    historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
     [key: string]: unknown;
   } | undefined;
+  const verifiedContinuity = sourceMeta?.verifiedContinuity;
+  if (verifiedContinuity !== undefined) {
+    assertCodexContinuityToken(unit.key, verifiedContinuity, {
+      revalidateFull: Boolean(sourceMeta?.forceSnapshot || compressed || _cursor === null),
+    });
+  }
   const rootScope = typeof sourceMeta?.rootScope === 'string' && sourceMeta.rootScope.length > 0
     ? sourceMeta.rootScope
     : null;
@@ -1383,7 +2028,15 @@ export function* parse(
     // A null fresh cursor can mean a torn/unstable source, not an empty
     // contribution. Stage and validate the whole snapshot before publishing
     // anything; otherwise root retraction could commit without its child.
-    if (sourceMeta.historicalAliases?.some(({ cursor, path }) => tryRealpath(path) !== path || !cursorIdentifiesCodexFile(cursor, path))) {
+    if (sourceMeta.historicalAliases?.some(({ sessionId: aliasSessionId, cursor, path, verifiedDeviceShift }) => {
+      const aliasRoot = deriveCodexRootFromSessionPath(path);
+      if (aliasRoot === null || tryRealpath(path) !== path) return true;
+      const continuity = verifyCodexMemberContinuity(path, cursor, aliasSessionId ?? null, rootScope, {
+        rootDir: aliasRoot,
+        allowDeviceShift: verifiedDeviceShift === true,
+      });
+      return continuity.status === 'mismatch';
+    })) {
       throw new RetryableSourceReadError(unit.key, 'Codex alias no longer matches its historical source');
     }
     const freshUnit = { ...unit, meta: { ...sourceMeta, forceSnapshot: false, replaceSnapshot: false } };
@@ -1512,7 +2165,7 @@ export function* parse(
       version: prior.version, message_count: prior.messageCount, countMode: 'total',
       jsonl_path: unit.key, source: 'codex',
     };
-    const { lineCount, size, ctimeMs: _ctimeMs, inode: _inode, ...state } = prior;
+    const { mtimeMs: _mtimeMs, lineCount, size, ctimeMs: _ctimeMs, inode: _inode, ...state } = prior;
     return encodeCodexCursor(stat, lineCount, size, {
       ...state,
       indexedTitle: indexedMeta?.indexedTitle,
@@ -1521,14 +2174,25 @@ export function* parse(
     });
   }
   const cooperativeAppend = !compressed && cooperativeCandidate && stat.size > prior.size;
+  const allowParseDeviceShift = sourceMeta?.verifiedDeviceShift === true || verifiedContinuity !== undefined;
+  const verifiedBirthOrMetadataCompatible = prior === null
+    ? false
+    : prior.sourceBirthtimeNs !== undefined
+      ? (usableBirthtimeNs(stat.birthtimeNsExact)
+        && BigInt(stat.birthtimeNsExact) <= BigInt(prior.sourceBirthtimeNs))
+      : !allowParseDeviceShift
+        || (stat.ctimeMs === prior.ctimeMs && stat.mtimeMs === prior.mtimeMs
+          && stat.size === (prior.sourceSize ?? prior.size))
+        || (stat.birthtimeMs > 0 && stat.birthtimeMs <= prior.ctimeMs);
   const verifiedCandidate = !compressed && !guardianInvalidation && prior !== null
     && trustedCursorIdentity(prior)
     && (prior.rootScope ?? null) === rootScope
     && prior.verifiedPrefix === true
     && prior.threadRawId === codexRawId(prior.meta.id)
-    && prior.dev === stat.devExact
+    && (allowParseDeviceShift || prior.dev === stat.devExact)
     && prior.sourceInode === stat.inoExact
     && prior.inode === stat.inoExact
+    && verifiedBirthOrMetadataCompatible
     && prior.terminated
     && prior.stateComplete !== false
     && prior.completeLineOffset !== undefined
@@ -1551,9 +2215,17 @@ export function* parse(
   if (fingerprint !== null) {
     const afterFingerprint = codexStatSync(unit.key);
     if ((!cooperativeAppend && (fingerprint.bytesRead !== stat.size || !sameStat(stat, afterFingerprint)))
-      || (cooperativeAppend && !sameSource(stat, afterFingerprint))) return _cursor;
+      || (cooperativeAppend && !sameSource(stat, afterFingerprint))) {
+      if (verifiedContinuity !== undefined) {
+        assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+      }
+      return _cursor;
+    }
   }
   const appendCandidate = cooperativeAppend || (verifiedCandidate && fingerprint?.prefixMatches === true);
+  if (verifiedContinuity !== undefined && !appendCandidate) {
+    assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+  }
   const eventMessageKeys = new Set<string>();
   const appendedEventMessageKeys = new Set<string>();
   const appendedUserPromptKeys = new Set<string>();
@@ -1674,7 +2346,12 @@ export function* parse(
   // build retry.
   if (checkpointFingerprint === null
     || (scanFingerprint !== null && checkpointFingerprint.bytesRead !== stat.size)
-    || !sameStat(stat, afterScan)) return _cursor;
+    || !sameStat(stat, afterScan)) {
+    if (verifiedContinuity !== undefined) {
+      assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+    }
+    return _cursor;
+  }
   const priorCompleteLineOffset = appendCandidate ? prior!.completeLineOffset! : null;
   if (priorCompleteLineOffset !== null && (afterScan.size < prior!.size || scanResult.completeLineOffset < priorCompleteLineOffset)) return _cursor;
   if (priorCompleteLineOffset !== null && scanResult.completeLineOffset === priorCompleteLineOffset) {
@@ -1690,7 +2367,7 @@ export function* parse(
     // the unchanged-stat no-op path above.
     if (metrics) metrics.plan = 'verified-append';
     const prev = prior!;
-    const { lineCount, size, ctimeMs: _ctimeMs, inode: _inode, ...state } = prev;
+    const { mtimeMs: _mtimeMs, lineCount, size, ctimeMs: _ctimeMs, inode: _inode, ...state } = prev;
     const parentRawId = metadataChanged ? codexParentThreadId(prev.meta) : null;
     if (metadataChanged && !parentRawId) {
       // A child has no independent session aggregate to patch (see above);
@@ -1750,7 +2427,12 @@ export function* parse(
     stagedSnapshot = compressed ? null : [];
     stagedBytes = 0;
     scanResult = scan(0, false);
-    if (!sameStat(stat, codexStatSync(unit.key))) return _cursor;
+    if (!sameStat(stat, codexStatSync(unit.key))) {
+      if (verifiedContinuity !== undefined) {
+        assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+      }
+      return _cursor;
+    }
   }
   const { lineCount: lineNum, completeLineCount, completeLineOffset, terminated } = scanResult;
   const eventMessageBloom = fast ? priorEventBloom : emptyBloom();
@@ -2022,7 +2704,12 @@ export function* parse(
   // `out` is only a staging buffer. If the source changed during projection,
   // abandon before adding aggregates or yielding anything; returning an
   // old cursor after emitting a mixed view would split source and projection.
-  if (currentLine !== lineNum || !sameStat(stat, afterParse)) return _cursor;
+  if (currentLine !== lineNum || !sameStat(stat, afterParse)) {
+    if (verifiedContinuity !== undefined) {
+      assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+    }
+    return _cursor;
+  }
 
   if (agentId) {
     const started = sm.started_at ? new Date(sm.started_at).getTime() : null;
@@ -2170,6 +2857,7 @@ function readVerifiedCodexRawLines(
   path: string,
   prior: DecodedCodexCursor,
   visit: (line: string) => boolean | void,
+  { allowDeviceRenumber = false, identity = null }: { allowDeviceRenumber?: boolean; identity?: CodexFileIdentity | null } = {},
 ): void {
   const sourceSize = prior.verifiedSourceSize ?? (prior.verifiedPrefix ? prior.sourceSize ?? prior.size : 0);
   const committed = prior.verifiedCompleteLineOffset ?? (prior.verifiedPrefix ? prior.completeLineOffset ?? prior.size : 0);
@@ -2180,8 +2868,16 @@ function readVerifiedCodexRawLines(
   let before: CodexStats;
   try { before = codexStatSync(path); } catch { return; }
   if (!before.isFile() || before.size < sourceSize) return;
-  if (prior.sourceIdentityEncoding === 'uint64-decimal-v1'
-    && (before.devExact !== prior.dev || before.inoExact !== prior.sourceInode)) return;
+  const expectedInode = prior.sourceInode ?? prior.inode;
+  if (prior.sourceIdentityEncoding === 'uint64-decimal-v1' || safeLegacyIdentity(expectedInode)) {
+    if (before.inoExact !== expectedInode) return;
+  }
+  if (allowDeviceRenumber) {
+    if (before.nlink !== 1) return;
+    if (identity !== null && !codexFileBirthOrMetadataCompatible(identity, before, sourceSize)) return;
+  } else if (prior.sourceIdentityEncoding === 'uint64-decimal-v1' || safeLegacyIdentity(prior.dev ?? '')) {
+    if (before.devExact !== prior.dev) return;
+  }
 
   const fd = openSync(path, 'r');
   const buffer = Buffer.allocUnsafe(Math.min(chunkSize, sourceSize));
@@ -2236,36 +2932,62 @@ function rawCodex(
   const verifySource = input.cursorForPath !== undefined || input.cursor != null || derivedRoot !== physicalRoot;
   let readPath = resolvedPath;
   let sourceCursor: Cursor = null;
+  let sourceIdentity: CodexFileIdentity | null = null;
   let verifiedPrefix: DecodedCodexCursor | null = null;
+  let allowRawDeviceRenumber = false;
   let sourceStatBefore: CodexStats | null = null;
   if (verifySource) {
     if (derivedRoot === null || physicalRoot === null) return null;
-    const sourceDir = codexTranscriptDirs(derivedRoot).find(dir => pathInside(dir, resolvedPath));
-    const physicalDir = sourceDir === undefined ? null : tryRealpath(sourceDir);
-    if (sourceDir === undefined || physicalDir === null) return null;
+    if (!isWithinCodexTranscriptBoundary(derivedRoot, resolvedPath)) return null;
     const physicalPath = tryRealpath(resolvedPath);
-    // Discovery follows the transcript directory itself, then skips symlink
-    // entries during its walk. Raw reads must use the same source boundary.
-    if (physicalPath !== join(physicalDir, relative(sourceDir, resolvedPath))) return null;
-    const store = readCodexStore(input.cursor ?? null);
-    if (store !== null && store.identity !== codexDirectoryIdentity(physicalRoot)) return null;
+    if (physicalPath === null) return null;
+    const rootInspected = inspectCodexPath(physicalRoot);
+    const liveRootStat = rootInspected.status === 'ok' && rootInspected.stat.isDirectory() && usableSourceIdentity(rootInspected.stat)
+      ? rootInspected.stat
+      : null;
+    const parentStoreParsed = parseCodexStore(input.cursor ?? null);
+    if (parentStoreParsed.status === 'invalid') return null;
+    const store = parentStoreParsed.status === 'valid' ? parentStoreParsed.store : null;
+    const parentStoreContinuity = store === null ? null : codexDirectoryContinuity(store, liveRootStat);
+    if (parentStoreContinuity === 'mismatch') return null;
     sourceCursor = input.agentId === null
       ? input.cursor ?? null
       : input.cursorForPath?.(resolvedPath) ?? null;
-    try {
-      sourceStatBefore = codexStatSync(physicalPath);
-      if (!sourceStatBefore.isFile()) return null;
-    } catch { return null; }
-    const identity = codexFileIdentity(sourceCursor);
-    if (identity?.birthtimeNs !== undefined && BigInt(sourceStatBefore.birthtimeNsExact) > BigInt(identity.birthtimeNs)) return null;
-    const metadataMatches = cursorIdentifiesCodexFile(sourceCursor, physicalPath, { metadataOnly: true });
+    const sourceStoreParsed = parseCodexStore(sourceCursor);
+    if (sourceStoreParsed.status === 'invalid') return null;
+    const sourceStore = sourceStoreParsed.status === 'valid' ? sourceStoreParsed.store : null;
+    const sourceStoreContinuity = sourceStore === null ? null : codexDirectoryContinuity(sourceStore, liveRootStat);
+    if (sourceStoreContinuity === 'mismatch') return null;
+    const inspectedFile = inspectCodexPath(physicalPath, { noFollow: true });
+    if (inspectedFile.status !== 'ok' || !inspectedFile.stat.isFile()) return null;
+    sourceStatBefore = inspectedFile.stat;
+    sourceIdentity = codexFileIdentity(sourceCursor);
+    if (sourceIdentity?.birthtimeNs !== undefined
+      && (!usableBirthtimeNs(sourceStatBefore.birthtimeNsExact)
+        || BigInt(sourceStatBefore.birthtimeNsExact) > BigInt(sourceIdentity.birthtimeNs))) {
+      return null;
+    }
+    const devMatches = sourceIdentity !== null && cursorIntegerMatches(sourceIdentity.device, sourceStatBefore.devExact);
+    const metadataMatches = (sourceStoreContinuity ?? parentStoreContinuity) !== 'device-shifted'
+      && cursorIdentifiesCodexFile(sourceCursor, physicalPath, { metadataOnly: true });
     if (!metadataMatches) {
       if (isCodexCompressedPath(physicalPath)) return null;
       const checkpoint = decodeCodexCursor(sourceCursor);
       const verifiedSize = checkpoint?.verifiedSourceSize ?? (checkpoint?.verifiedPrefix ? checkpoint.sourceSize : 0);
       const verifiedOffset = checkpoint?.verifiedCompleteLineOffset
         ?? (checkpoint?.verifiedPrefix ? checkpoint.completeLineOffset : 0);
-      if (checkpoint?.threadRawId !== parsed.threadRawId || !verifiedSize || !verifiedOffset) return null;
+      if (checkpoint === null || checkpoint.threadRawId !== parsed.threadRawId || !verifiedSize || !verifiedOffset) return null;
+      const usableCursorDev = checkpoint.sourceIdentityEncoding === 'uint64-decimal-v1'
+        || safeLegacyIdentity(checkpoint.dev ?? '');
+      if (!devMatches && usableCursorDev) {
+        if (!trustedCursorIdentity(checkpoint)) return null;
+        if (sourceStore !== null) {
+          if (sourceStoreContinuity !== 'device-shifted') return null;
+        } else if (parentStoreContinuity === 'exact') {
+          return null;
+        }
+        allowRawDeviceRenumber = true;
+      }
       verifiedPrefix = checkpoint;
     }
     readPath = physicalPath;
@@ -2300,7 +3022,12 @@ function rawCodex(
         || !cursorIdentifiesCodexFile(sourceCursor, readPath, { metadataOnly: true })) return null;
     }
   } else {
-    try { readVerifiedCodexRawLines(readPath, verifiedPrefix, visit); } catch { return null; }
+    try {
+      readVerifiedCodexRawLines(readPath, verifiedPrefix, visit, {
+        allowDeviceRenumber: allowRawDeviceRenumber,
+        identity: sourceIdentity,
+      });
+    } catch { return null; }
   }
   const raw = found as string | null;
   let messageText: string | null = null;
@@ -2385,18 +3112,98 @@ export function createCodexProvider({
       let entries = resolvedRootEntries();
       const configuredAliasKeys = new Set(entries.flatMap(entry => entry.aliases.map(codexPathKey)));
       const defaultRoot = lexicalCodexRoot(join(homeDir, '.codex'));
-      const knownEntries = new Map(entries.map(entry => [codexPathKey(entry.rootDir), codexDirectoryIdentity(entry.rootDir)]));
-      const observedIdentities = new Set(knownEntries.values());
-      const missingEntries = entries.filter(entry => checkDirStatus(entry.rootDir) === 'missing');
+      const entryStatuses = new Map(entries.map(entry => [codexPathKey(entry.rootDir), checkDirStatus(entry.rootDir)]));
+      const knownEntryStats = new Map<string, CodexStats | null>(entries.map(entry => {
+        const key = codexPathKey(entry.rootDir);
+        if (entryStatuses.get(key) !== 'exists') return [key, null];
+        const inspected = inspectCodexPath(entry.rootDir);
+        return [key, inspected.status === 'ok' && inspected.stat.isDirectory() && usableSourceIdentity(inspected.stat) ? inspected.stat : null];
+      }));
+      const knownEntries = new Map<string, string | null>(entries.map(entry => {
+        const key = codexPathKey(entry.rootDir);
+        const stat = knownEntryStats.get(key) ?? null;
+        return [key, stat === null ? null : `${stat.devExact}:${stat.inoExact}:${stat.birthtimeMs}`];
+      }));
+      const missingEntries = entries.filter(entry => entryStatuses.get(codexPathKey(entry.rootDir)) === 'missing');
+      const entryForRootPath = (rootPath: string): CodexRootEntry | undefined => {
+        const rk = codexPathKey(rootPath);
+        const ck = codexPathKey(canonicalCodexRoot(rootPath));
+        return entries.find(entry => {
+          const ek = codexPathKey(entry.rootDir);
+          return ek === rk || ek === ck;
+        });
+      };
       const prior = (ctx.indexedSessions?.() ?? []).map(session => {
         const cursor = ctx.previousCursor?.(session.jsonlPath) ?? ctx.lastCursor(session.jsonlPath);
-        const store = readCodexStore(cursor);
+        const storeParsed = parseCodexStore(cursor);
+        const store = storeParsed.status === 'valid' ? storeParsed.store : null;
+        const invalidStore = storeParsed.status === 'invalid';
         return {
-          session, store, cursor, root: deriveCodexRootFromSessionPath(session.jsonlPath),
-          hasCursor: cursor !== null, file: store === null ? codexFileIdentity(cursor) : null,
+          session, store, invalidStore, cursor, root: deriveCodexRootFromSessionPath(session.jsonlPath),
+          hasCursor: cursor !== null, file: store === null && !invalidStore ? codexFileIdentity(cursor) : null,
           legacyMtime: cursor === null ? Number.NaN : Number(/^([^:]+):\d+$/.exec(cursor)?.[1]),
         };
       });
+      const itemsByStoreKey = new Map<string, typeof prior>();
+      for (const item of prior) {
+        if (item.store === null) continue;
+        const key = codexStoreKey(item.store);
+        const list = itemsByStoreKey.get(key) ?? [];
+        list.push(item);
+        itemsByStoreKey.set(key, list);
+      }
+      const matchStoreToEntry = (
+        store: CodexStoreCheckpoint,
+        storeItems: readonly typeof prior[number][],
+      ): { entry: CodexRootEntry; continuity: 'exact' | 'device-shifted'; liveIdentity: string } | null => {
+        for (const entry of entries) {
+          const key = codexPathKey(entry.rootDir);
+          const stat = knownEntryStats.get(key) ?? null;
+          const liveIdentity = knownEntries.get(key) ?? null;
+          if (liveIdentity === null) continue;
+          if (codexDirectoryContinuity(store, stat) === 'exact') {
+            return { entry, continuity: 'exact', liveIdentity };
+          }
+        }
+        const shiftedCandidates: { entry: CodexRootEntry; liveIdentity: string; directRootMatch: boolean }[] = [];
+        for (const entry of entries) {
+          const key = codexPathKey(entry.rootDir);
+          const stat = knownEntryStats.get(key) ?? null;
+          const liveIdentity = knownEntries.get(key) ?? null;
+          if (liveIdentity === null) continue;
+          if (codexDirectoryContinuity(store, stat) !== 'device-shifted') continue;
+          const hasAliasMatch = store.aliases.some(alias => entry.aliases.some(ea => codexPathKey(ea) === codexPathKey(alias)));
+          const hasDirectRootMatch = storeItems.some(item => {
+            if (item.root === null) return false;
+            const expected = entryForRootPath(item.root);
+            return expected !== undefined && codexPathKey(expected.rootDir) === key;
+          });
+          if (!hasDirectRootMatch && !hasAliasMatch) continue;
+          const hasWitness = storeItems.some(item => {
+            if (item.root === null || item.cursor === null) return false;
+            const expected = entryForRootPath(item.root);
+            const itemMatchesEntry = (expected !== undefined && codexPathKey(expected.rootDir) === key) || hasAliasMatch;
+            if (!itemMatchesEntry) return false;
+            const rel = relative(item.root, item.session.jsonlPath);
+            if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return false;
+            const candidatePath = codexPathKey(item.root) === key
+              ? item.session.jsonlPath
+              : normalize(join(entry.rootDir, rel));
+            const sessionScope = /^codex:([^:]+):[^:]+$/.exec(item.session.sessionId)?.[1] ?? null;
+            const continuity = verifyCodexMemberContinuity(candidatePath, item.cursor, item.session.sessionId, sessionScope, {
+              rootDir: entry.rootDir,
+              allowDeviceShift: true,
+              requireUnshared: true,
+            });
+            return continuity.status === 'device-shifted' || continuity.status === 'exact';
+          });
+          if (hasWitness) {
+            shiftedCandidates.push({ entry, liveIdentity, directRootMatch: hasDirectRootMatch });
+          }
+        }
+        const preferred = shiftedCandidates.find(c => c.directRootMatch) ?? shiftedCandidates[0];
+        return preferred === undefined ? null : { entry: preferred.entry, continuity: 'device-shifted', liveIdentity: preferred.liveIdentity };
+      };
       const activeAliasIdentity = new Map<string, string>();
       for (const entry of entries) {
         const identity = knownEntries.get(codexPathKey(entry.rootDir));
@@ -2404,16 +3211,33 @@ export function createCodexProvider({
           for (const alias of entry.aliases) activeAliasIdentity.set(codexPathKey(alias), identity);
         }
       }
+      const matchedStores = new Map<string, { entry: CodexRootEntry; continuity: 'exact' | 'device-shifted'; liveIdentity: string }>();
+      const verifiedStoreIdentitiesByRoot = new Map<string, Set<string>>();
+      const hasShiftedStoreByRoot = new Set<string>();
+      for (const { store } of prior) {
+        if (store === null) continue;
+        const storeKey = codexStoreKey(store);
+        if (matchedStores.has(storeKey)) continue;
+        const match = matchStoreToEntry(store, itemsByStoreKey.get(storeKey) ?? []);
+        if (match === null) continue;
+        matchedStores.set(storeKey, match);
+        const rootKey = codexPathKey(match.entry.rootDir);
+        const set = verifiedStoreIdentitiesByRoot.get(rootKey) ?? new Set<string>();
+        set.add(storeKey);
+        verifiedStoreIdentitiesByRoot.set(rootKey, set);
+        if (match.continuity === 'device-shifted') hasShiftedStoreByRoot.add(rootKey);
+      }
       const prunedAliasesByIdentity = new Map<string, Set<string>>();
       if (ctx.force === true) {
         for (const { store } of prior) {
-          if (store === null || !observedIdentities.has(store.identity)) continue;
+          const match = store === null ? undefined : matchedStores.get(codexStoreKey(store));
+          if (store === null || match === undefined) continue;
           for (const alias of store.aliases) {
             const activeIdentity = activeAliasIdentity.get(codexPathKey(alias));
-            if (activeIdentity === undefined || activeIdentity === store.identity) continue;
-            const aliases = prunedAliasesByIdentity.get(store.identity) ?? new Set<string>();
+            if (activeIdentity === undefined || activeIdentity === match.liveIdentity) continue;
+            const aliases = prunedAliasesByIdentity.get(match.liveIdentity) ?? new Set<string>();
             aliases.add(codexPathKey(alias));
-            prunedAliasesByIdentity.set(store.identity, aliases);
+            prunedAliasesByIdentity.set(match.liveIdentity, aliases);
           }
         }
       }
@@ -2421,13 +3245,14 @@ export function createCodexProvider({
       // A path may be selected again after a refresh through a different alias.
       // Keep previous alias evidence attached to the directory that was indexed.
       for (const { store } of prior) {
-        if (store === null || !observedIdentities.has(store.identity)) continue;
-        const aliases = aliasesByIdentity.get(store.identity) ?? new Set<string>();
-        const pruned = prunedAliasesByIdentity.get(store.identity);
+        const match = store === null ? undefined : matchedStores.get(codexStoreKey(store));
+        if (store === null || match === undefined) continue;
+        const aliases = aliasesByIdentity.get(match.liveIdentity) ?? new Set<string>();
+        const pruned = prunedAliasesByIdentity.get(match.liveIdentity);
         for (const alias of store.aliases) {
           if (!pruned?.has(codexPathKey(alias))) aliases.add(alias);
         }
-        aliasesByIdentity.set(store.identity, aliases);
+        aliasesByIdentity.set(match.liveIdentity, aliases);
       }
       const unavailable = (session: typeof prior[number]['session'], error: string): void => {
         ctx.retainSession?.(session.sessionId);
@@ -2437,31 +3262,109 @@ export function createCodexProvider({
       const defaultTarget = tryRealpath(defaultRoot) ?? defaultRoot;
       const retainedBareRoots = new Set<string>();
       const blockedRoots = new Set<string>();
+      const blockRoot = (rootPath: string): void => {
+        blockedRoots.add(codexPathKey(rootPath));
+        blockedRoots.add(codexPathKey(canonicalCodexRoot(rootPath)));
+      };
       const unverifiedMembers = new Set<string>();
+      const quarantinedSessionsByRoot = new Map<string, Set<string>>();
+      const addQuarantined = (rootKey: string, sessionId: string): void => {
+        const set = quarantinedSessionsByRoot.get(rootKey) ?? new Set<string>();
+        set.add(sessionId);
+        quarantinedSessionsByRoot.set(rootKey, set);
+      };
       const recoveredRoots = new Map<string, string>();
       const confirmedGuardians = new Map<string, { sessionId: string; mtime: number }>();
       const verifiedLegacyRoots = new Set<string>();
-      // Legacy checkpoints describe individual rollouts. An unchanged
-      // sibling or a renamed copy of the same file can establish continuity
-      // before applying normal replacement semantics at a physical root.
-      for (const { session, file, root, store } of prior) {
-        if (store === null && root !== null
-          && (knownEntries.get(codexPathKey(root)) ?? knownEntries.get(codexPathKey(canonicalCodexRoot(root)))) != null
-          && codexFileMatches(file, session.jsonlPath, { unshared: true })) verifiedLegacyRoots.add(codexPathKey(root));
+      const shiftedLegacyDevsByRoot = new Map<string, Set<string>>();
+      const verifiedLegacyPrior = new Set<typeof prior[number]>();
+      const exactLegacyPrior = new Set<typeof prior[number]>();
+      const legacyMismatchReason = new Map<typeof prior[number], 'missing' | 'symlink' | 'error' | 'invalid-cursor' | 'unverified'>();
+
+      // First pass over legacy (store === null) priors: detect exact or
+      // independently verified device-shifted rollouts and catch conflicts.
+      for (const item of prior) {
+        const { session, file, cursor, root, store, invalidStore } = item;
+        if (store !== null || invalidStore || root === null) continue;
+        const targetEntry = entryForRootPath(root);
+        if (targetEntry === undefined) continue;
+        const targetKey = codexPathKey(targetEntry.rootDir);
+        if (knownEntries.get(targetKey) == null) continue;
+        const exactDirect = codexFileMatches(file, session.jsonlPath, { unshared: true })
+          || (codexPathKey(root) !== codexPathKey(targetEntry.rootDir)
+            && codexFileMatches(file, normalize(join(targetEntry.rootDir, relative(root, session.jsonlPath))), { unshared: true }));
+        if (exactDirect || hasRenamedCodexRollout(file, session.jsonlPath)) {
+          verifiedLegacyRoots.add(codexPathKey(root));
+          verifiedLegacyPrior.add(item);
+          exactLegacyPrior.add(item);
+          continue;
+        }
+        const candidatePath = codexPathKey(root) === codexPathKey(targetEntry.rootDir)
+          ? session.jsonlPath
+          : normalize(join(targetEntry.rootDir, relative(root, session.jsonlPath)));
+        const sessionScope = /^codex:([^:]+):[^:]+$/.exec(session.sessionId)?.[1] ?? null;
+        const continuity = verifyCodexMemberContinuity(candidatePath, cursor, session.sessionId, sessionScope, {
+          rootDir: targetEntry.rootDir,
+          allowDeviceShift: true,
+          requireUnshared: true,
+        });
+        if (continuity.status === 'device-shifted' && file !== null) {
+          verifiedLegacyRoots.add(codexPathKey(root));
+          verifiedLegacyPrior.add(item);
+          const devs = shiftedLegacyDevsByRoot.get(targetKey) ?? new Set<string>();
+          devs.add(file.device);
+          shiftedLegacyDevsByRoot.set(targetKey, devs);
+        } else if (continuity.status === 'mismatch') {
+          legacyMismatchReason.set(item, continuity.reason);
+        }
       }
-      for (const { session, file, root, store } of prior) {
-        if (store === null && root !== null
-          && (knownEntries.get(codexPathKey(root)) ?? knownEntries.get(codexPathKey(canonicalCodexRoot(root)))) != null
-          && !verifiedLegacyRoots.has(codexPathKey(root))
-          && hasRenamedCodexRollout(file, session.jsonlPath)) verifiedLegacyRoots.add(codexPathKey(root));
+
+      // Check per-root store continuity & conflicts before evaluating displacements.
+      const conflictedLegacyRoots = new Set<string>();
+      const confirmedStoreRoots = new Set<string>();
+      const confirmedLegacyShiftedRoots = new Set<string>();
+      const mismatchedStoreEntries = new Set<string>();
+      for (const { store, invalidStore, root } of prior) {
+        if (!invalidStore && (store === null || matchedStores.has(codexStoreKey(store)))) continue;
+        if (root !== null) {
+          const direct = entryForRootPath(root);
+          if (direct !== undefined && knownEntries.get(codexPathKey(direct.rootDir)) != null) {
+            mismatchedStoreEntries.add(codexPathKey(direct.rootDir));
+          }
+        }
+        if (store !== null) {
+          for (const alias of store.aliases) {
+            const ak = codexPathKey(alias);
+            const direct = entries.find(e => e.aliases.some(a => codexPathKey(a) === ak));
+            if (direct !== undefined) mismatchedStoreEntries.add(codexPathKey(direct.rootDir));
+          }
+        }
       }
+      for (const entry of entries) {
+        const key = codexPathKey(entry.rootDir);
+        const hasStoreMatch = (verifiedStoreIdentitiesByRoot.get(key)?.size ?? 0) > 0;
+        const hasStoreMismatch = mismatchedStoreEntries.has(key);
+        const shiftedDevs = shiftedLegacyDevsByRoot.get(key) ?? new Set<string>();
+        if (hasStoreMismatch || shiftedDevs.size > 1) {
+          if (shiftedDevs.size > 1) conflictedLegacyRoots.add(key);
+          blockRoot(entry.rootDir);
+        } else {
+          if (hasStoreMatch) confirmedStoreRoots.add(key);
+          if (shiftedDevs.size === 1) confirmedLegacyShiftedRoots.add(key);
+        }
+      }
+
       let defaultDisplaced = false;
-      for (const { session, file, cursor, hasCursor, legacyMtime, root, store } of prior) {
+      for (const item of prior) {
+        const { session, file, cursor, hasCursor, legacyMtime, root, store, invalidStore } = item;
         if (root === null) continue;
         const canonicalRoot = canonicalCodexRoot(root);
         const rootIdentity = knownEntries.get(codexPathKey(root));
+        const directEntry = entryForRootPath(root);
+        const directKey = directEntry === undefined ? null : codexPathKey(directEntry.rootDir);
         const effectiveRootIdentity = rootIdentity ?? knownEntries.get(codexPathKey(canonicalRoot));
-        const reachedByAlias = store !== null && observedIdentities.has(store.identity);
+        const storeMatch = store === null ? undefined : matchedStores.get(codexStoreKey(store));
+        const reachedByAlias = storeMatch !== undefined;
         if (missingEntries.some(entry => (
           store !== null ? store.aliases.some(alias => codexPathKey(alias) === codexPathKey(entry.rootDir)) && !reachedByAlias
             : codexPathKey(canonicalCodexRoot(entry.rootDir)) === codexPathKey(canonicalRoot)
@@ -2470,21 +3373,28 @@ export function createCodexProvider({
         } else if (store !== null && !reachedByAlias
           && store.aliases.some(alias => configuredAliasKeys.has(codexPathKey(alias)))) {
           unavailable(session, 'Codex alias no longer matches its historical source');
+        } else if (invalidStore || (directKey !== null && blockedRoots.has(directKey))) {
+          unavailable(session, 'Codex store no longer matches its historical source');
         }
-        const exactSourceMatches = store === null
-          && cursorIdentifiesCodexFile(cursor, session.jsonlPath, { unshared: true });
-        const sourceMatches = store === null && exactSourceMatches;
-        const legacyPhysicalCustom = store === null
+        const rootConflicted = directKey !== null && (conflictedLegacyRoots.has(directKey) || mismatchedStoreEntries.has(directKey));
+        const sourceMatches = store === null && !invalidStore && !rootConflicted && verifiedLegacyPrior.has(item);
+        const legacyPhysicalCustom = store === null && !invalidStore
           && codexPathKey(root) !== codexPathKey(defaultRoot)
           && codexPathKey(canonicalRoot) !== codexPathKey(defaultTarget)
           && effectiveRootIdentity != null
-          && (exactSourceMatches || verifiedLegacyRoots.has(codexPathKey(root)));
+          && !rootConflicted
+          && (sourceMatches || verifiedLegacyRoots.has(codexPathKey(root)));
         // Pre-feature cursors used lexical paths even through a symlink. A
         // verified different physical path is the documented custom migration.
-        const historicalDefault = usesRootSet && (store?.defaultOwner ?? !legacyPhysicalCustom);
+        const historicalDefault = usesRootSet && !invalidStore && (store?.defaultOwner ?? !legacyPhysicalCustom);
+        const bareStat = incomingBareRoot === undefined ? null : (knownEntryStats.get(codexPathKey(incomingBareRoot)) ?? null);
         const defaultAliasMatches = incomingBareRoot !== undefined && codexPathKey(root) === codexPathKey(defaultRoot)
           && codexPathKey(tryRealpath(root) ?? root) === codexPathKey(incomingBareRoot)
-          && (store === null ? sourceMatches : knownEntries.get(codexPathKey(incomingBareRoot)) === store.identity);
+          && !invalidStore
+          && (store === null
+            ? sourceMatches
+            : (codexDirectoryContinuity(store, bareStat) === 'exact'
+              || (storeMatch !== undefined && codexPathKey(storeMatch.entry.rootDir) === codexPathKey(incomingBareRoot))));
         // Old guardian rows can have only the pre-v3 mtime/line checkpoint.
         // During replay, recognize their persisted self membership plus the
         // unchanged lexical file and its explicit native guardian ID.
@@ -2492,12 +3402,43 @@ export function createCodexProvider({
           && session.memberSessionIds?.includes(session.sessionId)
           && matchesLegacyGuardian(session.jsonlPath, session.sessionId, legacyMtime);
         if (legacyGuardianMatches) confirmedGuardians.set(session.jsonlPath, { sessionId: session.sessionId, mtime: legacyMtime });
-        const currentStoreMatches = store !== null ? rootIdentity === store.identity
-          : sourceMatches || verifiedLegacyRoots.has(codexPathKey(root)) || legacyGuardianMatches;
+        const storeMatchesDirectEntry = store !== null && storeMatch !== undefined
+          && (rootIdentity != null
+            ? codexPathKey(storeMatch.entry.rootDir) === codexPathKey(root)
+            : directKey !== null && codexPathKey(storeMatch.entry.rootDir) === directKey);
+        const deletedStandaloneOnVerifiedRoot = legacyMismatchReason.get(item) === 'missing'
+          && !invalidStore && !rootConflicted && directKey !== null
+          && (confirmedStoreRoots.has(directKey)
+            || verifiedLegacyRoots.has(codexPathKey(root))
+            || confirmedLegacyShiftedRoots.has(directKey));
+        const rootConfirmedForLegacy = !invalidStore && !rootConflicted && directKey !== null && (
+          confirmedStoreRoots.has(directKey)
+          || exactLegacyPrior.has(item)
+          || deletedStandaloneOnVerifiedRoot
+          || (verifiedLegacyRoots.has(codexPathKey(root)) && verifiedLegacyPrior.has(item))
+        );
+        const currentStoreMatches = invalidStore
+          ? false
+          : store !== null
+            ? storeMatchesDirectEntry && !rootConflicted
+            : rootConfirmedForLegacy || legacyGuardianMatches;
         const recoverStore = () => entries.find(entry => {
-          const identity = knownEntries.get(codexPathKey(entry.rootDir));
-          return identity != null && (store !== null ? identity === store.identity
-            : codexFileMatches(file, join(entry.rootDir, relative(root, session.jsonlPath)), { unshared: true }));
+          const eKey = codexPathKey(entry.rootDir);
+          const stat = knownEntryStats.get(eKey) ?? null;
+          if (stat === null || mismatchedStoreEntries.has(eKey) || conflictedLegacyRoots.has(eKey)) return false;
+          if (invalidStore) return false;
+          if (store !== null) {
+            return codexDirectoryContinuity(store, stat) === 'exact'
+              || (storeMatch !== undefined && codexPathKey(storeMatch.entry.rootDir) === eKey);
+          }
+          const relocated = join(entry.rootDir, relative(root, session.jsonlPath));
+          if (codexFileMatches(file, relocated, { unshared: true })) return true;
+          const sessionScope = /^codex:([^:]+):[^:]+$/.exec(session.sessionId)?.[1] ?? null;
+          return verifyCodexMemberContinuity(relocated, cursor, session.sessionId, sessionScope, {
+            rootDir: entry.rootDir,
+            allowDeviceShift: true,
+            requireUnshared: true,
+          }).status !== 'mismatch';
         })?.rootDir;
         let recoveredRoot: string | undefined;
         if (/^codex:[^:]+$/.test(session.sessionId) && historicalDefault && !legacyGuardianMatches
@@ -2515,13 +3456,28 @@ export function createCodexProvider({
             unavailable(session, 'Codex default home changed before its indexed session could be reconciled');
           }
         }
-        if (rootIdentity != null && (store !== null ? store.identity !== rootIdentity
-          : hasCursor && !currentStoreMatches)) {
+        if (rootIdentity != null && (invalidStore || (store !== null ? (!storeMatchesDirectEntry || rootConflicted)
+          : hasCursor && !currentStoreMatches))) {
           if (recoveredRoot !== undefined && codexPathKey(recoveredRoot) !== codexPathKey(root)
             && incomingBareRoot !== undefined && codexPathKey(root) === codexPathKey(incomingBareRoot)) continue;
           unavailable(session, 'Codex store no longer matches its historical source');
-          if (store !== null || !usesRootSet) blockedRoots.add(codexPathKey(canonicalRoot));
-          else for (const memberId of session.memberSessionIds ?? []) unverifiedMembers.add(memberId);
+          const rootConfirmedElsewhere = directKey !== null
+            && (confirmedStoreRoots.has(directKey) || confirmedLegacyShiftedRoots.has(directKey)
+              || (!conflictedLegacyRoots.has(directKey) && verifiedLegacyRoots.has(codexPathKey(root))));
+          if (rootConflicted) {
+            blockRoot(canonicalRoot);
+            if (directEntry !== undefined) blockRoot(directEntry.rootDir);
+          } else if (invalidStore || store !== null || !usesRootSet) {
+            if (!rootConfirmedElsewhere || invalidStore || store !== null) {
+              blockedRoots.add(codexPathKey(canonicalRoot));
+            } else {
+              for (const memberId of session.memberSessionIds ?? []) unverifiedMembers.add(memberId);
+              if (directKey !== null) addQuarantined(directKey, session.sessionId);
+            }
+          } else {
+            for (const memberId of session.memberSessionIds ?? []) unverifiedMembers.add(memberId);
+            if (directKey !== null && rootConfirmedElsewhere) addQuarantined(directKey, session.sessionId);
+          }
         }
       }
       if (retainedBareRoots.size > 1) {
@@ -2540,13 +3496,20 @@ export function createCodexProvider({
         }));
       }
       entries = entries.filter(entry => !blockedRoots.has(codexPathKey(entry.rootDir)));
-      const discoverEntry = (entry: CodexRootEntry, discoveryContext: DiscoverContext) => {
-        const identity = knownEntries.get(codexPathKey(entry.rootDir));
+      const discoverEntry = (entry: CodexRootEntry, discoveryContext: DiscoverContext, isCensusPass = false) => {
+        const entryKey = codexPathKey(entry.rootDir);
+        const identity = knownEntries.get(entryKey);
         const pruned = identity == null ? undefined : prunedAliasesByIdentity.get(identity);
         const aliases = new Set([
           ...entry.aliases,
           ...(identity == null ? [] : [...aliasesByIdentity.get(identity) ?? []].filter(alias => !pruned?.has(codexPathKey(alias)))),
         ]);
+        const verifiedStoreIdentities = verifiedStoreIdentitiesByRoot.get(entryKey) ?? new Set<string>();
+        const entryDirContinuity = hasShiftedStoreByRoot.has(entryKey) || confirmedLegacyShiftedRoots.has(entryKey)
+          ? 'device-shifted'
+          : 'exact';
+        const allowLegacyDeviceShift = confirmedStoreRoots.has(entryKey) || confirmedLegacyShiftedRoots.has(entryKey);
+        const entryStat = knownEntryStats.get(entryKey) ?? null;
         return discoverAtRoot(entry.rootDir, entry.rootScope, discoveryContext, {
           usesRootSet,
           aliases: entry.aliases,
@@ -2554,8 +3517,17 @@ export function createCodexProvider({
           recoveredRoots,
           retainedBareRoots,
           confirmedGuardians,
-          storeSuffix: codexStoreSuffix(identity, [...aliases], entry.rootScope === null
-            && (usesRootSet || codexPathKey(lexicalCodexRoot(entry.rootDir)) === codexPathKey(defaultRoot))),
+          verifiedStoreIdentities,
+          dirContinuity: entryDirContinuity,
+          allowLegacyDeviceShift,
+          quarantinedSessionIds: quarantinedSessionsByRoot.get(entryKey) ?? new Set<string>(),
+          isCensusPass,
+          storeSuffix: codexStoreSuffix(
+            identity,
+            [...aliases],
+            entry.rootScope === null && (usesRootSet || codexPathKey(lexicalCodexRoot(entry.rootDir)) === codexPathKey(defaultRoot)),
+            entryStat?.birthtimeNsExact,
+          ),
         });
       };
       const discovered = entries.flatMap(entry => discoverEntry(entry, ctx));
@@ -2593,8 +3565,9 @@ export function createCodexProvider({
             ...ctx,
             changedPaths: undefined,
             lastCursor: () => null,
+            previousCursor: undefined,
             indexedSessions: () => [],
-          }))
+          }, true))
           .filter((unit) => retractedIds.has(unit.sessionId))
         : [];
       const reclaimedBareParents = new Set(bareReplays.flatMap(unit => {
@@ -2641,16 +3614,29 @@ export function createCodexProvider({
       });
     },
     *parse(unit, cursor, metrics?: CodexParseMetrics, testHooks?: CodexParseTestHooks) {
+      if (parseCodexStore(cursor).status === 'invalid') {
+        throw new RetryableSourceReadError(unit.key, 'Codex store checkpoint is invalid');
+      }
       const sourceMeta = unit.meta as {
         storeSuffix?: string; storeOnly?: boolean; rootScope?: string | null; legacyGuardian?: { sessionId: string; mtime: number };
       } | undefined;
       const storeSuffix = sourceMeta?.storeSuffix;
       if (storeSuffix === undefined) return yield* parse(unit, cursor, metrics, testHooks);
-      const store = readCodexStore(storeSuffix);
+      const storeParsed = parseCodexStore(storeSuffix);
+      if (storeParsed.status === 'invalid') {
+        throw new RetryableSourceReadError(unit.key, 'Codex store checkpoint is invalid');
+      }
+      const store = storeParsed.status === 'valid' ? storeParsed.store : null;
       const root = deriveCodexRootFromSessionPath(unit.key);
       const requireStore = () => {
-        if (store !== null && root !== null && codexDirectoryIdentity(root) !== store.identity) {
-          throw new RetryableSourceReadError(unit.key, 'Codex store changed during indexing');
+        if (store !== null && root !== null) {
+          const inspected = inspectCodexPath(root);
+          const liveStat = inspected.status === 'ok' && inspected.stat.isDirectory() && usableSourceIdentity(inspected.stat)
+            ? inspected.stat
+            : null;
+          if (codexDirectoryContinuity(store, liveStat) !== 'exact') {
+            throw new RetryableSourceReadError(unit.key, 'Codex store changed during indexing');
+          }
         }
       };
       requireStore();
@@ -2663,7 +3649,19 @@ export function createCodexProvider({
       }
       const result = sourceMeta?.storeOnly ? cursor : yield* parse(unit, cursor, metrics, testHooks);
       requireStore();
-      return result === null ? null : result.split(CODEX_STORE_CURSOR_TAG)[0] + storeSuffix;
+      if (result === null) return null;
+      if (!sourceMeta?.storeOnly && result === cursor) {
+        try {
+          if (cursor === null || codexCursorSignatureDiffers(cursor, unit.key, sourceMeta?.rootScope ?? null)) {
+            return result;
+          }
+        } catch {
+          // If the source became unreadable right after parse() returned the old
+          // cursor unchanged, preserve both old legs instead of splitting them.
+          return result;
+        }
+      }
+      return result.split(CODEX_STORE_CURSOR_TAG)[0] + storeSuffix;
     },
     raw: (input) => rawCodex(resolvedRootEntries(), input),
   };
