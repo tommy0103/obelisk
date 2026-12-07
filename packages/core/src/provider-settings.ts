@@ -307,9 +307,7 @@ export function createConfiguredBuiltinProviderRuntime(
     registry: createProviderRegistry(configured.list().map((provider) => {
       if (roots[provider.name] !== undefined) return provider;
       const explicitRoot = hasExplicitProviderRoot(persisted, provider.name);
-      if (provider.name === 'dsbot' && !explicitRoot && provider.descriptor.requiresExplicitRoot === true) {
-        return provider;
-      }
+      if (provider.name === 'dsbot' && !explicitRoot) return provider;
       const reason = (provider.name === 'claude' ? claudeConfig.invalidReason : undefined)
         ?? (explicitRoot && provider.name === 'dsbot' ? undefined : provider.descriptor.rootResolutionReason)
         ?? (provider.name === 'codex' && codexInvalidArray

@@ -2254,14 +2254,18 @@ test('bumping deepseek canonical transcript marker from v5 to v6 re-parses exist
     ...current,
     indexVersionMarker: '__deepseek_canonical_transcript_v5__',
     *parse(unit, cursor) {
-      for (const record of current.parse(unit, cursor)) {
+      const records = current.parse(unit, cursor);
+      let step = records.next();
+      while (!step.done) {
+        const record = step.value;
         if (record.kind === 'message' && record.text?.includes('relay_backfill_token')) {
           yield { ...record, is_meta: 1, harness_kind: 'reminder' };
         } else {
           yield record;
         }
+        step = records.next();
       }
-      return null;
+      return step.value;
     },
   };
   assert.equal(buildAppIndex({ dbPath, DatabaseImpl: LocalTestDb, providerRegistry: createProviderRegistry([legacy]) }).complete, true);
@@ -2269,6 +2273,11 @@ test('bumping deepseek canonical transcript marker from v5 to v6 re-parses exist
   const dbBefore = new DatabaseSync(dbPath, { readOnly: true });
   assert.equal(createQueryApi(dbBefore).search('relay_backfill_token').length, 0, 'v5 legacy row was hidden as meta');
   dbBefore.close();
+
+  assert.equal(buildAppIndex({ dbPath, DatabaseImpl: LocalTestDb, providerRegistry: createProviderRegistry([{ ...legacy, parse: current.parse }]) }).complete, true);
+  const dbUnchanged = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(createQueryApi(dbUnchanged).search('relay_backfill_token').length, 0, 'without a marker change the unchanged source is not re-parsed');
+  dbUnchanged.close();
 
   assert.equal(buildAppIndex({ dbPath, DatabaseImpl: LocalTestDb, providerRegistry: createProviderRegistry([current]) }).complete, true);
 

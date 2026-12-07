@@ -399,6 +399,24 @@ test('createConfiguredBuiltinProviderRuntime converges default symlink and expli
     assert.equal(dbAfterForce.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'deepseek'").get().count, 1);
     dbAfterForce.close();
 
+    const customDeepseekDir = join(dir, 'custom-deepseek');
+    mkdirSync(customDeepseekDir, { recursive: true });
+    const recoveredRuntime = createConfiguredBuiltinProviderRuntime(
+      { providerRoots: { deepseek: customDeepseekDir } },
+      { homeDir: fakeHome, baseRoots },
+    );
+    const recoveredDsbot = recoveredRuntime.registry.get('dsbot');
+    assert.ok(recoveredDsbot);
+    assert.notEqual(recoveredDsbot.descriptor.requiresExplicitRoot, true);
+    assert.equal(recoveredRuntime.roots.deepseek, customDeepseekDir);
+    assert.equal(buildAppIndex({ dbPath, DatabaseImpl: TestDatabase, providerRegistry: recoveredRuntime.registry }).complete, true);
+    const dbRecovered = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(createQueryApi(dbRecovered).search('Room relay check is green', { source: 'dsbot' }).length, 1);
+    } finally {
+      dbRecovered.close();
+    }
+
     const invalidExplicit = createConfiguredBuiltinProviderRuntime(
       { providerRoots: { dsbot: './relative-dsbot' } },
       { homeDir: fakeHome, baseRoots },
@@ -432,14 +450,18 @@ test('deepseek v5->v6 marker replay backfills relayed messages while preserving 
     ...currentDsh,
     indexVersionMarker: '__deepseek_canonical_transcript_v5__',
     *parse(unit, cursor) {
-      for (const record of currentDsh.parse(unit, cursor)) {
+      const records = currentDsh.parse(unit, cursor);
+      let step = records.next();
+      while (!step.done) {
+        const record = step.value;
         if (record.kind === 'message' && record.role === 'user' && record.text?.includes('Please inspect fixture-alpha.ts')) {
           yield { ...record, is_meta: 1, harness_kind: 'reminder' };
         } else {
           yield record;
         }
+        step = records.next();
       }
-      return null;
+      return step.value;
     },
   };
   const dsbot = createDsBotProvider({ rootDir: dsbotDir });
@@ -452,6 +474,14 @@ test('deepseek v5->v6 marker replay backfills relayed messages while preserving 
   const dbBefore = new DatabaseSync(dbPath, { readOnly: true });
   assert.equal(createQueryApi(dbBefore).search('inspect fixture-alpha.ts', { source: 'deepseek' }).length, 0);
   dbBefore.close();
+
+  assert.equal(
+    buildAppIndex({ dbPath, DatabaseImpl: TestDatabase, providerRegistry: createProviderRegistry([{ ...legacyDsh, parse: currentDsh.parse }, dsbot]) }).complete,
+    true,
+  );
+  const dbUnchanged = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(createQueryApi(dbUnchanged).search('inspect fixture-alpha.ts', { source: 'deepseek' }).length, 0);
+  dbUnchanged.close();
 
   const upgradedRegistry = isolatedBuiltinRegistry(dir, { deepseek: dshDir, dsbot: dsbotDir });
   assert.equal(buildAppIndex({ dbPath, DatabaseImpl: TestDatabase, providerRegistry: upgradedRegistry }).complete, true);
