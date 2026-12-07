@@ -23,6 +23,8 @@ import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
 import { JsonlSessionPersistence } from '@deepseek-ai/dsh-session-persistence-jsonl';
 
 import { createDeepseekProvider, SESSION_FILE_RE } from '../packages/core/src/providers/deepseek.ts';
+import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
+import { buildIndex as buildAppIndex } from '../app/src/main/indexer.ts';
 import { persist } from '../packages/core/src/persist.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
@@ -2174,4 +2176,107 @@ test('DeepSeek records of the captured session trees say who wrote each message'
   const units = provider.discover({ lastCursor: () => null });
   assert.ok(units.length > 0);
   for (const unit of units) assertHarnessConformance(drain(provider.parse(unit, null)).values);
+});
+
+test('DSH plugin bot relays are visible with harness_kind other while kickoff, silent, and secret remain reminders', () => {
+  const dir = makeTempDir('obelisk-dsh-bot-relay-');
+  const sessionDir = join(dir, 'sessions', '--tmp-dsh-project--', 'relay-session-1');
+  mkdirSync(sessionDir, { recursive: true });
+  const user = (seq, text, source) => ({
+    type: 'user/message',
+    seq,
+    time: 1753005601000 + seq * 100,
+    data: { content: [{ type: 'text', text }], source, role: 'user', id: `msg-${seq}` },
+  });
+  writeFileSync(join(sessionDir, 'session.v4.jsonl'), [
+    { ...HEADER, version: 4, id: 'relay-session-1' },
+    user(1, '[Bot team setup]', { kind: 'bot', form: 'relay', role: 'kickoff', exchangeId: 'ex-1' }),
+    user(2, '[Message from Coordinator] check this', { kind: 'bot', form: 'relay', role: 'request', exchangeId: 'ex-2' }),
+    user(3, '[Reply from Worker] done', { kind: 'bot', form: 'relay', role: 'reply', exchangeId: 'ex-3' }),
+    user(4, '[Profile updated]', { kind: 'bot', form: 'relay', role: 'update', exchangeId: 'ex-4' }),
+    user(5, '[Group post] hello', { kind: 'bot', form: 'relay', role: 'post', exchangeId: 'ex-5' }),
+    user(6, '[Group chat] synced', { kind: 'bot', form: 'relay', role: 'room', exchangeId: 'ex-6' }),
+    user(7, '[Note from Ops · FYI only, no reply needed]', { kind: 'bot', form: 'relay', role: 'note', silent: true, idempotencyKey: 'note-1' }),
+    user(8, '[Silent reply]', { kind: 'bot', form: 'relay', role: 'reply', silent: true, exchangeId: 'ex-7' }),
+    user(9, '[Secret card] saved FIXTURE_KEY', { kind: 'bot', form: 'relay', role: 'secret', exchangeId: 'ex-8' }),
+  ].map((event) => JSON.stringify(event)).join('\n') + '\n');
+
+  const provider = createDeepseekProvider({ rootDir: join(dir, 'sessions') });
+  const unit = provider.discover({ lastCursor: () => null })[0];
+  const { values } = drain(provider.parse(unit, null));
+  assertHarnessConformance(values);
+  assert.deepEqual(
+    values.filter((record) => record.kind === 'message').map((m) => [m.text, m.is_meta, m.harness_kind]),
+    [
+      ['[Bot team setup]', 1, 'reminder'],
+      ['[Message from Coordinator] check this', 0, 'other'],
+      ['[Reply from Worker] done', 0, 'other'],
+      ['[Profile updated]', 0, 'other'],
+      ['[Group post] hello', 0, 'other'],
+      ['[Group chat] synced', 0, 'other'],
+      ['[Note from Ops · FYI only, no reply needed]', 1, 'reminder'],
+      ['[Silent reply]', 1, 'reminder'],
+      ['[Secret card] saved FIXTURE_KEY', 1, 'reminder'],
+    ],
+  );
+});
+
+test('bumping deepseek canonical transcript marker from v5 to v6 re-parses existing relay messages to searchable', () => {
+  const dir = makeTempDir('obelisk-dsh-v5-v6-');
+  const sessionsDir = join(dir, 'sessions');
+  const dbPath = join(dir, 'index.sqlite');
+  const sessionDir = join(sessionsDir, '--tmp-dsh-project--', 'relay-backfill-1');
+  mkdirSync(sessionDir, { recursive: true });
+  writeFileSync(join(sessionDir, 'session.v4.jsonl'), [
+    { ...HEADER, version: 4, id: 'relay-backfill-1' },
+    {
+      type: 'user/message', seq: 1, time: 1753005601000,
+      data: { content: [{ type: 'text', text: '[Bot team setup] kickoff_marker_token' }], source: { kind: 'bot', form: 'relay', role: 'kickoff' }, role: 'user', id: 'm-kickoff' },
+    },
+    {
+      type: 'user/message', seq: 2, time: 1753005602000,
+      data: { content: [{ type: 'text', text: '[Message from Coordinator] relay_backfill_token' }], source: { kind: 'bot', form: 'relay', role: 'request' }, role: 'user', id: 'm-relay' },
+    },
+  ].map((event) => JSON.stringify(event)).join('\n') + '\n');
+
+  class LocalTestDb {
+    constructor(path) { this.db = new DatabaseSync(path); }
+    get inTransaction() { return this.db.isTransaction; }
+    pragma(sql) { this.db.exec(`PRAGMA ${sql}`); }
+    exec(sql) { return this.db.exec(sql); }
+    prepare(sql) { return this.db.prepare(sql); }
+    close() { this.db.close(); }
+  }
+
+  const current = createDeepseekProvider({ rootDir: sessionsDir });
+  assert.equal(current.indexVersionMarker, '__deepseek_canonical_transcript_v6__');
+  const legacy = {
+    ...current,
+    indexVersionMarker: '__deepseek_canonical_transcript_v5__',
+    *parse(unit, cursor) {
+      for (const record of current.parse(unit, cursor)) {
+        if (record.kind === 'message' && record.text?.includes('relay_backfill_token')) {
+          yield { ...record, is_meta: 1, harness_kind: 'reminder' };
+        } else {
+          yield record;
+        }
+      }
+      return null;
+    },
+  };
+  assert.equal(buildAppIndex({ dbPath, DatabaseImpl: LocalTestDb, providerRegistry: createProviderRegistry([legacy]) }).complete, true);
+
+  const dbBefore = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(createQueryApi(dbBefore).search('relay_backfill_token').length, 0, 'v5 legacy row was hidden as meta');
+  dbBefore.close();
+
+  assert.equal(buildAppIndex({ dbPath, DatabaseImpl: LocalTestDb, providerRegistry: createProviderRegistry([current]) }).complete, true);
+
+  const dbAfter = new DatabaseSync(dbPath, { readOnly: true });
+  const apiAfter = createQueryApi(dbAfter);
+  assert.equal(apiAfter.search('relay_backfill_token').length, 1, 'v6 marker bump re-parses relay into searchable text');
+  assert.equal(apiAfter.search('kickoff_marker_token').length, 0, 'kickoff remains meta/reminder after v6 re-parse');
+  assert.equal(apiAfter.search('kickoff_marker_token', { includeMeta: true }).length, 1);
+  assert.ok(dbAfter.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__deepseek_canonical_transcript_v6__'));
+  dbAfter.close();
 });

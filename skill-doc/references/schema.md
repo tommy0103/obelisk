@@ -34,6 +34,8 @@ schema.
   messages (`is_sidechain=1`, `agent_id` = the subagent's `deepseek:` id), and
   their `total_tokens` are derived at query time from sidechain message usage
   (ADR-0010) rather than stored.
+- DS Bot rows use `source='dsbot'`; session IDs are prefixed with `dsbot:` and
+  share the DeepSeek Harness tree layout.
 - Omit `source` filters unless provider provenance matters.
 - Codex child threads are represented through `subagents`; Codex may not have
   Claude-style workflow rows.
@@ -76,7 +78,7 @@ One row per root session.
 | `version` | Provider CLI/app version |
 | `message_count` | Visible canonical messages; inactive and hidden records are excluded |
 | `jsonl_path` | Source JSONL path |
-| `source` | Provider ID: `claude`, `codex`, `deepseek`, `kimi`, `omp`, or `pi` |
+| `source` | Provider ID: `claude`, `codex`, `deepseek`, `kimi`, `omp`, or `pi` (plus `dsbot` and other built-in sources) |
 | `started_by` | `agent` when the source says a sub-agent created the session; its user messages are then tasks, not a person's prompts. NULL: not stated, or indexed before the column existed |
 
 ### `messages`
@@ -102,7 +104,7 @@ Core evidence table.
 | `cwd` | Working directory at message time |
 | `skill` | Skill that generated the response, if known |
 | `turn_duration_ms` | Wall-clock duration for the turn |
-| `source` | Provider ID: `claude`, `codex`, `deepseek`, `kimi`, `omp`, or `pi` |
+| `source` | Provider ID: `claude`, `codex`, `deepseek`, `kimi`, `omp`, or `pi` (plus `dsbot` and other built-in sources) |
 
 `content_type='tool_use'` is only a marker. Tool-call details live in
 `tool_calls`. `content_type='tool_result'` marks provider-emitted tool-result

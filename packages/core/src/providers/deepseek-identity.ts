@@ -18,8 +18,8 @@ export function deepseekProjectScope(cwd: unknown): string {
 }
 
 /** Return the canonical Obelisk session/member id inside one DeepSeek project scope. */
-export function canonicalDeepseekTreeSessionId(nativeSessionId: string, scope: string): string {
-  return `deepseek:${encodeURIComponent(nativeSessionId)}:${scope}`
+export function canonicalDeepseekTreeSessionId(nativeSessionId: string, scope: string, source = 'deepseek'): string {
+  return `${source}:${encodeURIComponent(nativeSessionId)}:${scope}`
 }
 
 /** Return one assistant uuid from an already-canonical DeepSeek member id. */
@@ -39,9 +39,10 @@ export function canonicalDeepseekMemberAssistantMessageUuid(
   turn: unknown,
   step: unknown,
   kind: DeepseekAssistantMessageKind,
+  source = 'deepseek',
 ): string {
   return canonicalDeepseekAssistantMessageUuid(
-    canonicalDeepseekTreeSessionId(memberNativeSessionId, scope),
+    canonicalDeepseekTreeSessionId(memberNativeSessionId, scope, source),
     turn,
     step,
     kind,

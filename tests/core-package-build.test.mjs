@@ -33,6 +33,14 @@ test('build:core emits an importable package with its schema resource', async ()
   assert.equal(typeof copilot.createCopilotProvider, 'function');
   assert.equal(copilot.createCopilotProvider().descriptor.id, 'copilot');
 
+  const dsbot = await import(`${pathToFileURL(join(coreDist, 'providers', 'dsbot.js')).href}?test=${Date.now()}`);
+  assert.equal(typeof dsbot.createDsBotProvider, 'function');
+  assert.equal(dsbot.createDsBotProvider().descriptor.id, 'dsbot');
+
+  const dsbotExport = await import('@obelisk/core/providers/dsbot');
+  assert.equal(typeof dsbotExport.createDsBotProvider, 'function');
+  assert.equal(dsbotExport.createDsBotProvider().descriptor.id, 'dsbot');
+
   const usf = await import('@obelisk/core/usf');
   const assembled = usf.assembleUsf([{
     kind: 'message', uuid: 'package-usf', session_id: 'package-session', role: 'user',

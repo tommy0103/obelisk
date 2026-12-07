@@ -306,8 +306,12 @@ export function createConfiguredBuiltinProviderRuntime(
     roots,
     registry: createProviderRegistry(configured.list().map((provider) => {
       if (roots[provider.name] !== undefined) return provider;
+      const explicitRoot = hasExplicitProviderRoot(persisted, provider.name);
+      if (provider.name === 'dsbot' && !explicitRoot && provider.descriptor.requiresExplicitRoot === true) {
+        return provider;
+      }
       const reason = (provider.name === 'claude' ? claudeConfig.invalidReason : undefined)
-        ?? provider.descriptor.rootResolutionReason
+        ?? (explicitRoot && provider.name === 'dsbot' ? undefined : provider.descriptor.rootResolutionReason)
         ?? (provider.name === 'codex' && codexInvalidArray
           ? 'Configured codex roots must be a non-empty list of absolute or ~-prefixed paths'
           : `Configured ${provider.name} root must be absolute or start with ~`);
