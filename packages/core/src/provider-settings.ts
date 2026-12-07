@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, normalize, resolve } from 'node:path';
 
 import {
+  canonicalProviderRoot,
   createBuiltinProviderRegistry,
   type BuiltinProviderRoots,
 } from './providers/builtins.ts';
@@ -300,14 +301,39 @@ export function createConfiguredBuiltinProviderRuntime(
       claudeSourceRoots,
       claudeDefaultRoot,
       codexRoots: codexConfiguredRoots,
+      dedupeDsbotRoot: false,
     },
   );
+  const dsbotExplicitRoot = hasExplicitProviderRoot(persisted, 'dsbot');
+  const deepseekRoot = roots['deepseek'];
+  const dsbotRoot = roots['dsbot']
+    ?? (dsbotExplicitRoot ? undefined : defaults.get('dsbot')?.descriptor.defaultRoot);
+  const dsbotDuplicatesDeepseekRoot = deepseekRoot !== undefined
+    && dsbotRoot !== undefined
+    && canonicalProviderRoot(deepseekRoot) === canonicalProviderRoot(dsbotRoot);
+  const duplicateDsbotReason = `DS Bot root resolves to the same directory as DeepSeek Harness (${deepseekRoot})`;
   return {
     roots,
     registry: createProviderRegistry(configured.list().map((provider) => {
-      if (roots[provider.name] !== undefined) return provider;
       const explicitRoot = hasExplicitProviderRoot(persisted, provider.name);
-      if (provider.name === 'dsbot' && !explicitRoot) return provider;
+      if (provider.name === 'dsbot') {
+        if (dsbotDuplicatesDeepseekRoot) {
+          return {
+            ...provider,
+            descriptor: {
+              ...provider.descriptor,
+              requiresExplicitRoot: true,
+              rootResolutionReason: duplicateDsbotReason,
+            },
+            watchHints: () => [],
+            watchTargets: () => [],
+            discover: () => [],
+          };
+        }
+        if (roots['dsbot'] !== undefined || !dsbotExplicitRoot) return provider;
+      } else if (roots[provider.name] !== undefined) {
+        return provider;
+      }
       const reason = (provider.name === 'claude' ? claudeConfig.invalidReason : undefined)
         ?? (explicitRoot && provider.name === 'dsbot' ? undefined : provider.descriptor.rootResolutionReason)
         ?? (provider.name === 'codex' && codexInvalidArray

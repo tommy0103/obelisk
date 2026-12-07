@@ -24,7 +24,7 @@ import { createProviderRegistry, type ProviderRegistry } from './registry.ts';
 
 import type { ProviderAdapter } from './types.ts';
 
-function canonicalProviderRoot(rootDir: string): string {
+export function canonicalProviderRoot(rootDir: string): string {
   try {
     return realpathSync(rootDir);
   } catch {
@@ -52,6 +52,7 @@ export function createBuiltinProviderRegistry(
     openOpencodeDatabase,
     openDevinDatabase,
     openAntigravityDatabase,
+    dedupeDsbotRoot = true,
   }: {
     homeDir?: string;
     codexHomeDir?: string;
@@ -68,6 +69,7 @@ export function createBuiltinProviderRegistry(
     openOpencodeDatabase?: OpencodeDatabaseOpener;
     openDevinDatabase?: DevinDatabaseOpener;
     openAntigravityDatabase?: AntigravityDatabaseOpener;
+    dedupeDsbotRoot?: boolean;
   } = {},
 ): ProviderRegistry {
   const fallbackClaudeDefault = homeDir ? join(homeDir, '.claude') : undefined;
@@ -76,8 +78,9 @@ export function createBuiltinProviderRegistry(
     : (roots['claude'] ?? claudeDefaultRoot ?? fallbackClaudeDefault);
   const deepseekProvider = createDeepseekProvider({ rootDir: roots['deepseek'], homeDir });
   const dsbotProvider = createDsBotProvider({ rootDir: roots['dsbot'], homeDir });
-  const duplicateDsbotRoot = canonicalProviderRoot(deepseekProvider.descriptor.defaultRoot)
-    === canonicalProviderRoot(dsbotProvider.descriptor.defaultRoot);
+  const duplicateDsbotRoot = dedupeDsbotRoot
+    && canonicalProviderRoot(deepseekProvider.descriptor.defaultRoot)
+      === canonicalProviderRoot(dsbotProvider.descriptor.defaultRoot);
   const effectiveDsbotProvider: ProviderAdapter = duplicateDsbotRoot
     ? {
       ...dsbotProvider,

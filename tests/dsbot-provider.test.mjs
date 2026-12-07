@@ -435,6 +435,59 @@ test('createConfiguredBuiltinProviderRuntime converges default symlink and expli
   }
 });
 
+test('dsbot stays enabled when an invalid deepseek root shares its default physical directory', () => {
+  const dir = makeTempDir('obelisk-dsbot-disabled-deepseek-');
+  const fakeHome = join(dir, 'home');
+  const dshSessions = join(fakeHome, '.dsh', 'sessions');
+  const dsbotDefault = join(fakeHome, '.ds-bot', 'sessions');
+  const dbPath = join(dir, 'index.sqlite');
+  const baseRoots = Object.fromEntries(
+    createBuiltinProviderRegistry().catalog()
+      .filter((provider) => provider.id !== 'deepseek' && provider.id !== 'dsbot')
+      .map((provider) => [provider.id, join(dir, 'unused-roots', provider.id)]),
+  );
+  mkdirSync(join(fakeHome, '.ds-bot'), { recursive: true });
+  cpSync(FIXTURES_ROOT, dshSessions, { recursive: true });
+  symlinkSync(dshSessions, dsbotDefault, 'dir');
+
+  const priorDshHome = process.env.DSH_HOME;
+  delete process.env.DSH_HOME;
+  try {
+    const runtime = createConfiguredBuiltinProviderRuntime(
+      { providerRoots: { deepseek: '' } },
+      { homeDir: fakeHome, baseRoots },
+    );
+    assert.equal(runtime.roots.deepseek, undefined);
+    assert.equal(runtime.roots.dsbot, undefined);
+    const dsbot = runtime.registry.get('dsbot');
+    assert.ok(dsbot);
+    assert.notEqual(dsbot.descriptor.requiresExplicitRoot, true);
+    assert.equal(dsbot.discover({ lastCursor: () => null }).length, 2);
+
+    assert.equal(buildAppIndex({ dbPath, DatabaseImpl: TestDatabase, providerRegistry: runtime.registry }).complete, true);
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'dsbot'").get().count, 2);
+      assert.equal(db.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'deepseek'").get().count, 0);
+    } finally {
+      db.close();
+    }
+
+    const explicitRuntime = createConfiguredBuiltinProviderRuntime(
+      { providerRoots: { deepseek: '', dsbot: dsbotDefault } },
+      { homeDir: fakeHome, baseRoots },
+    );
+    assert.equal(explicitRuntime.roots.dsbot, dsbotDefault);
+    const explicitDsbot = explicitRuntime.registry.get('dsbot');
+    assert.ok(explicitDsbot);
+    assert.notEqual(explicitDsbot.descriptor.requiresExplicitRoot, true);
+    assert.equal(explicitDsbot.discover({ lastCursor: () => null }).length, 2);
+  } finally {
+    if (priorDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = priorDshHome;
+  }
+});
+
 test('deepseek v5->v6 marker replay backfills relayed messages while preserving dsbot sessions', () => {
   const dir = makeTempDir('obelisk-dsbot-v5-v6-');
   const dshDir = join(dir, 'dsh-sessions');
