@@ -9,6 +9,7 @@ import {
   canonicalProviderRoot,
   createBuiltinProviderRegistry,
   type BuiltinProviderRoots,
+  type CanonicalRootResolver,
 } from './providers/builtins.ts';
 import {
   createProviderRegistry,
@@ -251,6 +252,7 @@ export function createConfiguredBuiltinProviderRuntime(
     openOpencodeDatabase,
     openDevinDatabase,
     openAntigravityDatabase,
+    resolveCanonicalRoot = canonicalProviderRoot,
   }: {
     homeDir?: string;
     codexHomeDir?: string;
@@ -264,9 +266,10 @@ export function createConfiguredBuiltinProviderRuntime(
     openOpencodeDatabase?: OpencodeDatabaseOpener;
     openDevinDatabase?: DevinDatabaseOpener;
     openAntigravityDatabase?: AntigravityDatabaseOpener;
+    resolveCanonicalRoot?: CanonicalRootResolver;
   } = {},
 ): { roots: Record<string, string>; registry: ProviderRegistry } {
-  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase });
+  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase, resolveCanonicalRoot });
   const roots = resolveProviderRoots(defaults, persisted, { homeDir, codexHomeDir });
   const codexConfiguredRoots = resolveCodexConfiguredRoots(persisted, { homeDir: codexHomeDir });
   const codexInvalidArray = (
@@ -302,6 +305,7 @@ export function createConfiguredBuiltinProviderRuntime(
       claudeDefaultRoot,
       codexRoots: codexConfiguredRoots,
       dedupeDsbotRoot: false,
+      resolveCanonicalRoot,
     },
   );
   const dsbotExplicitRoot = hasExplicitProviderRoot(persisted, 'dsbot');
@@ -310,7 +314,7 @@ export function createConfiguredBuiltinProviderRuntime(
     ?? (dsbotExplicitRoot ? undefined : defaults.get('dsbot')?.descriptor.defaultRoot);
   const dsbotDuplicatesDeepseekRoot = deepseekRoot !== undefined
     && dsbotRoot !== undefined
-    && canonicalProviderRoot(deepseekRoot) === canonicalProviderRoot(dsbotRoot);
+    && resolveCanonicalRoot(deepseekRoot) === resolveCanonicalRoot(dsbotRoot);
   const duplicateDsbotReason = `DS Bot root resolves to the same directory as DeepSeek Harness (${deepseekRoot})`;
   return {
     roots,

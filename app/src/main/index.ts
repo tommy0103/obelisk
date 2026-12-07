@@ -99,8 +99,22 @@ function acquireAppWriterLease(dbPath: string, waitMs = 0) {
   });
 }
 
+const canonicalRootCache = new Map<string, string>();
+
+function resolveCanonicalRoot(rootDir: string): string {
+  const cached = canonicalRootCache.get(rootDir);
+  if (cached !== undefined) return cached;
+  const resolved = path.resolve(rootDir);
+  void fs.promises.realpath(rootDir).then(
+    realPath => { canonicalRootCache.set(rootDir, realPath); },
+    () => { canonicalRootCache.set(rootDir, resolved); },
+  );
+  return resolved;
+}
+
 function getRuntimePaths(persisted = loadPersistedSettings()) {
   const runtime = createConfiguredBuiltinProviderRuntime(persisted, {
+    resolveCanonicalRoot,
     baseRoots: {
       claude: DEFAULT_CLAUDE_DIR,
     },
@@ -822,7 +836,7 @@ ipcMain.handle('settings:set', (_, key, value) => updateLifecycle.mutate(() => {
 
     const knownLegacyRootChanged = createBuiltinProviderRegistry({
       claude: DEFAULT_CLAUDE_DIR,
-    }).catalog().some((provider) => key === `${provider.id}Dir`);
+    }, { resolveCanonicalRoot }).catalog().some((provider) => key === `${provider.id}Dir`);
     if (providerRootChanged || knownLegacyRootChanged) {
       await stopIndexerServiceAndWait();
       const paths = getRuntimePaths(persisted);
