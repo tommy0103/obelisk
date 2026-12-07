@@ -108,6 +108,8 @@ export interface DshFamilyConfig {
   readonly indexVersionMarker: string;
 }
 
+// v6 replays stored DSH sessions whose bot relay rows became default-searchable;
+// without the bump the mtime short-circuit leaves those rows hidden (ADR-0014).
 const DEEPSEEK_CANONICAL_TRANSCRIPT_MARKER = '__deepseek_canonical_transcript_v6__';
 
 // Upstream canonical artifact basename (DSH session-format/src/filename.ts):

@@ -17,7 +17,11 @@ export function deepseekProjectScope(cwd: unknown): string {
   return createHash('sha256').update('deepseek-cwd-v1\0').update(normalized).digest('hex')
 }
 
-/** Return the canonical Obelisk session/member id inside one DeepSeek project scope. */
+/**
+ * Return the canonical Obelisk session/member id inside one DeepSeek-family
+ * project scope. `source` names a sibling provider in the same DSH format
+ * family (DS Bot passes `dsbot`); the default keeps DSH plugin ids unchanged.
+ */
 export function canonicalDeepseekTreeSessionId(nativeSessionId: string, scope: string, source = 'deepseek'): string {
   return `${source}:${encodeURIComponent(nativeSessionId)}:${scope}`
 }
@@ -32,7 +36,7 @@ export function canonicalDeepseekAssistantMessageUuid(
   return `${memberId}:t${turn}:s${step}:${kind}`
 }
 
-/** Return the canonical Obelisk assistant uuid for one DeepSeek tree member. */
+/** Return the canonical Obelisk assistant uuid for one DeepSeek-family tree member. */
 export function canonicalDeepseekMemberAssistantMessageUuid(
   memberNativeSessionId: string,
   scope: string,

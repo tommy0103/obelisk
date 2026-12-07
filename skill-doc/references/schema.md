@@ -78,7 +78,7 @@ One row per root session.
 | `version` | Provider CLI/app version |
 | `message_count` | Visible canonical messages; inactive and hidden records are excluded |
 | `jsonl_path` | Source JSONL path |
-| `source` | Provider ID: `claude`, `codex`, `deepseek`, `kimi`, `omp`, or `pi` (plus `dsbot` and other built-in sources) |
+| `source` | Provider ID such as `claude`, `codex`, `deepseek`, or `dsbot` |
 | `started_by` | `agent` when the source says a sub-agent created the session; its user messages are then tasks, not a person's prompts. NULL: not stated, or indexed before the column existed |
 
 ### `messages`
@@ -104,7 +104,7 @@ Core evidence table.
 | `cwd` | Working directory at message time |
 | `skill` | Skill that generated the response, if known |
 | `turn_duration_ms` | Wall-clock duration for the turn |
-| `source` | Provider ID: `claude`, `codex`, `deepseek`, `kimi`, `omp`, or `pi` (plus `dsbot` and other built-in sources) |
+| `source` | Provider ID such as `claude`, `codex`, `deepseek`, or `dsbot` |
 
 `content_type='tool_use'` is only a marker. Tool-call details live in
 `tool_calls`. `content_type='tool_result'` marks provider-emitted tool-result

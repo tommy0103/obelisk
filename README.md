@@ -248,9 +248,10 @@ rows that normal queries omit; supported query helpers can opt in with
 | Claude Code | The source does not attest rewind or current-leaf state |
 | Codex | Sessions have no branching semantics |
 
-Non-default locations — a Pi `--session-dir`, an OMP custom root, a DS Bot directory (`providerRoots.dsbot`), an OpenCode
-data root (an explicit configured root overrides `$OPENCODE_DB`), the VS Code
-Insiders `User` directory — can be selected in the app's **Settings**.
+Non-default locations — a Pi `--session-dir`, an OMP custom root, a DS Bot
+directory (`providerRoots.dsbot`), an OpenCode data root (an explicit
+configured root overrides `$OPENCODE_DB`), the VS Code Insiders `User`
+directory — can be selected in the app's **Settings**.
 
 To index multiple Claude Code configuration directories (for example,
 separate `CLAUDE_CONFIG_DIR` profiles), set `providerRoots.claude` in

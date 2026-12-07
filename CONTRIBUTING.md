@@ -184,8 +184,11 @@ interactions, or the full Electron suites.
   leaves old-format rows in the database forever. A bump replays every session
   of that provider on the user's machine, which can be tens of gigabytes, so do
   not bump for a change that only labels records more precisely (a new nullable
-  field, a finer `is_meta` or `harness_kind`): stored rows stay valid, and a
-  session picks the change up the next time it is parsed.
+  field, or a finer `harness_kind` that leaves `is_meta` alone): stored rows
+  stay valid, and a session picks the change up the next time it is parsed. Do
+  bump when an `is_meta` change moves stored rows into or out of default
+  retrieval, because only replay makes them searchable (or hides them) without
+  waiting for each session to change.
 - **Say what the harness wrote with `harness_kind`.** `is_meta` only decides
   whether a message is in default retrieval; a provider may keep a
   harness-written message retrievable (`is_meta: 0`) and still name it. A whole
