@@ -844,9 +844,9 @@ function createQueryApi(
 
   const querySessions = (optsOrN?: QueryOptions | number | string, defaultLimit = 50) => {
     const opts = normalizeOpts(optsOrN, 'sessionId');
-    const { limit = defaultLimit, sessionId, sessions: sessionIds, ...filters } = opts;
+    const { limit = defaultLimit, sessionId, sessions: sessionIds, project, after, before, branch, source } = opts;
     assertNonNegativeLimit(limit, 'sessions() limit');
-    const { where, params } = buildWhere(filters, { sessionId: 's.id', project: 's.project', timestamp: 's.started_at', branch: 's.git_branch', source: 's.source' });
+    const { where, params } = buildWhere({ project, after, before, branch, source }, { sessionId: 's.id', project: 's.project', timestamp: 's.started_at', branch: 's.git_branch', source: 's.source' });
     const refs = [...(sessionId ? [sessionId] : []), ...(sessionIds ?? [])];
     // Resolve within the requested scope, retaining exact-ID precedence globally.
     const resolvedWhere = refs.length ? `${where} AND s.id IN (
