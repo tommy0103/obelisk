@@ -374,6 +374,7 @@ test('main process watches every root declared by the built-in provider registry
       { kind: 'tree', path: join(home, '.dsh', 'sessions') },
       { kind: 'file', path: join(defaultDevinRoot({ homeDir: home }), 'sessions.db') },
       { kind: 'file', path: join(defaultDevinRoot({ homeDir: home }), 'sessions.db-wal') },
+      { kind: 'tree', path: join(home, '.ds-bot', 'sessions') },
       { kind: 'file', path: join(home, '.hermes', 'state.db') },
       { kind: 'file', path: join(home, '.hermes', 'state.db-wal') },
       { kind: 'tree', path: join(home, '.hermes', 'profiles'), fileNames: ['state.db', 'state.db-wal'] },

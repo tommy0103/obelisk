@@ -9,7 +9,7 @@
 [![version](https://img.shields.io/github/v/tag/tommy0103/obelisk?label=version&style=flat-square)](https://github.com/tommy0103/obelisk/releases)
 [![license](https://img.shields.io/badge/license-AGPL--3.0-blue.svg?style=flat-square)](LICENSE)
 
-Past Antigravity, Antigravity CLI, Claude Code, Codex, GitHub Copilot, DeepSeek Harness, Devin, Hermes Agent, Kiro, Kimi Code, OMP, OpenCode, Pi, and ZCode sessions -- queryable by your agent, browsable by you.
+Past Antigravity, Antigravity CLI, Claude Code, Codex, GitHub Copilot, DeepSeek Harness, Devin, DS Bot, Hermes Agent, Kiro, Kimi Code, OMP, OpenCode, Pi, and ZCode sessions -- queryable by your agent, browsable by you.
 
 **English** · [中文](README.zh-CN.md)
 
@@ -200,7 +200,7 @@ where the source tool has the concept:
 | **Sessions** | Title, project, timestamps, git branch, source | all providers |
 | **Messages** | Full text, model, token usage, parent chain | all providers |
 | **Tool calls** | Tool name, input, file paths | all providers |
-| **Subagents** | Agent type, description, full conversation | Claude Code, Codex, DeepSeek Harness, Devin, Hermes Agent, Kiro V3, Kimi Code, OpenCode, ZCode |
+| **Subagents** | Agent type, description, full conversation | Claude Code, Codex, DeepSeek Harness, Devin, DS Bot, Hermes Agent, Kiro V3, Kimi Code, OpenCode, ZCode |
 | **Summaries** | Session summaries emitted by the provider | Devin, Kiro V3, Kimi Code, MiniMax Code, OpenCode |
 | **Workflows** | Workflow script, result, and per-agent transcripts | Claude Code |
 | **Memories** | Conclusions linked to source sessions | registered markdown files |
@@ -222,6 +222,7 @@ non-Claude IDs are provider-prefixed so they cannot collide.
 | GitHub Copilot | VS Code `User` data roots (Chronicle store + workspace transcripts) |
 | DeepSeek Harness | `~/.dsh/sessions` (or `$DSH_HOME/sessions`) |
 | Devin | `~/.local/share/devin/cli/sessions.db` (or `$XDG_DATA_HOME/devin/cli`; `%APPDATA%\devin\cli` on Windows), shared by Devin CLI and Desktop |
+| DS Bot | `~/.ds-bot/sessions` (override via `providerRoots.dsbot` in `settings.json`) |
 | Hermes Agent | `~/.hermes/state.db` (or `$HERMES_HOME/state.db`) |
 | Kiro | `~/.kiro/sessions` and the platform `kiro-cli/data.sqlite3` store |
 | Kimi Code | `~/.kimi-code/sessions` (or `$KIMI_CODE_HOME/sessions`) |
@@ -247,9 +248,10 @@ rows that normal queries omit; supported query helpers can opt in with
 | Claude Code | The source does not attest rewind or current-leaf state |
 | Codex | Sessions have no branching semantics |
 
-Non-default locations — a Pi `--session-dir`, an OMP custom root, an OpenCode
-data root (an explicit configured root overrides `$OPENCODE_DB`), the VS Code
-Insiders `User` directory — can be selected in the app's **Settings**.
+Non-default locations — a Pi `--session-dir`, an OMP custom root, a DS Bot
+directory (`providerRoots.dsbot`), an OpenCode data root (an explicit
+configured root overrides `$OPENCODE_DB`), the VS Code Insiders `User`
+directory — can be selected in the app's **Settings**.
 
 To index multiple Claude Code configuration directories (for example,
 separate `CLAUDE_CONFIG_DIR` profiles), set `providerRoots.claude` in

@@ -214,3 +214,17 @@ last-good trees via the shared snapshot contract in ADR-0001; historical
 checkpoints remain identity evidence while per-unit replay is pending. Current
 and historical ownership are reconciled as described in ADR-0011. This combines
 with the v4 projection amendment above; v5 is the first unsupported generation.
+
+**Amendment (2026-12-07): DS Bot family sharing and v6 relay visibility.**
+DS Bot standalone sessions (`~/.ds-bot/sessions`) share the v0–v4 DSH format
+family via `createDshProvider()` under `source = 'dsbot'` (marker
+`__dsbot_canonical_transcript_v1__`, with `source`-scoped session/message
+identities and a same-physical-directory guard against `deepseek`). For both
+`deepseek` and `dsbot`, `user/message` rows with `source.kind === 'bot'` and
+`source.form === 'relay'` are kept in default retrieval (`is_meta: 0,
+harness_kind: 'other'`) unless `role === 'kickoff'`, `silent === true`, or
+`role === 'secret'` (which remain `is_meta: 1, harness_kind: 'reminder'`).
+`DEEPSEEK_CANONICAL_TRANSCRIPT_MARKER` advances from
+`__deepseek_canonical_transcript_v5__` to `__deepseek_canonical_transcript_v6__`
+so previously indexed DSH plugin sessions replay their `is_meta` 1 → 0 rows
+while keeping the v2 cursor encoding unchanged.

@@ -18,6 +18,7 @@
     "./providers/copilot": "./dist/providers/copilot.js",
     "./providers/deepseek": "./dist/providers/deepseek.js",
     "./providers/deepseek-identity": "./dist/providers/deepseek-identity.js",
+    "./providers/dsbot": "./dist/providers/dsbot.js",
     "./providers/kimi": "./dist/providers/kimi.js",
     "./providers/kiro": "./dist/providers/kiro.js",
     "./providers/omp": "./dist/providers/omp.js",
