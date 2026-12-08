@@ -198,8 +198,29 @@ function sameCodexRootPath(a: string, b: string): boolean {
 
 const CODEX_ZST_CURSOR_TAG = 'codex-zst-v2';
 const CODEX_ZST_LEGACY_CURSOR_TAG = 'codex-zst-v1';
+const CODEX_ZST_META_CURSOR_TAG = ':codex-zst-meta-v1:';
 const CODEX_BASIC_CURSOR_TAG = 'codex-basic-v2';
 const CODEX_STORE_CURSOR_TAG = ':codex-store-v1:';
+
+type CodexZstCursorMeta =
+  | { kind: 'empty' }
+  | { kind: 'guardian' }
+  | { kind: 'child'; threadRawId: string; parentThreadId: string }
+  | {
+    kind: 'root';
+    threadRawId: string;
+    project: string | null;
+    startedAt: string | null;
+    endedAt: string | null;
+    gitBranch: string | null;
+    version: string | null;
+    threadTitle: string | null;
+  };
+
+type CodexZstMetaParseResult =
+  | { status: 'absent' }
+  | { status: 'invalid' }
+  | { status: 'valid'; meta: CodexZstCursorMeta };
 
 interface CodexDirectoryIdentity {
   readonly dev: string;
@@ -277,6 +298,64 @@ function decodeStrictBase64Url(payload: unknown): Buffer | null {
   return decoded.toString('base64url') === payload ? decoded : null;
 }
 
+function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
+  if (cursor === null) return { status: 'absent' };
+  if (parseCodexStore(cursor).status === 'invalid') return { status: 'invalid' };
+  const withoutStore = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!;
+  if (!withoutStore.includes(CODEX_ZST_META_CURSOR_TAG)) return { status: 'absent' };
+  const parts = withoutStore.split(CODEX_ZST_META_CURSOR_TAG);
+  if (parts.length !== 2 || parts[1]!.length === 0) return { status: 'invalid' };
+  const decoded = decodeStrictBase64Url(parts[1]!);
+  if (decoded === null) return { status: 'invalid' };
+  try {
+    const value: unknown = JSON.parse(decoded.toString('utf8'));
+    if (!isRecord(value)) return { status: 'invalid' };
+    const keys = Object.keys(value);
+    if (value.kind === 'empty' && keys.length === 1) return { status: 'valid', meta: { kind: 'empty' } };
+    if (value.kind === 'guardian' && keys.length === 1) return { status: 'valid', meta: { kind: 'guardian' } };
+    if (value.kind === 'child' && keys.length === 3) {
+      if (typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
+        || typeof value.parentThreadId !== 'string' || value.parentThreadId.length === 0) {
+        return { status: 'invalid' };
+      }
+      return {
+        status: 'valid',
+        meta: { kind: 'child', threadRawId: value.threadRawId, parentThreadId: value.parentThreadId },
+      };
+    }
+    if (value.kind === 'root' && keys.length === 8) {
+      if (typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
+        || !nullableString(value.project)
+        || !nullableString(value.startedAt)
+        || !nullableString(value.endedAt)
+        || !nullableString(value.gitBranch)
+        || !nullableString(value.version)
+        || !nullableString(value.threadTitle)) {
+        return { status: 'invalid' };
+      }
+      return {
+        status: 'valid',
+        meta: {
+          kind: 'root',
+          threadRawId: value.threadRawId,
+          project: value.project,
+          startedAt: value.startedAt,
+          endedAt: value.endedAt,
+          gitBranch: value.gitBranch,
+          version: value.version,
+          threadTitle: value.threadTitle,
+        },
+      };
+    }
+  } catch { /* malformed compressed cursor metadata: fail closed */ }
+  return { status: 'invalid' };
+}
+
+function decodeCodexZstMeta(cursor: Cursor): CodexZstCursorMeta | null {
+  const parsed = parseCodexZstMeta(cursor);
+  return parsed.status === 'valid' ? parsed.meta : null;
+}
+
 function parseCodexStore(cursor: Cursor): CodexStoreParseResult {
   if (cursor === null || !cursor.includes(CODEX_STORE_CURSOR_TAG)) return { status: 'absent' };
   const parts = cursor.split(CODEX_STORE_CURSOR_TAG);
@@ -322,7 +401,12 @@ function codexStoreSuffix(
   })).toString('base64url');
 }
 
-function encodeCodexZstCursor(stat: CodexStats, completeLines: number, rootScope: string | null = null): string {
+function encodeCodexZstCursor(
+  stat: CodexStats,
+  completeLines: number,
+  rootScope: string | null = null,
+  meta?: CodexZstCursorMeta,
+): string {
   const parts = [
     stat.mtimeMs,
     completeLines,
@@ -333,7 +417,9 @@ function encodeCodexZstCursor(stat: CodexStats, completeLines: number, rootScope
     stat.devExact,
   ];
   if (rootScope !== null) parts.push(rootScope);
-  return parts.join(':');
+  const base = parts.join(':');
+  if (meta === undefined) return base;
+  return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify(meta)).toString('base64url')}`;
 }
 
 // Cursor format: `${mtime}:${lines}:${completeLineOffset}:${ctimeMs}:${ino}`.
@@ -342,7 +428,14 @@ function encodeCodexZstCursor(stat: CodexStats, completeLines: number, rootScope
 // is now the safe restart offset, not the current EOF.
 function codexCursorSignatureDiffers(cursor: string, filePath: string, expectedRootScope: string | null = null): boolean {
   const stat = codexStatSync(filePath);
-  const parts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
+  const withoutStore = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!;
+  const zstMetaParsed = parseCodexZstMeta(cursor);
+  if (zstMetaParsed.status === 'invalid') return true;
+  if (zstMetaParsed.status === 'valid' && !isCodexCompressedPath(filePath)) return true;
+  const zstBase = zstMetaParsed.status === 'valid'
+    ? withoutStore.split(CODEX_ZST_META_CURSOR_TAG)[0]!
+    : withoutStore;
+  const parts = zstBase.split(':');
   if (parts[5] === CODEX_BASIC_CURSOR_TAG) {
     const validLength = expectedRootScope === null ? parts.length === 7 : parts.length === 8;
     return !validLength
@@ -356,12 +449,14 @@ function codexCursorSignatureDiffers(cursor: string, filePath: string, expectedR
   if (isCodexCompressedPath(filePath)) {
     const validLength = expectedRootScope === null ? parts.length === 7 : parts.length === 8;
     const exactFormat = parts[5] === CODEX_ZST_CURSOR_TAG;
+    const invalidZstMeta = zstMetaParsed.status === 'valid' && !exactFormat;
     const legacyUnsafeIdentity = parts[5] === CODEX_ZST_LEGACY_CURSOR_TAG
       && (!safeLegacyIdentity(parts[6]!) || !safeLegacyIdentity(parts[4]!));
     const cursorScope = parts[7] ?? null;
     return !validLength
       || cursorScope !== expectedRootScope
       || (!exactFormat && parts[5] !== CODEX_ZST_LEGACY_CURSOR_TAG)
+      || invalidZstMeta
       || !Number.isSafeInteger(Number(parts[1]))
       || Number(parts[1]) < 0
       || Number(parts[0]) !== stat.mtimeMs
@@ -475,6 +570,8 @@ interface CodexFileIdentity {
   readonly birthtimeNs?: string;
   readonly verifiedCursor?: DecodedCodexCursor | null;
   readonly decodedCursor?: DecodedCodexCursor | null;
+  readonly zstMeta?: CodexZstCursorMeta | null;
+  readonly rootScope?: string | null;
   readonly compressed?: boolean;
   readonly basic?: boolean;
   readonly exact: boolean;
@@ -482,9 +579,16 @@ interface CodexFileIdentity {
 
 function codexFileIdentity(cursor: Cursor): CodexFileIdentity | null {
   if (cursor === null) return null;
-  const base = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!;
+  const zstMetaParsed = parseCodexZstMeta(cursor);
+  if (zstMetaParsed.status === 'invalid') return null;
+  const withoutStore = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!;
+  const base = zstMetaParsed.status === 'valid'
+    ? withoutStore.split(CODEX_ZST_META_CURSOR_TAG)[0]!
+    : withoutStore;
   const parts = base.split(':');
+  if (zstMetaParsed.status === 'valid' && parts[5] !== CODEX_ZST_CURSOR_TAG) return null;
   const compressed = parts[5] === CODEX_ZST_CURSOR_TAG || parts[5] === CODEX_ZST_LEGACY_CURSOR_TAG;
+  if (compressed && parts.length !== 7 && parts.length !== 8) return null;
   if (parts[5] === CODEX_BASIC_CURSOR_TAG) {
     const size = Number(parts[2]);
     return {
@@ -511,6 +615,10 @@ function codexFileIdentity(cursor: Cursor): CodexFileIdentity | null {
     ...(usableBirthtimeNs(state?.sourceBirthtimeNs) ? { birthtimeNs: state.sourceBirthtimeNs } : {}),
     verifiedCursor: state?.verifiedPrefix ? state : null,
     decodedCursor: state,
+    ...(compressed ? {
+      zstMeta: zstMetaParsed.status === 'valid' ? zstMetaParsed.meta : null,
+      rootScope: parts.length === 8 ? parts[7]! : null,
+    } : {}),
     compressed,
     basic: false,
     exact,
@@ -752,13 +860,24 @@ function verifyCodexMemberContinuity(
       || (stat.birthtimeMs > 0 && stat.birthtimeMs > identity.ctime)) {
       return { status: 'mismatch', reason: 'unverified' };
     }
+    if (identity.zstMeta?.kind === 'empty') {
+      return { status: 'mismatch', reason: 'unverified' };
+    }
     let info: ReturnType<typeof readCodexRolloutInfo>;
     try {
       info = cachedRolloutInfo ?? readCodexRolloutInfo(filePath);
     } catch (error) {
       return { status: 'mismatch', reason: 'error', error };
     }
-    if (!verifyRolloutThread(info, null, null, expectedRootScope)) {
+    if (identity.zstMeta?.kind === 'guardian' && info.guardian === null) {
+      return { status: 'mismatch', reason: 'unverified' };
+    }
+    const priorThreadRawId = identity.zstMeta && (identity.zstMeta.kind === 'root' || identity.zstMeta.kind === 'child')
+      ? identity.zstMeta.threadRawId
+      : null;
+    const priorParentId = identity.zstMeta?.kind === 'child' ? identity.zstMeta.parentThreadId : null;
+    const priorScope = identity.rootScope === undefined ? expectedRootScope : identity.rootScope;
+    if (!verifyRolloutThread(info, priorThreadRawId, priorParentId, priorScope)) {
       return { status: 'mismatch', reason: 'unverified' };
     }
     return { status: 'device-shifted', stat, identity, rolloutInfo: info };
@@ -852,6 +971,7 @@ function discoverAtRoot(
     quarantinedSessionIds: initialQuarantinedSessionIds = new Set<string>(),
     isCensusPass = false,
     storeSuffix,
+    censusTargetSessionIds,
   }: {
     usesRootSet?: boolean; aliases?: readonly string[]; homeDir?: string; recoveredRoots?: ReadonlyMap<string, string>;
     retainedBareRoots?: ReadonlySet<string>;
@@ -862,15 +982,21 @@ function discoverAtRoot(
     quarantinedSessionIds?: ReadonlySet<string>;
     isCensusPass?: boolean;
     storeSuffix?: string;
+    censusTargetSessionIds?: ReadonlySet<string>;
   } = {},
 ): IndexUnit[] {
   const [sessionsDir, archivedSessionsDir] = codexTranscriptDirs(rootDir);
   const indexedList = ctx.indexedSessions?.() ?? [];
   const indexedBySessionId = new Map(indexedList.map(session => [session.sessionId, session]));
   const canonical = (p: string) => normalize(p).replace(/\.zst$/, '');
+  let pass1ReadIncomplete = false;
+  const reportPass1ReadIssue = (issue: { path: string; error: string }): void => {
+    pass1ReadIncomplete = true;
+    ctx.reportIncompleteInventory?.(issue);
+  };
   const rootStatus = checkDirStatus(rootDir);
   if (rootStatus !== 'exists' && rootStatus !== 'missing') {
-    ctx.reportIncompleteInventory?.(sourceInventoryIssue(rootDir, rootStatus.error));
+    reportPass1ReadIssue(sourceInventoryIssue(rootDir, rootStatus.error));
     return [];
   }
   if (rootStatus === 'missing') {
@@ -878,26 +1004,26 @@ function discoverAtRoot(
       ? indexedList.some((s) => pathInside(rootDir, s.jsonlPath) || (rootScope !== null && s.sessionId.startsWith(`codex:${rootScope}:`)))
       : indexedList.length > 0;
     if (hasPrior || (usesRootSet && hasUnresolvedCodexAlias(rootDir))) {
-      ctx.reportIncompleteInventory?.({ path: sessionsDir, error: 'Source folder is unavailable' });
+      reportPass1ReadIssue({ path: sessionsDir, error: 'Source folder is unavailable' });
     }
     return [];
   }
   const sessionsStatus = checkDirStatus(sessionsDir);
   if (sessionsStatus !== 'exists' && sessionsStatus !== 'missing') {
-    ctx.reportIncompleteInventory?.(sourceInventoryIssue(sessionsDir, sessionsStatus.error));
+    reportPass1ReadIssue(sourceInventoryIssue(sessionsDir, sessionsStatus.error));
   } else if (sessionsStatus === 'missing') {
     const hasPriorInSessions = usesRootSet
       ? indexedList.some((s) => pathInside(sessionsDir, s.jsonlPath))
       : indexedList.length > 0;
     if (hasPriorInSessions) {
-      ctx.reportIncompleteInventory?.({ path: sessionsDir, error: 'Source folder is unavailable' });
+      reportPass1ReadIssue({ path: sessionsDir, error: 'Source folder is unavailable' });
     }
   }
   const archivedStatus = checkDirStatus(archivedSessionsDir);
   if (archivedStatus !== 'exists' && archivedStatus !== 'missing') {
-    ctx.reportIncompleteInventory?.(sourceInventoryIssue(archivedSessionsDir, archivedStatus.error));
+    reportPass1ReadIssue(sourceInventoryIssue(archivedSessionsDir, archivedStatus.error));
   } else if (archivedStatus === 'missing' && indexedList.some((s) => pathInside(archivedSessionsDir, s.jsonlPath))) {
-    ctx.reportIncompleteInventory?.({ path: archivedSessionsDir, error: 'Source folder is unavailable' });
+    reportPass1ReadIssue({ path: archivedSessionsDir, error: 'Source folder is unavailable' });
   }
 
   const sessionIndexPath = normalize(join(rootDir, 'session_index.jsonl'));
@@ -1102,12 +1228,121 @@ function discoverAtRoot(
     }
     ctx.reportIncompleteInventory?.(issue);
   };
+  const indexedIdsByExactPath = new Map<string, string[]>();
+  for (const session of indexedList) {
+    const ids = indexedIdsByExactPath.get(session.jsonlPath) ?? [];
+    ids.push(session.sessionId);
+    indexedIdsByExactPath.set(session.jsonlPath, ids);
+  }
+  const buildCensusUnit = (filePath: string, info: ReturnType<typeof readCodexRolloutInfo>): IndexUnit => {
+    const rawId = info.meta ? codexRawId(info.meta.id) : null;
+    const parentId = info.meta ? codexParentThreadId(info.meta) : null;
+    const indexedEntry = rawId ? sessionIndex.get(rawId) : undefined;
+    const sessionId = info.guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '';
+    return {
+      key: filePath,
+      sessionId,
+      meta: {
+        source: 'codex',
+        guardian: info.guardian !== null,
+        parentThreadId: parentId,
+        threadRawId: rawId,
+        rootScope,
+        storeSuffix,
+        legacyGuardian: undefined,
+        indexedTitle: indexedEntry?.title,
+        indexedUpdatedAt: indexedEntry?.updatedAt,
+        sessionIndexChanged: false,
+        guardChildProjection: false,
+      },
+    };
+  };
+  const collectTargetFamilyUnits = (
+    targetSessionIds: ReadonlySet<string>,
+    {
+      pass1Evaluated = new Map<string, { unit: IndexUnit | null; readFailed: boolean }>(),
+      allTargetsGuaranteedChildless = false,
+      reportIssue,
+    }: {
+      pass1Evaluated?: ReadonlyMap<string, { unit: IndexUnit | null; readFailed: boolean }>;
+      allTargetsGuaranteedChildless?: boolean;
+      reportIssue: (issue: { path: string; error: string }) => void;
+    },
+  ): IndexUnit[] => {
+    const matched: IndexUnit[] = [];
+    for (const transcriptDir of codexTranscriptDirs(rootDir)) {
+      for (const file of discoverCodexJsonlFiles(transcriptDir, reportIssue)) {
+        const cached = pass1Evaluated.get(file.path);
+        if (cached !== undefined) {
+          if (cached.unit !== null && targetSessionIds.has(cached.unit.sessionId)) {
+            matched.push(cached.unit);
+          }
+          continue;
+        }
+        const cursor = ctx.lastCursor(file.path);
+        let unchangedSource = false;
+        if (cursor !== null) {
+          try {
+            unchangedSource = !codexCursorSignatureDiffers(cursor, file.path, rootScope);
+          } catch {
+            // Fall through so unreadable/vanished paths still report incomplete inventory.
+            unchangedSource = false;
+          }
+        }
+        if (unchangedSource && cursor !== null) {
+          const checkpoint = decodeCodexCursor(cursor);
+          if (checkpoint !== null) {
+            const parentId = codexParentThreadId(checkpoint.meta);
+            const cachedSessionId = codexDbId(parentId || checkpoint.threadRawId, rootScope) ?? '';
+            if (!targetSessionIds.has(cachedSessionId)) continue;
+          } else {
+            const rawParts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
+            if (rawParts[5] === CODEX_BASIC_CURSOR_TAG) continue;
+            if (isCodexCompressedPath(file.path)) {
+              const zstMeta = decodeCodexZstMeta(cursor);
+              if (zstMeta !== null) {
+                if (zstMeta.kind === 'empty' || zstMeta.kind === 'guardian') continue;
+                const cachedSessionId = codexDbId(
+                  zstMeta.kind === 'child' ? zstMeta.parentThreadId : zstMeta.threadRawId,
+                  rootScope,
+                ) ?? '';
+                if (!targetSessionIds.has(cachedSessionId)) continue;
+              } else {
+                const exactIds = indexedIdsByExactPath.get(file.path);
+                if (exactIds !== undefined && exactIds.length > 0) {
+                  if (exactIds.every(id => !targetSessionIds.has(id))) continue;
+                } else if (allTargetsGuaranteedChildless) {
+                  continue;
+                }
+              }
+            }
+          }
+        }
+        let info: ReturnType<typeof readCodexRolloutInfo>;
+        try {
+          info = readCodexRolloutInfo(file.path);
+        } catch (error) {
+          reportIssue(sourceInventoryIssue(file.path, error));
+          continue;
+        }
+        const unit = buildCensusUnit(file.path, info);
+        if (targetSessionIds.has(unit.sessionId)) matched.push(unit);
+      }
+    }
+    return matched;
+  };
+  if (censusTargetSessionIds !== undefined) {
+    return collectTargetFamilyUnits(censusTargetSessionIds, {
+      reportIssue: reportPass1ReadIssue,
+    });
+  }
+  const pass1Evaluated = new Map<string, { unit: IndexUnit | null; readFailed: boolean }>();
   const verifiedShiftPaths = new Set<string>();
   const unchangedInventory: { path: string; cursor: Cursor }[] = [];
   const openedPaths = new Set<string>();
   const verifiedContinuityByKey = new Map<string, CodexVerifiedContinuityToken>();
   const rawDiscovered: IndexUnit[] = codexTranscriptDirs(rootDir).flatMap((transcriptDir) => (
-    discoverCodexJsonlFiles(transcriptDir, ctx.reportIncompleteInventory).flatMap<IndexUnit>((file) => {
+    discoverCodexJsonlFiles(transcriptDir, reportPass1ReadIssue).flatMap<IndexUnit>((file) => {
       const fileChanged = changedFiles.has(normalize(file.path));
       const scopeMigration = forcedMigrationPaths.has(canonical(file.path)) || historicalAliasesByPath.has(canonical(file.path));
       if (ctx.changedPaths !== undefined && !sessionIndexChanged && !fileChanged && !scopeMigration
@@ -1146,6 +1381,27 @@ function discoverAtRoot(
             },
           }];
         }
+        const rawParts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
+        if (rawParts[5] === CODEX_BASIC_CURSOR_TAG) return [];
+        if (isCodexCompressedPath(file.path)) {
+          const zstMeta = decodeCodexZstMeta(cursor);
+          if (zstMeta !== null) {
+            if (zstMeta.kind !== 'root') return [];
+            const indexed = sessionIndex.get(zstMeta.threadRawId);
+            return [{
+              key: file.path,
+              sessionId: codexDbId(zstMeta.threadRawId, rootScope) ?? '',
+              meta: {
+                source: 'codex', guardian: false, parentThreadId: null, threadRawId: zstMeta.threadRawId,
+                rootScope,
+                storeSuffix,
+                indexedTitle: indexed?.title,
+                indexedUpdatedAt: indexed?.updatedAt,
+                sessionIndexChanged: true,
+              },
+            }];
+          }
+        }
       }
       // Skip unchanged files before paying for guardian detection: guardian
       // status is content-derived, so a file whose cursor signature still
@@ -1172,7 +1428,10 @@ function discoverAtRoot(
         openedPaths.add(file.path);
         guardian = info.guardian;
         meta = info.meta;
+        pass1Evaluated.set(file.path, { unit: buildCensusUnit(file.path, info), readFailed: false });
       } catch (error) {
+        pass1ReadIncomplete = true;
+        pass1Evaluated.set(file.path, { unit: null, readFailed: true });
         if (!isCensusPass && priorCursor !== null) {
           quarantineSession(fallbackSessionIds, sourceInventoryIssue(file.path, error));
         } else {
@@ -1319,6 +1578,21 @@ function discoverAtRoot(
         const list = unchangedMembersBySession.get(sessionId) ?? [];
         list.push({ path, rawId, parentId });
         unchangedMembersBySession.set(sessionId, list);
+      } else if (isCodexCompressedPath(path)) {
+        const zstMeta = decodeCodexZstMeta(cursor);
+        if (zstMeta !== null) {
+          if (zstMeta.kind === 'empty' || zstMeta.kind === 'guardian') continue;
+          const rawId = zstMeta.threadRawId;
+          const parentId = zstMeta.kind === 'child' ? zstMeta.parentThreadId : null;
+          const sessionId = codexDbId(parentId || rawId, rootScope) ?? '';
+          if (!sessionId || quarantinedSessionIds.has(sessionId)) continue;
+          recordReadableMember(sessionId, rawId, parentId);
+          const list = unchangedMembersBySession.get(sessionId) ?? [];
+          list.push({ path, rawId, parentId });
+          unchangedMembersBySession.set(sessionId, list);
+        } else {
+          unchangedOpaquePaths.push(path);
+        }
       } else {
         unchangedOpaquePaths.push(path);
       }
@@ -1463,16 +1737,27 @@ function discoverAtRoot(
     transitions.set(unit.sessionId, transition);
   }
   if (transitions.size === 0) return discovered;
-  let censusComplete = true;
-  const complete = discoverAtRoot(rootDir, rootScope, {
-    ...ctx, changedPaths: undefined, lastCursor: () => null, previousCursor: undefined, indexedSessions: () => [],
-    reportIncompleteInventory: issue => {
+  const targetSessionIds = new Set(transitions.keys());
+  const provenanceIds = new Set<string>(targetSessionIds);
+  for (const { unitKeys, retractSessionIds } of transitions.values()) {
+    for (const id of retractSessionIds) provenanceIds.add(id);
+    for (const key of unitKeys) {
+      for (const alias of historicalAliasesByPath.get(canonical(key)) ?? []) provenanceIds.add(alias.sessionId);
+    }
+  }
+  const allTargetsGuaranteedChildless = ctx.indexedSessions !== undefined
+    && [...provenanceIds].every(id => {
+      const priorSession = indexed.get(id);
+      return priorSession !== undefined && (priorSession.memberSessionIds?.length ?? 0) === 0;
+    });
+  let censusComplete = !pass1ReadIncomplete;
+  const complete = collectTargetFamilyUnits(targetSessionIds, {
+    pass1Evaluated,
+    allTargetsGuaranteedChildless,
+    reportIssue: issue => {
       censusComplete = false;
       ctx.reportIncompleteInventory?.(issue);
     },
-  }, {
-    usesRootSet, aliases, homeDir, retainedBareRoots, verifiedStoreIdentities,
-    dirContinuity, allowLegacyDeviceShift, isCensusPass: true, storeSuffix,
   });
   const remaining = discovered.filter(unit => !transitions.has(unit.sessionId));
   const families = new Map<string, IndexUnit[]>();
@@ -2059,10 +2344,33 @@ export function* parse(
   }
   if (compressed && !sourceMeta?.guardian && _cursor !== null && !codexCursorSignatureDiffers(_cursor, unit.key, rootScope)) {
     if (sourceMeta?.sessionIndexChanged) {
-      // The archive did not change, but session_index.jsonl is a separate
-      // metadata source. Read a fresh snapshot for native-title precedence and
-      // bounds, then publish only its root aggregate. Replaying its deletion
-      // or messages would retract unchanged child contributions.
+      const zstMeta = decodeCodexZstMeta(_cursor);
+      if (zstMeta !== null) {
+        if (zstMeta.kind !== 'root') return _cursor;
+        const rawIndexedMeta = unit.meta as { indexedTitle?: string; indexedUpdatedAt?: string | null } | undefined;
+        const indexedUpdatedAt = normalizeTranscriptTimestamp(rawIndexedMeta?.indexedUpdatedAt);
+        const endedAt = indexedUpdatedAt && (!zstMeta.endedAt || indexedUpdatedAt > zstMeta.endedAt)
+          ? indexedUpdatedAt
+          : zstMeta.endedAt;
+        yield {
+          kind: 'session',
+          id: codexDbId(zstMeta.threadRawId, rootScope) as string,
+          title: zstMeta.threadTitle ?? rawIndexedMeta?.indexedTitle ?? null,
+          project: zstMeta.project,
+          started_at: zstMeta.startedAt,
+          ended_at: endedAt,
+          git_branch: zstMeta.gitBranch,
+          version: zstMeta.version,
+          message_count: 0,
+          countMode: 'delta',
+          jsonl_path: unit.key,
+          source: 'codex',
+        };
+        return _cursor;
+      }
+      // Legacy codex-zst-v2 cursor without embedded metadata: fall back to a
+      // fresh snapshot for native-title precedence and bounds, publishing only
+      // its root aggregate so unchanged child contributions stay intact.
       for (const record of parse(unit, null, metrics, testHooks)) {
         if (record.kind === 'session') {
           yield { ...record, message_count: 0, countMode: 'delta' };
@@ -2440,11 +2748,11 @@ export function* parse(
   for (const key of eventMessageKeys) bloomAdd(eventMessageBloom, key);
   const previous = fast ? prior : null;
   const userMessageEvents = sawUserMessageEvent || previous?.userMessageEvents === true;
-  const basicCursor = compressed
-    ? encodeCodexZstCursor(stat, completeLineCount, rootScope)
-    : `${stat.mtimeMs}:${completeLineCount}:${completeLineOffset}:${stat.ctimeMs}:${stat.inoExact}:${CODEX_BASIC_CURSOR_TAG}:${stat.devExact}${rootScope === null ? '' : `:${rootScope}`}`;
+  const basicCursor = (kind: 'empty' | 'guardian'): string => (compressed
+    ? encodeCodexZstCursor(stat, completeLineCount, rootScope, { kind })
+    : `${stat.mtimeMs}:${completeLineCount}:${completeLineOffset}:${stat.ctimeMs}:${stat.inoExact}:${CODEX_BASIC_CURSOR_TAG}:${stat.devExact}${rootScope === null ? '' : `:${rootScope}`}`);
   const capturedMeta = metaRecord as { lineNum: number; obj: any } | null;
-  if (capturedMeta === null) return basicCursor;
+  if (capturedMeta === null) return basicCursor('empty');
 
   const rawMeta = capturedMeta.obj.payload as Record<string, any>;
   const meta = checkpointMeta(rawMeta);
@@ -2455,7 +2763,7 @@ export function* parse(
     // deletes rows where that value is `agent_id`, while preserving the shared
     // parent session and sibling/root contributions.
     yield { kind: 'delete-session', sessionId: codexDbId(threadRawId, rootScope) as string };
-    return basicCursor;
+    return basicCursor('guardian');
   }
 
   const parentRawId = codexParentThreadId(meta);
@@ -2492,6 +2800,7 @@ export function* parse(
   const emittedMessageUuids = new Set<string>();
   const initialTimestamp = normalizeTranscriptTimestamp(meta.timestamp || capturedMeta.obj.timestamp);
   const indexedUpdatedAt = indexedMeta?.indexedUpdatedAt ?? null;
+  let rolloutEndedAt = previous?.endedAt ?? initialTimestamp;
   const sm = {
     started_at: previous?.startedAt ?? initialTimestamp,
     ended_at: previous?.endedAt ?? initialTimestamp,
@@ -2517,6 +2826,7 @@ export function* parse(
     if (!ts) return;
     if (!sm.started_at || ts < sm.started_at) sm.started_at = ts;
     if (!sm.ended_at || ts > sm.ended_at) sm.ended_at = ts;
+    if (!rolloutEndedAt || ts > rolloutEndedAt) rolloutEndedAt = ts;
   };
 
   const insertMessage = ({ uuid, type, role, text = null, contentType = 'text', timestamp, isMeta = 0 }: {
@@ -2730,7 +3040,23 @@ export function* parse(
 
   const checkpointSize = completeLineOffset;
   const outCursor = compressed
-    ? encodeCodexZstCursor(stat, completeLineCount, rootScope)
+    ? encodeCodexZstCursor(
+      stat,
+      completeLineCount,
+      rootScope,
+      parentRawId
+        ? { kind: 'child', threadRawId, parentThreadId: parentRawId }
+        : {
+          kind: 'root',
+          threadRawId,
+          project,
+          startedAt: sm.started_at,
+          endedAt: rolloutEndedAt,
+          gitBranch: sm.git_branch,
+          version: sm.version,
+          threadTitle: sm.threadTitle,
+        },
+    )
     : encodeCodexCursor(stat, completeLineCount, checkpointSize, {
         v: CODEX_CURSOR_STATE_VERSION,
         threadRawId,
@@ -3496,7 +3822,14 @@ export function createCodexProvider({
         }));
       }
       entries = entries.filter(entry => !blockedRoots.has(codexPathKey(entry.rootDir)));
-      const discoverEntry = (entry: CodexRootEntry, discoveryContext: DiscoverContext, isCensusPass = false) => {
+      const discoverEntry = (
+        entry: CodexRootEntry,
+        discoveryContext: DiscoverContext,
+        { isCensusPass = false, censusTargetSessionIds }: {
+          isCensusPass?: boolean;
+          censusTargetSessionIds?: ReadonlySet<string>;
+        } = {},
+      ) => {
         const entryKey = codexPathKey(entry.rootDir);
         const identity = knownEntries.get(entryKey);
         const pruned = identity == null ? undefined : prunedAliasesByIdentity.get(identity);
@@ -3522,6 +3855,7 @@ export function createCodexProvider({
           allowLegacyDeviceShift,
           quarantinedSessionIds: quarantinedSessionsByRoot.get(entryKey) ?? new Set<string>(),
           isCensusPass,
+          censusTargetSessionIds,
           storeSuffix: codexStoreSuffix(
             identity,
             [...aliases],
@@ -3564,10 +3898,8 @@ export function createCodexProvider({
           .flatMap((entry) => discoverEntry(entry, {
             ...ctx,
             changedPaths: undefined,
-            lastCursor: () => null,
             previousCursor: undefined,
-            indexedSessions: () => [],
-          }, true))
+          }, { isCensusPass: true, censusTargetSessionIds: retractedIds }))
           .filter((unit) => retractedIds.has(unit.sessionId))
         : [];
       const reclaimedBareParents = new Set(bareReplays.flatMap(unit => {

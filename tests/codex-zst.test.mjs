@@ -185,10 +185,16 @@ test('parse() produces identical canonical records for plain and compressed roll
 
   assert.deepEqual(normalize(plainRes.values), normalize(zstRes.values));
 
-  // Verify zst cursor format: mtime:lines:size:ctimeMs:ino:codex-zst-v2:dev
-  const parts = zstRes.ret.split(':');
+  // Verify zst cursor format: mtime:lines:size:ctimeMs:ino:codex-zst-v2:dev[:codex-zst-meta-v1:<b64>]
+  const [baseCursor, metaEncoded] = zstRes.ret.split(':codex-zst-meta-v1:');
+  const parts = baseCursor.split(':');
   assert.equal(parts.length, 7);
   assert.equal(parts[5], 'codex-zst-v2');
+  assert.ok(metaEncoded, 'compressed cursor carries compact rollout metadata');
+  const zstMeta = JSON.parse(Buffer.from(metaEncoded, 'base64url').toString('utf8'));
+  assert.equal(zstMeta.kind, 'root');
+  assert.equal(zstMeta.threadRawId, META.id);
+  assert.equal(zstMeta.project, '-proj');
 
   // ADR-0007 verification: direct assembly equals SQLite round-trip
   const db = freshDb();
@@ -838,4 +844,356 @@ test('a frame whose output exactly fills the decode block delivers every line on
   assert.equal(lines.length, count);
   assert.equal(lines[0], line);
   assert.equal(lines[count - 1], line);
+});
+
+test('archive transition census skips unrelated unchanged .jsonl.zst archives while preserving target family and incomplete-inventory checks', async t => {
+  const root = makeTempDir('obelisk-codex-zst-census-prune-');
+  const dir = join(root, 'sessions', '2026', '06', '10');
+  mkdirSync(dir, { recursive: true });
+
+  const targetParentId = '019ed100-0000-7000-8000-000000000001';
+  const targetChildId = '019ed100-0000-7000-8000-000000000002';
+  const otherParentId = '019ed100-0000-7000-8000-000000000003';
+  const otherChildId = '019ed100-0000-7000-8000-000000000004';
+  const guardianId = '019ed100-0000-7000-8000-000000000005';
+  const soloId = '019ed100-0000-7000-8000-000000000006';
+
+  const targetPlain = join(dir, `rollout-${targetParentId}.jsonl`);
+  const targetZst = `${targetPlain}.zst`;
+  const targetChildZst = join(dir, `rollout-${targetChildId}.jsonl.zst`);
+  const otherRootZst = join(dir, `rollout-${otherParentId}.jsonl.zst`);
+  const otherChildZst = join(dir, `rollout-${otherChildId}.jsonl.zst`);
+  const guardianZst = join(dir, `rollout-${guardianId}.jsonl.zst`);
+  const soloPlain = join(dir, `rollout-${soloId}.jsonl`);
+  const soloZst = `${soloPlain}.zst`;
+
+  const makeLines = (id, extra = {}) => [
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id, cwd: '/proj', cli_version: '1.0', ...extra } },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: `prompt-${id}` } },
+  ];
+
+  const targetBytes = writePlainRollout(targetPlain, makeLines(targetParentId));
+  writeCompressedRollout(targetChildZst, makeLines(targetChildId, {
+    source: { subagent: { thread_spawn: { parent_thread_id: targetParentId, agent_role: 'worker' } } },
+  }));
+  writeCompressedRollout(otherRootZst, makeLines(otherParentId));
+  writeCompressedRollout(otherChildZst, makeLines(otherChildId, {
+    source: { subagent: { thread_spawn: { parent_thread_id: otherParentId, agent_role: 'worker' } } },
+  }));
+  writeCompressedRollout(guardianZst, makeLines(guardianId, {
+    thread_source: 'subagent',
+    source: { subagent: { other: 'guardian' } },
+  }));
+  const soloBytes = writePlainRollout(soloPlain, makeLines(soloId));
+
+  const opened = [];
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      ...fs,
+      openSync: (filePath, ...rest) => {
+        opened.push(String(filePath));
+        return fs.openSync(filePath, ...rest);
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+  const { createCodexProvider: mockProvider } = await import('../packages/core/src/providers/codex.ts?census-prune');
+
+  const db = freshDb();
+  const provider = mockProvider({ rootDir: root });
+  const registry = createProviderRegistry([provider]);
+  const run = (changedPaths) => {
+    const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+
+  try {
+    run();
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, 3);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM subagents').get().n, 2);
+
+    // 1. Archive transition WITH subagents: must include targetChildZst atomically
+    //    without opening any unrelated unchanged .jsonl.zst archive.
+    writeFileSync(targetZst, zstdCompressSync(targetBytes));
+    unlinkSync(targetPlain);
+    opened.length = 0;
+    const planWithChild = createProviderIndexPlan(db, registry, {
+      changedPaths: [targetPlain, targetZst],
+      readMode: 'strict',
+    });
+    assert.equal(planWithChild.incompleteProviders.size, 0);
+    assert.deepEqual(
+      planWithChild.items.map(item => item.unit.key).sort(),
+      [targetChildZst, targetZst].sort(),
+      'transition plans the complete target family',
+    );
+    assert.equal(planWithChild.items[0].unit.atomicGroup, planWithChild.items[1].unit.atomicGroup);
+    assert.equal(opened.includes(otherRootZst), false, 'unrelated root archive is not opened');
+    assert.equal(opened.includes(otherChildZst), false, 'unrelated child archive is not opened');
+    assert.equal(opened.includes(guardianZst), false, 'unrelated guardian archive is not opened');
+    db.exec('BEGIN');
+    indexProviderPlanStrict({ db, plan: planWithChild });
+    db.exec('COMMIT');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM subagents WHERE session_id=?').get(`codex:${targetParentId}`).n, 1);
+
+    // 2. Legacy metadata-less codex-zst-v2 cursors: a childless archive transition
+    //    still skips unrelated unchanged legacy archives.
+    for (const legacyPath of [otherRootZst, otherChildZst, guardianZst]) {
+      const row = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(legacyPath);
+      const stripped = row.cursor.replace(/:codex-zst-meta-v1:[^:]+/, '');
+      assert.equal(stripped.includes(':codex-zst-meta-v1:'), false);
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(stripped, legacyPath);
+    }
+    writeFileSync(soloZst, zstdCompressSync(soloBytes));
+    unlinkSync(soloPlain);
+    opened.length = 0;
+    const soloPlan = createProviderIndexPlan(db, registry, {
+      changedPaths: [soloPlain, soloZst],
+      readMode: 'strict',
+    });
+    assert.equal(soloPlan.incompleteProviders.size, 0);
+    assert.deepEqual(soloPlan.items.map(item => item.unit.key), [soloZst]);
+    assert.equal(opened.includes(otherRootZst), false, 'legacy unrelated root archive is not opened');
+    assert.equal(opened.includes(otherChildZst), false, 'legacy unrelated child archive is not opened for childless target');
+    assert.equal(opened.includes(guardianZst), false, 'legacy unrelated guardian archive is not opened for childless target');
+
+    // 3. Fail-closed safety: a modified/corrupted file outside changedPaths is still
+    //    detected during census and withholds root replacement.
+    writeFileSync(otherRootZst, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00]));
+    const unsafePlan = createProviderIndexPlan(db, registry, {
+      changedPaths: [soloPlain, soloZst],
+      readMode: 'strict',
+    });
+    assert.ok(unsafePlan.incompleteProviders.has('codex'));
+    assert.equal(unsafePlan.items.some(item => item.unit.sessionId === `codex:${soloId}`), false);
+  } finally {
+    db.close();
+  }
+});
+
+test('session_index.jsonl refresh updates unchanged compressed roots without decompressing archives', async t => {
+  const root = makeTempDir('obelisk-codex-zst-session-index-');
+  const dir = join(root, 'sessions', '2026', '06', '10');
+  mkdirSync(dir, { recursive: true });
+
+  const parentId = '019ed200-0000-7000-8000-000000000001';
+  const nativeId = '019ed200-0000-7000-8000-000000000002';
+  const childId = '019ed200-0000-7000-8000-000000000003';
+  const guardianId = '019ed200-0000-7000-8000-000000000004';
+
+  const parentZst = join(dir, `rollout-${parentId}.jsonl.zst`);
+  const nativeZst = join(dir, `rollout-${nativeId}.jsonl.zst`);
+  const childZst = join(dir, `rollout-${childId}.jsonl.zst`);
+  const guardianZst = join(dir, `rollout-${guardianId}.jsonl.zst`);
+
+  writeCompressedRollout(parentZst, [
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id: parentId, cwd: '/proj', cli_version: '1.0' } },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:05Z', payload: { type: 'user_message', message: 'hello' } },
+  ]);
+  writeCompressedRollout(nativeZst, [
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id: nativeId, cwd: '/proj', cli_version: '1.0' } },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'thread_name_updated', thread_name: 'Native Rollout Title' } },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:02Z', payload: { type: 'user_message', message: 'hi' } },
+  ]);
+  writeCompressedRollout(childZst, [
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-10T10:00:02Z',
+      payload: { id: childId, cwd: '/proj', source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_role: 'worker' } } } },
+    },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:03Z', payload: { type: 'user_message', message: 'child' } },
+  ]);
+  writeCompressedRollout(guardianZst, [
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id: guardianId, thread_source: 'subagent', source: { subagent: { other: 'guardian' } } } },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'review' } },
+  ]);
+
+  const opened = [];
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      ...fs,
+      openSync: (filePath, ...rest) => {
+        opened.push(String(filePath));
+        return fs.openSync(filePath, ...rest);
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+  const { createCodexProvider: mockProvider, createCodexParseMetrics: mockMetrics } = await import('../packages/core/src/providers/codex.ts?zst-session-index');
+
+  const provider = mockProvider({ rootDir: root });
+  const db = freshDb();
+  const cursors = new Map();
+  try {
+    for (const unit of provider.discover({ lastCursor: () => null })) {
+      cursors.set(unit.key, persist(db, unit, provider.parse(unit, null)));
+    }
+
+    const sessionIndexPath = join(root, 'session_index.jsonl');
+    writeFileSync(sessionIndexPath, [
+      JSON.stringify({ id: parentId, thread_name: 'Indexed Title', updated_at: '2026-06-10T12:00:00Z' }),
+      JSON.stringify({ id: nativeId, thread_name: 'Ignored Over Native', updated_at: '2026-06-10T13:00:00Z' }),
+      '',
+    ].join('\n'));
+
+    opened.length = 0;
+    const units = provider.discover({
+      lastCursor: key => cursors.get(key) ?? null,
+      changedPaths: [sessionIndexPath],
+    });
+    assert.deepEqual(units.map(u => u.key).sort(), [nativeZst, parentZst].sort(), 'child and guardian archives are skipped');
+    assert.equal(opened.some(p => p.endsWith('.jsonl.zst')), false, 'discovery opens zero compressed archives');
+
+    for (const unit of units) {
+      const metrics = mockMetrics();
+      const prevCursor = cursors.get(unit.key);
+      const nextCursor = persist(db, unit, provider.parse(unit, prevCursor, metrics));
+      assert.equal(nextCursor, prevCursor, 'metadata-only refresh preserves cursor');
+      assert.equal(metrics.sourceBytesRead, 0, 'metadata-only refresh reads zero archive bytes');
+    }
+    assert.equal(opened.some(p => p.endsWith('.jsonl.zst')), false, 'parse opens zero compressed archives');
+
+    const parentRow = db.prepare('SELECT title, ended_at, message_count FROM sessions WHERE id=?').get(`codex:${parentId}`);
+    assert.equal(parentRow.title, 'Indexed Title');
+    assert.equal(parentRow.ended_at, '2026-06-10T12:00:00.000Z');
+    assert.equal(parentRow.message_count, 1);
+    const nativeRow = db.prepare('SELECT title, ended_at FROM sessions WHERE id=?').get(`codex:${nativeId}`);
+    assert.equal(nativeRow.title, 'Native Rollout Title', 'native thread_name_updated wins over session_index');
+    assert.equal(nativeRow.ended_at, '2026-06-10T13:00:00.000Z');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM subagents WHERE session_id=?').get(`codex:${parentId}`).n, 1);
+
+    // Malformed, non-canonical base64url, duplicate-tag, and extra-key :codex-zst-meta-v1: suffixes
+    // all fail closed in discovery and verified raw lookup.
+    const origCursor = cursors.get(parentZst);
+    const metaMatch = origCursor.match(/:codex-zst-meta-v1:([^:]+)/);
+    assert.ok(metaMatch);
+    const validB64 = metaMatch[1];
+    const decodedObj = JSON.parse(Buffer.from(validB64, 'base64url').toString('utf8'));
+    const extraKeyB64 = Buffer.from(JSON.stringify({ ...decodedObj, extra: true })).toString('base64url');
+    // Flip the lowest unused padding bit on a 2-mod-4 base64url payload (non-canonical encoding)
+    const emptyB64 = Buffer.from(JSON.stringify({ kind: 'empty' })).toString('base64url');
+    const b64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const lastIdx = b64Alphabet.indexOf(emptyB64[emptyB64.length - 1]);
+    const nonCanonicalB64 = emptyB64.slice(0, -1) + b64Alphabet[lastIdx ^ 1];
+    assert.notEqual(Buffer.from(nonCanonicalB64, 'base64url').toString('base64url'), nonCanonicalB64);
+
+    const invalidCursors = [
+      origCursor.replace(/:codex-zst-meta-v1:[^:]+/, ':codex-zst-meta-v1:!!!bad!!!'),
+      origCursor.replace(/:codex-zst-meta-v1:[^:]+/, `:codex-zst-meta-v1:${nonCanonicalB64}`),
+      origCursor.replace(/:codex-zst-meta-v1:[^:]+/, `:codex-zst-meta-v1:${extraKeyB64}`),
+      origCursor.replace(/:codex-zst-meta-v1:[^:]+/, `:codex-zst-meta-v1:${validB64}:codex-zst-meta-v1:${validB64}`),
+    ];
+    for (const badCursor of invalidCursors) {
+      const badUnits = provider.discover({
+        lastCursor: key => (key === parentZst ? badCursor : (cursors.get(key) ?? null)),
+      });
+      assert.deepEqual(badUnits.map(u => u.key), [parentZst], 'invalid zst meta forces re-discovery');
+      const badRaw = provider.raw({
+        agentId: null,
+        messageUuid: `codex:${parentId}:2`,
+        session: { id: `codex:${parentId}`, jsonl_path: parentZst },
+        cursor: badCursor,
+      });
+      assert.equal(badRaw, null, 'invalid zst meta fails closed in verified raw lookup');
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test('device-shifted .jsonl.zst recovery verifies cached :codex-zst-meta-v1: thread identity and fails closed on mismatch', async t => {
+  const root = makeTempDir('obelisk-codex-zst-dev-shift-');
+  const dir = join(root, 'sessions', '2026', '06', '10');
+  mkdirSync(dir, { recursive: true });
+
+  const idA = '019ed300-0000-7000-8000-000000000001';
+  const idB = '019ed300-0000-7000-8000-000000000002';
+  const zstA = join(dir, `rollout-${idA}.jsonl.zst`);
+  const zstB = join(dir, `rollout-${idB}.jsonl.zst`);
+
+  writeCompressedRollout(zstA, [
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id: idA, cwd: '/proj', cli_version: '1.0' } },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'alpha' } },
+  ]);
+  writeCompressedRollout(zstB, [
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id: idB, cwd: '/proj', cli_version: '1.0' } },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'bravo' } },
+  ]);
+
+  let devOffset = 0n;
+  const shiftStat = (st) => {
+    if (devOffset === 0n) return st;
+    if (typeof st.dev === 'bigint') {
+      const shifted = Object.create(Object.getPrototypeOf(st));
+      Object.defineProperties(shifted, Object.getOwnPropertyDescriptors(st));
+      Object.defineProperty(shifted, 'dev', { value: st.dev + devOffset, configurable: true, enumerable: true });
+      if (st.birthtimeNs === 0n) {
+        Object.defineProperty(shifted, 'birthtimeNs', { value: 1_700_000_000_000_000_000n, configurable: true, enumerable: true });
+        Object.defineProperty(shifted, 'birthtimeMs', { value: 1_700_000_000_000, configurable: true, enumerable: true });
+      }
+      return shifted;
+    }
+    return st;
+  };
+  const origStatSync = fs.statSync;
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      ...fs,
+      statSync: (p, opts) => {
+        const st = origStatSync(p, opts);
+        if (String(p).startsWith(root) && opts?.bigint) {
+          const base = st.birthtimeNs === 0n
+            ? (() => {
+              const patched = Object.create(Object.getPrototypeOf(st));
+              Object.defineProperties(patched, Object.getOwnPropertyDescriptors(st));
+              Object.defineProperty(patched, 'birthtimeNs', { value: 1_700_000_000_000_000_000n, configurable: true, enumerable: true });
+              Object.defineProperty(patched, 'birthtimeMs', { value: 1_700_000_000_000, configurable: true, enumerable: true });
+              return patched;
+            })()
+            : st;
+          return shiftStat(base);
+        }
+        return st;
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+  const { createCodexProvider: mockProvider } = await import('../packages/core/src/providers/codex.ts?zst-dev-shift');
+
+  const db = freshDb();
+  const provider = mockProvider({ rootDir: root });
+  const registry = createProviderRegistry([provider]);
+  try {
+    const initPlan = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+    db.exec('BEGIN');
+    indexProviderPlanStrict({ db, plan: initPlan });
+    db.exec('COMMIT');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, 2);
+
+    // Tamper zstB's cached threadRawId in :codex-zst-meta-v1: so it disagrees with the live archive.
+    const rowB = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(zstB);
+    const metaBMatch = rowB.cursor.match(/:codex-zst-meta-v1:([^:]+)/);
+    assert.ok(metaBMatch);
+    const fakeMetaB = {
+      ...JSON.parse(Buffer.from(metaBMatch[1], 'base64url').toString('utf8')),
+      threadRawId: '019ed300-0000-7000-8000-000000000999',
+    };
+    const fakeCursorB = rowB.cursor.replace(
+      /:codex-zst-meta-v1:[^:]+/,
+      `:codex-zst-meta-v1:${Buffer.from(JSON.stringify(fakeMetaB)).toString('base64url')}`,
+    );
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(fakeCursorB, zstB);
+
+    // Simulate APFS volume device-number shift: zstA recovers cleanly, while mismatched zstB is quarantined.
+    devOffset = 77n;
+    const shiftPlan = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+    assert.ok(shiftPlan.items.some(item => item.unit.key === zstA), 'matching zst archive recovers across device shift');
+    assert.equal(shiftPlan.items.some(item => item.unit.key === zstB), false, 'thread-mismatched zst archive is quarantined on device shift');
+    assert.ok(shiftPlan.incompleteProviders.has('codex'));
+  } finally {
+    db.close();
+  }
 });
