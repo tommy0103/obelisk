@@ -6,7 +6,8 @@
 </picture>
 
 [![stars](https://img.shields.io/github/stars/tommy0103/obelisk?style=flat-square)](https://github.com/tommy0103/obelisk/stargazers)
-[![version](https://img.shields.io/github/v/tag/tommy0103/obelisk?label=version&style=flat-square)](https://github.com/tommy0103/obelisk/releases)
+[![Desktop version](https://img.shields.io/github/v/release/tommy0103/obelisk?label=Desktop&style=flat-square)](https://github.com/tommy0103/obelisk/releases)
+[![CLI version](https://img.shields.io/npm/v/%40obelisk-apps%2Fcli?label=CLI&style=flat-square)](https://www.npmjs.com/package/@obelisk-apps/cli)
 [![license](https://img.shields.io/badge/license-AGPL--3.0-blue.svg?style=flat-square)](LICENSE)
 
 你的 Antigravity、Antigravity CLI、Claude Code、Codex、GitHub Copilot、DeepSeek Harness、Devin、DS Bot、Hermes Agent、Kiro、Kimi Code、OMP、OpenCode、Pi、ZCode 历史会话——agent 快速查询，你浏览它们。
