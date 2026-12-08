@@ -58,6 +58,8 @@ interface MessageQueryOptions {
   includeSession?: boolean;
 }
 
+const SESSION_SCOPE_KEYS = ['sessionId', 'sessions', 'project', 'after', 'before', 'branch', 'source'] as const;
+const LIST_OPTION_KEYS = [...SESSION_SCOPE_KEYS, 'limit'] as const;
 const QUERY_OPTION_KEYS = {
   search: [
     'limit', 'sessionId', 'project', 'projectPath', 'after', 'before', 'cwd', 'source',
@@ -69,6 +71,17 @@ const QUERY_OPTION_KEYS = {
   ],
   thread: ['includeMeta', 'includeInactive'],
   fileHistory: ['limit', 'after', 'before', 'source', 'includeInactive'],
+  sessions: LIST_OPTION_KEYS,
+  recent: LIST_OPTION_KEYS,
+  memories: [...LIST_OPTION_KEYS, 'query'],
+  overview: ['project', 'limit', 'projectLimit', 'memoryLimit'],
+  subagents: LIST_OPTION_KEYS,
+  workflows: LIST_OPTION_KEYS,
+  failures: [...LIST_OPTION_KEYS, 'includeInactive'],
+  summaries: [...LIST_OPTION_KEYS, 'includeInactive'],
+  context: ['includeInactive'],
+  trace: ['includeInactive'],
+  raw: ['offset', 'limit', 'includeInactive'],
 } as const;
 
 interface ColumnAliases {
@@ -148,6 +161,11 @@ function assertSupportedOptions(helper: keyof typeof QUERY_OPTION_KEYS, keys: It
   for (const key of keys) {
     if (!allowed.includes(key)) throw new TypeError(`${helper}() does not support option ${key}`);
   }
+}
+
+function assertHelperOptions(helper: keyof typeof QUERY_OPTION_KEYS, opts: object | null): void {
+  if (Array.isArray(opts)) throw new TypeError(`${helper}() does not support array options`);
+  assertSupportedOptions(helper, queryOptionNames(opts));
 }
 
 function assertNonNegativeLimit(value: number, label: string): void {
@@ -682,6 +700,7 @@ function createQueryApi(
 
   // Compatibility helpers retain their full-chain/full-session behavior.
   const context = (uuid: string, opts: QueryOptions = {}) => {
+    assertHelperOptions('context', opts);
     const includeInactive = opts.includeInactive === true;
     const msg = db.prepare('SELECT * FROM messages WHERE uuid=?').get(uuid);
     if (!isQueryableMessage(msg, includeInactive)) return null;
@@ -699,6 +718,7 @@ function createQueryApi(
   };
 
   const trace = (uuid: string, opts: QueryOptions = {}) => {
+    assertHelperOptions('trace', opts);
     const includeInactive = opts.includeInactive === true;
     const message = db.prepare('SELECT * FROM messages WHERE uuid=?').get(uuid);
     if (!isQueryableMessage(message, includeInactive)) return [];
@@ -720,6 +740,7 @@ function createQueryApi(
 
   const subagents = (optsOrSid?: QueryOptions | string) => {
     const opts = normalizeOpts(optsOrSid);
+    assertHelperOptions('subagents', opts);
     const { limit = 100 } = opts;
     assertNonNegativeLimit(limit, 'subagents() limit');
     const needsJoin = opts.project || opts.branch || opts.source;
@@ -741,6 +762,7 @@ function createQueryApi(
 
   const workflows = (optsOrSid?: QueryOptions | string) => {
     const opts = normalizeOpts(optsOrSid);
+    assertHelperOptions('workflows', opts);
     const { limit = 100 } = opts;
     assertNonNegativeLimit(limit, 'workflows() limit');
     const needsJoin = opts.project || opts.branch || opts.source;
@@ -791,6 +813,7 @@ function createQueryApi(
 
   const failures = (optsOrSid?: QueryOptions | string) => {
     const opts = normalizeOpts(optsOrSid);
+    assertHelperOptions('failures', opts);
     const { limit = 50 } = opts;
     assertNonNegativeLimit(limit, 'failures() limit');
     const includeInactive = opts.includeInactive === true;
@@ -842,11 +865,12 @@ function createQueryApi(
     });
   };
 
-  const querySessions = (optsOrN?: QueryOptions | number | string, defaultLimit = 50) => {
+  const querySessions = (optsOrN?: QueryOptions | number | string, defaultLimit = 50, helper: 'sessions' | 'recent' = 'sessions') => {
     const opts = normalizeOpts(optsOrN, 'sessionId');
-    const { limit = defaultLimit, sessionId, sessions: sessionIds, ...filters } = opts;
+    assertHelperOptions(helper, opts);
+    const { limit = defaultLimit, sessionId, sessions: sessionIds, project, after, before, branch, source } = opts;
     assertNonNegativeLimit(limit, 'sessions() limit');
-    const { where, params } = buildWhere(filters, { sessionId: 's.id', project: 's.project', timestamp: 's.started_at', branch: 's.git_branch', source: 's.source' });
+    const { where, params } = buildWhere({ project, after, before, branch, source }, { sessionId: 's.id', project: 's.project', timestamp: 's.started_at', branch: 's.git_branch', source: 's.source' });
     const refs = [...(sessionId ? [sessionId] : []), ...(sessionIds ?? [])];
     // Resolve within the requested scope, retaining exact-ID precedence globally.
     const resolvedWhere = refs.length ? `${where} AND s.id IN (
@@ -865,10 +889,11 @@ function createQueryApi(
   const sessions = (optsOrN?: QueryOptions | number | string) => querySessions(optsOrN, 50);
 
   // Deprecated compatibility alias: shares sessions() option grammar with a 10-row default.
-  const recent = (optsOrN: QueryOptions | number | string = 10) => querySessions(optsOrN, 10);
+  const recent = (optsOrN: QueryOptions | number | string = 10) => querySessions(optsOrN, 10, 'recent');
 
   const summaries = (optsOrSid?: QueryOptions | string) => {
     const opts = normalizeOpts(optsOrSid);
+    assertHelperOptions('summaries', opts);
     const { limit = 100 } = opts;
     assertNonNegativeLimit(limit, 'summaries() limit');
     const includeInactive = opts.includeInactive === true;
@@ -886,6 +911,7 @@ function createQueryApi(
 
   const overview = (optsOrScalar?: QueryOptions | string | number) => {
     const opts = normalizeOverviewOpts(optsOrScalar);
+    assertHelperOptions('overview', opts);
     const cwd = process.cwd();
     const sessionLimit = opts.limit ?? 8;
     const projectLimit = opts.projectLimit ?? 20;
@@ -1070,6 +1096,7 @@ function createQueryApi(
     messageUuid: string,
     opts: { offset?: number; limit?: number; includeInactive?: boolean } = {},
   ) => {
+    assertHelperOptions('raw', opts);
     const { offset = 0, limit = 10000, includeInactive = false } = opts;
     assertNonNegativeLimit(limit, 'raw() limit');
     assertNonNegativeLimit(offset, 'raw() offset');
@@ -1107,6 +1134,7 @@ function createQueryApi(
 
   const memories = (optsOrSid?: QueryOptions | string) => {
     const opts = normalizeOpts(optsOrSid);
+    assertHelperOptions('memories', opts);
     const { limit = 50, query } = opts;
     assertNonNegativeLimit(limit, 'memories() limit');
     assertEnglishMemoryText(query, 'memories() query');

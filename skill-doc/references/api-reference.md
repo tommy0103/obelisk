@@ -59,6 +59,19 @@ further fallback.
 
 ### Read Helpers
 
+`sessions`, `recent`, `memories`, `overview`, `subagents`, `workflows`,
+`failures`, `summaries`, `context`, `trace`, and `raw` reject unsupported
+string option names, including inherited and non-enumerable names, and reject
+arrays as options. Supported inherited and non-enumerable options are read.
+List helpers accept a session ID string or numeric limit; `overview` accepts a
+project string or numeric limit. `recent` shares the `sessions` option names.
+
+The shared list options are `sessionId`, `sessions`, `project`, `after`,
+`before`, `branch`, `source`, and `limit`. `memories` also accepts `query`;
+`failures` and `summaries` also accept `includeInactive`. `overview` accepts
+`project`, `limit`, `projectLimit`, and `memoryLimit`. `context` and `trace`
+accept `includeInactive`; `raw` accepts `offset`, `limit`, and `includeInactive`.
+
 The default retrieval surface in CLI 0.3.0+ is available only in
 `obelisk --query` scripts:
 
@@ -506,9 +519,11 @@ Subagent metadata plus message counts. Passing a string is treated as
 | Param | Type | Description |
 | --- | --- | --- |
 | `opts.sessionId` | `string` | Restrict to one session |
+| `opts.sessions` | `string[]` | Restrict to exact session IDs |
 | `opts.project` | `string` | SQL `LIKE` pattern over source session project |
 | `opts.after` | `string` | ISO lower bound; matches subagents still active past it (latest message) |
 | `opts.before` | `string` | ISO upper bound; matches subagents already started by it (earliest message) |
+| `opts.branch` | `string` | Exact source session branch |
 | `opts.source` | `string` | Provider filter |
 | `opts.limit` | `number` | Max rows, default 100 |
 
@@ -526,9 +541,11 @@ Workflow run rows ordered newest first. Passing a string is treated as
 | Param | Type | Description |
 | --- | --- | --- |
 | `opts.sessionId` | `string` | Restrict to one session |
+| `opts.sessions` | `string[]` | Restrict to exact session IDs |
 | `opts.project` | `string` | SQL `LIKE` pattern over source session project |
 | `opts.after` | `string` | ISO lower bound on workflow timestamp |
 | `opts.before` | `string` | ISO upper bound on workflow timestamp |
+| `opts.branch` | `string` | Exact source session branch |
 | `opts.source` | `string` | Provider filter |
 | `opts.limit` | `number` | Max rows, default 100 |
 
@@ -586,9 +603,11 @@ the failure. Passing a string is treated as `sessionId`.
 | Param | Type | Description |
 | --- | --- | --- |
 | `opts.sessionId` | `string` | Restrict to one session |
+| `opts.sessions` | `string[]` | Restrict to exact session IDs |
 | `opts.project` | `string` | SQL `LIKE` pattern over source session project |
 | `opts.after` | `string` | ISO lower bound on result message timestamp |
 | `opts.before` | `string` | ISO upper bound on result message timestamp |
+| `opts.branch` | `string` | Exact source session branch |
 | `opts.source` | `string` | Provider filter |
 | `opts.limit` | `number` | Max rows, default 50 |
 | `opts.includeInactive` | `boolean` | Include superseded failures and neighbors, default false |
