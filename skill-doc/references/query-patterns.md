@@ -644,16 +644,14 @@ return rows
 ## Empty Result Without Fallback
 
 If the user asks for an exact sentinel, scoped project, or exact file, an empty
-result is valid. Report it; do not broaden automatically.
+result is valid. Report it; do not broaden automatically. Skip hits from the
+invoking session because the current request also contains the sentinel.
 
 ```js
 const needle = 'obelisk-impossible-sentinel-20260602';
 const hits = search(`"${needle.replace(/-/g, ' ')}"`, { limit: 10 });
-const real = hits.filter(h => {
-  const scope = `${h.session?.project || ''} ${h.message?.cwd || ''}`;
-  return !/SkillOpt[-/. ]outputs|obelisk_train|obelisk-eval/i.test(scope);
-});
-return real.map(h => ({
+const historical = hits.filter(h => !h.session?.is_invoking);
+return historical.map(h => ({
   session_id: h.session.id,
   session_title: h.session.title,
   project: h.session.project,
