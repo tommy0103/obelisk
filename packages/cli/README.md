@@ -1,5 +1,20 @@
 # Obelisk CLI
 
+## CLI release preparation
+
+Version 0.5.0 is a candidate for maintainer selection, not a release promise.
+Merge #364 before publishing: the release gate requires its upstream repository metadata.
+With Node 22 and `npm ci`, run `npm run release:cli:check` to build, pack and
+install the CLI in an isolated temporary prefix and check its version. The
+manual Release CLI workflow defaults to verification only. Publication requires
+an explicit dispatch input, upstream `main`, repository variable
+`CLI_NPM_PUBLISH_ENABLED=true`, and the protected `cli-npm-publish` environment.
+Maintainers must configure npm Trusted Publishing for that workflow and environment,
+and review environment protection before enabling it. Set the variable to false
+or remove it to disable publication. Registry availability is checked separately
+immediately before publication. OIDC authentication and actual publication have
+not been validated by this change.
+
 The local Obelisk runtime used by coding agents. It indexes Claude Code, Codex, GitHub Copilot,
 Kimi Code, Kiro, OpenCode, and Pi transcripts into `~/.obelisk/obelisk.sqlite` and exposes the
 stable `build`, `search`, `query`, and `attune` process interface.

@@ -1,0 +1,66 @@
+name: Release CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified CLI tarball to npm
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run release:cli:check
+        env:
+          CLI_RELEASE_OUTPUT: ${{ runner.temp }}/cli-package
+      - name: Record tarball hash
+        run: |
+          cd "$RUNNER_TEMP/cli-package"
+          sha256sum *.tgz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-package
+          path: ${{ runner.temp }}/cli-package/
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: ${{ github.repository == 'tommy0103/obelisk' && github.ref == 'refs/heads/main' && inputs.publish && vars.CLI_NPM_PUBLISH_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: cli-npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --global npm@11.5.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-package
+          path: ${{ runner.temp }}/cli-package
+      - name: Validate artifact and registry
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/cli-package"
+          test "$(find . -maxdepth 1 -name '*.tgz' | wc -l | tr -d ' ')" = 1
+          sha256sum -c SHA256SUMS
+          TARBALL=$(find . -maxdepth 1 -name '*.tgz')
+          tar -xOf "$TARBALL" package/package.json > manifest.json
+          node -e 'const p=require(process.argv[1]); if(p.name!=="@obelisk-apps/cli" || p.repository?.type!=="git" || p.repository?.url!=="git+https://github.com/tommy0103/obelisk.git" || p.repository?.directory!=="packages/cli") process.exit(1)' "$PWD/manifest.json"
+          VERSION=$(node -p 'require(process.argv[1]).version' "$PWD/manifest.json")
+          node "$GITHUB_WORKSPACE/scripts/release-cli-registry-check.mjs" '@obelisk-apps/cli' "$VERSION"
+      - name: Publish verified tarball
+        run: npm publish "$RUNNER_TEMP"/cli-package/*.tgz --access public
