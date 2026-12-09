@@ -15,6 +15,29 @@ or remove it to disable publication. Registry availability is checked separately
 immediately before publication. OIDC authentication and actual publication have
 not been validated by this change.
 
+The skill mirror has two exclusive modes. By default, pushes to `main` and
+manual Publish Skill dispatches sync the selected `main` commit. Setting
+`CLI_RELEASE_SYNC_SKILL=true` disables both paths and syncs only after a
+successful CLI publication, from that publication’s commit. A verify-only,
+failed, skipped or cancelled publish cannot sync the skill.
+
+Before switching modes in either direction, stop new runs and wait for or cancel
+all queued and running Release CLI and Publish Skill workflows, including jobs
+waiting for environment approval. Old runs use their original workflow version
+and can otherwise overwrite the mirror after the switch. Then change the variable
+and resume runs. All skill runs share a concurrency group; GitHub can replace a
+pending run, and separate release runs are not guaranteed to sync in release
+order. Verify the mirror after concurrent releases or a mode transition.
+
+For example, if CLI release commit A waits for approval while main advances to
+B, release-only mode prevents B’s push or manual dispatch from syncing; after
+approval, the successful release syncs A. If npm publication succeeds but that
+sync fails, use **Re-run failed jobs** on the same Release CLI run, keeping the
+release-only variable enabled. This retries the failed sync without republishing
+npm and preserves A, even if main is now B. Do not rerun all jobs or manually
+sync B as recovery. The mirror and deploy key are unchanged; actual publication
+and mirror sync have not been validated by this change.
+
 The local Obelisk runtime used by coding agents. It indexes Claude Code, Codex, GitHub Copilot,
 Kimi Code, Kiro, OpenCode, and Pi transcripts into `~/.obelisk/obelisk.sqlite` and exposes the
 stable `build`, `search`, `query`, and `attune` process interface.

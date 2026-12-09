@@ -64,3 +64,11 @@ jobs:
           node "$GITHUB_WORKSPACE/scripts/release-cli-registry-check.mjs" '@obelisk-apps/cli' "$VERSION"
       - name: Publish verified tarball
         run: npm publish "$RUNNER_TEMP"/cli-package/*.tgz --access public
+
+  sync-skill:
+    needs: publish
+    if: ${{ needs.publish.result == 'success' && vars.CLI_RELEASE_SYNC_SKILL == 'true' }}
+    uses: ./.github/workflows/publish-skill.yml
+    with:
+      from_cli_release: true
+    secrets: inherit
