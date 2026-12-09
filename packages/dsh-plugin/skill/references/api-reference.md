@@ -18,14 +18,17 @@ with the privileges of the CLI process — see the security note in `SKILL.md`.
 Obelisk refreshes the index before each query, so the invoking agent's own live
 session appears in results. The CLI carries an invocation nonce to identify it:
 
-- `obelisk --search "text" --nonce <token>` — pass a unique token, for example
-  `--nonce "$(uuidgen 2>/dev/null || echo "$$.$RANDOM.$RANDOM")"` (prefers
-  `uuidgen`, falls back to shell builtins). The nonce is never part of the FTS
-  search text.
+- `obelisk --search "text" --nonce <token>` — type a unique literal token,
+  for example `--nonce "obq-<unique-token-you-invent>"`. Shell substitutions
+  are recorded as typed in the transcript, so their expanded values cannot
+  identify the invocation. The nonce is never part of the FTS search text.
 - `obelisk --query <file>` — the nonce is the query file path as typed, so use
   unique temp names such as
   `qdir=$(mktemp -d /tmp/obq.XXXXXX 2>/dev/null || { d="/tmp/obq.$$.$RANDOM"; mkdir "$d"; echo "$d"; }) && qfile="$qdir/query.mjs"`
   (a unique directory per query; the `mktemp` template always ends in the `X` run).
+  When the path is not recorded literally, script content of at least 40
+  characters is a fallback candidate; it must uniquely identify a recent
+  CLI-invoking session.
 
 Resolution is newest-wins within a ~15-minute recency window (both the
 message-text and tool-call legs are bounded to it, which keeps weeks-old
@@ -69,18 +72,56 @@ The shared list options are `sessionId`, `sessions`, `project`, `after`,
 `project`, `limit`, `projectLimit`, and `memoryLimit`. `context` and `trace`
 accept `includeInactive`; `raw` accepts `offset`, `limit`, and `includeInactive`.
 
-These globals are available only in `obelisk --query` scripts:
+Use `help()` for compact runtime orientation or recovery, `help('search')` for
+a helper contract, `help('tables')` for public tables present in the index, and
+`help('table:messages')` for column metadata. This reads schema metadata, not
+rows. The CLI may refresh the index before running the script. The full contracts
+below remain authoritative; discovery does not replace JavaScript queries.
+
+The default retrieval surface in CLI 0.3.0+ is available only in
+`obelisk --query` scripts:
 
 ```js
-sql, search, context, trace, thread, raw,
-overview, sessions, summaries, memories,
-subagents, workflows, workflowTree, fileHistory, failures
+overview, sessions, search, messages, memories, summaries, sql
 ```
 
-See each helper's reference section for its supported options and shorthand forms.
-`search()`, `fileHistory()`, and `thread()` throw a `TypeError` for unsupported
-options. Deprecated compatibility alias `recent` remains exported; use
-`sessions()` directly in new scripts.
+Specialized globals remain available: `fileHistory`, `failures`, `subagents`,
+and `raw`. Compatibility globals remain available (`context`, `thread`,
+`recent`, `trace`, `workflows`, and `workflowTree`; the structural and workflow
+helpers keep their previous behavior). They are not part of the default
+teaching surface. Deprecated compatibility alias `recent` remains exported; use
+`sessions()` directly instead.
+
+Use each list helper's documented `limit` option. Compatibility thread/trace
+return complete sequences; their signatures do not accept a limit. Many helpers also accept
+`project`, `sessionId`, `sessions`, `after`, `before`, `branch`, and `source`
+when the underlying table can express that scope. Passing a string to many list
+helpers is treated as `sessionId`; passing a number is treated as `limit`.
+Limits must be non-negative; passing a negative limit throws a `RangeError`
+whose message names the helper and the offending value.
+
+<!-- query-help-options:start -->
+| Helper | Signature | Options |
+| --- | --- | --- |
+| `help` | `help(target?)` | — |
+| `sql` | `sql(statement, ...params)` | — |
+| `search` | `search(text, opts?)` | `limit`, `sessionId`, `project`, `projectPath`, `after`, `before`, `cwd`, `source`, `includeMeta`, `includeInactive`, `contextLimit`, `snippetTokens`, `fallback` |
+| `messages` | `messages(optsOrUuid)` | `uuid`, `around`, `sessionId`, `relation`, `beforeCount`, `afterCount`, `after`, `before`, `limit`, `cursor`, `agentId`, `contentTypes`, `includeMeta`, `includeInactive`, `includeSession` |
+| `context` | `context(uuid, opts?)` | `includeInactive` |
+| `trace` | `trace(uuid, opts?)` | `includeInactive` |
+| `thread` | `thread(sessionId, opts?)` | `includeMeta`, `includeInactive` |
+| `subagents` | `subagents(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit` |
+| `workflows` | `workflows(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit` |
+| `workflowTree` | `workflowTree(runId)` | — |
+| `fileHistory` | `fileHistory(filePath, opts?)` | `limit`, `after`, `before`, `source`, `includeInactive` |
+| `failures` | `failures(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `includeInactive` |
+| `sessions` | `sessions(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit` |
+| `recent` | `recent(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit` |
+| `summaries` | `summaries(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `includeInactive` |
+| `raw` | `raw(uuid, opts?)` | `offset`, `limit`, `includeInactive` |
+| `memories` | `memories(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `query` |
+| `overview` | `overview(optsOrProjectOrLimit?)` | `project`, `limit`, `projectLimit`, `memoryLimit` |
+<!-- query-help-options:end -->
 
 ### Mutation Helpers
 
@@ -105,6 +146,7 @@ index writes. It requires an already-initialized index (run any query or
 #### `search(text, opts?)`
 
 Full-text search across all indexed message text using FTS5.
+`search()` throws a `TypeError` for unsupported options.
 
 | Param | Type | Description |
 | --- | --- | --- |
@@ -118,9 +160,10 @@ Full-text search across all indexed message text using FTS5.
 | `opts.after` | `string` | ISO lower bound on message timestamp |
 | `opts.before` | `string` | ISO upper bound on message timestamp |
 | `opts.cwd` | `string` | SQL `LIKE` filter over `messages.cwd` |
-| `opts.source` | `string` | Provider ID such as `"claude"`, `"codex"`, `"deepseek"`, `"kimi"`, or `"pi"` |
+| `opts.source` | `string` | Provider ID such as `"antigravity"`, `"antigravity-cli"`, `"claude"`, `"codex"`, `"codexhost-antigravity"`, `"copilot"`, `"deepseek"`, `"devin"`, `"dsbot"`, `"hermes"`, `"kimi"`, `"kiro"`, `"minimax"`, `"omp"`, `"opencode"`, `"pi"`, or `"zcode"` |
 | `opts.includeMeta` | `boolean` | Include `is_meta=1` rows, default false |
 | `opts.includeInactive` | `boolean` | Include provider-attested superseded rows, default false |
+| `opts.fallback` | `'or'` | On zero hits only, retry safe tokens joined by OR |
 
 Returns:
 
@@ -138,7 +181,8 @@ Array<{
 
 `context` is temporal neighbor context in the same session, not a parent chain.
 Hits and neighbors carry `visibility`.
-Use `context(uuid)` or `trace(uuid)` for causal/parent-chain expansion. Lower
+Use `messages({ around: uuid, relation: 'parents', beforeCount: 3 })` for
+bounded parent-path expansion. Lower
 FTS rank sorts earlier; prefer returned order unless deliberately inspecting
 FTS ranking.
 
@@ -159,9 +203,82 @@ malformed (for example a hyphenated term like `foo-bar`) does not error: it
 falls back to safe per-token quoting — the same tokenization `memories()` uses —
 so ordinary text never crashes the query.
 
-#### `context(uuid, opts?)`
+`fallback: 'or'` is opt-in and does not alter a non-empty primary result. Use it
+for semantic-history recall, not exact scopes or sentinels where zero hits carry
+meaning. The retry retains all structural, visibility, and meta filters.
+
+#### `messages(optsOrUuid)`
+
+Bounded message retrieval (CLI 0.3.0+). Choose exactly one locator:
+
+```js
+messages(uuid) // exact lookup; equivalent to { uuid }
+messages({ around: uuid, beforeCount: 3, afterCount: 3 }) // temporal neighbors
+messages({ around: uuid, relation: 'parents', beforeCount: 3 }) // ancestor tail
+messages({ sessionId, after, before, limit: 20, cursor }) // session page
+```
+
+Returns:
+
+```js
+{ anchor, messages, session, hasMore, nextCursor } | null
+// anchor: message row for uuid/around, otherwise null
+// messages: Array<message>, including an explicitly selected anchor
+// session: session row only with includeSession: true, otherwise null
+// nextCursor: { timestamp, uuid } for a non-final session page, otherwise null
+```
+
+| Option | Description |
+| --- | --- |
+| `uuid` | Exact message lookup; string shorthand has this meaning |
+| `around` | Anchor for a finite window |
+| `sessionId` | Session interval/page; cannot combine with uuid/around |
+| `relation` | Around only: `timeline` (default) or `parents` |
+| `beforeCount`, `afterCount` | Around only; default 3/3 for timeline, 3/0 for parents |
+| `after`, `before` | Session only; exclusive timestamp bounds |
+| `limit` | Session only; default 20, integer 0–500 |
+| `cursor` | Session only; continue after timestamp+UUID from nextCursor with the same filters |
+| `agentId` | Session only; string for one agent, null for main-agent rows; omitted includes all agents |
+| `contentTypes` | Non-empty array of content-type strings; omitted includes all types |
+| `includeMeta` | Include control-plane neighbors/page rows; default false |
+| `includeInactive` | Include inactive anchors/neighbors/page rows; default false |
+| `includeSession` | Attach session metadata; default false |
+
+All returned messages carry normalized `visibility`. Hidden messages never
+appear, even with includeInactive. An explicit anchor is selected by visibility
+and remains included regardless of contentTypes/includeMeta; those filters apply
+to neighbors and session pages. Missing, hidden, or non-opted-in inactive anchors
+return null. Sessions with no matching indexed messages return an empty page.
+If indexed messages exist but their session metadata is missing, the messages
+remain available and attached session is null.
+
+Timeline windows stay in the anchor's session and agent. Timeline windows and
+session pages sort ascending by `COALESCE(timestamp,'')`, then UUID. This is a
+deterministic temporal order, **not provider entry order or branch ancestry**;
+same-time UUID ties may disagree with parent order. A timeline window does not
+assert that all returned messages belong to one causal branch.
+
+Parents mode follows parent_uuid, omits the anchor from the ancestor count, and
+returns oldest selected ancestor first, followed by the anchor. It preserves
+parent order, including equal timestamps. Filtering happens before counting,
+and hidden/inactive bridge records may be traversed without being exposed.
+Missing parents terminate the path without temporal stitching. Parents mode
+requires afterCount=0: descendants can be ambiguous across branches, so this
+interface does not invent a forward causal path.
+
+Counts are integers 0–500; an around window, including its anchor, cannot exceed
+500 returned messages. hasMore indicates additional eligible rows beyond a
+requested direction/page; zero-count directions are not traversed. A zero-limit
+session page has no continuation cursor. No full ancestor count is computed.
+Detected parent cycles and scans exceeding 10,000 structural records fail
+explicitly, without returning partial evidence. Unknown options or options for
+the wrong locator mode are rejected. No schema change or re-index is required.
+
+#### `context(uuid, opts?)` — compatibility
 
 Full indexed context around one message.
+Existing behavior is retained. New retrieval should use a bounded messages
+window; an ordinary time window does not reproduce this full-chain contract.
 
 | Param | Type | Description |
 | --- | --- | --- |
@@ -261,7 +378,7 @@ Returns:
     projects,
     sessions,
     memories,
-    sources: [{ source: 'claude' | 'codex' | 'deepseek' | 'kimi' | 'kiro' | 'pi', session_count, last_session_at }]
+    sources: [{ source: 'claude' | 'codex' | 'deepseek' | 'kimi' | 'kiro' | 'omp' | 'pi' | 'opencode' | 'zcode' | 'dsbot', session_count, last_session_at }]
   }
 }
 ```
@@ -280,7 +397,7 @@ Session rows ordered by `ended_at` descending. Passing a number is treated as
 | `opts.before` | `string` | ISO upper bound on `started_at` |
 | `opts.limit` | `number` | Max rows, default 50 |
 | `opts.branch` | `string` | Exact git branch |
-| `opts.source` | `string` | Provider ID such as `"claude"`, `"codex"`, `"codexhost-antigravity"`, `"copilot"`, `"deepseek"`, `"hermes"`, `"kimi"`, `"kiro"`, `"omp"`, `"opencode"`, `"pi"`, or `"zcode"`; omit for all |
+| `opts.source` | `string` | Provider ID such as `"antigravity"`, `"antigravity-cli"`, `"claude"`, `"codex"`, `"codexhost-antigravity"`, `"copilot"`, `"deepseek"`, `"devin"`, `"dsbot"`, `"hermes"`, `"kimi"`, `"kiro"`, `"minimax"`, `"omp"`, `"opencode"`, `"pi"`, or `"zcode"`; omit for all |
 | `opts.sessionId` | `string` | Canonical session ID; a non-exact ref resolves as a literal fragment, capped at the 10 newest matches |
 | `opts.sessions` | `string[]` | Same resolution per entry; union of matches |
 
@@ -298,10 +415,6 @@ Antigravity `nativeSessionRef.nativeSessionId` is a separate source identifier.
 `message_count` describes the visible canonical transcript; inactive and hidden
 records do not increase it. The invoking session row carries
 `is_invoking: true` (see Invocation Identity); other rows omit the field.
-
-Passing a string is treated as `sessionId`. An exact canonical ID takes priority
-globally, even if other filters exclude it; no containing session is substituted.
-Unknown references and empty entries in the `sessions` array match nothing.
 
 #### `recent(optsOrN?)` — deprecated compatibility alias
 
@@ -371,9 +484,9 @@ full content.
 
 ---
 
-## Structural Expansion Helpers
+## Specialized and Compatibility Helpers
 
-#### `trace(uuid, opts?)`
+#### `trace(uuid, opts?)` — advanced compatibility
 
 Walk the `parent_uuid` chain from a message to the conversation root.
 
@@ -382,7 +495,7 @@ messages ordered root-first. A hidden target returns an empty array, and hidden
 ancestors are omitted. Traversal stops before a repeated UUID or a missing
 parent.
 
-#### `thread(sessionId, opts?)`
+#### `thread(sessionId, opts?)` — compatibility
 
 Messages in a session ordered by timestamp.
 
@@ -392,9 +505,10 @@ Messages in a session ordered by timestamp.
 | `opts.includeMeta` | `boolean` | Include injected/control-plane rows, default false |
 | `opts.includeInactive` | `boolean` | Include superseded messages, default false |
 
-Returns `Array<message>` for the complete session. `thread()` rejects `limit`,
-`after`, and `before`. Use `search()` or `sql()` with a limit for bounded
-retrieval.
+Returns `Array<message>` for the complete session. `thread()` throws a `TypeError`
+for unsupported options, including `limit`, `after`, and `before`. Use
+`messages({ sessionId, limit, after, before })` for bounded queries and
+`nextCursor` for paging.
 
 #### `raw(uuid, opts?)`
 
@@ -418,7 +532,9 @@ Returns:
 ```
 
 `raw()` resolves main-session, subagent, workflow-agent, and Codex JSONL paths
-from indexed metadata. Hidden targets always return `null`.
+from indexed metadata. OpenCode resolves projected SQLite store rows (V2
+`session_message` or V1 `message`/`part`) with extracted message text. Hidden
+targets always return `null`.
 
 ---
 
@@ -446,7 +562,7 @@ Returns:
 Array<{ ...subagent_row, messageCount }>
 ```
 
-#### `workflows(opts?)`
+#### `workflows(opts?)` — advanced compatibility
 
 Workflow run rows ordered newest first. Passing a string is treated as
 `sessionId`.
@@ -464,7 +580,7 @@ Workflow run rows ordered newest first. Passing a string is treated as
 
 Returns `Array<workflow_row>`.
 
-#### `workflowTree(runId)`
+#### `workflowTree(runId)` — advanced compatibility
 
 Lightweight execution tree for one workflow run. It parses `result_json` and
 adds per-agent message counts. It does not load agent messages.
@@ -482,7 +598,8 @@ Returns:
 #### `fileHistory(filePath, opts?)`
 
 Tool calls that touched one file, ordered oldest first. Includes `Read` rows as
-well as `Edit`/`Write`.
+well as `Edit`/`Write`. `fileHistory()` throws a `TypeError` for unsupported
+options.
 
 | Param | Type | Description |
 | --- | --- | --- |

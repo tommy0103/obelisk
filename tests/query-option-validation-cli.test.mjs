@@ -47,8 +47,8 @@ for (const [helper, call] of Object.entries(calls)) {
       const result = runCli(['--query', script], { home });
       assert.equal(result.status, 1, result.stdout + result.stderr);
       const envelope = JSON.parse(result.stdout);
-      assert.equal(envelope.error, `${helper}() does not support option unsupported`);
-      assert.equal(typeof envelope.stack, 'string');
+      assert.equal(envelope.error, `${helper}() does not support option unsupported; see help('${helper}') for supported options`);
+      assert.match(envelope.stack, /^TypeError:/);
     }
   });
   test(`${helper} rejects array options`, () => {
@@ -56,7 +56,7 @@ for (const [helper, call] of Object.entries(calls)) {
     writeFileSync(script, `const opts = []; return ${call};`);
     const result = runCli(['--query', script], { home });
     assert.equal(result.status, 1, result.stdout + result.stderr);
-    assert.equal(JSON.parse(result.stdout).error, `${helper}() does not support array options`);
+    assert.equal(JSON.parse(result.stdout).error, `${helper}() does not support array options; see help('${helper}') for supported options`);
   });
 }
 

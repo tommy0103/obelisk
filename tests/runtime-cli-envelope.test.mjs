@@ -140,7 +140,7 @@ test('--query rejects unsupported scope and bounds before returning broader data
 
       assert.equal(result.status, 1, 'unsupported options must fail the query');
       const payload = JSON.parse(result.stdout);
-      assert.equal(payload.error, `${helper}() does not support option ${option}`);
+      assert.equal(payload.error, `${helper}() does not support option ${option}; see help('${helper}') for supported options`);
       assert.equal(typeof payload.stack, 'string');
     });
   }

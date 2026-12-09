@@ -98,6 +98,9 @@ The default retrieval surface is:
 
 Specialized and legacy helpers remain callable; read their API contracts when
 needed. Check uncertain option names and row fields before relying on them.
+Use `help()` for runtime orientation or recovery, `help('search')` for a helper
+contract, and `help('tables')` or `help('table:messages')` for schema metadata.
+Continue to write JavaScript queries; the API reference contains full details.
 
 When many hits are plausible but response space is tight, make the first pass
 `search(topic, { projectPath, limit: 30, snippetTokens: 16, contextLimit: 0 })`.
