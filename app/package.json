@@ -9,8 +9,8 @@
   },
   "main": "out/main/index.js",
   "scripts": {
-    "start": "electron-vite preview",
-    "dev": "electron-vite dev",
+    "start": "node scripts/ensure-electron.mjs && electron-vite preview",
+    "dev": "node scripts/ensure-electron.mjs && electron-vite dev",
     "build": "electron-vite build && electron-builder",
     "pack": "electron-vite build && electron-builder --dir",
     "dist": "electron-vite build && electron-builder --mac --win --linux",
@@ -105,6 +105,11 @@
     "dmg": {
       "writeUpdateInfo": true
     }
+  },
+  "allowScripts": {
+    "@parcel/watcher": true,
+    "better-sqlite3": true,
+    "esbuild": true
   },
   "dependencies": {
     "@parcel/watcher": "^2.6.0",

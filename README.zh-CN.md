@@ -161,6 +161,7 @@ macOS 和 Linux amd64 有预编译包，见
 git clone https://github.com/tommy0103/obelisk.git
 cd obelisk/app
 npm ci
+npx --no-install electron-builder install-app-deps
 npm run dev
 ```
 

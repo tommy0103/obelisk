@@ -15,6 +15,7 @@ app/build/*
 !app/build/icon.svg
 !app/build/sparkle-public-key.txt
 app/scripts/*
+!app/scripts/ensure-electron.mjs
 !app/scripts/sparkle-packaging.mjs
 !app/scripts/update-release.mjs
 app/*.html
