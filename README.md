@@ -182,6 +182,7 @@ tools; the app itself runs on Electron's embedded Node:
 git clone https://github.com/tommy0103/obelisk.git
 cd obelisk/app
 npm ci
+npx --no-install electron-builder install-app-deps
 npm run dev
 ```
 
