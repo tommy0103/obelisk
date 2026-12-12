@@ -4,9 +4,22 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      from_cli_release:
+        required: true
+        type: boolean
+    secrets:
+      SKILL_REPO_DEPLOY_KEY:
+        required: true
+
+concurrency:
+  group: obelisk-skill-publish
+  cancel-in-progress: false
 
 jobs:
   publish:
+    if: ${{ github.repository == 'tommy0103/obelisk' && github.ref == 'refs/heads/main' && ((inputs.from_cli_release == true && vars.CLI_RELEASE_SYNC_SKILL == 'true') || (inputs.from_cli_release != true && vars.CLI_RELEASE_SYNC_SKILL != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
