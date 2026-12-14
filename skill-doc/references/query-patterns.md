@@ -20,11 +20,22 @@ sentinels where an empty result is meaningful. Then run a
 faceted detail pass if the first pass reveals useful projects, sessions, files,
 or terms.
 
+Skip `memories()` only when the lookup is known to be empty. The current
+project count is exact, but recall uses SQL `LIKE`: wildcards or case variants
+can match other projects. Keep searching sessions even when recall is skipped.
+
 ```js
 const topic = 'English topic terms translated from the user request';
 const map = overview({ limit: 6 });
 const project = map.current.project?.project;
 const scoped = project ? { project } : {};
+const skipRecall = scoped.project && scoped.project === map.current_project?.project &&
+  map.current_project.memory_total === 0 && (
+    map.totals.memories === 0 ||
+    (!/[%_]/.test(scoped.project) && map.projects.length === map.totals.projects &&
+      map.projects.every(p => p.memory_count === 0 ||
+        p.project.toLowerCase() !== scoped.project.toLowerCase()))
+  );
 
 return {
   query_plan: {
@@ -50,7 +61,7 @@ return {
       summary: m.summary?.slice(0, 240),
     })),
   },
-  prior_memories: memories({ ...scoped, query: topic, limit: 5 }).map(m => ({
+  prior_memories: skipRecall ? [] : memories({ ...scoped, query: topic, limit: 5 }).map(m => ({
     id: m.id,
     path: m.path,
     anchors: m.anchors,
