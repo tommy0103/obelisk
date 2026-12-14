@@ -1,9 +1,11 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/obelisk-wordmark-d.svg">
-  <img src=".github/assets/obelisk-wordmark-l2.svg" alt="Obelisk" width="540">
-</picture>
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/obelisk-horizon-dark.svg">
+    <img src=".github/assets/obelisk-horizon-satin.svg" alt="Obelisk — Sessions Fade. Context Stands." width="760">
+  </picture>
+</p>
 
 [![stars](https://img.shields.io/github/stars/tommy0103/obelisk?style=flat-square)](https://github.com/tommy0103/obelisk/stargazers)
 [![Desktop version](https://img.shields.io/github/v/release/tommy0103/obelisk?label=Desktop&style=flat-square)](https://github.com/tommy0103/obelisk/releases)
