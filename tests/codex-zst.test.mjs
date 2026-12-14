@@ -493,6 +493,114 @@ test('Plain to Compressed to Resumed Plaintext atomically preserves unchanged ch
   } finally { db.close(); }
 });
 
+function indexCodexRoot(root, db) {
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  return changedPaths => {
+    const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+}
+
+function familyProjection(db) {
+  return ['messages', 'tool_calls', 'tool_results', 'subagents'].map(table =>
+    JSON.stringify(db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all().map(row => ({ ...row }))));
+}
+
+test('two compressed rollouts sharing a root ID index the same on an incremental refresh as on a fresh index', () => {
+  // Issue #370. Codex names a later rollout of a thread `<thread>_<rollout>`,
+  // and its session_meta still names the thread as a parentless root. Here
+  // both archives decompress to the same captured bytes, as in the issue's
+  // reproduction, so the session's rows must not change at all.
+  const root = makeTempDir('obelisk-codex-shared-root-');
+  const dir = join(root, 'sessions', '2026', '11', '09');
+  mkdirSync(dir, { recursive: true });
+  const threadId = '019ed000-0000-7000-8000-000000000370';
+  const rolloutId = '019ed000-0000-7000-8000-000000000371';
+  const lines = readFileSync(new URL('./fixtures/codex/real-rollout-structural-sanitized.jsonl', import.meta.url))
+    .toString().trimEnd().split('\n').map(JSON.parse);
+  lines[0].payload.id = threadId;
+  const bytes = Buffer.from(lines.map(line => JSON.stringify(line)).join('\n') + '\n');
+  const sessionId = `codex:${threadId}`;
+  const plain = join(dir, `rollout-2026-11-09T10-00-00-${threadId}.jsonl`);
+  const archive = `${plain}.zst`;
+  const laterArchive = join(dir, `rollout-2026-11-09T10-00-00-${threadId}_${rolloutId}.jsonl.zst`);
+
+  writeFileSync(plain, bytes);
+  const db = freshDb();
+  const run = indexCodexRoot(root, db);
+  const freshDbForPair = freshDb();
+  try {
+    run();
+    const initial = familyProjection(db);
+    const userMessage = lines.find(line => line.type === 'event_msg' && line.payload.type === 'user_message').payload.message;
+    const userMessageCount = db.prepare('SELECT count(*) n FROM messages WHERE session_id=? AND text=?').get(sessionId, userMessage).n;
+    assert.ok(userMessageCount > 0);
+
+    writeFileSync(archive, zstdCompressSync(bytes));
+    writeFileSync(laterArchive, zstdCompressSync(bytes));
+    unlinkSync(plain);
+    const refresh = run([plain, archive, laterArchive]);
+    assert.equal(refresh.incompleteProviders.has('codex'), false, 'incremental refresh completes');
+    assert.equal(db.prepare('SELECT count(*) n FROM sessions').get().n, 1, 'one searchable session');
+    assert.equal(db.prepare('SELECT count(*) n FROM messages WHERE session_id=? AND text=?').get(sessionId, userMessage).n, userMessageCount,
+      'the test message appears exactly as often as before the archives replaced the plain rollout');
+    assert.deepEqual(familyProjection(db), initial);
+
+    for (let i = 0; i < 2; i++) {
+      const again = run();
+      assert.equal(again.incompleteProviders.has('codex'), false, `unchanged query ${i + 1} completes`);
+      assert.deepEqual(again.inventoryIssues ?? [], [], `unchanged query ${i + 1} reports no inventory issue`);
+      assert.equal(again.items.length, 0, `unchanged query ${i + 1} replays nothing`);
+    }
+    assert.deepEqual(familyProjection(db), initial);
+
+    indexCodexRoot(root, freshDbForPair)();
+    assert.equal(freshDbForPair.prepare('SELECT count(*) n FROM sessions').get().n, 1);
+    assert.deepEqual(familyProjection(freshDbForPair), initial, 'a fresh index of the same archives agrees');
+  } finally { db.close(); freshDbForPair.close(); }
+});
+
+test('a genuine child archive still contributes to its root after the plain root is archived', () => {
+  const root = makeTempDir('obelisk-codex-shared-root-child-');
+  const dir = join(root, 'sessions', '2026', '11', '09');
+  mkdirSync(dir, { recursive: true });
+  const threadId = '019ed000-0000-7000-8000-000000000372';
+  const childId = '019ed000-0000-7000-8000-000000000373';
+  const lines = readFileSync(new URL('./fixtures/codex/real-rollout-structural-sanitized.jsonl', import.meta.url))
+    .toString().trimEnd().split('\n').map(JSON.parse);
+  lines[0].payload.id = threadId;
+  const childLines = structuredClone(lines);
+  childLines[0].payload.id = childId;
+  childLines[0].payload.source = { subagent: { thread_spawn: { parent_thread_id: threadId, agent_role: 'worker' } } };
+  const bytes = Buffer.from(lines.map(line => JSON.stringify(line)).join('\n') + '\n');
+  const childBytes = Buffer.from(childLines.map(line => JSON.stringify(line)).join('\n') + '\n');
+  const sessionId = `codex:${threadId}`;
+  const plain = join(dir, `rollout-2026-11-09T10-00-00-${threadId}.jsonl`);
+  const archive = `${plain}.zst`;
+  const childArchive = join(dir, `rollout-2026-11-09T10-00-00-${threadId}_${childId}.jsonl.zst`);
+
+  writeFileSync(plain, bytes);
+  const db = freshDb();
+  const run = indexCodexRoot(root, db);
+  const freshDbForPair = freshDb();
+  try {
+    run();
+    writeFileSync(archive, zstdCompressSync(bytes));
+    writeFileSync(childArchive, zstdCompressSync(childBytes));
+    unlinkSync(plain);
+    const refresh = run([plain, archive, childArchive]);
+    assert.equal(refresh.incompleteProviders.has('codex'), false);
+    assert.ok(db.prepare('SELECT count(*) n FROM messages WHERE session_id=? AND agent_id IS NOT NULL').get(sessionId).n > 0,
+      'the child contributes its messages to the root session');
+    assert.equal(db.prepare('SELECT count(*) n FROM subagents WHERE session_id=?').get(sessionId).n, 1);
+    indexCodexRoot(root, freshDbForPair)();
+    assert.deepEqual(familyProjection(db), familyProjection(freshDbForPair), 'a fresh index of the same archives agrees');
+  } finally { db.close(); freshDbForPair.close(); }
+});
+
 test('reused rollout inode with newer birthtime retains family while child is unavailable', async t => {
   const root = makeTempDir('obelisk-codex-reused-root-');
   const dir = join(root, 'sessions');
