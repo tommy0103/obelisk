@@ -564,6 +564,8 @@ test('two compressed rollouts sharing a root ID index the same on an incremental
 });
 
 test('a genuine child archive still contributes to its root after the plain root is archived', () => {
+  // The issue's control case: the second archive keeps the `<thread>_<id>`
+  // name but its session_meta names a parent, so it is a child contributor.
   const root = makeTempDir('obelisk-codex-shared-root-child-');
   const dir = join(root, 'sessions', '2026', '11', '09');
   mkdirSync(dir, { recursive: true });
