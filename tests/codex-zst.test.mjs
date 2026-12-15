@@ -1197,3 +1197,384 @@ test('device-shifted .jsonl.zst recovery verifies cached :codex-zst-meta-v1: thr
     db.close();
   }
 });
+
+// A codex-zst-v1 checkpoint wrote the inode through a JS double, so a file ID
+// above 2^53 (NTFS files with a high MFT sequence number) was stored rounded
+// and no later stat could equal it. These tests give every archive such an ID.
+test('a store-less codex-zst-v1 checkpoint with a rounded inode is verified in place and replayed into an exact cursor', async t => {
+  const rounded = await setupRoundedInodeArchives(t, 'obelisk-codex-zst-rounded-ino-');
+  const { db, provider, root } = await rounded.load('zst-rounded-ino-heal');
+  try {
+    const files = [rounded.writeArchive(root, 1, 'alpha'), rounded.writeArchive(root, 2, 'bravo')];
+    rounded.index(db, provider);
+    const before = rounded.codexRows(db);
+    assert.equal(before.sessions.length, 2);
+    for (const file of files) {
+      assert.equal(rounded.cursorOf(db, file)[5], 'codex-zst-v2');
+      rounded.rewriteAsV1(db, file, { rounded: true });
+    }
+
+    const plan = createProviderIndexPlan(db, createProviderRegistry([provider]), { readMode: 'strict' });
+    assert.equal(plan.incompleteProviders.has('codex'), false, 'rounded checkpoints are not an incomplete inventory');
+    assert.deepEqual(plan.inventoryIssues, []);
+    assert.equal(plan.retainedSessions.length, 0);
+    for (const file of files) {
+      assert.ok(plan.items.some(item => item.unit.key === file), 'the unverifiable-by-exact-identity archive is replayed');
+    }
+
+    db.exec('BEGIN');
+    assert.equal(indexProviderPlanStrict({ db, plan }).complete, true);
+    db.exec('COMMIT');
+    for (const file of files) {
+      const cursor = rounded.cursorOf(db, file);
+      assert.equal(cursor[5], 'codex-zst-v2', 'the replay rewrites the checkpoint in the exact format');
+      assert.equal(cursor[4], String(rounded.inoOf(file)), 'the rewritten checkpoint records the exact inode');
+    }
+    assert.deepEqual(rounded.codexRows(db), before, 'replaying a verified archive changes no indexed row');
+
+    const settled = files.map(file => rounded.fullCursorOf(db, file));
+    const next = createProviderIndexPlan(db, createProviderRegistry([provider]), { readMode: 'strict' });
+    assert.equal(next.incompleteProviders.has('codex'), false);
+    assert.deepEqual(next.inventoryIssues, []);
+    assert.equal(next.items.some(item => files.includes(item.unit.key)), false, 'a healed archive is not replayed again');
+    db.exec('BEGIN');
+    assert.equal(indexProviderPlanStrict({ db, plan: next }).complete, true);
+    db.exec('COMMIT');
+    assert.deepEqual(files.map(file => rounded.fullCursorOf(db, file)), settled, 'a second pass leaves the healed checkpoints unchanged');
+    assert.deepEqual(rounded.codexRows(db), before);
+  } finally {
+    db.close();
+  }
+});
+
+test('a store-less codex-zst-v1 checkpoint with a rounded inode still fails closed when any one recorded field no longer matches the file', async t => {
+  const rounded = await setupRoundedInodeArchives(t, 'obelisk-codex-zst-rounded-ino-closed-');
+  // One field moves per case, so each condition has to hold on its own.
+  const cases = [
+    ['an inode outside the recorded rounding', 'ino', 64n],
+    ['a different device', 'dev', 1n],
+    ['a different size', 'size', 1n],
+    ['a different mtime', 'mtimeNs', 1_000_000n],
+    ['a different ctime', 'ctimeNs', 1_000_000n],
+    ['a second hard link', 'nlink', 1n],
+  ];
+  for (const [caseIndex, [name, field, delta]] of cases.entries()) {
+    const { db, provider, root } = await rounded.load(`zst-rounded-ino-closed-${caseIndex}`);
+    try {
+      const file = rounded.writeArchive(root, caseIndex + 1, 'alpha');
+      rounded.index(db, provider);
+      const before = rounded.codexRows(db);
+      rounded.rewriteAsV1(db, file, { rounded: true });
+      rounded.tamper(file, field, delta);
+
+      const plan = createProviderIndexPlan(db, createProviderRegistry([provider]), { readMode: 'strict' });
+      assert.equal(plan.incompleteProviders.has('codex'), true, `${name}: the checkpoint is not accepted`);
+      assert.equal(plan.inventoryIssues[0]?.error, 'Codex store no longer matches its historical source', name);
+      assert.equal(plan.retainedSessions.length, 1, `${name}: the indexed session is retained, not replaced`);
+      assert.equal(plan.items.some(item => item.unit.key === file), false, `${name}: the archive is not replayed`);
+      assert.deepEqual(rounded.codexRows(db), before, `${name}: no indexed row changed`);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test('a rounded legacy archive in an explicit custom root gets the same session identity as an exact legacy archive', async t => {
+  const rounded = await setupRoundedInodeArchives(t, 'obelisk-codex-zst-rounded-ino-custom-');
+  const { createProvider, root } = await rounded.load('zst-rounded-ino-custom');
+  const home = makeTempDir('obelisk-codex-zst-rounded-ino-home-');
+  const outcomes = {};
+  for (const variant of ['rounded', 'exact']) {
+    const db = freshDb();
+    try {
+      const file = rounded.writeArchive(root, 1, 'alpha', variant === 'exact' ? { ino: 4242n } : {});
+      // An index written before explicit roots existed holds bare session ids.
+      rounded.index(db, createProvider({ rootDir: root }));
+      const indexedIds = db.prepare("SELECT id FROM sessions WHERE source='codex'").all().map(row => row.id);
+      assert.ok(indexedIds.every(id => /^codex:[^:]+$/.test(id)), `${variant}: the legacy index holds bare ids`);
+      rounded.rewriteAsV1(db, file, { rounded: variant === 'rounded' });
+
+      const plan = createProviderIndexPlan(
+        db,
+        createProviderRegistry([createProvider({ roots: [root], homeDir: home })]),
+        { readMode: 'strict' },
+      );
+      outcomes[variant] = summarizePlan(plan);
+    } finally {
+      db.close();
+    }
+  }
+  assert.equal(outcomes.exact.incomplete, false, 'the exact legacy archive is accepted');
+  assert.ok(
+    outcomes.exact.units.some(unit => /^codex:[^:]+:[^:]+$/.test(unit.sessionId) && unit.retracts.length > 0),
+    'the exact legacy archive moves to a scoped session id and retracts the bare one',
+  );
+  assert.deepEqual(outcomes.rounded, outcomes.exact, 'a rounded checkpoint is treated exactly like an exact one');
+});
+
+// A real checkpoint, so the synthesized ones are checked against what a
+// codex-zst-v1 build wrote and not only against this file's reading of the
+// format. It is the cursor of an archived rollout on a Windows machine (NTFS
+// file ID 23080948090508069, above 2^53), with its path removed and the volume
+// serial replaced. The writer stored that ID through a double, which gives ...068.
+const REAL_ROUNDED_V1_CURSOR = '1787734324530.6565:14:13123:1794570190440.0688:23080948090508068:codex-zst-v1:1234567890';
+// The nanosecond timestamps that codexStatSync turns back into the two
+// millisecond values above, and the exact ID the double was rounded from.
+const REAL_V1_LIVE_STAT = {
+  ino: 23080948090508069n,
+  dev: 1234567890n,
+  size: 13123n,
+  mtimeNs: 1787734324530656373n,
+  ctimeNs: 1794570190440068726n,
+  nlink: 1n,
+};
+
+test('a codex-zst-v1 checkpoint captured from a real index is verified in place', async t => {
+  const rounded = await setupRoundedInodeArchives(t, 'obelisk-codex-zst-rounded-ino-real-');
+  const { db, provider, root } = await rounded.load('zst-rounded-ino-real');
+  try {
+    const live = REAL_V1_LIVE_STAT;
+    const file = rounded.writeArchive(root, 1, 'alpha', { ino: live.ino });
+    rounded.index(db, provider);
+    const before = rounded.codexRows(db);
+
+    // The synthesized checkpoint has the layout of the real one: seven fields,
+    // the same tag, and an inode that is the live ID passed through a double.
+    rounded.rewriteAsV1(db, file, { rounded: true });
+    const synthesized = rounded.cursorOf(db, file);
+    const real = REAL_ROUNDED_V1_CURSOR.split(':');
+    assert.equal(synthesized.length, real.length);
+    assert.equal(synthesized[5], real[5]);
+    const shapes = [/^\d+(\.\d+)?$/, /^\d+$/, /^\d+$/, /^\d+(\.\d+)?$/, /^\d+$/, /^codex-zst-v1$/, /^\d+$/];
+    shapes.forEach((shape, position) => {
+      assert.match(real[position], shape, `captured field ${position}`);
+      assert.match(synthesized[position], shape, `synthesized field ${position}`);
+    });
+    assert.equal(real[4], String(Number(live.ino)), 'the captured inode is the live ID rounded to a double');
+    assert.notEqual(real[4], String(live.ino));
+
+    // Then the captured checkpoint itself, against a file that reports the stat
+    // it was written from. The plan decides from stat alone, so the replay is
+    // not run: the stand-in file has a different length than the real one.
+    rounded.pinStat(file, live);
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(REAL_ROUNDED_V1_CURSOR, file);
+    const plan = createProviderIndexPlan(db, createProviderRegistry([provider]), { readMode: 'strict' });
+    assert.deepEqual(summarizePlan(plan).issues, []);
+    assert.equal(plan.incompleteProviders.has('codex'), false, 'the captured checkpoint is not an incomplete inventory');
+    assert.equal(plan.retainedSessions.length, 0);
+    assert.ok(plan.items.some(item => item.unit.key === file), 'the archive is replayed into an exact checkpoint');
+    assert.deepEqual(rounded.codexRows(db), before);
+  } finally {
+    db.close();
+  }
+});
+
+test('a plain .jsonl checkpoint written before exact identities is only accepted when its inode was not rounded', async t => {
+  const rounded = await setupRoundedInodeArchives(t, 'obelisk-codex-zst-rounded-ino-plain-');
+  // Only compressed archives are verified in place: a plain rollout can be
+  // appended to, so a recorded identity that cannot be compared is no evidence
+  // that it is unchanged. The control row has a safe ID and is accepted as before.
+  for (const [variant, ino, isRounded] of [['rounded', undefined, true], ['safe', 4242n, false]]) {
+    const { db, provider, root } = await rounded.load(`zst-rounded-ino-plain-${variant}`);
+    try {
+      const file = rounded.writePlain(root, 1, 'alpha', { ino });
+      rounded.index(db, provider);
+      const before = rounded.codexRows(db);
+      rounded.rewriteAsLegacyPlain(db, file, { rounded: isRounded });
+
+      const plan = createProviderIndexPlan(db, createProviderRegistry([provider]), { readMode: 'strict' });
+      assert.equal(plan.incompleteProviders.has('codex'), isRounded, variant);
+      if (isRounded) {
+        assert.equal(plan.inventoryIssues[0]?.error, 'Codex store no longer matches its historical source');
+        assert.equal(plan.retainedSessions.length, 1);
+        assert.equal(plan.items.some(item => item.unit.key === file), false);
+      } else {
+        assert.deepEqual(plan.inventoryIssues, []);
+      }
+      assert.deepEqual(rounded.codexRows(db), before, variant);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test('a rounded archive is verified when the refresh names only the changed paths', async t => {
+  const rounded = await setupRoundedInodeArchives(t, 'obelisk-codex-zst-rounded-ino-changed-');
+  const { db, provider, root } = await rounded.load('zst-rounded-ino-changed');
+  try {
+    const [touched, untouched] = [rounded.writeArchive(root, 1, 'alpha'), rounded.writeArchive(root, 2, 'bravo')];
+    rounded.index(db, provider);
+    const before = rounded.codexRows(db);
+    for (const file of [touched, untouched]) rounded.rewriteAsV1(db, file, { rounded: true });
+
+    const plan = createProviderIndexPlan(db, createProviderRegistry([provider]), {
+      readMode: 'strict',
+      changedPaths: [touched],
+    });
+    assert.equal(plan.incompleteProviders.has('codex'), false);
+    assert.deepEqual(plan.inventoryIssues, []);
+    assert.equal(plan.retainedSessions.length, 0);
+    assert.ok(plan.items.some(item => item.unit.key === touched), 'the changed archive is replayed');
+    db.exec('BEGIN');
+    assert.equal(indexProviderPlanStrict({ db, plan }).complete, true);
+    db.exec('COMMIT');
+    assert.equal(rounded.cursorOf(db, touched)[5], 'codex-zst-v2');
+    assert.deepEqual(rounded.codexRows(db), before);
+  } finally {
+    db.close();
+  }
+});
+
+function summarizePlan(plan) {
+  return {
+    incomplete: plan.incompleteProviders.has('codex'),
+    issues: plan.inventoryIssues.map(issue => issue.error),
+    retained: plan.retainedSessions.length,
+    units: plan.items
+      .map(item => ({ sessionId: item.unit.sessionId, retracts: [...(item.unit.retractSessionIds ?? [])].sort() }))
+      .sort((a, b) => a.sessionId.localeCompare(b.sessionId)),
+  };
+}
+
+async function setupRoundedInodeArchives(t, prefix) {
+  const base = 23080948090508068n;
+  const inoByPath = new Map();
+  const deltasByPath = new Map();
+  const absoluteByPath = new Map();
+  const assigned = new Set();
+  const assignIno = (file, ino) => { inoByPath.set(String(file), ino); assigned.add(ino); };
+  const inoOf = file => inoByPath.get(String(file));
+  const patchStat = (st, key) => {
+    const ino = inoByPath.get(key);
+    const deltas = deltasByPath.get(key) ?? {};
+    if (key === undefined || !st.isFile() || (ino === undefined && Object.keys(deltas).length === 0 && !absoluteByPath.has(key))) return st;
+    const patched = Object.create(Object.getPrototypeOf(st));
+    Object.defineProperties(patched, Object.getOwnPropertyDescriptors(st));
+    const set = (name, value) => Object.defineProperty(patched, name, { value, configurable: true, enumerable: true });
+    const exactStat = typeof st.ino === 'bigint';
+    if (ino !== undefined) set('ino', exactStat ? ino : Number(ino));
+    if (exactStat) {
+      for (const [name, delta] of Object.entries(deltas)) set(name, patched[name] + delta);
+      for (const [name, value] of Object.entries(absoluteByPath.get(key) ?? {})) set(name, value);
+    }
+    return patched;
+  };
+  // The read path checks the opened descriptor against the planned identity, so
+  // fstat must report the same ID as stat for the same path.
+  const pathByFd = new Map();
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      ...fs,
+      statSync: (p, opts) => patchStat(fs.statSync(p, opts), String(p)),
+      openSync: (p, flags, mode) => {
+        const fd = fs.openSync(p, flags, mode);
+        pathByFd.set(fd, String(p));
+        return fd;
+      },
+      closeSync: (fd) => {
+        pathByFd.delete(fd);
+        return fs.closeSync(fd);
+      },
+      fstatSync: (fd, opts) => patchStat(fs.fstatSync(fd, opts), pathByFd.get(fd)),
+    },
+  });
+  t.after(() => fsMock.restore());
+  // parsing.ts opens the archive itself, so it must be loaded under the fs mock
+  // too. Each setup needs its own instance: a cached one is bound to the mock
+  // (and inode map) of the test that imported it first.
+  const mockedParsing = await import(`../packages/core/src/parsing.ts?${prefix}parsing`);
+  const parsingMock = t.mock.module(new URL('../packages/core/src/parsing.ts', import.meta.url).href, {
+    namedExports: { ...mockedParsing },
+  });
+  t.after(() => parsingMock.restore());
+  const codexRows = db => ({
+    sessions: db.prepare("SELECT id, title, message_count FROM sessions WHERE source='codex' ORDER BY id").all(),
+    messages: db.prepare("SELECT uuid, session_id, role, text FROM messages WHERE source='codex' ORDER BY uuid").all(),
+  });
+  // Normalize to arrays of plain rows so deepEqual compares values, not prototypes.
+  const plainRows = db => JSON.parse(JSON.stringify(codexRows(db)));
+  const fullCursorOf = (db, file) => db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor;
+  return {
+    assignIno,
+    inoOf,
+    fullCursorOf,
+    codexRows: plainRows,
+    // Moves one stat field of a file by `delta` without touching the file.
+    tamper(file, field, delta) {
+      deltasByPath.set(String(file), { [field]: delta });
+    },
+    // Makes a file report exactly these exact-stat fields (ino, dev, size,
+    // mtimeNs, ctimeNs, nlink), whatever is on disk.
+    pinStat(file, fields) {
+      absoluteByPath.set(String(file), fields);
+    },
+    async load(tag) {
+      const { createCodexProvider: createProvider } = await import(`../packages/core/src/providers/codex.ts?${tag}`);
+      const root = makeTempDir(prefix);
+      return { db: freshDb(), provider: createProvider({ rootDir: root }), createProvider, root };
+    },
+    // By default an odd offset from a multiple of 4: above 2^54 a double is a
+    // multiple of 4, so every one of these IDs is rounded when written through
+    // Number(). Pass `ino` for an ID a double holds exactly.
+    writeArchive(root, index, text, { ino } = {}) {
+      const dir = join(root, 'sessions', '2026', '06', '10');
+      mkdirSync(dir, { recursive: true });
+      const id = `019ed400-0000-7000-8000-00000000000${index}`;
+      const file = join(dir, `rollout-${id}.jsonl.zst`);
+      writeCompressedRollout(file, [
+        { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id, cwd: '/proj', cli_version: '1.0' } },
+        { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: text } },
+      ]);
+      assignIno(file, ino ?? base + 8n * BigInt(assigned.size + 1) + 1n);
+      return file;
+    },
+    writePlain(root, index, text, { ino } = {}) {
+      const dir = join(root, 'sessions', '2026', '06', '10');
+      mkdirSync(dir, { recursive: true });
+      const id = `019ed400-0000-7000-8000-00000000010${index}`;
+      const file = join(dir, `rollout-${id}.jsonl`);
+      writePlainRollout(file, [
+        { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id, cwd: '/proj', cli_version: '1.0' } },
+        { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: text } },
+      ]);
+      assignIno(file, ino ?? base + 8n * BigInt(assigned.size + 1) + 1n);
+      return file;
+    },
+    index(db, provider) {
+      const plan = createProviderIndexPlan(db, createProviderRegistry([provider]), { readMode: 'strict' });
+      db.exec('BEGIN');
+      assert.equal(indexProviderPlanStrict({ db, plan }).complete, true);
+      db.exec('COMMIT');
+    },
+    cursorOf(db, file) {
+      return fullCursorOf(db, file).split(':codex-store-v1:')[0].split(':codex-zst-meta-v1:')[0].split(':');
+    },
+    // What a pre-codex-zst-v2 build wrote: no meta, no store tag, and the inode
+    // through Number() when `rounded`.
+    rewriteAsV1(db, file, { rounded: roundedInode }) {
+      const parts = this.cursorOf(db, file);
+      const exact = String(inoOf(file));
+      assert.equal(parts[4], exact, 'the indexed checkpoint holds the exact inode');
+      if (roundedInode) {
+        parts[4] = String(Number(inoOf(file)));
+        assert.notEqual(parts[4], exact, 'the legacy inode is rounded, so it can never equal the live one');
+      }
+      parts[5] = 'codex-zst-v1';
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(parts.join(':'), file);
+    },
+    // What a build before exact identities wrote for a plain rollout: no store
+    // tag, no identity encoding, and the inode through Number().
+    rewriteAsLegacyPlain(db, file, { rounded: roundedInode = true } = {}) {
+      const parts = this.cursorOf(db, file);
+      const exact = String(inoOf(file));
+      assert.equal(parts[4], exact, 'the indexed checkpoint holds the exact inode');
+      const state = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+      delete state.sourceIdentityEncoding;
+      state.sourceInode = roundedInode ? String(Number(inoOf(file))) : exact;
+      if (roundedInode) assert.notEqual(state.sourceInode, exact, 'the legacy inode is rounded, so it can never equal the live one');
+      parts[4] = state.sourceInode;
+      parts[5] = Buffer.from(JSON.stringify(state)).toString('base64url');
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(parts.join(':'), file);
+    },
+  };
+}
