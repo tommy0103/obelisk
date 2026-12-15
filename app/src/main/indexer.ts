@@ -343,9 +343,16 @@ function buildIndex({
               (typeof process.env.MINIMAX_DATA_DIR === 'string' && process.env.MINIMAX_DATA_DIR.trim().length > 0)
               || (typeof process.env.MAVIS_DATA_DIR === 'string' && process.env.MAVIS_DATA_DIR.trim().length > 0)
             );
+          const rawDimEnv = typeof process.env.DIMCODE_HOME === 'string'
+            ? process.env.DIMCODE_HOME.trim()
+            : '';
+          const hasDimEnv = descriptor.id === 'dim'
+            && rawDimEnv.length > 0
+            && (path.isAbsolute(rawDimEnv) || rawDimEnv === '~' || rawDimEnv.startsWith('~/') || rawDimEnv.startsWith('~\\'));
           const relativeDefault = path.relative(defaultHome, descriptor.defaultRoot);
           const root = !hasCodexEnv
             && !hasMinimaxEnv
+            && !hasDimEnv
             && compatibilityHome !== defaultHome
             && relativeDefault
             && !relativeDefault.startsWith('..')
@@ -368,6 +375,7 @@ function buildIndex({
       const openMinimaxDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const openOpencodeDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const openDevinDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
+      const openDimDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const openAntigravityDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const registry = providerRegistry
         ?? (providerSettings === undefined
@@ -375,7 +383,7 @@ function buildIndex({
             homeDir: compatibilityHome,
             claudeDefaultRoot: effectiveDefaultClaudeDir,
             openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase,
-            openDevinDatabase, openAntigravityDatabase,
+            openDevinDatabase, openDimDatabase, openAntigravityDatabase,
           })
           : createConfiguredBuiltinProviderRuntime(providerSettings, {
             homeDir: compatibilityHome,
@@ -394,6 +402,7 @@ function buildIndex({
             openMinimaxDatabase,
             openOpencodeDatabase,
             openDevinDatabase,
+            openDimDatabase,
             openAntigravityDatabase,
           }).registry);
       const claudeProvider = registry.get('claude');

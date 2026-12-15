@@ -25,6 +25,7 @@ import type { KiroDatabaseOpener } from './providers/kiro.ts';
 import type { MinimaxDatabaseOpener } from './providers/minimax.ts';
 import type { OpencodeDatabaseOpener } from './providers/opencode.ts';
 import type { DevinDatabaseOpener } from './providers/devin.ts';
+import type { DimDatabaseOpener } from './providers/dim.ts';
 import type { AntigravityDatabaseOpener } from './providers/antigravity.ts';
 
 export type PersistedProviderSettings = Record<string, unknown> & {
@@ -251,6 +252,7 @@ export function createConfiguredBuiltinProviderRuntime(
     openMinimaxDatabase,
     openOpencodeDatabase,
     openDevinDatabase,
+    openDimDatabase,
     openAntigravityDatabase,
     resolveCanonicalRoot = canonicalProviderRoot,
   }: {
@@ -265,11 +267,12 @@ export function createConfiguredBuiltinProviderRuntime(
     openMinimaxDatabase?: MinimaxDatabaseOpener;
     openOpencodeDatabase?: OpencodeDatabaseOpener;
     openDevinDatabase?: DevinDatabaseOpener;
+    openDimDatabase?: DimDatabaseOpener;
     openAntigravityDatabase?: AntigravityDatabaseOpener;
     resolveCanonicalRoot?: CanonicalRootResolver;
   } = {},
 ): { roots: Record<string, string>; registry: ProviderRegistry } {
-  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase, resolveCanonicalRoot });
+  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openDimDatabase, openAntigravityDatabase, resolveCanonicalRoot });
   const roots = resolveProviderRoots(defaults, persisted, { homeDir, codexHomeDir });
   const codexConfiguredRoots = resolveCodexConfiguredRoots(persisted, { homeDir: codexHomeDir });
   const codexInvalidArray = (
@@ -299,7 +302,7 @@ export function createConfiguredBuiltinProviderRuntime(
       ...(opencodeUsesAutomaticRoots ? { opencode: undefined } : {}),
     },
     {
-      cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase,
+      cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openDimDatabase, openAntigravityDatabase,
       copilotUserDataRoots,
       claudeSourceRoots,
       claudeDefaultRoot,

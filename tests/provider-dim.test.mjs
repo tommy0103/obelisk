@@ -769,3 +769,67 @@ test('dim provider preserves textless turns, pins first spawn on member reuse, h
 
   obeliskDb.close();
 });
+
+import { buildIndex } from '../app/src/main/indexer.ts';
+import { readRecentTranscriptHints } from '../packages/core/src/provider-indexing.ts';
+import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
+
+class TestAppDatabase {
+  constructor(path) { this.db = new DatabaseSync(path); }
+  pragma(statement) { this.db.exec(`PRAGMA ${statement}`); }
+  exec(sql) { return this.db.exec(sql); }
+  prepare(sql) { return this.db.prepare(sql); }
+  close() { return this.db.close(); }
+}
+
+test('dim integrates end-to-end through app buildIndex and readRecentTranscriptHints', () => {
+  const { root, dbPath } = seedCapturedDimStore();
+  const home = makeTempDir('obelisk-dim-app-');
+  const obeliskDbPath = join(home, '.obelisk', 'obelisk.sqlite');
+  const result = buildIndex({
+    claudeDir: join(home, '.claude'),
+    providerRoots: { dim: root },
+    dbPath: obeliskDbPath,
+    DatabaseImpl: TestAppDatabase,
+  });
+  assert.equal(result.skipped, 0);
+  assert.equal(result.deferred, false);
+
+  const db = new DatabaseSync(obeliskDbPath, { readOnly: true });
+  try {
+    const dimSessions = db.prepare("SELECT id, title, project_path, started_by FROM sessions WHERE source = 'dim' ORDER BY id").all();
+    assert.equal(dimSessions.length, 4);
+    const leader = dimSessions.find(s => s.id === dimSessionId('sess-leader-01', dbPath));
+    assert.equal(leader?.title, 'Audit retry queue');
+    assert.equal(leader?.project_path, '/workspace/acme-app');
+    const member = dimSessions.find(s => s.id === dimSessionId('sess-member-01', dbPath));
+    assert.equal(member?.started_by, 'agent');
+
+    const registry = createBuiltinProviderRegistry({ dim: root });
+    const hints = readRecentTranscriptHints(db, undefined, registry);
+    assert.ok(hints.includes(dbPath));
+    assert.ok(hints.includes(`${dbPath}-wal`));
+
+    // Provider scopes watchHints and raw() strictly to its configured store.
+    const dimProvider = registry.get('dim');
+    const foreignDbPath = join(home, 'foreign', 'rust', 'dimcode.sqlite');
+    assert.deepEqual(dimProvider.watchHints(dimUnitKey(foreignDbPath, 'sess-leader-01')), []);
+    assert.equal(
+      dimProvider.raw({
+        source: 'dim',
+        messageUuid: `${dimSessionId('sess-leader-01', foreignDbPath)}:branch-main:1`,
+        session: { id: dimSessionId('sess-leader-01', foreignDbPath), jsonl_path: dimUnitKey(foreignDbPath, 'sess-leader-01') },
+        agentId: null,
+      }),
+      null,
+    );
+
+    // Relative DIMCODE_HOME falls back to ~/.dimcode instead of depending on process.cwd().
+    assert.equal(
+      defaultDimRoot({ homeDir: '/Users/alice', env: { DIMCODE_HOME: './relative-dim' } }),
+      join('/Users/alice', '.dimcode'),
+    );
+  } finally {
+    db.close();
+  }
+});

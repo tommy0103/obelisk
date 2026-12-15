@@ -531,12 +531,12 @@ function* parseUnit(
   }
 }
 
-function readRawRecord(input: RawLookup, opener: DimDatabaseOpener): RawRecord | null {
+function readRawRecord(input: RawLookup, dbPath: string, opener: DimDatabaseOpener): RawRecord | null {
   if (input.source !== PROVIDER_NAME) return null;
   const jsonlPath = typeof input.session?.jsonl_path === 'string' ? input.session.jsonl_path : null;
   if (!jsonlPath) return null;
   const decodedUnit = decodeDimUnitKey(jsonlPath);
-  if (!decodedUnit) return null;
+  if (!decodedUnit || decodedUnit.dbPath !== dbPath) return null;
 
   const expectedSessionId = dimSessionId(decodedUnit.nativeId, decodedUnit.dbPath);
   const parsedUuid = parseDimMessageUuid(input.messageUuid);
@@ -617,7 +617,7 @@ export function createDimProvider({
     },
     watchHints(unitKey: string): readonly string[] {
       const decoded = decodeDimUnitKey(unitKey);
-      if (!decoded) return [];
+      if (!decoded || decoded.dbPath !== dbPath) return [];
       return [decoded.dbPath, `${decoded.dbPath}-wal`];
     },
     sessionUnitKey(session) {
@@ -630,7 +630,7 @@ export function createDimProvider({
       return parseUnit(unit, openDatabase);
     },
     raw(input: RawLookup): RawRecord | null {
-      return readRawRecord(input, openDatabase);
+      return readRawRecord(input, dbPath, openDatabase);
     },
   };
 }

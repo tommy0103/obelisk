@@ -3,7 +3,7 @@
 
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, join, normalize, resolve } from 'node:path';
+import { basename, isAbsolute, join, normalize, resolve } from 'node:path';
 
 const UNIT_DELIMITER = '#dim:';
 
@@ -25,9 +25,10 @@ export function defaultDimRoot({
 } = {}): string {
   const override = env.DIMCODE_HOME?.trim();
   if (override) {
-    return normalize(resolve(expandHome(override, homeDir)));
+    const expanded = expandHome(override, homeDir);
+    if (isAbsolute(expanded)) return normalize(expanded);
   }
-  return normalize(resolve(join(homeDir, '.dimcode')));
+  return normalize(join(homeDir, '.dimcode'));
 }
 
 export function resolveDimDbPath(configuredRoot: string, homeDir = homedir()): string {
