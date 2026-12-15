@@ -2361,7 +2361,13 @@ export function* parse(
     let step = fresh.next();
     while (!step.done) { records.push(step.value); step = fresh.next(); }
     const childId = sourceMeta.parentThreadId ? codexDbId(sourceMeta.threadRawId, rootScope) : null;
-    const identified = sourceMeta.replaceSnapshot
+    // A family can hold more than one parentless rollout of the same thread
+    // (Codex writes a later rollout of a thread as `<thread>_<rollout>`, and
+    // both may be archived). Discovery picks one of them to replace the
+    // snapshot; any other parentless contributor identifies itself the same
+    // way the chosen root does, by its session record, because it has no
+    // child identity to prove. Without this the transition can never commit.
+    const identified = sourceMeta.replaceSnapshot || !sourceMeta.parentThreadId
       ? records.some(record => record.kind === 'session' && record.id === unit.sessionId)
       : childId !== null && records.some(record =>
         (record.kind === 'subagent' && record.agent_id === childId && record.session_id === unit.sessionId)
