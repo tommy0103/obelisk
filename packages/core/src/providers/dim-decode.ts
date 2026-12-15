@@ -88,6 +88,7 @@ export interface DecodedUsage {
 // Upstream dim-agent-aimux/src/stream.rs sets promptTokens = input_tokens.total
 // and completionTokens = output_tokens.total. Cache and reasoning counts are
 // subsets and MUST NOT be added again.
+/** @internal Exported for tests. */
 export function decodeUsageTokens(raw: unknown): DecodedUsage {
   if (!isRecord(raw)) return { input: null, output: null };
   return {
@@ -195,7 +196,7 @@ function isRustWhitespace(ch: string): boolean {
   return ch !== '\uFEFF' && (ch === '\u0085' || /\s/.test(ch));
 }
 
-export function matchDimMarkupTag(text: string): string | null {
+function matchDimMarkupTag(text: string): string | null {
   if (!text.startsWith('<')) return null;
   const open = text.slice(1);
   for (const marker of DIM_MARKERS) {
@@ -208,6 +209,7 @@ export function matchDimMarkupTag(text: string): string | null {
   return null;
 }
 
+/** @internal Exported for tests. */
 export function classifyDimMarkup(
   text: string,
   index: number,
@@ -228,6 +230,7 @@ function unescapeXmlEntities(value: string): string {
     .replaceAll('&amp;', '&');
 }
 
+/** @internal Exported for tests. */
 export function extractSkillName(text: string): string | null {
   if (matchDimMarkupTag(text) !== 'dim-skill') return null;
   const closeAngle = text.indexOf('>');

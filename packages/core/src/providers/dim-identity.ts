@@ -38,6 +38,7 @@ export function resolveDimDbPath(configuredRoot: string, homeDir = homedir()): s
 }
 
 // Stable logical-path store hash (never realpathSync; see spec Section 5.1 & zcode.ts).
+/** @internal Exported for tests. */
 export function dimStoreHash(dbPath: string): string {
   return createHash('sha256')
     .update(`dim-store-v1\0${normalize(resolve(dbPath))}`)

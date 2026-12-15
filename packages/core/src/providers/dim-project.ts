@@ -47,7 +47,7 @@ function dimMessageUuid(sessionId: string, branchId: string, seq: number, partTa
   return `${sessionId}:b:${encodeURIComponent(branchId)}:s:${padSeq(seq)}:${partTag}`;
 }
 
-export function dimToolCallId(sessionId: string, branchId: string, rawCallId: string, dupIndex = 0): string {
+function dimToolCallId(sessionId: string, branchId: string, rawCallId: string, dupIndex = 0): string {
   const base = `${sessionId}:b:${encodeURIComponent(branchId)}:tc:${encodeURIComponent(rawCallId)}`;
   return dupIndex > 0 ? `${base}:${dupIndex}` : base;
 }
