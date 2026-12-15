@@ -100,6 +100,7 @@ export function decodeUsageTokens(raw: unknown): DecodedUsage {
 export interface DecodedWireEvent {
   id: string;
   sequence: number;
+  rowSequence?: number;
   createAt: number | null;
   kind: string;
   data: JsonRecord;
@@ -110,6 +111,7 @@ function decodeAgentEvent(
   raw: unknown,
   inheritedTurnId?: string | null,
   inheritedRequestId?: string | null,
+  rowSequence?: number,
 ): DecodedWireEvent | null {
   if (!isRecord(raw)) return null;
   const type = nonEmptyString(raw.type);
@@ -131,6 +133,7 @@ function decodeAgentEvent(
   return {
     id: nonEmptyString(raw.id) ?? `seq-${seq}`,
     sequence: seq,
+    ...(rowSequence !== undefined ? { rowSequence } : {}),
     createAt: nonNegativeInt(raw.create_at),
     kind: `${type}/${name}`,
     data,
@@ -138,12 +141,12 @@ function decodeAgentEvent(
   };
 }
 
-export function decodeRowBody(body: unknown): DecodedWireEvent[] {
+export function decodeRowBody(body: unknown, rowSequence?: number): DecodedWireEvent[] {
   const row = parseJsonObject(body);
   if (!row) return [];
   if (row.encoding === 'event') {
     const rec = isRecord(row.record) ? row.record : null;
-    const ev = rec ? decodeAgentEvent(rec.event) : null;
+    const ev = rec ? decodeAgentEvent(rec.event, undefined, undefined, rowSequence) : null;
     return ev ? [ev] : [];
   }
   if (row.encoding === 'output') {
@@ -153,7 +156,7 @@ export function decodeRowBody(body: unknown): DecodedWireEvent[] {
     const out: DecodedWireEvent[] = [];
     for (const entry of records) {
       if (!isRecord(entry)) continue;
-      const ev = decodeAgentEvent(entry.event, turnId, requestId);
+      const ev = decodeAgentEvent(entry.event, turnId, requestId, rowSequence);
       if (ev) out.push(ev);
     }
     return out;
@@ -329,6 +332,7 @@ export interface FoldedInputItem {
   kind: 'input';
   eventId: string;
   sequence: number;
+  rowSequence: number;
   createAt: number | null;
   operatorTexts: string[];
   hasOperatorImage: boolean;
@@ -340,11 +344,13 @@ export interface FoldedModelRequestItem {
   kind: 'model-request';
   requestId: string;
   sequence: number;
+  rowSequences: number[];
   createAt: number | null;
   model: string | null;
   thinkingParts: string[];
   textParts: string[];
   toolCalls: FoldedToolCall[];
+  hasImage: boolean;
   usage: DecodedUsage;
   outcome: { status: 'completed' | 'cancelled' | 'failed'; reason: string | null } | null;
   settledByModelContent: boolean;
@@ -361,6 +367,7 @@ export interface FoldedToolResultEntry {
 export interface FoldedToolResultItem {
   kind: 'tool-result';
   sequence: number;
+  rowSequence: number;
   createAt: number | null;
   requestId: string | null;
   results: FoldedToolResultEntry[];
@@ -369,6 +376,7 @@ export interface FoldedToolResultItem {
 export interface FoldedCompactionItem {
   kind: 'compaction';
   sequence: number;
+  rowSequence: number;
   createAt: number | null;
   summaryText: string;
   usage: DecodedUsage;
@@ -377,6 +385,7 @@ export interface FoldedCompactionItem {
 export interface FoldedInterruptItem {
   kind: 'interrupt';
   sequence: number;
+  rowSequence: number;
   createAt: number | null;
   reason: string;
 }
@@ -384,6 +393,7 @@ export interface FoldedInterruptItem {
 export interface FoldedErrorItem {
   kind: 'error';
   sequence: number;
+  rowSequence: number;
   createAt: number | null;
   requestId: string | null;
   message: string;
@@ -400,6 +410,7 @@ export type FoldedTimelineItem =
 export interface FoldedBranchTimeline {
   items: FoldedTimelineItem[];
   lastModel: string | null;
+  earliestTimestampMs: number | null;
   latestTimestampMs: number | null;
 }
 
@@ -459,7 +470,15 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
   const consumedInputs = new Set<string>();
   const requestById = new Map<string, FoldedModelRequestItem>();
   let lastModel: string | null = null;
+  let earliestTimestampMs: number | null = null;
   let latestTimestampMs: number | null = null;
+
+  const trackRowSeq = (req: FoldedModelRequestItem, ev: DecodedWireEvent): void => {
+    const rs = ev.rowSequence ?? ev.sequence;
+    if (req.rowSequences[req.rowSequences.length - 1] !== rs && !req.rowSequences.includes(rs)) {
+      req.rowSequences.push(rs);
+    }
+  };
 
   const ensureRequest = (ev: DecodedWireEvent, requestId: string): FoldedModelRequestItem => {
     let req = requestById.get(requestId);
@@ -468,24 +487,33 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
         kind: 'model-request',
         requestId,
         sequence: ev.sequence,
+        rowSequences: [ev.rowSequence ?? ev.sequence],
         createAt: ev.createAt,
         model: null,
         thinkingParts: [],
         textParts: [],
         toolCalls: [],
+        hasImage: false,
         usage: { input: null, output: null },
         outcome: null,
         settledByModelContent: false,
       };
       requestById.set(requestId, req);
       items.push(req);
+    } else {
+      trackRowSeq(req, ev);
     }
     return req;
   };
 
   for (const ev of events) {
-    if (ev.createAt !== null && (latestTimestampMs === null || ev.createAt > latestTimestampMs)) {
-      latestTimestampMs = ev.createAt;
+    if (ev.createAt !== null) {
+      if (earliestTimestampMs === null || ev.createAt < earliestTimestampMs) {
+        earliestTimestampMs = ev.createAt;
+      }
+      if (latestTimestampMs === null || ev.createAt > latestTimestampMs) {
+        latestTimestampMs = ev.createAt;
+      }
     }
     // Nested sub-step events (e.g. codemode inner steps) stay off the top-level transcript.
     if (ev.parentCallId !== null) continue;
@@ -527,6 +555,7 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
           kind: 'input',
           eventId: ev.id,
           sequence: ev.sequence,
+          rowSequence: ev.rowSequence ?? ev.sequence,
           createAt: ev.createAt,
           operatorTexts,
           hasOperatorImage,
@@ -614,12 +643,15 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
         const thinkingParts: string[] = [];
         const textParts: string[] = [];
         const toolCalls: FoldedToolCall[] = [];
+        let hasImage = false;
         for (const part of parts) {
           if (!isRecord(part)) continue;
           if (part.type === 'thinking' && typeof part.thinking === 'string' && part.thinking.length > 0) {
             thinkingParts.push(part.thinking);
           } else if (part.type === 'text' && typeof part.text === 'string' && part.text.length > 0) {
             textParts.push(part.text);
+          } else if (part.type === 'image') {
+            hasImage = true;
           } else if (part.type === 'tool_use') {
             const callId = nonEmptyString(part.id);
             const callName = nonEmptyString(part.name);
@@ -635,6 +667,7 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
         req.thinkingParts = thinkingParts;
         req.textParts = textParts;
         req.toolCalls = toolCalls;
+        req.hasImage = hasImage;
         req.settledByModelContent = true;
         if (ev.createAt !== null) req.createAt = ev.createAt;
         break;
@@ -660,12 +693,14 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
             ? extractFailureSummary(ev.data)
             : nonEmptyString(ev.data.reason) ?? nonEmptyString(ev.data.finish_reason);
           if (existing) {
+            trackRowSeq(existing, ev);
             existing.outcome = { status, reason };
           }
           if (status === 'failed') {
             items.push({
               kind: 'error',
               sequence: ev.sequence,
+              rowSequence: ev.rowSequence ?? ev.sequence,
               createAt: ev.createAt,
               requestId,
               message: extractFailureSummary(ev.data),
@@ -715,6 +750,7 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
           items.push({
             kind: 'tool-result',
             sequence: ev.sequence,
+            rowSequence: ev.rowSequence ?? ev.sequence,
             createAt: ev.createAt,
             requestId: nonEmptyString(ev.data.request_id),
             results,
@@ -738,6 +774,7 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
         items.push({
           kind: 'compaction',
           sequence: ev.sequence,
+          rowSequence: ev.rowSequence ?? ev.sequence,
           createAt: ev.createAt,
           summaryText: chunks.join('\n\n') || '[Compaction summary]',
           usage,
@@ -749,6 +786,7 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
         items.push({
           kind: 'interrupt',
           sequence: ev.sequence,
+          rowSequence: ev.rowSequence ?? ev.sequence,
           createAt: ev.createAt,
           reason: nonEmptyString(ev.data.reason) ?? '[interrupted]',
         });
@@ -760,5 +798,5 @@ export function foldBranchTimeline(events: readonly DecodedWireEvent[]): FoldedB
     }
   }
 
-  return { items, lastModel, latestTimestampMs };
+  return { items, lastModel, earliestTimestampMs, latestTimestampMs };
 }

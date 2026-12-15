@@ -294,19 +294,31 @@ test('dim branch timeline folding overrides deltas with model-content, retains p
   assert.equal(inputs[1].withdrawnOrDeleted, true);
 });
 
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 
 import { persist } from '../packages/core/src/persist.ts';
+import { createQueryApi } from '../packages/core/src/query.ts';
+import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { createDimProvider } from '../packages/core/src/providers/dim.ts';
 import { RetryableSourceReadError } from '../packages/core/src/providers/source-read-error.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 import { assertHarnessConformance } from './harness-conformance.mjs';
 
+const appRequire = createRequire(new URL('../app/package.json', import.meta.url));
+const BetterSqlite3 = appRequire('better-sqlite3');
+
 const DIM_SCHEMA = readFileSync(new URL('./fixtures/dim/upstream-v65-schema.sql', import.meta.url), 'utf8');
 const DIM_CAPTURED = readFileSync(new URL('./fixtures/dim/captured-rows.sql', import.meta.url), 'utf8');
 const OBELISK_SCHEMA = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
+
+function createObeliskDb() {
+  const db = new DatabaseSync(':memory:');
+  db.exec(OBELISK_SCHEMA);
+  return db;
+}
 
 function seedCapturedDimStore() {
   const root = makeTempDir('obelisk-dim-store-');
@@ -485,11 +497,13 @@ test('dim provider projects real upstream v65 fixtures with full harness conform
   const forkedMsgs = obeliskDb.prepare('SELECT text, visibility FROM messages WHERE session_id = ?').all(forkedId);
   assert.equal(forkedMsgs.some(m => m.text === 'Abandoned main follow-up' && m.visibility === 'visible'), true);
 
-  // raw() returns full untruncated text for user, assistant, and :thinking messages
+  // raw() returns full untruncated text and full wire rows for assistant and :thinking messages
   const rawAsst = provider.raw({ source: 'dim', messageUuid: req1Asst.uuid, session: leaderSession, agentId: null });
   assert.equal(rawAsst?.messageText, 'Let me inspect src/retry.ts.');
+  assert.ok(rawAsst?.text.includes('Let me inspect src/retry.ts.'));
   const rawThink = provider.raw({ source: 'dim', messageUuid: req1Think.uuid, session: leaderSession, agentId: null });
   assert.equal(rawThink?.messageText, 'Inspecting retry.ts first (settled).');
+  assert.ok(rawThink?.text.includes('Inspecting retry.ts first (settled).'));
   assert.equal(provider.raw({ source: 'dim', messageUuid: `${leaderId}:bad`, session: leaderSession, agentId: null }), null);
 
   obeliskDb.close();
@@ -831,5 +845,365 @@ test('dim integrates end-to-end through app buildIndex and readRecentTranscriptH
     );
   } finally {
     db.close();
+  }
+});
+
+function insertDimEventRow(db, sessionId, branchId, seq, type, name, createAt, data, eventId = `${sessionId}-${branchId}-${seq}`) {
+  const kind = `${type}/${name}`;
+  const body = JSON.stringify({
+    encoding: 'event',
+    record: {
+      event: { id: eventId, sequence: seq, create_at: createAt, type, name, data },
+      refs: null,
+      trace: null,
+      batch_end: seq,
+    },
+  });
+  db.prepare(
+    `INSERT INTO timeline_events (
+      session_id, branch_id, sequence, last_sequence, batch_end, kind, body,
+      uuid_id, event_id, context_render, context_state, branch_interrupt, has_user
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 1, 0, ?)`,
+  ).run(sessionId, branchId, seq, seq, seq, kind, body, Buffer.from(eventId), kind === 'input/message' ? 1 : 0);
+}
+
+test('review regressions: raw() wire envelope, reconcile scoping, branch ancestry, tool_result priority, cursor mtime, WAL errors, rootDir, and edge projections', () => {
+  // #9: rootDir trims whitespace-only and expands ~ consistently with dbPath.
+  const blankRootProvider = createDimProvider({ rootDir: '   ', homeDir: '/Users/alice' });
+  assert.equal(blankRootProvider.descriptor.defaultRoot, join('/Users/alice', '.dimcode'));
+  const tildeRootProvider = createDimProvider({ rootDir: '~/my-dim', homeDir: '/Users/alice' });
+  assert.equal(tildeRootProvider.descriptor.defaultRoot, join('/Users/alice', 'my-dim'));
+
+  // Load real captured store into Obelisk DB.
+  const { root, dbPath } = seedCapturedDimStore();
+  let clock = 10_000;
+  let openCount = 0;
+  const countingOpener = (p) => {
+    openCount++;
+    return new DatabaseSync(p, { readOnly: true, timeout: 500 });
+  };
+  const provider = createDimProvider({
+    rootDir: root,
+    openDatabase: countingOpener,
+    now: () => clock,
+  });
+  const obeliskDb = createObeliskDb();
+  const registry = createProviderRegistry([provider]);
+
+  try {
+    // Initial index at t=10_000 (populates pending).
+    runFullPass(provider, obeliskDb);
+    const leaderId = dimSessionId('sess-leader-01', dbPath);
+    const memberId = dimSessionId('sess-member-01', dbPath);
+    const switchedId = dimSessionId('sess-switched-01', dbPath);
+    const forkedId = dimSessionId('sess-forked-01', dbPath);
+
+    // #1: raw().text for assistant & :thinking includes the full model output wire rows (not just stripped model/call).
+    const leaderMsgs = obeliskDb.prepare(
+      'SELECT uuid, role, content_type, text, parent_uuid, visibility FROM messages WHERE session_id = ? ORDER BY timestamp, uuid',
+    ).all(leaderId);
+    const req1Asst = leaderMsgs.find(m => m.role === 'assistant' && m.text === 'Let me inspect src/retry.ts.');
+    assert.ok(req1Asst, 'expected assistant turn');
+
+    // #3: child branches link parent_uuid to the parent branch message at <= branch_point, never the abandoned tail.
+    const switchedMsgs = obeliskDb.prepare(
+      'SELECT uuid, text, parent_uuid, visibility FROM messages WHERE session_id = ? ORDER BY timestamp, uuid',
+    ).all(switchedId);
+    const adoptedUser = switchedMsgs.find(m => m.text === 'Better follow-up on branch');
+    const abandonedMain = switchedMsgs.find(m => m.text === 'Abandoned main follow-up');
+    const initialMainAsst = switchedMsgs.find(m => m.visibility === 'visible' && m.uuid.includes(':b:main:s:000002:'));
+    assert.ok(adoptedUser && abandonedMain && initialMainAsst);
+    assert.equal(adoptedUser.parent_uuid, initialMainAsst.uuid);
+    assert.notEqual(adoptedUser.parent_uuid, abandonedMain.uuid);
+
+    const altBranchFirst = leaderMsgs.find(m => m.uuid.includes(':b:branch-alt:'));
+    const withdrawnSeq33 = leaderMsgs.find(m => m.uuid.includes(':b:main:s:000033:'));
+    assert.ok(altBranchFirst && withdrawnSeq33);
+    assert.notEqual(altBranchFirst.parent_uuid, withdrawnSeq33.uuid);
+    assert.ok(altBranchFirst.parent_uuid?.includes(':b:main:'), 'branch-alt links to main at <= branch_point');
+
+    // #5: session cursors store real activity epoch-ms in index_state.mtime so Dim is not starved out of readRecentTranscriptHints.
+    const mtimeRow = obeliskDb.prepare('SELECT mtime FROM index_state WHERE jsonl_path = ?').get(dimUnitKey(dbPath, 'sess-leader-01'));
+    assert.ok(mtimeRow.mtime >= 1_760_000_000_000, `expected epoch-ms mtime, got ${mtimeRow.mtime}`);
+    const hintDb = new DatabaseSync(':memory:');
+    hintDb.exec('CREATE TABLE index_state (jsonl_path TEXT, mtime INTEGER, lines_processed INTEGER, cursor TEXT)');
+    for (let i = 0; i < 70; i++) {
+      hintDb.prepare('INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES (?, ?, 0)')
+        .run(`/other/provider/session-${i}.jsonl`, 1_750_000_000_000 + i);
+    }
+    hintDb.prepare('INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES (?, ?, 0)')
+      .run(dimUnitKey(dbPath, 'sess-leader-01'), mtimeRow.mtime);
+    const hints = readRecentTranscriptHints(hintDb, 64, registry);
+    assert.ok(hints.includes(dbPath), 'Dim store must not be starved out of 64-entry hot-file hints');
+    assert.ok(hints.includes(`${dbPath}-wal`));
+    hintDb.close();
+
+    // #13: draining pending on a quiet pass must preserve observedAtMs (not restart the 2s settle window).
+    clock = 11_500; // within 2s settle window of t=10_000: drains pending.
+    const drainUnits = runFullPass(provider, obeliskDb).units;
+    assert.equal(drainUnits.filter(u => u.sessionId !== '').length, 0);
+    const drainedObsRaw = obeliskDb.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(dimObservationKey(dbPath))?.cursor;
+    assert.ok(drainedObsRaw?.includes('"observedAtMs":10000'), `expected preserved observedAtMs=10000 after pending drain, got ${drainedObsRaw}`);
+    clock = 12_100; // 2.1s after original t=10_000, but only 0.6s after drain at t=11_500.
+    const beforeGateOpens = openCount;
+    const gateRes = runFullPass(provider, obeliskDb);
+    assert.equal(gateRes.units.length, 0);
+    assert.equal(openCount, beforeGateOpens + 1);
+    const strictUnits = provider.discover({
+      readMode: 'strict',
+      lastCursor: key => obeliskDb.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(key)?.cursor ?? null,
+      indexedSessions: () => obeliskDb.prepare("SELECT id AS sessionId, jsonl_path AS jsonlPath FROM sessions WHERE source = 'dim'").all(),
+    });
+    assert.equal(strictUnits.filter(u => u.sessionId !== '').length, 0, 'idle strict pass must not reconcile or replay unchanged sessions');
+
+    // #2: appending one event to sess-forked-01 with a WAL watcher hint must ONLY schedule sess-forked-01 (no full-store reconcile, no member retraction).
+    const writer = new DatabaseSync(dbPath);
+    insertDimEventRow(
+      writer,
+      'sess-forked-01',
+      'main',
+      99,
+      'input',
+      'message',
+      1_760_000_050_000,
+      { user: { content: [{ type: 'text', text: 'Appended fork follow-up' }] }, blocks: [] },
+      'ev-fork-append-99',
+    );
+    writer.close();
+    const hintedUnits = provider.discover({
+      changedPaths: [`${dbPath}-wal`],
+      lastCursor: key => obeliskDb.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(key)?.cursor ?? null,
+      indexedSessions: () => obeliskDb.prepare("SELECT id AS sessionId, jsonl_path AS jsonlPath FROM sessions WHERE source = 'dim'").all(),
+    });
+    const hintedSessionIds = hintedUnits.filter(u => u.sessionId !== '').map(u => u.sessionId);
+    assert.deepEqual(hintedSessionIds, [forkedId], `expected only forked session on WAL append, got ${hintedSessionIds.join(', ')}`);
+    assert.ok(!hintedUnits.some(u => u.sessionId === memberId), 'member session must not retract on unrelated fork append');
+
+    // #8: a later member-reuse collaboration/request on branch-alt with a smaller per-branch sequence must NOT override the original spawn on main.
+    const reuseWriter = new DatabaseSync(dbPath);
+    insertDimEventRow(
+      reuseWriter,
+      'sess-leader-01',
+      'branch-alt',
+      6,
+      'collaboration',
+      'request',
+      1_760_000_090_000,
+      {
+        call_id: 'call_reuse_alt',
+        title: 'Later reuse on branch-alt',
+        target: { kind: 'member', session_id: 'sess-member-01' },
+      },
+      'ev-alt-reuse-req',
+    );
+    insertDimEventRow(
+      reuseWriter,
+      'sess-leader-01',
+      'branch-alt',
+      7,
+      'collaboration',
+      'delivered',
+      1_760_000_090_100,
+      { status: 'ok', session_id: 'sess-member-01', op_event_id: 'ev-alt-reuse-req' },
+      'ev-alt-reuse-deliv',
+    );
+    reuseWriter.close();
+    runFullPass(provider, obeliskDb);
+    const memberSub = obeliskDb.prepare('SELECT parent_tool_use_id, description FROM subagents WHERE agent_id = ?').get(memberId);
+    assert.ok(memberSub.parent_tool_use_id.includes('call_collab_1'), `expected original spawn call_collab_1, got ${memberSub.parent_tool_use_id}`);
+    assert.equal(memberSub.description, 'Backoff audit');
+
+    // #1 (cont.): exercise full createQueryApi().raw() path (installs read-only authorizer on Node 26+).
+    const api = createQueryApi(obeliskDb, { providerRegistry: registry });
+    const rawAsst = api.raw(req1Asst.uuid);
+    assert.ok(rawAsst.text.includes('Let me inspect src/retry.ts.'), `expected assistant text in raw().text, got: ${rawAsst.text}`);
+    const rawThink = api.raw(`${req1Asst.uuid}:thinking`);
+    assert.ok(rawThink.text.includes('Inspecting retry.ts first (settled).'), `expected thinking text in raw().text, got: ${rawThink.text}`);
+
+    // #6: replacing dimcode.sqlite with a new inode between discover() and parse() throws RetryableSourceReadError on observation, session, and tombstone.
+    const freshRoot = makeTempDir('obelisk-dim-swap-');
+    const freshDbPath = join(freshRoot, 'rust', 'dimcode.sqlite');
+    mkdirSync(join(freshRoot, 'rust'), { recursive: true });
+    const seedSwap = (p, title) => {
+      const sdb = new DatabaseSync(p);
+      sdb.exec('PRAGMA journal_mode = WAL;');
+      sdb.exec(DIM_SCHEMA);
+      sdb.prepare("INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) VALUES ('s-swap', '{}', 1760000001000, 'client')").run();
+      sdb.prepare("INSERT INTO session_metadata (session_id, revision, title, title_source) VALUES (?, 1, ?, 'manual')").run('s-swap', title);
+      sdb.prepare("INSERT INTO timeline_branches (session_id, branch_id, info, sequence) VALUES ('s-swap', 'main', '{\"branch_point\":null,\"create_anchor\":null,\"name\":\"main\",\"parent\":null,\"source\":\"root\"}', 1)").run();
+      insertDimEventRow(sdb, 's-swap', 'main', 1, 'input', 'message', 1_760_000_001_000, {
+        user: { content: [{ type: 'text', text: title }] },
+        blocks: [],
+      }, 'e1');
+      sdb.close();
+    };
+    seedSwap(freshDbPath, 'original');
+    const swapProvider = createDimProvider({ rootDir: freshRoot });
+    const swapObDb = createObeliskDb();
+    const firstUnits = swapProvider.discover({ lastCursor: () => null, indexedSessions: () => [] });
+    const obsUnit = firstUnits.find(u => u.meta?.kind === 'dim-observation');
+    const sessUnit = firstUnits.find(u => u.meta?.kind === 'dim-session');
+    assert.ok(obsUnit && sessUnit);
+    // Replace file with a brand new inode before parse!
+    rmSync(freshDbPath, { force: true });
+    rmSync(`${freshDbPath}-wal`, { force: true });
+    rmSync(`${freshDbPath}-shm`, { force: true });
+    seedSwap(freshDbPath, 'replacement');
+    assert.throws(() => collectRecords(swapProvider, obsUnit, null), RetryableSourceReadError);
+    assert.throws(() => collectRecords(swapProvider, sessUnit, null), RetryableSourceReadError);
+
+    // Tombstone inode replacement also throws RetryableSourceReadError instead of retracting against a new store.
+    runFullPass(swapProvider, swapObDb);
+    const delDb = new DatabaseSync(freshDbPath);
+    delDb.prepare("DELETE FROM timeline_events WHERE session_id = 's-swap'").run();
+    delDb.prepare("DELETE FROM timeline_branches WHERE session_id = 's-swap'").run();
+    delDb.prepare("DELETE FROM session_metadata WHERE session_id = 's-swap'").run();
+    delDb.prepare("DELETE FROM agent_sessions WHERE session_id = 's-swap'").run();
+    delDb.close();
+    const tombUnits = swapProvider.discover({
+      lastCursor: key => swapObDb.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(key)?.cursor ?? null,
+      indexedSessions: () => swapObDb.prepare("SELECT id AS sessionId, jsonl_path AS jsonlPath FROM sessions WHERE source = 'dim'").all(),
+    });
+    const tombUnit = tombUnits.find(u => u.meta?.kind === 'dim-tombstone');
+    assert.ok(tombUnit, 'expected tombstone unit');
+    rmSync(freshDbPath, { force: true });
+    rmSync(`${freshDbPath}-wal`, { force: true });
+    rmSync(`${freshDbPath}-shm`, { force: true });
+    seedSwap(freshDbPath, 'recreated-inode');
+    assert.throws(() => collectRecords(swapProvider, tombUnit, null), RetryableSourceReadError);
+    swapObDb.close();
+
+    // #10: live open WAL store through better-sqlite3 binding (Electron path) + worker raw() lookup.
+    const bsqlRoot = makeTempDir('obelisk-dim-bsql-');
+    const bsqlDbPath = join(bsqlRoot, 'rust', 'dimcode.sqlite');
+    mkdirSync(join(bsqlRoot, 'rust'), { recursive: true });
+    const liveWalWriter = new BetterSqlite3(bsqlDbPath);
+    liveWalWriter.pragma('journal_mode = WAL');
+    liveWalWriter.exec(DIM_SCHEMA);
+    liveWalWriter.exec(DIM_CAPTURED);
+    const bsqlHome = makeTempDir('obelisk-dim-bsql-home-');
+    const bsqlIndexPath = join(bsqlHome, '.obelisk', 'obelisk.sqlite');
+    const bsqlBuild = buildIndex({
+      force: true,
+      claudeDir: join(bsqlHome, '.missing-claude'),
+      providerRoots: { dim: bsqlRoot },
+      dbPath: bsqlIndexPath,
+      DatabaseImpl: BetterSqlite3,
+    });
+    assert.equal(bsqlBuild.complete, true);
+    const bsqlProvider = createDimProvider({
+      rootDir: bsqlRoot,
+      openDatabase: sourcePath => new BetterSqlite3(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 }),
+    });
+    const bsqlIdx = new BetterSqlite3(bsqlIndexPath, { readonly: true });
+    const bsqlSessions = bsqlIdx.prepare("SELECT id, jsonl_path FROM sessions WHERE source = 'dim'").all();
+    assert.equal(bsqlSessions.length, 4);
+    const bsqlLeader = bsqlSessions.find(s => s.id === dimSessionId('sess-leader-01', bsqlDbPath));
+    const bsqlMsg = bsqlIdx.prepare("SELECT uuid FROM messages WHERE session_id = ? AND text = 'Let me inspect src/retry.ts.'").get(bsqlLeader.id);
+    const bsqlRaw = bsqlProvider.raw({
+      source: 'dim',
+      messageUuid: bsqlMsg.uuid,
+      session: bsqlLeader,
+      agentId: null,
+    });
+    assert.equal(bsqlRaw?.messageText, 'Let me inspect src/retry.ts.');
+    assert.ok(bsqlRaw?.text?.includes('Let me inspect src/retry.ts.'));
+    bsqlIdx.close();
+    liveWalWriter.close();
+
+    // #7: non-ENOENT error on -wal (symlink loop -> ELOOP) fails closed via reportIncompleteInventory instead of certifying.
+    const walErrRoot = makeTempDir('obelisk-dim-wal-err-');
+    const walErrDbPath = join(walErrRoot, 'rust', 'dimcode.sqlite');
+    mkdirSync(join(walErrRoot, 'rust'), { recursive: true });
+    const walErrDb = new DatabaseSync(walErrDbPath);
+    walErrDb.exec(DIM_SCHEMA);
+    walErrDb.close();
+    symlinkSync(`${walErrDbPath}-wal`, `${walErrDbPath}-wal`);
+    const walErrIssues = [];
+    const walErrProvider = createDimProvider({ rootDir: walErrRoot });
+    const walErrUnits = walErrProvider.discover({
+      lastCursor: () => null,
+      indexedSessions: () => [],
+      reportIncompleteInventory: issue => walErrIssues.push(issue),
+    });
+    assert.equal(walErrUnits.length, 0);
+    assert.ok(walErrIssues.length > 0, 'non-ENOENT -wal stat error must report incomplete inventory');
+
+    // #4 + #11 + #12: active-branch tool_result priority over abandoned parent tail, started_at earliest-event fallback, and image-only assistant reply without usage.
+    const edgeRoot = makeTempDir('obelisk-dim-edge-');
+    const edgeDbPath = join(edgeRoot, 'rust', 'dimcode.sqlite');
+    mkdirSync(join(edgeRoot, 'rust'), { recursive: true });
+    const edb = new DatabaseSync(edgeDbPath);
+    edb.exec('PRAGMA journal_mode = WAL;');
+    edb.exec(DIM_SCHEMA);
+    edb.prepare("INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) VALUES ('s-edge', '{}', 0, 'client')").run();
+    edb.prepare("INSERT INTO timeline_branches (session_id, branch_id, info, sequence) VALUES ('s-edge', 'main', '{\"branch_point\":null,\"create_anchor\":null,\"name\":\"main\",\"parent\":null,\"source\":\"root\"}', 4)").run();
+    edb.prepare("INSERT INTO timeline_branches (session_id, branch_id, info, sequence) VALUES ('s-edge', 'branch-live', '{\"branch_point\":2,\"create_anchor\":2,\"name\":\"live\",\"parent\":\"main\",\"source\":\"user\"}', 3)").run();
+    // seq 1: user message at t=1760000001000
+    insertDimEventRow(edb, 's-edge', 'main', 1, 'input', 'message', 1_760_000_001_000, {
+      user: { content: [{ type: 'text', text: 'Run check' }] },
+      blocks: [],
+    }, 'e1');
+    // seq 2: assistant tool_use call_race
+    insertDimEventRow(edb, 's-edge', 'main', 2, 'step', 'model-content', 1_760_000_002_000, {
+      request_id: 'r1',
+      content: [{ type: 'tool_use', id: 'call_race', name: 'Read', input: { file_path: '/app/x.ts' } }],
+    }, 'e2');
+    // seq 3 on main (abandoned tail): tool_result for call_race
+    insertDimEventRow(edb, 's-edge', 'main', 3, 'step', 'tool-result', 1_760_000_003_000, {
+      request_id: 'r1',
+      results: [{ call_id: 'call_race', result: { content: [{ type: 'text', text: 'abandoned main result' }], isError: false } }],
+    }, 'e3');
+    // seq 4 on main: switch default branch to branch-live
+    insertDimEventRow(edb, 's-edge', 'main', 4, 'branch', 'default', 1_760_000_004_000, {
+      branch: 'branch-live',
+      from: 'main',
+    }, 'e4');
+    // seq 1 on branch-live (visible): tool_result for call_race
+    insertDimEventRow(edb, 's-edge', 'branch-live', 1, 'step', 'tool-result', 1_760_000_005_000, {
+      request_id: 'r1',
+      results: [{ call_id: 'call_race', result: { content: [{ type: 'text', text: 'active branch result' }], isError: false } }],
+    }, 'e5');
+    // seq 2 on branch-live (visible): image-only assistant reply with no model/usage at t=1760000009000
+    insertDimEventRow(edb, 's-edge', 'branch-live', 2, 'step', 'model-content', 1_760_000_009_000, {
+      request_id: 'r2',
+      content: [{ type: 'image', mediaType: 'image/png', data: 'abc' }],
+    }, 'e6');
+    edb.close();
+
+    const edgeProvider = createDimProvider({ rootDir: edgeRoot });
+    const edgeObDb = createObeliskDb();
+    runFullPass(edgeProvider, edgeObDb);
+    const edgeSid = dimSessionId('s-edge', edgeDbPath);
+    const edgeSess = edgeObDb.prepare('SELECT started_at, ended_at FROM sessions WHERE id = ?').get(edgeSid);
+    // #11: started_at falls back to earliest event (t=1760000001000), not latest (t=1760000009000).
+    assert.equal(edgeSess.started_at, new Date(1_760_000_001_000).toISOString());
+    assert.equal(edgeSess.ended_at, new Date(1_760_000_009_000).toISOString());
+
+    // #4: active visible tool_call gets the active branch's tool_result attached in assembleSessionDetail().
+    const edgeDetail = assembleSessionDetail({
+      session: edgeObDb.prepare('SELECT * FROM sessions WHERE id = ?').get(edgeSid),
+      messages: edgeObDb.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY timestamp, uuid').all(edgeSid),
+      toolCalls: edgeObDb.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(edgeSid),
+      toolResults: edgeObDb.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(edgeSid),
+      subagents: [],
+      summaries: [],
+      workflows: [],
+      workflowAgents: [],
+    });
+    const visibleToolCall = edgeDetail.messages.flatMap(m => m.tool_calls ?? []).find(tc => tc.name === 'Read');
+    assert.ok(visibleToolCall, 'expected visible Read tool call');
+    assert.ok(visibleToolCall.result, 'active visible tool_call must have its active-branch result attached');
+    assert.equal(visibleToolCall.result.content, 'active branch result');
+
+    // #12: image-only assistant turn without usage is preserved with content_type = 'unknown'.
+    const imgTurn = edgeObDb.prepare(
+      "SELECT content_type, text FROM messages WHERE session_id = ? AND uuid LIKE '%:b:branch-live:s:000002:asst'",
+    ).get(edgeSid);
+    assert.deepEqual({ ...imgTurn }, { content_type: 'unknown', text: null });
+
+    edgeObDb.close();
+  } finally {
+    obeliskDb.close();
   }
 });

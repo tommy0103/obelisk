@@ -8,11 +8,11 @@ import { normalizeObservedCwd, projectSlugFromPath } from '../parsing.ts';
 import type { SqliteRow } from '../sqlite-types.ts';
 import {
   decodeDimUnitKey,
-  defaultDimRoot,
   dimObservationKey,
   dimObservationProofKey,
   dimSessionId,
   dimUnitKey,
+  normalizeDimRoot,
   resolveDimDbPath,
 } from './dim-identity.ts';
 import { decodeSessionConfig } from './dim-decode.ts';
@@ -48,7 +48,7 @@ const DIM_INDEX_VERSION_MARKER = '__dim_canonical_transcript_v1__';
 const STORE_GATE_SETTLE_MS = 2000;
 const OBSERVATION_PREFIX = '0:0:dim-observation-v1:';
 const PROOF_PREFIX = '0:0:dim-observation-proof-v1:';
-const SESSION_CURSOR_PREFIX = '0:0:dim-session-v1:';
+const SESSION_CURSOR_TAG = ':dim-session-v1:';
 const TOMBSTONE_CURSOR = '0:0:dim-session-v1:tombstone';
 
 interface PendingWork {
@@ -66,6 +66,7 @@ interface StoreObservationState {
 }
 
 interface SessionCursorState {
+  mtime?: number;
   revision: number;
   storeIdentity: string;
   schemaHash: string;
@@ -77,6 +78,8 @@ type DimUnitMeta =
   | {
       kind: 'dim-observation';
       dbPath: string;
+      storeIdentity: string;
+      schemaHash: string;
       cursor: string;
     }
   | {
@@ -94,11 +97,14 @@ type DimUnitMeta =
       fastFingerprint: string;
       mode: 'replay' | 'reconcile';
       priorContentDigest?: string;
+      priorMtime?: number;
     }
   | {
       kind: 'dim-tombstone';
       dbPath: string;
       rawSessionId: string;
+      storeIdentity: string;
+      schemaHash: string;
     };
 
 function sha256Text(text: string): string {
@@ -133,14 +139,26 @@ function decodeObservationCursor(cursor: Cursor): StoreObservationState | null {
   }
 }
 
-function encodeSessionCursor(state: SessionCursorState): string {
-  return `${SESSION_CURSOR_PREFIX}${JSON.stringify(state)}`;
+function encodeSessionCursor(
+  activityMs: number,
+  eventCount: number,
+  state: Omit<SessionCursorState, 'mtime'>,
+): string {
+  const mtime = Number.isFinite(activityMs) && activityMs > 0 ? Math.floor(activityMs) : 0;
+  const count = Number.isFinite(eventCount) && eventCount > 0 ? Math.floor(eventCount) : 0;
+  return `${mtime}:${count}${SESSION_CURSOR_TAG}${JSON.stringify(state)}`;
 }
 
 function decodeSessionCursor(cursor: Cursor): SessionCursorState | null {
-  if (typeof cursor !== 'string' || !cursor.startsWith(SESSION_CURSOR_PREFIX)) return null;
+  if (typeof cursor !== 'string') return null;
+  const tagIdx = cursor.indexOf(SESSION_CURSOR_TAG);
+  if (tagIdx < 3) return null;
+  const prefix = cursor.slice(0, tagIdx);
+  const parts = prefix.split(':');
+  if (parts.length !== 2 || !/^\d+$/.test(parts[0]!) || !/^\d+$/.test(parts[1]!)) return null;
+  const mtime = Number(parts[0]);
   try {
-    const parsed = JSON.parse(cursor.slice(SESSION_CURSOR_PREFIX.length)) as Partial<SessionCursorState>;
+    const parsed = JSON.parse(cursor.slice(tagIdx + SESSION_CURSOR_TAG.length)) as Partial<SessionCursorState>;
     if (
       !parsed
       || typeof parsed !== 'object'
@@ -152,7 +170,14 @@ function decodeSessionCursor(cursor: Cursor): SessionCursorState | null {
     ) {
       return null;
     }
-    return parsed as SessionCursorState;
+    return {
+      mtime: Number.isFinite(mtime) ? mtime : 0,
+      revision: parsed.revision,
+      storeIdentity: parsed.storeIdentity,
+      schemaHash: parsed.schemaHash,
+      fastFingerprint: parsed.fastFingerprint,
+      contentDigest: parsed.contentDigest,
+    };
   } catch {
     return null;
   }
@@ -347,8 +372,6 @@ function discoverAt(
           || outstanding?.mode === 'replay';
         let reconcile = !changed && (
           unexplainedWrite
-          || hinted
-          || ctx.readMode === 'strict'
           || outstanding?.mode === 'reconcile'
           || priorObs === null
         );
@@ -384,7 +407,7 @@ function discoverAt(
             schemaHash: store.schema,
             fastFingerprint: entry.fastFingerprint,
             mode,
-            ...(reconcile && state ? { priorContentDigest: state.contentDigest } : {}),
+            ...(reconcile && state ? { priorContentDigest: state.contentDigest, priorMtime: state.mtime ?? 0 } : {}),
           } satisfies DimUnitMeta,
         });
       }
@@ -402,6 +425,8 @@ function discoverAt(
             kind: 'dim-tombstone',
             dbPath,
             rawSessionId: decoded.nativeId,
+            storeIdentity: store.identity,
+            schemaHash: store.schema,
           } satisfies DimUnitMeta,
         });
       }
@@ -410,7 +435,7 @@ function discoverAt(
         store,
         inventory,
         revision,
-        observedAtMs: currentMs,
+        observedAtMs: observationChanged ? currentMs : (priorObs?.observedAtMs ?? currentMs),
         pending: [...pending.values()],
       };
       const observationCursor = encodeObservationCursor(nextObservation);
@@ -430,7 +455,13 @@ function discoverAt(
         units.unshift({
           key: observationKey,
           sessionId: '',
-          meta: { kind: 'dim-observation', dbPath, cursor: observationCursor } satisfies DimUnitMeta,
+          meta: {
+            kind: 'dim-observation',
+            dbPath,
+            storeIdentity: store.identity,
+            schemaHash: store.schema,
+            cursor: observationCursor,
+          } satisfies DimUnitMeta,
         });
       }
 
@@ -457,7 +488,14 @@ function* parseUnit(
   const meta = unit.meta as DimUnitMeta | undefined;
   if (!meta) return null;
 
-  if (meta.kind === 'dim-observation' || meta.kind === 'dim-observation-proof') {
+  if (meta.kind === 'dim-observation-proof') {
+    if (
+      unit.sessionId !== ''
+      || unit.key !== dimObservationProofKey(meta.dbPath)
+      || !/^0:0:dim-observation-proof-v1:[a-f0-9]{64}$/.test(meta.cursor)
+    ) {
+      throw new Error('dim: invalid observation proof');
+    }
     if (checkCutoverSentinel(meta.dbPath) !== 'missing') {
       throw new RetryableSourceReadError(meta.dbPath, 'dim: offline migration cutover in progress');
     }
@@ -474,11 +512,25 @@ function* parseUnit(
   }
 
   try {
+    // Coordinate WAL read visibility before sampling physical file identity/stamp.
+    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+    const physical = sampleStorePhysicalState(meta.dbPath);
+
     db.exec('BEGIN');
     try {
       const probe = probeDimSchema(db);
       if (!probe.ok) {
         throw new RetryableSourceReadError(meta.dbPath, `dim: ${probe.error}`);
+      }
+      if (physical.identity !== meta.storeIdentity || probe.schema.schemaHash !== meta.schemaHash) {
+        throw new RetryableSourceReadError(meta.dbPath, 'dim: source store replaced or schema changed before parse');
+      }
+
+      if (meta.kind === 'dim-observation') {
+        if (unit.key !== dimObservationKey(meta.dbPath) || unit.sessionId !== '') {
+          throw new Error('dim: invalid observation identity');
+        }
+        return meta.cursor;
       }
 
       if (meta.kind === 'dim-tombstone') {
@@ -486,6 +538,12 @@ function* parseUnit(
           .get(meta.rawSessionId);
         if (stillThere !== undefined) {
           throw new RetryableSourceReadError(meta.dbPath, `dim: session still present during tombstone parse: ${meta.rawSessionId}`);
+        }
+        if (checkCutoverSentinel(meta.dbPath) !== 'missing') {
+          throw new RetryableSourceReadError(meta.dbPath, 'dim: offline migration cutover started during tombstone verification');
+        }
+        if (sampleStorePhysicalState(meta.dbPath).stamp !== physical.stamp) {
+          throw new RetryableSourceReadError(meta.dbPath, 'dim: source store changed during tombstone verification');
         }
         return TOMBSTONE_CURSOR;
       }
@@ -495,17 +553,22 @@ function* parseUnit(
         throw new RetryableSourceReadError(meta.dbPath, `dim: session vanished before parse: ${meta.rawSessionId}`);
       }
 
-      const nextCursor = encodeSessionCursor({
+      const cursorPayload = {
         revision: meta.revision,
         storeIdentity: meta.storeIdentity,
         schemaHash: meta.schemaHash,
         fastFingerprint: meta.fastFingerprint,
         contentDigest: snapshot.contentDigest,
-      });
+      };
 
       if (meta.mode === 'reconcile' && meta.priorContentDigest === snapshot.contentDigest) {
         // Content verified unchanged under reconcile mode: advance cursor without retracting or rewriting rows.
-        return nextCursor;
+        const preservedMtime = Math.max(
+          snapshot.header.catalogUpdatedAtMs ?? 0,
+          snapshot.header.createdAtMs,
+          meta.priorMtime ?? 0,
+        );
+        return encodeSessionCursor(preservedMtime, snapshot.events.length, cursorPayload);
       }
 
       if (meta.mode === 'reconcile') {
@@ -514,8 +577,9 @@ function* parseUnit(
       }
 
       const projected = projectDimSession(snapshot, unit.sessionId, unit.key, meta.dbPath, false);
+      const activityMs = projected.endedAtMs ?? snapshot.header.catalogUpdatedAtMs ?? snapshot.header.createdAtMs;
       yield* projected.records;
-      return nextCursor;
+      return encodeSessionCursor(activityMs, snapshot.events.length, cursorPayload);
     } finally {
       db.exec('COMMIT');
     }
@@ -558,9 +622,18 @@ function readRawRecord(input: RawLookup, dbPath: string, opener: DimDatabaseOpen
       const projected = projectDimSession(snapshot, expectedSessionId, jsonlPath, decodedUnit.dbPath, true);
       if (!projected.fullTextByUuid.has(input.messageUuid)) return null;
 
-      const rawRows = db.prepare(
-        'SELECT body FROM timeline_events WHERE session_id = ? AND branch_id = ? AND sequence <= ? AND last_sequence >= ? ORDER BY sequence',
-      ).all(decodedUnit.nativeId, parsedUuid.branchId, parsedUuid.sequence, parsedUuid.sequence) as SqliteRow[];
+      const rawLoc = projected.rawRowSeqsByUuid.get(input.messageUuid);
+      let rawRows: SqliteRow[] = [];
+      if (rawLoc && rawLoc.sequences.length > 0) {
+        const placeholders = rawLoc.sequences.map(() => '?').join(', ');
+        rawRows = db.prepare(
+          `SELECT body FROM timeline_events WHERE session_id = ? AND branch_id = ? AND sequence IN (${placeholders}) ORDER BY sequence`,
+        ).all(decodedUnit.nativeId, rawLoc.branchId, ...rawLoc.sequences) as SqliteRow[];
+      } else {
+        rawRows = db.prepare(
+          'SELECT body FROM timeline_events WHERE session_id = ? AND branch_id = ? AND sequence <= ? AND last_sequence >= ? ORDER BY sequence',
+        ).all(decodedUnit.nativeId, parsedUuid.branchId, parsedUuid.sequence, parsedUuid.sequence) as SqliteRow[];
+      }
       const rawText = rawRows.map(r => (typeof r.body === 'string' ? r.body : '')).filter(Boolean).join('\n');
       const messageText = projected.fullTextByUuid.get(input.messageUuid) ?? null;
 
@@ -593,9 +666,7 @@ export function createDimProvider({
   openDatabase = defaultOpenDimDatabase,
   now = () => Date.now(),
 }: DimProviderOptions = {}): ProviderAdapter {
-  const resolvedRoot = rootDir
-    ? normalize(rootDir)
-    : defaultDimRoot({ homeDir });
+  const resolvedRoot = normalizeDimRoot(rootDir, homeDir);
   const dbPath = resolveDimDbPath(resolvedRoot, homeDir);
 
   return {

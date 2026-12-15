@@ -16,6 +16,7 @@ function expandHome(rawPath: string, homeDir: string): string {
   return trimmed;
 }
 
+/** @internal Exported for tests. */
 export function defaultDimRoot({
   homeDir = homedir(),
   env = process.env,
@@ -29,6 +30,16 @@ export function defaultDimRoot({
     if (isAbsolute(expanded)) return normalize(expanded);
   }
   return normalize(join(homeDir, '.dimcode'));
+}
+
+export function normalizeDimRoot(
+  rootDir: string | undefined,
+  homeDir = homedir(),
+  env = process.env,
+): string {
+  const trimmed = rootDir?.trim() ?? '';
+  if (trimmed.length === 0) return defaultDimRoot({ homeDir, env });
+  return normalize(expandHome(trimmed, homeDir));
 }
 
 export function resolveDimDbPath(configuredRoot: string, homeDir = homedir()): string {

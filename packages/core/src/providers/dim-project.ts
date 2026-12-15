@@ -25,6 +25,7 @@ import {
   resolveActiveBranches,
   type DecodedWireEvent,
   type FoldedBranchTimeline,
+  type FoldedTimelineItem,
   type StoredBranchInfo,
 } from './dim-decode.ts';
 import { dimSessionId } from './dim-identity.ts';
@@ -106,6 +107,8 @@ export function parseDimMessageUuid(uuid: string): ParsedDimMessageUuid | null {
 export interface ProjectedDimSession {
   records: TranscriptRecord[];
   fullTextByUuid: Map<string, string | null>;
+  rawRowSeqsByUuid: Map<string, { branchId: string; sequences: number[] }>;
+  endedAtMs: number | null;
 }
 
 export function projectDimSession(
@@ -138,10 +141,10 @@ export function projectDimSession(
     });
   }
 
-  // Group decoded wire events by branch.
+  // Group decoded wire events by branch, carrying each SQLite row's sequence for raw() lookup.
   const eventsByBranch = new Map<string, DecodedWireEvent[]>();
   for (const row of snapshot.events) {
-    const unpacked = decodeRowBody(row.body);
+    const unpacked = decodeRowBody(row.body, row.sequence);
     if (unpacked.length === 0) continue;
     const list = eventsByBranch.get(row.branchId) ?? [];
     for (const ev of unpacked) list.push(ev);
@@ -156,64 +159,112 @@ export function projectDimSession(
 
   // Fold each branch independently.
   const foldedByBranch = new Map<string, FoldedBranchTimeline>();
+  let earliestEventMs: number | null = null;
   let latestEventMs: number | null = null;
   for (const [branchId, evs] of eventsByBranch) {
     const folded = foldBranchTimeline(evs);
     foldedByBranch.set(branchId, folded);
+    if (folded.earliestTimestampMs !== null && (earliestEventMs === null || folded.earliestTimestampMs < earliestEventMs)) {
+      earliestEventMs = folded.earliestTimestampMs;
+    }
     if (folded.latestTimestampMs !== null && (latestEventMs === null || folded.latestTimestampMs > latestEventMs)) {
       latestEventMs = folded.latestTimestampMs;
     }
   }
-
-  // Deterministic branch order: active chain in root->leaf order, then off-chain branches by (createAnchor, branchId).
-  const orderedBranches: string[] = [];
-  const seenBranch = new Set<string>();
-  for (const seg of active.activeSegments) {
-    if (!seenBranch.has(seg.branchId)) {
-      seenBranch.add(seg.branchId);
-      orderedBranches.push(seg.branchId);
-    }
-  }
-  const offChain = [...eventsByBranch.keys()]
-    .filter(b => !seenBranch.has(b))
-    .sort((a, b) => {
-      const ca = branches.get(a)?.info.createAnchor ?? Number.POSITIVE_INFINITY;
-      const cb = branches.get(b)?.info.createAnchor ?? Number.POSITIVE_INFINITY;
-      return ca !== cb ? ca - cb : (a < b ? -1 : a > b ? 1 : 0);
-    });
-  orderedBranches.push(...offChain);
 
   const messages: MessageRecord[] = [];
   const toolCalls: ToolCallRecord[] = [];
   const toolResults: ToolResultRecord[] = [];
   const summaries: SummaryRecord[] = [];
   const fullTextByUuid = new Map<string, string | null>();
-  const emittedToolCallIds = new Map<string, Map<string, string>>(); // branchId -> rawCallId -> scopedId
+  const rawRowSeqsByUuid = new Map<string, { branchId: string; sequences: number[] }>();
+  const emittedToolCallIds = new Map<string, Array<{ sequence: number; rawCallId: string; scopedId: string }>>();
   const usedToolCallIds = new Set<string>();
   const usedToolResultIds = new Set<string>();
   let visibleMessageCount = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let hasAnyTokens = false;
-  let firstVisibleUserText: string | null = null;
+  const sessionStats: { firstVisibleUserText: string | null } = { firstVisibleUserText: null };
 
-  const branchTailUuid = new Map<string, string | null>();
+  interface BranchCheckpoint {
+    sequence: number;
+    uuid: string;
+    model: string | null;
+  }
+  const branchCheckpoints = new Map<string, BranchCheckpoint[]>();
+  const branchPhase1End = new Map<string, { prevUuid: string | null; activeModel: string | null }>();
 
-  const recordMessage = (msg: MessageRecord, fullText: string | null) => {
+  const recordMessage = (
+    msg: MessageRecord,
+    fullText: string | null,
+    branchId: string,
+    rowSequences: readonly number[],
+  ) => {
     messages.push(msg);
     if (msg.visibility === 'visible') visibleMessageCount++;
-    if (captureFullText) fullTextByUuid.set(msg.uuid, fullText);
+    if (captureFullText) {
+      fullTextByUuid.set(msg.uuid, fullText);
+      rawRowSeqsByUuid.set(msg.uuid, { branchId, sequences: [...rowSequences] });
+    }
   };
 
-  const resolveScopedToolCallId = (branchId: string, rawCallId: string): string => {
-    // Walk branch and its ancestors to find the emitted tool_call id.
+  const pushCheckpoint = (branchId: string, sequence: number, uuid: string, model: string | null) => {
+    let list = branchCheckpoints.get(branchId);
+    if (!list) {
+      list = [];
+      branchCheckpoints.set(branchId, list);
+    }
+    list.push({ sequence, uuid, model });
+  };
+
+  const resolveBranchSeed = (
+    parentBranchId: string | null,
+    branchPoint: number | null,
+  ): { prevUuid: string | null; activeModel: string | null } => {
+    let cur = parentBranchId;
+    let cutoff = branchPoint;
+    const visited = new Set<string>();
+    while (cur !== null && !visited.has(cur)) {
+      visited.add(cur);
+      const list = branchCheckpoints.get(cur);
+      if (list && list.length > 0) {
+        let best: BranchCheckpoint | null = null;
+        for (const cp of list) {
+          if (cutoff === null || cp.sequence <= cutoff) {
+            best = cp;
+          }
+        }
+        if (best !== null) {
+          return { prevUuid: best.uuid, activeModel: best.model ?? defaultModel };
+        }
+      }
+      const parentInfo = branches.get(cur)?.info;
+      cur = parentInfo?.parent ?? null;
+      cutoff = parentInfo?.branchPoint ?? null;
+    }
+    return { prevUuid: null, activeModel: defaultModel };
+  };
+
+  const resolveScopedToolCallId = (branchId: string, rawCallId: string, itemSeq: number): string => {
+    // Walk branch and its ancestors at <= branch_point to find the causally visible tool_call id.
     let current: string | null = branchId;
+    let cutoff: number | null = itemSeq;
     const visited = new Set<string>();
     while (current !== null && !visited.has(current)) {
       visited.add(current);
-      const found = emittedToolCallIds.get(current)?.get(rawCallId);
-      if (found) return found;
-      current = branches.get(current)?.info.parent ?? null;
+      const calls = emittedToolCallIds.get(current);
+      if (calls) {
+        for (let i = calls.length - 1; i >= 0; i--) {
+          const entry = calls[i]!;
+          if (entry.rawCallId === rawCallId && (cutoff === null || entry.sequence <= cutoff)) {
+            return entry.scopedId;
+          }
+        }
+      }
+      const parentInfo: StoredBranchInfo['info'] | undefined = branches.get(current)?.info;
+      current = parentInfo?.parent ?? null;
+      cutoff = parentInfo?.branchPoint ?? null;
     }
     return dimToolCallId(canonicalSessionId, branchId, rawCallId);
   };
@@ -221,22 +272,21 @@ export function projectDimSession(
   const agentIdForMessages = isMember ? canonicalSessionId : null;
   const isSidechain: 0 | 1 = isMember ? 1 : 0;
 
-  for (const branchId of orderedBranches) {
-    const folded = foldedByBranch.get(branchId);
-    if (!folded) continue;
-    const activeCutoff = active.activeCutoffByBranch.get(branchId);
-    const branchCallMap = new Map<string, string>();
-    emittedToolCallIds.set(branchId, branchCallMap);
+  const projectItems = (
+    branchId: string,
+    items: readonly FoldedTimelineItem[],
+    baseVisibility: MessageVisibility,
+    seed: { prevUuid: string | null; activeModel: string | null },
+  ): { prevUuid: string | null; activeModel: string | null } => {
+    let branchCalls = emittedToolCallIds.get(branchId);
+    if (!branchCalls) {
+      branchCalls = [];
+      emittedToolCallIds.set(branchId, branchCalls);
+    }
+    let prevUuid = seed.prevUuid;
+    let activeModel = seed.activeModel;
 
-    const parentBranchId = branches.get(branchId)?.info.parent ?? null;
-    let prevUuid: string | null = parentBranchId ? (branchTailUuid.get(parentBranchId) ?? null) : null;
-    let activeModel = defaultModel;
-
-    const visibilityOf = (seq: number): MessageVisibility =>
-      activeCutoff !== undefined && seq <= activeCutoff ? 'visible' : 'inactive';
-
-    for (const item of folded.items) {
-      const baseVisibility = visibilityOf(item.sequence);
+    for (const item of items) {
       const timestamp = isoFromMs(item.createAt);
 
       switch (item.kind) {
@@ -245,8 +295,8 @@ export function projectDimSession(
           if (item.operatorTexts.length > 0 || item.hasOperatorImage) {
             const fullText = item.operatorTexts.length > 0 ? item.operatorTexts.join('\n') : null;
             const uuid = dimMessageUuid(canonicalSessionId, branchId, item.sequence, 'user');
-            if (visibility === 'visible' && firstVisibleUserText === null && fullText !== null) {
-              firstVisibleUserText = fullText;
+            if (visibility === 'visible' && sessionStats.firstVisibleUserText === null && fullText !== null) {
+              sessionStats.firstVisibleUserText = fullText;
             }
             recordMessage({
               kind: 'message',
@@ -269,8 +319,9 @@ export function projectDimSession(
               cwd: effectiveCwd,
               skill: null,
               source: PROVIDER_NAME,
-            }, fullText);
+            }, fullText, branchId, [item.rowSequence]);
             prevUuid = uuid;
+            pushCheckpoint(branchId, item.sequence, uuid, activeModel);
           }
 
           for (let idx = 0; idx < item.metaBlocks.length; idx++) {
@@ -298,8 +349,9 @@ export function projectDimSession(
               cwd: effectiveCwd,
               skill: meta.skill,
               source: PROVIDER_NAME,
-            }, fullText);
+            }, fullText, branchId, [item.rowSequence]);
             prevUuid = uuid;
+            pushCheckpoint(branchId, item.sequence, uuid, activeModel);
           }
           break;
         }
@@ -312,9 +364,10 @@ export function projectDimSession(
           const hasThinking = thinkingText.length > 0;
           const hasText = bodyText.length > 0;
           const hasTools = item.toolCalls.length > 0;
+          const hasImage = item.hasImage;
           const hasUsage = item.usage.input !== null || item.usage.output !== null;
 
-          if (!hasThinking && !hasText && !hasTools && !hasUsage) {
+          if (!hasThinking && !hasText && !hasTools && !hasImage && !hasUsage) {
             break;
           }
 
@@ -329,7 +382,7 @@ export function projectDimSession(
 
           const asstUuid = dimMessageUuid(canonicalSessionId, branchId, item.sequence, 'asst');
 
-          if (hasThinking && !hasText && !hasTools) {
+          if (hasThinking && !hasText && !hasTools && !hasImage) {
             // Thinking-only turn carries usage directly.
             recordMessage({
               kind: 'message',
@@ -352,8 +405,9 @@ export function projectDimSession(
               cwd: effectiveCwd,
               skill: null,
               source: PROVIDER_NAME,
-            }, thinkingText);
+            }, thinkingText, branchId, item.rowSequences);
             prevUuid = asstUuid;
+            pushCheckpoint(branchId, item.sequence, asstUuid, activeModel);
             break;
           }
 
@@ -381,7 +435,7 @@ export function projectDimSession(
               cwd: effectiveCwd,
               skill: null,
               source: PROVIDER_NAME,
-            }, thinkingText);
+            }, thinkingText, branchId, item.rowSequences);
           }
 
           const contentType = hasText ? 'text' : hasTools ? 'tool_use' : 'unknown';
@@ -406,8 +460,9 @@ export function projectDimSession(
             cwd: effectiveCwd,
             skill: null,
             source: PROVIDER_NAME,
-          }, hasText ? bodyText : null);
+          }, hasText ? bodyText : null, branchId, item.rowSequences);
           prevUuid = asstUuid;
+          pushCheckpoint(branchId, item.sequence, asstUuid, activeModel);
 
           for (const call of item.toolCalls) {
             let dup = 0;
@@ -417,7 +472,7 @@ export function projectDimSession(
               scopedId = dimToolCallId(canonicalSessionId, branchId, call.id, dup);
             }
             usedToolCallIds.add(scopedId);
-            if (!branchCallMap.has(call.id)) branchCallMap.set(call.id, scopedId);
+            branchCalls.push({ sequence: item.sequence, rawCallId: call.id, scopedId });
             toolCalls.push({
               kind: 'tool_call',
               id: scopedId,
@@ -455,16 +510,18 @@ export function projectDimSession(
             cwd: effectiveCwd,
             skill: null,
             source: PROVIDER_NAME,
-          }, null);
+          }, null, branchId, [item.rowSequence]);
           prevUuid = msgUuid;
+          pushCheckpoint(branchId, item.sequence, msgUuid, activeModel);
 
           let ctxIdx = 0;
           for (const res of item.results) {
-            let scopedCallId = resolveScopedToolCallId(branchId, res.callId);
+            const baseScopedCallId = resolveScopedToolCallId(branchId, res.callId, item.sequence);
+            let scopedCallId = baseScopedCallId;
             let dup = 0;
             while (usedToolResultIds.has(scopedCallId)) {
               dup++;
-              scopedCallId = `${resolveScopedToolCallId(branchId, res.callId)}:r${dup}`;
+              scopedCallId = `${baseScopedCallId}:r${dup}`;
             }
             usedToolResultIds.add(scopedCallId);
             toolResults.push({
@@ -499,8 +556,9 @@ export function projectDimSession(
                 cwd: effectiveCwd,
                 skill: null,
                 source: PROVIDER_NAME,
-              }, ctxText);
+              }, ctxText, branchId, [item.rowSequence]);
               prevUuid = ctxUuid;
+              pushCheckpoint(branchId, item.sequence, ctxUuid, activeModel);
             }
           }
           break;
@@ -552,8 +610,9 @@ export function projectDimSession(
             cwd: effectiveCwd,
             skill: null,
             source: PROVIDER_NAME,
-          }, item.reason);
+          }, item.reason, branchId, [item.rowSequence]);
           prevUuid = uuid;
+          pushCheckpoint(branchId, item.sequence, uuid, activeModel);
           break;
         }
 
@@ -580,14 +639,68 @@ export function projectDimSession(
             cwd: effectiveCwd,
             skill: null,
             source: PROVIDER_NAME,
-          }, item.message);
+          }, item.message, branchId, [item.rowSequence]);
           prevUuid = uuid;
+          pushCheckpoint(branchId, item.sequence, uuid, activeModel);
           break;
         }
       }
     }
 
-    branchTailUuid.set(branchId, prevUuid);
+    return { prevUuid, activeModel };
+  };
+
+  // Phase 1: project the visible active-branch ancestor chain (root -> defaultBranch) first
+  // so visible tool results always claim canonical tool_use_id before inactive tails run.
+  const activeBranchSet = new Set<string>();
+  for (const seg of active.activeSegments) {
+    activeBranchSet.add(seg.branchId);
+    const folded = foldedByBranch.get(seg.branchId);
+    const info = branches.get(seg.branchId)?.info;
+    const seed = info?.parent
+      ? resolveBranchSeed(info.parent, info.branchPoint)
+      : { prevUuid: null, activeModel: defaultModel };
+    const visibleItems = folded ? folded.items.filter(it => it.sequence <= seg.maxSequence) : [];
+    const endState = projectItems(seg.branchId, visibleItems, 'visible', seed);
+    branchPhase1End.set(seg.branchId, endState);
+  }
+
+  // Phase 2a: project inactive tails (sequence > activeCutoff) of active-chain ancestor branches.
+  for (const seg of active.activeSegments) {
+    if (seg.maxSequence === Number.POSITIVE_INFINITY) continue;
+    const folded = foldedByBranch.get(seg.branchId);
+    if (!folded) continue;
+    const tailItems = folded.items.filter(it => it.sequence > seg.maxSequence);
+    if (tailItems.length === 0) continue;
+    const seed = branchPhase1End.get(seg.branchId) ?? { prevUuid: null, activeModel: defaultModel };
+    projectItems(seg.branchId, tailItems, 'inactive', seed);
+  }
+
+  // Phase 2b: project off-chain branches in parent-before-child topological order,
+  // tie-breaking deterministically by (createAnchor, branchId).
+  const offChainSet = new Set<string>([...eventsByBranch.keys()].filter(b => !activeBranchSet.has(b)));
+  const branchDepth = (branchId: string, seen = new Set<string>()): number => {
+    const parent = branches.get(branchId)?.info.parent ?? null;
+    if (!parent || !offChainSet.has(parent) || seen.has(parent)) return 0;
+    seen.add(parent);
+    return branchDepth(parent, seen) + 1;
+  };
+  const offChain = [...offChainSet].sort((a, b) => {
+    const da = branchDepth(a);
+    const db = branchDepth(b);
+    if (da !== db) return da - db;
+    const ca = branches.get(a)?.info.createAnchor ?? Number.POSITIVE_INFINITY;
+    const cb = branches.get(b)?.info.createAnchor ?? Number.POSITIVE_INFINITY;
+    return ca !== cb ? ca - cb : (a < b ? -1 : a > b ? 1 : 0);
+  });
+  for (const branchId of offChain) {
+    const folded = foldedByBranch.get(branchId);
+    if (!folded) continue;
+    const info = branches.get(branchId)?.info;
+    const seed = info?.parent
+      ? resolveBranchSeed(info.parent, info.branchPoint)
+      : { prevUuid: null, activeModel: defaultModel };
+    projectItems(branchId, folded.items, 'inactive', seed);
   }
 
   // Sort messages deterministically by (timestamp, uuid) to match SQLite ORDER BY timestamp, uuid.
@@ -598,7 +711,7 @@ export function projectDimSession(
     return left.uuid < right.uuid ? -1 : left.uuid > right.uuid ? 1 : 0;
   });
 
-  const startedAtMs = snapshot.header.createdAtMs > 0 ? snapshot.header.createdAtMs : latestEventMs;
+  const startedAtMs = snapshot.header.createdAtMs > 0 ? snapshot.header.createdAtMs : earliestEventMs;
   const endedAtCandidates = [
     snapshot.header.catalogUpdatedAtMs,
     latestEventMs,
@@ -606,7 +719,9 @@ export function projectDimSession(
   ].filter((v): v is number => v !== null && Number.isFinite(v) && v >= 0);
   const endedAtMs = endedAtCandidates.length > 0 ? Math.max(...endedAtCandidates) : null;
 
-  const derivedTitle = firstVisibleUserText !== null ? trunc(firstVisibleUserText.split('\n')[0]!, 120) : null;
+  const derivedTitle = sessionStats.firstVisibleUserText !== null
+    ? trunc(sessionStats.firstVisibleUserText.split('\n')[0]!, 120)
+    : null;
   const title = firstNonEmpty(
     snapshot.header.metadataTitle,
     config.initialTitle,
@@ -660,5 +775,5 @@ export function projectDimSession(
   }
 
   records.push(sessionRecord);
-  return { records, fullTextByUuid };
+  return { records, fullTextByUuid, rawRowSeqsByUuid, endedAtMs };
 }

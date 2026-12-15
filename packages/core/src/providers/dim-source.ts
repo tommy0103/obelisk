@@ -78,7 +78,7 @@ export function sampleStorePhysicalState(dbPath: string): StorePhysicalState {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      walParts = ['error', String(code ?? 'unknown')];
+      throw error;
     }
   }
   return {
@@ -409,6 +409,8 @@ function resolveLeaderCollaborationLink(
   interface ReqInfo {
     branchId: string;
     sequence: number;
+    createAt: number | null;
+    isReuse: boolean;
     callId: string | null;
     description: string | null;
     targetProfileName: string | null;
@@ -430,6 +432,8 @@ function resolveLeaderCollaborationLink(
         requestsByEventId.set(ev.id, {
           branchId,
           sequence: ev.sequence,
+          createAt: ev.createAt,
+          isReuse: target?.kind === 'member',
           callId: strOrNull(ev.data.call_id),
           description: strOrNull(ev.data.title) ?? strOrNull(ev.data.prompt),
           targetProfileName: strOrNull(targetProfile?.name),
@@ -448,16 +452,22 @@ function resolveLeaderCollaborationLink(
     }
   }
 
-  // Pick the earliest collaboration/request that spawned/bound this member session.
+  // Prefer initial spawn requests (target.kind !== 'member') over member-reuse requests,
+  // then earliest event create_at across branches (tie-breaking on branchId, sequence).
+  const isBetterReq = (candidate: ReqInfo, current: ReqInfo): boolean => {
+    if (candidate.isReuse !== current.isReuse) return !candidate.isReuse;
+    const ca = candidate.createAt ?? Number.POSITIVE_INFINITY;
+    const cb = current.createAt ?? Number.POSITIVE_INFINITY;
+    if (ca !== cb) return ca < cb;
+    if (candidate.branchId !== current.branchId) return candidate.branchId < current.branchId;
+    return candidate.sequence < current.sequence;
+  };
+
   let chosen: ReqInfo | null = null;
   for (const match of matchedReqIds) {
     const req = requestsByEventId.get(match.reqEventId);
     if (!req) continue;
-    if (
-      chosen === null
-      || req.sequence < chosen.sequence
-      || (req.sequence === chosen.sequence && req.branchId < chosen.branchId)
-    ) {
+    if (chosen === null || isBetterReq(req, chosen)) {
       chosen = req;
     }
   }

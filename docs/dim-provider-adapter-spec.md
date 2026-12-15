@@ -216,10 +216,10 @@ export interface DimProviderOptions {
 - **Canonical Session ID**: `dim:${encodeURIComponent(rawSessionId)}:${storeHash}`.
 - **Session Unit Key**: `${canonicalDbPath}#dim:${encodeURIComponent(rawSessionId)}`.
   - Decoding MUST use `unitKey.lastIndexOf('#dim:')` so directory paths containing `#` decode unambiguously.
-- **Store Observation Control Unit Keys** (recordless, `sessionId: ''`, matching `opencode.ts:348–365`):
-  - Observation key: `${canonicalDbPath}#dim-store` — stores `{ store, inventory, revision, observedAtMs, pending }`.
-  - Bounded proof key: `${canonicalDbPath}#dim-store-proof` — stores `0:0:dim-observation-proof-v1:${sha256(observationCursor)}` with `requiresCursors: [{ key: observationKey, cursor: observationCursor }]`.
-- **`sessionUnitKey(session)`**: returns `${canonicalDbPath}#dim:${encodeURIComponent(rawSessionId)}` derived from `session.jsonlPath` (which stores the session unit key or `canonicalDbPath`; `[Proposed Default]`: store the unit key `${canonicalDbPath}#dim:${encodeURIComponent(rawSessionId)}` in `SessionRecord.jsonl_path` matching `opencode` and `devin`, so `sessionUnitKey` is identity and `raw()` parses `dbPath` via `decodeDimUnitKey`).
+- **Store Observation Control Unit Keys** (recordless, `sessionId: ''`, matching `opencode-identity.ts` so `readRecentTranscriptHints`'s `NOT LIKE '__%'` filter skips control rows):
+  - Observation key: `__dim_observation_v1__:${storeHash}` — stores `{ store, inventory, revision, observedAtMs, pending }`.
+  - Bounded proof key: `__dim_observation_proof_v1__:${storeHash}` — stores `0:0:dim-observation-proof-v1:${sha256(observationCursor)}` with `requiresCursors: [{ key: observationKey, cursor: observationCursor }]`.
+- **`sessionUnitKey(session)`**: returns `${canonicalDbPath}#dim:${encodeURIComponent(rawSessionId)}` derived from `session.jsonlPath` (which stores the session unit key `${canonicalDbPath}#dim:${encodeURIComponent(rawSessionId)}` matching `opencode` and `devin`, so `sessionUnitKey` is identity and `raw()` parses and scopes `dbPath` via `decodeDimUnitKey`).
 
 ### 5.3 Watch Targets & Watch Hints
 - **`watchTargets(configuredRoot)`**:
@@ -230,7 +230,7 @@ export interface DimProviderOptions {
   ]
   ```
   - **NEVER** watch `${dbPath}-shm`.
-- **`watchHints(unitKey)`**: for any key owned by this adapter (`#dim:` or `#dim-store`), return `[dbPath, `${dbPath}-wal`]`; otherwise `[]`.
+- **`watchHints(unitKey)`**: for any session unit key belonging to this provider's configured `dbPath` (`decodeDimUnitKey(unitKey)?.dbPath === dbPath`), return `[dbPath, `${dbPath}-wal`]`; otherwise `[]`.
 
 ---
 
