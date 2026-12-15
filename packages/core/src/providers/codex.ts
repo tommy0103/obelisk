@@ -723,6 +723,37 @@ function cursorIdentifiesCodexFile(cursor: Cursor, path: string, options?: { uns
   return codexFileMatches(codexFileIdentity(cursor), path, options);
 }
 
+// A `codex-zst-v1` checkpoint wrote the inode through a JS double. A file ID
+// above 2^53 (every NTFS file whose MFT sequence number is 32 or more) was
+// rounded when written, so no later stat reproduces the recorded decimal and
+// `codexFileMatches` can never accept the checkpoint again.
+function codexRoundedInodeMatches(cursorInode: string, exactInode: string): boolean {
+  if (cursorIntegerMatches(cursorInode, exactInode)) return true;
+  if (!/^[1-9]\d*$/.test(cursorInode)) return false;
+  const exact = BigInt(exactInode);
+  return exact > BigInt(Number.MAX_SAFE_INTEGER) && Number(cursorInode) === Number(exact);
+}
+
+// Verifies such a checkpoint only where it was written: the same path, one
+// link, and the recorded device, size, mtime and ctime unchanged, with the
+// recorded inode equal to the live one after the same rounding. The device is
+// compared exactly, so a checkpoint whose device was rounded stays unverified.
+// There is no birth-time or prefix fallback. The match vouches for that one
+// file, like an exact match does, but it does not put the root into
+// `verifiedLegacyRoots`, and it never lets the file be read as unchanged: the
+// checkpoint stays non-exact and the next parse replays it into an exact cursor.
+function codexRoundedLegacyArchiveMatches(identity: CodexFileIdentity | null, filePath: string): boolean {
+  if (identity === null || identity.exact || identity.compressed !== true || identity.size === undefined) return false;
+  let stat: CodexStats;
+  try { stat = codexStatSync(filePath); } catch { return false; }
+  if (!stat.isFile() || !usableSourceIdentity(stat) || stat.nlink !== 1) return false;
+  return cursorIntegerMatches(identity.device, stat.devExact)
+    && codexRoundedInodeMatches(identity.inode, stat.inoExact)
+    && stat.size === identity.size
+    && stat.mtimeMs === identity.mtime
+    && stat.ctimeMs === identity.ctime;
+}
+
 function hasRenamedCodexRollout(identity: CodexFileIdentity | null, path: string): boolean {
   if (identity === null) return false;
   const parent = dirname(path);
@@ -3605,6 +3636,7 @@ export function createCodexProvider({
       const shiftedLegacyDevsByRoot = new Map<string, Set<string>>();
       const verifiedLegacyPrior = new Set<typeof prior[number]>();
       const exactLegacyPrior = new Set<typeof prior[number]>();
+      const roundedLegacyPrior = new Set<typeof prior[number]>();
       const legacyMismatchReason = new Map<typeof prior[number], 'missing' | 'symlink' | 'error' | 'invalid-cursor' | 'unverified'>();
 
       // First pass over legacy (store === null) priors: detect exact or
@@ -3623,6 +3655,10 @@ export function createCodexProvider({
           verifiedLegacyRoots.add(codexPathKey(root));
           verifiedLegacyPrior.add(item);
           exactLegacyPrior.add(item);
+          continue;
+        }
+        if (codexRoundedLegacyArchiveMatches(file, session.jsonlPath)) {
+          roundedLegacyPrior.add(item);
           continue;
         }
         const candidatePath = codexPathKey(root) === codexPathKey(targetEntry.rootDir)
@@ -3703,7 +3739,10 @@ export function createCodexProvider({
           unavailable(session, 'Codex store no longer matches its historical source');
         }
         const rootConflicted = directKey !== null && (conflictedLegacyRoots.has(directKey) || mismatchedStoreEntries.has(directKey));
-        const sourceMatches = store === null && !invalidStore && !rootConflicted && verifiedLegacyPrior.has(item);
+        // A rounded archive vouches for its own file like an exact one, so a
+        // custom root keeps the same scoped session ids for either kind.
+        const sourceMatches = store === null && !invalidStore && !rootConflicted
+          && (verifiedLegacyPrior.has(item) || roundedLegacyPrior.has(item));
         const legacyPhysicalCustom = store === null && !invalidStore
           && codexPathKey(root) !== codexPathKey(defaultRoot)
           && codexPathKey(canonicalRoot) !== codexPathKey(defaultTarget)
@@ -3740,6 +3779,7 @@ export function createCodexProvider({
         const rootConfirmedForLegacy = !invalidStore && !rootConflicted && directKey !== null && (
           confirmedStoreRoots.has(directKey)
           || exactLegacyPrior.has(item)
+          || roundedLegacyPrior.has(item)
           || deletedStandaloneOnVerifiedRoot
           || (verifiedLegacyRoots.has(codexPathKey(root)) && verifiedLegacyPrior.has(item))
         );
