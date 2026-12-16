@@ -126,6 +126,12 @@ return {
 };
 ```
 
+Keep `overview → memories → search` as the default primary retrieval path; use
+`recentMessages({ sessionId, before })` only as an explicit second stage when
+`search()` misses in an active long session with referential/contextual
+dependency, and refuse or abstain when the returned bounded evidence is
+insufficient.
+
 Use `sql()` only as an escalation path for exact joins, aggregations, or schema
 questions that helpers cannot express cleanly. Do not use raw SQL as a generic
 fallback for broad retrieval.

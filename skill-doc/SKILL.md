@@ -98,6 +98,11 @@ The default retrieval surface is:
 
 Specialized and legacy helpers remain callable; read their API contracts when
 needed. Check uncertain option names and row fields before relying on them.
+Keep `overview → memories → search` as the default primary retrieval path; use
+`recentMessages({ sessionId, before })` only as an explicit second stage when
+`search()` misses in an active long session with referential/contextual
+dependency, and refuse or abstain when the returned bounded evidence is
+insufficient.
 Use `help()` for runtime orientation or recovery, `help('search')` for a helper
 contract, and `help('tables')` or `help('table:messages')` for schema metadata.
 Continue to write JavaScript queries; the API reference contains full details.

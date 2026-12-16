@@ -60,7 +60,7 @@ further fallback.
 ### Read Helpers
 
 `sessions`, `recent`, `memories`, `overview`, `subagents`, `workflows`,
-`failures`, `summaries`, `context`, `trace`, and `raw` reject unsupported
+`failures`, `summaries`, `context`, `trace`, `recentMessages`, and `raw` reject unsupported
 string option names, including inherited and non-enumerable names, and reject
 arrays as options. Supported inherited and non-enumerable options are read.
 List helpers accept a session ID string or numeric limit; `overview` accepts a
@@ -85,12 +85,17 @@ The default retrieval surface in CLI 0.3.0+ is available only in
 overview, sessions, search, messages, memories, summaries, sql
 ```
 
-Specialized globals remain available: `fileHistory`, `failures`, `subagents`,
-and `raw`. Compatibility globals remain available (`context`, `thread`,
+Specialized globals remain available: `recentMessages`, `fileHistory`,
+`failures`, `subagents`, and `raw`. Compatibility globals remain available (`context`, `thread`,
 `recent`, `trace`, `workflows`, and `workflowTree`; the structural and workflow
 helpers keep their previous behavior). They are not part of the default
 teaching surface. Deprecated compatibility alias `recent` remains exported; use
 `sessions()` directly instead.
+
+Use `overview → memories → search` as the default primary retrieval path. Call
+`recentMessages()` only as an explicit second stage when `search()` returns no
+hits in an active long session and the prompt has conversational reference or
+context dependency; refuse or abstain when the bounded window lacks evidence.
 
 Use each list helper's documented `limit` option. Compatibility thread/trace
 return complete sequences; their signatures do not accept a limit. Many helpers also accept
@@ -107,6 +112,7 @@ whose message names the helper and the offending value.
 | `sql` | `sql(statement, ...params)` | — |
 | `search` | `search(text, opts?)` | `limit`, `sessionId`, `project`, `projectPath`, `after`, `before`, `cwd`, `source`, `includeMeta`, `includeInactive`, `contextLimit`, `snippetTokens`, `fallback` |
 | `messages` | `messages(optsOrUuid)` | `uuid`, `around`, `sessionId`, `relation`, `beforeCount`, `afterCount`, `after`, `before`, `limit`, `cursor`, `agentId`, `contentTypes`, `includeMeta`, `includeInactive`, `includeSession` |
+| `recentMessages` | `recentMessages(opts)` | `sessionId`, `before`, `limit`, `contentTypes`, `roles`, `source`, `gate` |
 | `context` | `context(uuid, opts?)` | `includeInactive` |
 | `trace` | `trace(uuid, opts?)` | `includeInactive` |
 | `thread` | `thread(sessionId, opts?)` | `includeMeta`, `includeInactive` |
@@ -273,6 +279,37 @@ session page has no continuation cursor. No full ancestor count is computed.
 Detected parent cycles and scans exceeding 10,000 structural records fail
 explicitly, without returning partial evidence. Unknown options or options for
 the wrong locator mode are rejected. No schema change or re-index is required.
+
+#### `recentMessages(opts)`
+
+Explicit, bounded recent mainline text window for active long-session follow-ups.
+`overview → memories → search` remains the default primary path; invoke
+`recentMessages()` only as an explicit second stage when `search()` misses in
+an active long session and the request depends on recent conversational
+context, and abstain if the returned messages do not supply sufficient evidence.
+
+| Param | Type | Description |
+| --- | --- | --- |
+| `opts.sessionId` | `string` | Required non-empty session ID |
+| `opts.before` | `string` | Required valid ISO-8601 timestamp cutoff (`Z` or `±HH:MM`); enforces strict UTC-instant `< before` comparison with full sub-millisecond precision (preserving fractional digits beyond milliseconds) and excludes rows with unparseable or zone-less timestamps so the current prompt and any later rows never leak |
+| `opts.limit` | `number` | Optional positive integer `1`–`20`, default `8` |
+| `opts.contentTypes` | `string[]` | Optional non-empty allowlisted `content_type` array, default `['text']` (`text`, `thinking`, `tool_use`, `tool_result`, `unknown`, `skill_instructions`, `bash_execution`, `image`, `video`, `audio`, `file`, `error`, `custom`) |
+| `opts.roles` | `string[]` | Optional non-empty allowlisted `role` array (`user`, `assistant`, `system`, `tool`, `developer`, `custom`, `unknown`); omitted includes all roles |
+| `opts.source` | `string` | Optional non-empty provider filter; when omitted, enforces consistency with the target session's `source` |
+| `opts.gate` | `(message) => boolean` | Optional synchronous predicate run over the bounded candidate window; returns `[]` when no candidate passes |
+
+Returns `Array<message>`.
+
+Enforces `INNER JOIN sessions` (requiring an existing `sessions` row and
+consistent session `source`), mainline and visibility isolation (`agent_id IS NULL`,
+`COALESCE(visibility, 'visible') = 'visible'`, `COALESCE(is_meta, 0) = 0`,
+`COALESCE(is_sidechain, 0) = 0`), and excludes unparseable or zone-less
+timestamps. Before `limit` truncation, eligible rows are ordered by provable
+UTC instant (`UTC instant DESC, uuid DESC`, preserving sub-millisecond precision
+across space/T separators, timezone offsets, and varying fractional widths),
+then re-ordered chronologically (`UTC instant ASC, uuid ASC`) with normalized
+`visibility`, and finally filtered by `gate` if provided. No hardcoded keyword
+dictionaries or heuristic topic rules exist in core.
 
 #### `context(uuid, opts?)` — compatibility
 

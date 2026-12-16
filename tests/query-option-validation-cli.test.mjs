@@ -33,6 +33,7 @@ const calls = {
   overview: 'overview(opts)', subagents: 'subagents(opts)', workflows: 'workflows(opts)',
   failures: 'failures(opts)', summaries: 'summaries(opts)',
   context: "context('missing', opts)", trace: "trace('missing', opts)", raw: "raw('missing', opts)",
+  recentMessages: 'recentMessages(opts)',
 };
 for (const [helper, call] of Object.entries(calls)) {
   test(`${helper} rejects unknown own, inherited and hidden keys without executing getters`, () => {

@@ -8,6 +8,7 @@ export const QUERY_CONTRACT = {
   sql: { signature: 'sql(statement, ...params)', options: [], returns: 'Array<row>' },
   search: { signature: 'search(text, opts?)', options: ['limit', 'sessionId', 'project', 'projectPath', 'after', 'before', 'cwd', 'source', 'includeMeta', 'includeInactive', 'contextLimit', 'snippetTokens', 'fallback'], returns: 'Array<{ message, session, rank, context }>' },
   messages: { signature: 'messages(optsOrUuid)', options: ['uuid', 'around', 'sessionId', 'relation', 'beforeCount', 'afterCount', 'after', 'before', 'limit', 'cursor', 'agentId', 'contentTypes', 'includeMeta', 'includeInactive', 'includeSession'], returns: '{ anchor, messages, session, hasMore, nextCursor } | null' },
+  recentMessages: { signature: 'recentMessages(opts)', options: ['sessionId', 'before', 'limit', 'contentTypes', 'roles', 'source', 'gate'], returns: 'Array<message>' },
   context: { signature: 'context(uuid, opts?)', options: ['includeInactive'], returns: '{ message, parentChain, session, subagent, workflow } | null' },
   trace: { signature: 'trace(uuid, opts?)', options: ['includeInactive'], returns: 'Array<message>' },
   thread: { signature: 'thread(sessionId, opts?)', options: ['includeMeta', 'includeInactive'], returns: 'Array<message>' },

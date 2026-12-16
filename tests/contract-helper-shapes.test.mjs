@@ -129,6 +129,17 @@ test('messages() shape matches api-reference.md', () => {
   db.close();
 });
 
+test('recentMessages() shape matches api-reference.md', () => {
+  const db = fixture();
+  const rows = createQueryApi(db).recentMessages({
+    sessionId: 'sid-1',
+    before: '2026-06-10T10:00:25Z',
+  });
+  assert.deepEqual(rows.map(m => m.uuid), ['m-root']);
+  hasKeys(rows[0], ['uuid', 'session_id', 'role', 'text', 'content_type', 'is_meta', 'is_sidechain', 'agent_id', 'visibility', 'source', 'timestamp'], 'recentMessages() row');
+  db.close();
+});
+
 test('fileHistory() row shape matches api-reference.md', () => {
   const db = fixture();
   const row = createQueryApi(db).fileHistory('/x/file.ts')[0];

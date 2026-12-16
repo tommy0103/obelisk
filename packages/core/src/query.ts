@@ -6,6 +6,7 @@ import { statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, normalize, resolve, sep } from 'node:path';
 import { constants as sqliteConstants } from 'node:sqlite';
+import { types as utilTypes } from 'node:util';
 import { storedRawCursor, storedSessionCursor } from './provider-indexing.ts';
 import { createBuiltinProviderRegistry } from './providers/builtins.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
@@ -57,6 +58,16 @@ interface MessageQueryOptions {
   includeMeta?: boolean;
   includeInactive?: boolean;
   includeSession?: boolean;
+}
+
+interface RecentMessagesOptions {
+  sessionId: string;
+  before: string;
+  limit?: number;
+  contentTypes?: readonly string[];
+  roles?: readonly string[];
+  source?: string;
+  gate?: (message: DbRow) => boolean;
 }
 
 interface ColumnAliases {
@@ -145,6 +156,214 @@ function assertHelperOptions(helper: keyof typeof QUERY_CONTRACT, opts: object |
 
 function assertNonNegativeLimit(value: number, label: string): void {
   if (value < 0) throw new RangeError(`${label} must be non-negative (got ${value})`);
+}
+
+const RECENT_MESSAGES_DEFAULT_LIMIT = 8;
+const RECENT_MESSAGES_MAX_LIMIT = 20;
+const ALLOWED_RECENT_CONTENT_TYPES = new Set([
+  'text',
+  'thinking',
+  'tool_use',
+  'tool_result',
+  'unknown',
+  'skill_instructions',
+  'bash_execution',
+  'image',
+  'video',
+  'audio',
+  'file',
+  'error',
+  'custom',
+]);
+const ALLOWED_RECENT_ROLES = new Set([
+  'user',
+  'assistant',
+  'system',
+  'tool',
+  'developer',
+  'custom',
+  'unknown',
+]);
+interface UtcInstant {
+  epochSec: number;
+  frac: string;
+}
+
+const ISO_BEFORE_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const DB_UTC_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?([Zz]|([+-])(\d{2}):?(\d{2}))$/;
+
+function isValidGregorianDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1) return false;
+  if (month === 2) {
+    const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return day <= (isLeap ? 29 : 28);
+  }
+  if (month === 4 || month === 6 || month === 9 || month === 11) return day <= 30;
+  return day <= 31;
+}
+
+/** Proleptic Gregorian days since 1970-01-01 (matches setUTCFullYear for 0000-9999 without Date allocations). */
+function daysSinceUnixEpoch(year: number, month: number, day: number): number {
+  const adjustedYear = year - (month <= 2 ? 1 : 0);
+  const era = Math.floor(adjustedYear / 400);
+  const yearOfEra = adjustedYear - era * 400;
+  const dayOfYear = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+  const dayOfEra = yearOfEra * 365 + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear;
+  return era * 146097 + dayOfEra - 719468;
+}
+
+function parseUtcInstantParts(
+  yearStr: string,
+  monthStr: string,
+  dayStr: string,
+  hourStr: string,
+  minuteStr: string,
+  secondStr: string | undefined,
+  fracStr: string | undefined,
+  zoneStr: string,
+  signStr: string | undefined,
+  offsetHourStr: string | undefined,
+  offsetMinuteStr: string | undefined,
+): UtcInstant | null {
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  const hour = Number(hourStr);
+  const minute = Number(minuteStr);
+  const second = secondStr === undefined ? 0 : Number(secondStr);
+
+  if (
+    !isValidGregorianDate(year, month, day)
+    || hour > 23
+    || minute > 59
+    || second > 59
+  ) {
+    return null;
+  }
+
+  let offsetSeconds = 0;
+  if (zoneStr !== 'Z' && zoneStr !== 'z') {
+    const offsetHours = Number(offsetHourStr);
+    const offsetMinutes = Number(offsetMinuteStr);
+    if (offsetHours > 23 || offsetMinutes > 59) {
+      return null;
+    }
+    const sign = signStr === '-' ? -1 : 1;
+    offsetSeconds = sign * (offsetHours * 3600 + offsetMinutes * 60);
+  }
+
+  const epochSec = daysSinceUnixEpoch(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offsetSeconds;
+  // Strip trailing zeros so lexicographical comparison matches exact fractional seconds at arbitrary width.
+  const frac = fracStr && fracStr !== '000' ? fracStr.replace(/0+$/, '') : '';
+  return { epochSec, frac };
+}
+
+function parseBeforeUtcInstant(value: unknown, label: string): UtcInstant {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new TypeError(`${label} must be a valid ISO timestamp string`);
+  }
+  const match = ISO_BEFORE_TIMESTAMP_RE.exec(value);
+  if (!match) {
+    throw new TypeError(`${label} must be a valid ISO timestamp string`);
+  }
+  const instant = parseUtcInstantParts(
+    match[1], match[2], match[3],
+    match[4], match[5], match[6], match[7],
+    match[8], match[9], match[10], match[11],
+  );
+  if (!instant) {
+    throw new TypeError(`${label} must be a valid ISO timestamp string`);
+  }
+  return instant;
+}
+
+function parseDbUtcInstant(value: unknown): UtcInstant | null {
+  if (typeof value !== 'string' || !value) return null;
+  const match = DB_UTC_TIMESTAMP_RE.exec(value);
+  if (!match) return null;
+  return parseUtcInstantParts(
+    match[1], match[2], match[3],
+    match[4], match[5], match[6], match[7],
+    match[8], match[9], match[10], match[11],
+  );
+}
+
+function compareUtcInstants(a: UtcInstant, b: UtcInstant): number {
+  if (a.epochSec !== b.epochSec) return a.epochSec < b.epochSec ? -1 : 1;
+  if (a.frac === b.frac) return 0;
+  return a.frac < b.frac ? -1 : 1;
+}
+
+interface RecentCandidate {
+  uuid: string;
+  instant: UtcInstant;
+  row: DbRow;
+}
+
+function compareCandidatesAsc(a: RecentCandidate, b: RecentCandidate): number {
+  const instantDiff = compareUtcInstants(a.instant, b.instant);
+  if (instantDiff !== 0) return instantDiff;
+  if (a.uuid === b.uuid) return 0;
+  return a.uuid < b.uuid ? -1 : 1;
+}
+
+/**
+ * Returns true iff `(instant, uuid)` ranks strictly newer than `threshold`
+ * under `(UTC instant, uuid)` ordering.
+ */
+function isNewerCandidate(instant: UtcInstant, uuid: string, threshold: RecentCandidate): boolean {
+  const instantDiff = compareUtcInstants(instant, threshold.instant);
+  if (instantDiff !== 0) return instantDiff > 0;
+  return uuid > threshold.uuid;
+}
+
+function siftUpCandidate(heap: RecentCandidate[], index: number): void {
+  let i = index;
+  const item = heap[i];
+  while (i > 0) {
+    const parent = (i - 1) >> 1;
+    if (compareCandidatesAsc(item, heap[parent]) >= 0) break;
+    heap[i] = heap[parent];
+    i = parent;
+  }
+  heap[i] = item;
+}
+
+function siftDownCandidate(heap: RecentCandidate[], index: number): void {
+  let i = index;
+  const length = heap.length;
+  const item = heap[i];
+  while (true) {
+    const left = (i << 1) + 1;
+    if (left >= length) break;
+    const right = left + 1;
+    let smallest = left;
+    if (right < length && compareCandidatesAsc(heap[right], heap[left]) < 0) {
+      smallest = right;
+    }
+    if (compareCandidatesAsc(item, heap[smallest]) <= 0) break;
+    heap[i] = heap[smallest];
+    i = smallest;
+  }
+  heap[i] = item;
+}
+
+function validateAllowedStrings(value: unknown, allowlist: ReadonlySet<string>, label: string): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new TypeError(`${label} must be a non-empty array of allowed strings (${[...allowlist].join(', ')})`);
+  }
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !allowlist.has(entry)) {
+      throw new TypeError(`${label} contains unsupported value ${JSON.stringify(entry)}; allowed values: ${[...allowlist].join(', ')}`);
+    }
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      unique.push(entry);
+    }
+  }
+  return unique;
 }
 
 function rethrowArgumentError(error: unknown, name: string, nullOptions: boolean, missingArgument: boolean): never {
@@ -719,6 +938,119 @@ function createQueryApi(
     return { anchor, messages: [...preceding, anchor, ...following], session: sessionFor(row.session_id), hasMore, nextCursor: null };
   };
 
+  // Bounded recent mainline text window for active long-session follow-ups.
+  const recentMessages = (opts: RecentMessagesOptions) => {
+    if (opts === null || (typeof opts !== 'object' && typeof opts !== 'function')) {
+      throw new TypeError("recentMessages() requires an options object with sessionId and before; see help('recentMessages')");
+    }
+    assertHelperOptions('recentMessages', opts);
+
+    const sessionId = opts.sessionId;
+    if (typeof sessionId !== 'string' || !sessionId.trim()) {
+      throw new TypeError('recentMessages() sessionId must be a non-empty string');
+    }
+    const beforeInstant = parseBeforeUtcInstant(opts.before, 'recentMessages() before');
+
+    const rawLimit = opts.limit;
+    const limit = rawLimit === undefined ? RECENT_MESSAGES_DEFAULT_LIMIT : rawLimit;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > RECENT_MESSAGES_MAX_LIMIT) {
+      throw new RangeError(`recentMessages() limit must be an integer from 1 to ${RECENT_MESSAGES_MAX_LIMIT}`);
+    }
+
+    const rawContentTypes = opts.contentTypes;
+    const contentTypes = validateAllowedStrings(
+      rawContentTypes === undefined ? ['text'] : rawContentTypes,
+      ALLOWED_RECENT_CONTENT_TYPES,
+      'recentMessages() contentTypes',
+    );
+    const rawRoles = opts.roles;
+    const roles = rawRoles === undefined
+      ? undefined
+      : validateAllowedStrings(rawRoles, ALLOWED_RECENT_ROLES, 'recentMessages() roles');
+
+    const source = opts.source;
+    if (source !== undefined && (typeof source !== 'string' || !source.trim())) {
+      throw new TypeError('recentMessages() source must be a non-empty string');
+    }
+
+    const gate = opts.gate;
+    if (gate !== undefined) {
+      if (typeof gate !== 'function') {
+        throw new TypeError('recentMessages() gate must be a function');
+      }
+      if (utilTypes.isAsyncFunction(gate)) {
+        throw new TypeError('recentMessages() gate must be a synchronous function');
+      }
+    }
+
+    const clauses = [
+      'm.session_id = ?',
+      'm.agent_id IS NULL',
+      "COALESCE(m.visibility, 'visible') = 'visible'",
+      'COALESCE(m.is_meta, 0) = 0',
+      'COALESCE(m.is_sidechain, 0) = 0',
+      'm.timestamp IS NOT NULL',
+      `m.content_type IN (${contentTypes.map(() => '?').join(',')})`,
+      "COALESCE(m.source, s.source, 'claude') = COALESCE(s.source, 'claude')",
+    ];
+    const params: any[] = [sessionId, ...contentTypes];
+    if (roles) {
+      clauses.push(`m.role IN (${roles.map(() => '?').join(',')})`);
+      params.push(...roles);
+    }
+    if (source !== undefined && source !== 'all') {
+      clauses.push("COALESCE(m.source, s.source, 'claude') = ?");
+      params.push(source);
+    }
+
+    const scanStatement = db.prepare(`
+      SELECT m.*
+      FROM messages m
+      INNER JOIN sessions s ON s.id = m.session_id
+      WHERE ${clauses.join(' AND ')}
+    `);
+    const topK: RecentCandidate[] = [];
+    const candidateRows = typeof scanStatement.iterate === 'function'
+      ? scanStatement.iterate(...params)
+      : scanStatement.all(...params);
+    try {
+      for (const row of candidateRows) {
+        const instant = parseDbUtcInstant(row.timestamp);
+        if (!instant || compareUtcInstants(instant, beforeInstant) >= 0) continue;
+        const uuid = row.uuid as string;
+        if (topK.length < limit) {
+          topK.push({ uuid, instant, row });
+          siftUpCandidate(topK, topK.length - 1);
+        } else if (isNewerCandidate(instant, uuid, topK[0])) {
+          topK[0] = { uuid, instant, row };
+          siftDownCandidate(topK, 0);
+        }
+      }
+    } finally {
+      const closeable = candidateRows as { return?: () => unknown };
+      if (typeof closeable.return === 'function') closeable.return();
+    }
+    if (topK.length === 0) return [];
+    topK.sort(compareCandidatesAsc);
+
+    const windowMessages = topK.map(item => withVisibility(item.row));
+    if (!gate) return windowMessages;
+
+    const kept: DbRow[] = [];
+    for (const message of windowMessages) {
+      const verdict = gate(message);
+      if (
+        verdict !== null
+        && (typeof verdict === 'object' || typeof verdict === 'function')
+        && typeof (verdict as { then?: unknown }).then === 'function'
+      ) {
+        throw new TypeError('recentMessages() gate must be a synchronous function');
+      }
+      if (verdict) kept.push(message);
+    }
+    return kept;
+  };
+
   // Compatibility helpers retain their full-chain/full-session behavior.
   const context = (uuid: string, opts: QueryOptions = {}) => {
     assertHelperOptions('context', opts);
@@ -1246,7 +1578,7 @@ function createQueryApi(
     `).all(...params);
   };
 
-  return { help, sql: q, search, messages, context, trace, thread, subagents, workflows, workflowTree, fileHistory, failures, sessions, recent, summaries, raw, memories, overview };
+  return { help, sql: q, search, messages, recentMessages, context, trace, thread, subagents, workflows, workflowTree, fileHistory, failures, sessions, recent, summaries, raw, memories, overview };
 }
 
 function createAttuneApi(db: SqliteDb, runMutation: <T>(work: () => T) => T = (work) => work()) {
@@ -1341,4 +1673,4 @@ function createAttuneApi(db: SqliteDb, runMutation: <T>(work: () => T) => T = (w
 }
 
 export { createQueryApi, createAttuneApi };
-export type { MessageQueryOptions };
+export type { MessageQueryOptions, RecentMessagesOptions };

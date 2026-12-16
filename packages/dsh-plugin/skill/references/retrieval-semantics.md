@@ -98,6 +98,13 @@ Ordering and context are semantic:
   They return only current evidence by default. Use `includeInactive: true` for
   a Pi path that was tried and then superseded; hidden records remain
   unavailable.
+- `recentMessages({ sessionId, before, ... })` selects a bounded chronological
+  tail (`limit` 1–20, default 8; `contentTypes` default `['text']`) of visible,
+  non-meta, non-sidechain mainline messages strictly before `before`. Keep
+  `overview → memories → search` as the default primary retrieval path; use
+  `recentMessages()` only as an explicit second stage when `search()` misses in
+  an active long session with conversational reference/context dependency, and
+  abstain when the bounded window lacks sufficient evidence.
 
 ### Evidence Before Conclusion
 
