@@ -24,6 +24,7 @@ obelisk --version
 obelisk install
 obelisk --query --help   # how to write a query script
 obelisk --query /tmp/query.mjs
+obelisk share <session-id> --out ./exports
 ```
 
 On npm 11+, you can safely ignore the `allowScripts` warning for

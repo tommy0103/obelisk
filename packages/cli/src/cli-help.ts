@@ -14,6 +14,7 @@ export const SHORT_USAGE = `Usage:
   obelisk remote <set | status | clear | sync> [options]
   obelisk compact [--incremental] [--json]
   obelisk trace <export | convert | import | view> [--local] [options]
+  obelisk share <session-id> [options]
   obelisk [--local] --build
   obelisk [--local] --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]
   obelisk [--local] --query <file.js>
@@ -39,6 +40,8 @@ Commands & Options:
   trace <subcommand>       Export, convert, import, or view agent traces (USF v1, ATIF 1.8, HF STS,
                            or standalone raw provider transcripts)
                            Run "obelisk trace --help" or "obelisk trace <subcommand> --help"
+  share <session-id>       Create a redacted, readable session snapshot for sharing
+                           Run "obelisk share --help" for options and privacy behavior
 
 Retrieval & Index Runtime:
   --build                  Force a full index rebuild of ~/.obelisk/obelisk.sqlite
@@ -57,6 +60,23 @@ Retrieval & Index Runtime:
                            "return help()" in the script lists the helpers it can call;
                            run "obelisk --query --help" for details and an example
   --attune <file.js>       Execute a memory mutation script (remember / forget; emits JSON)
+`;
+
+export const SHARE_HELP = `Usage:
+  obelisk share <session-id> [options]
+
+Create a readable, versioned snapshot of one locally indexed session. This command
+writes only the requested HTML and JSONL files and does not modify the Obelisk index.
+
+Options:
+  --out <path-or-dir>  Output file prefix or directory (default: current directory)
+  --redact             Redact secrets and local home paths (default)
+  --no-redact          Keep detected content; requires --yes for high-risk secrets
+  --yes, -y            Confirm an unredacted export containing high-risk secrets
+  --html-only          Write only the offline HTML artifact
+  --jsonl-only         Write only the versioned JSONL artifact
+  --dry-run, --preview Show export metadata and privacy findings without writing files
+  --help, -h           Show this help message and exit
 `;
 
 export const QUERY_HELP = `Usage:
