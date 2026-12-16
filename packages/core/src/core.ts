@@ -11,12 +11,14 @@
 // via type stripping in development, while the CLI package ships readable,
 // non-bundled tsc output. Core source lives in the @obelisk/core workspace.
 
+import { existsSync } from 'node:fs';
 import { createContext, runInNewContext } from 'node:vm';
 import { types as utilTypes } from 'node:util';
 import { QUERY_CONTRACT } from './query-contract.ts';
 
 import { DB_PATH, openAttuneDb, openReadDb, probeAttuneMemoryLayer } from './db.ts';
 import { buildIndex, ensureReadableSchema } from './indexer.ts';
+import { storedSessionCursor } from './provider-indexing.ts';
 import { coreSchemaNeedsMigration } from './schema-migrations.ts';
 import {
   createConfiguredBuiltinProviderRuntime,
@@ -25,6 +27,31 @@ import {
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
 import { createQueryApi, createAttuneApi } from './query.ts';
+import {
+  buildSessionSnapshot,
+  parseAndVerifySessionSnapshotJsonl,
+  querySessionSnapshotInputFromDb,
+  serializeSessionSnapshotJsonl,
+  SESSION_SNAPSHOT_EXTENSION,
+  SESSION_SNAPSHOT_FORMAT,
+  type BuildSessionSnapshotOptions,
+  type BuiltSessionSnapshot,
+  type SessionSnapshot,
+} from './share-snapshot.ts';
+import {
+  applySessionRedaction,
+  scanAndRedactText,
+  scanSessionPrivacy,
+  SHARE_REDACTION_RULE_VERSION,
+  type PrivacyFinding,
+  type PrivacyScanResult,
+  type RedactionSummary,
+  type SharePrivacyOptions,
+} from './share-privacy.ts';
+import {
+  extractEmbeddedSnapshotFromHtml,
+  renderSessionSnapshotHtml,
+} from './share-html.ts';
 import type { SqliteDb } from './sqlite-types.ts';
 import { nodeSqliteTransactionAdapter } from './tx.ts';
 import { runRetryableWriteTransaction } from './write-coordinator.ts';
@@ -48,6 +75,27 @@ export {
   type PersistUsfOptions,
   type PersistUsfResult,
   type ProjectUsfOptions,
+  SESSION_SNAPSHOT_FORMAT,
+  SESSION_SNAPSHOT_EXTENSION,
+  SHARE_REDACTION_RULE_VERSION,
+  buildSessionSnapshot,
+  serializeSessionSnapshotJsonl,
+  parseAndVerifySessionSnapshotJsonl,
+  querySessionSnapshotInputFromDb,
+  applySessionRedaction,
+  scanAndRedactText,
+  scanSessionPrivacy,
+  renderSessionSnapshotHtml,
+  extractEmbeddedSnapshotFromHtml,
+};
+export type {
+  BuildSessionSnapshotOptions,
+  BuiltSessionSnapshot,
+  SessionSnapshot,
+  PrivacyFinding,
+  PrivacyScanResult,
+  RedactionSummary,
+  SharePrivacyOptions,
 };
 
 type SandboxApi = Record<string, unknown>;
@@ -486,6 +534,70 @@ export async function executeQuery(scriptContent: string, invocation?: Invocatio
       }
       return rethrowUnlessSchemaBlocked(error);
     }
+  } finally {
+    db.close();
+  }
+}
+
+export interface ShareSessionOptions extends Omit<BuildSessionSnapshotOptions, 'resolveFullText'> {
+  resolveFullText?: boolean;
+}
+
+export interface SharedSessionArtifacts extends BuiltSessionSnapshot {
+  html: string;
+}
+
+// Export a single session as a read-only, privacy-scanned snapshot (JSONL + offline HTML).
+// Never mutates the main index, memories, or provider source directories.
+export function shareSession(sessionId: string, options: ShareSessionOptions = {}): SharedSessionArtifacts {
+  if (!existsSync(DB_PATH)) {
+    throw new Error('Obelisk index is not initialized; run an index build (obelisk --build) before sharing sessions');
+  }
+  const db = openReadDb();
+  try {
+    const input = querySessionSnapshotInputFromDb(db, sessionId);
+    if (!input) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+
+    let resolveFullTextFn: BuildSessionSnapshotOptions['resolveFullText'];
+    if (options.resolveFullText !== false) {
+      try {
+        const settings = readPersistedProviderSettings();
+        const providerRegistry = createConfiguredBuiltinProviderRuntime(settings.settings, {
+          openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+          openHermesStore: openHermesStoreWithNodeSqlite,
+          openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+        }).registry;
+        const cursor = storedSessionCursor(db, providerRegistry, input.session as Record<string, unknown>);
+        resolveFullTextFn = (msg) => {
+          try {
+            const raw = providerRegistry.raw({
+              source: (typeof msg.source === 'string' && msg.source) || input.session.source || 'claude',
+              messageUuid: msg.uuid,
+              session: input.session as Record<string, unknown>,
+              agentId: typeof msg.agent_id === 'string' ? msg.agent_id : null,
+              cursor,
+              subagent: null,
+              workflowAgent: null,
+            });
+            return typeof raw?.messageText === 'string' ? raw.messageText : null;
+          } catch {
+            return null;
+          }
+        };
+      } catch {
+        resolveFullTextFn = undefined;
+      }
+    }
+
+    const built = buildSessionSnapshot(input, {
+      ...options,
+      surface: options.surface ?? 'cli',
+      resolveFullText: resolveFullTextFn,
+    });
+    const html = renderSessionSnapshotHtml(built.snapshot, built.jsonl);
+    return { ...built, html };
   } finally {
     db.close();
   }

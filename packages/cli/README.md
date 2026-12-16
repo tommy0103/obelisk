@@ -19,6 +19,7 @@ npm install --global @obelisk-apps/cli
 obelisk --version
 obelisk install
 obelisk --query /tmp/query.mjs
+obelisk share <session-id> --out ./exports
 ```
 
 ### Multiple Claude Code roots
