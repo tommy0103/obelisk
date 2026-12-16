@@ -5,6 +5,12 @@ This replaces the original PR's pipeline-only measurements and withdraws its
 O(delta) strict-query claim. The owner selected strict immediate verification and
 bounded ordinary refresh; see [ADR-0001](adr/0001-parse-core-and-persist-layers.md).
 
+> Rebase note (2026-12-16): these measurements and counts were recorded against
+> the historical base `cc75c2d` and repair `4d26a224` on the original branch.
+> This branch was later rebased onto main `22b8b97` for later provider changes
+> (#318, #324); the full benchmark was not rerun for that head, so the numbers
+> here describe those historical commits, not the current head.
+
 ## Workload and method
 
 - Main: `cc75c2dd1aead4f4374758a7536385307934e177`.

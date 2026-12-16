@@ -349,3 +349,13 @@ bytes or latency of one exceptionally large session. Metadata enumeration still
 visits message headers across the store. No universal O(delta) CLI claim follows
 from this optimization; a trusted upstream revision protocol would be a separate
 decision. Memory-only `--attune` is unaffected by transcript query refresh.
+
+**Amendment (2026-12-16): Hermes store-gate settle window.**
+A store gate is certified only after its stat signature has been stable for the
+store-gate settle window. While the gate is unsettled, discovery still reads
+the store and keeps ordinary verification bounded to at most 64 fresh sessions
+per store (strict reads verify every session), but it writes neither
+recordless acknowledgements nor a store gate row and cannot complete an audit
+cycle. Once the gate settles, a later scan persists progress and may certify
+the store; a write before then keeps the store uncertified instead of trusting
+a same-tick stat signature.

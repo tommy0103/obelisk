@@ -3153,7 +3153,7 @@ test('Claude orphan count repair preserves Hermes visible-message counts and log
 
 // A larger than one-batch corpus makes bounded deferral observable. Real-store
 // table definitions and provider projection stay identical to the other tests.
-function auditFixture(count = 130) {
+function auditFixture(count = 130, { now = idleClock } = {}) {
   const base = makeTempDir('obelisk-hermes-audit-');
   const { db, path } = createStore(base, { wal: true });
   const rows = [];
@@ -3176,7 +3176,7 @@ function auditFixture(count = 130) {
       const value = target[property];
       return typeof value === 'function' ? value.bind(target) : value;
     } });
-  }, now: idleClock });
+  }, now });
   const index = indexFixture(provider, { transactional: true });
   settle(index);
   return { base, path, rows, index, provider, reads: () => reads, resetReads: () => { reads = 0; } };
@@ -3214,7 +3214,8 @@ for (const readMode of ['normal', 'strict']) {
 test('expired normal audits completely reconcile on the next refresh without another source write', t => {
   const f = auditFixture();
   const started = Date.now();
-  t.mock.method(Date, 'now', () => started);
+  let clock = started;
+  t.mock.method(Date, 'now', () => clock);
   try {
     const target = f.rows.at(-1);
     writeStore(f.path, db => {
@@ -3224,7 +3225,7 @@ test('expired normal audits completely reconcile on the next refresh without ano
     f.index.run();
     const uuid = `${target.sessionId}:message:${target.message}`;
     assert.equal(f.index.db.prepare('SELECT text FROM messages WHERE uuid=?').get(uuid).text, 'original-129');
-    t.mock.method(Date, 'now', () => started + 60_001);
+    clock = started + 60_001;
     f.index.run();
     assert.equal(f.index.db.prepare('SELECT text FROM messages WHERE uuid=?').get(uuid).text, 'deadline-repair');
     settle(f.index);
@@ -3303,7 +3304,8 @@ test('the existing daemon reconcile timer finishes an expired audit without new 
   const { createIndexerService } = await import('../app/src/main/indexer-service.ts');
   const f = auditFixture();
   const started = Date.now();
-  t.mock.method(Date, 'now', () => started);
+  let clock = started;
+  t.mock.method(Date, 'now', () => clock);
   const callbacks = new Map();
   const intervals = [];
   let id = 0;
@@ -3331,7 +3333,7 @@ test('the existing daemon reconcile timer finishes an expired audit without new 
     service.start({ buildOnStart: false });
     const periodic = intervals.find(timer => timer.ms === 5 * 60_000);
     assert.ok(periodic, 'the production default installs the repeated full-inventory callback');
-    t.mock.method(Date, 'now', () => started + periodic.ms);
+    clock = started + periodic.ms;
     periodic.fn();
     for (let steps = 0; callbacks.size && steps < 20; steps++) {
       const [key, fn] = callbacks.entries().next().value;
@@ -3398,7 +3400,8 @@ test('strict CLI query and search reconcile same-commit hidden edits inside the 
 test('a fresh change after a long certified idle period starts a new bounded deadline', t => {
   const f = auditFixture();
   const started = Date.now() + 10 * 60_000;
-  t.mock.method(Date, 'now', () => started);
+  let clock = started;
+  t.mock.method(Date, 'now', () => clock);
   try {
     const target = f.rows.at(-1);
     writeStore(f.path, db => {
@@ -3411,8 +3414,51 @@ test('a fresh change after a long certified idle period starts a new bounded dea
     const text = () => f.index.db.prepare('SELECT text FROM messages WHERE uuid=?')
       .get(`${target.sessionId}:message:${target.message}`).text;
     assert.equal(text(), 'original-129');
-    t.mock.method(Date, 'now', () => started + 60_001);
+    clock = started + 60_001;
     f.index.run();
     assert.equal(text(), 'new-window');
   } finally { t.mock.restoreAll(); f.index.close(); rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('an unsettled gate keeps ordinary audits bounded, refuses certification, and settles later', () => {
+  let clock = Date.now() + 60_000;
+  const f = auditFixture(130, { now: () => clock });
+  try {
+    const target = f.rows.at(-1);
+    const targetUuid = `${target.sessionId}:message:${target.message}`;
+    const gateKey = [...storedCursors(f.index.db).keys()].find(key => key.startsWith('__hermes_store_v1__:'));
+    assert.ok(gateKey, 'the settled fixture stored a gate');
+    const initialGate = storedProviderCursor(f.index.db, gateKey);
+    assert.ok(initialGate.endsWith(':1'), 'the settled fixture certifies the store');
+    const text = () => f.index.db.prepare('SELECT text FROM messages WHERE uuid=?').get(targetUuid).text;
+
+    clock = Date.now() - 1_000;
+    writeStore(f.path, db => {
+      db.exec('BEGIN');
+      appendMessage(db, f.rows[0].id, 'user', { content: 'explained append', timestamp: 1767226000 });
+      db.prepare('UPDATE messages SET content=? WHERE id=?').run('replaced-129', target.message);
+      db.exec('COMMIT');
+    });
+    f.resetReads();
+    const normal = f.index.run();
+    assert.equal(normal.plan.items.length, 1, 'no acknowledgement or gate row is staged while the gate is unsettled');
+    assert.ok(f.reads() <= 64, 'the ordinary audit stays bounded instead of digesting the whole store');
+    assert.equal(text(), 'original-129', 'the hidden edit outside the audit batch remains pending');
+    assert.equal(storedProviderCursor(f.index.db, gateKey), initialGate, 'the old certificate is not replaced from an unsettled gate');
+
+    f.resetReads();
+    const strict = f.index.run({ readMode: 'strict' });
+    assert.equal(strict.plan.items.length, 1, 'strict verification stages only the hidden edit');
+    assert.equal(text(), 'replaced-129', 'strict verification repairs the hidden edit immediately');
+    assert.equal(storedProviderCursor(f.index.db, gateKey), initialGate, 'strict verification does not certify an unsettled gate');
+
+    clock = Date.now() + 60_000;
+    settle(f.index);
+    const certified = storedProviderCursor(f.index.db, gateKey);
+    assert.notEqual(certified, initialGate, 'a settled scan replaces the stale certificate');
+    assert.ok(certified.endsWith(':1'), 'the settled store is certified again');
+    f.resetReads();
+    assert.equal(f.index.run().plan.items.length, 0, 'the certified store goes idle');
+    assert.equal(f.reads(), 0, 'and reads no payloads');
+  } finally { f.index.close(); rmSync(f.base, { recursive: true, force: true }); }
 });
