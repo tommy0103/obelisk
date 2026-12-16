@@ -352,6 +352,7 @@ interface ZstdReadOptions {
    * not once.
    */
   onBytesRead?: (bytes: number) => void;
+  onDecodedChunk?: (bytes: Buffer) => void;
 }
 
 /**
@@ -362,7 +363,7 @@ interface ZstdReadOptions {
 function readZstdLines(
   filePath: string,
   callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
-  { verifyFd, onBytesRead }: ZstdReadOptions = {},
+  { verifyFd, onBytesRead, onDecodedChunk }: ZstdReadOptions = {},
 ): void {
   const fd = openSync(filePath, 'r');
   let workspace: ZstdWorkspace | null = null;
@@ -393,6 +394,7 @@ function readZstdLines(
     try {
       for (const frame of scan.frames) {
         workspace.decoder.streamFrame(frame, read, (chunk) => {
+          onDecodedChunk?.(chunk);
           if (delivering) delivering = splitter.push(chunk);
         });
       }

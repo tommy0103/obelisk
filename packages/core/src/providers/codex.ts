@@ -215,6 +215,7 @@ type CodexZstCursorMeta =
     gitBranch: string | null;
     version: string | null;
     threadTitle: string | null;
+    duplicateProof?: { paths: string[]; digest: string; signatures: string[] };
   };
 
 type CodexZstMetaParseResult =
@@ -323,14 +324,22 @@ function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
         meta: { kind: 'child', threadRawId: value.threadRawId, parentThreadId: value.parentThreadId },
       };
     }
-    if (value.kind === 'root' && keys.length === 8) {
+    if (value.kind === 'root' && (keys.length === 8 || keys.length === 9)) {
       if (typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
         || !nullableString(value.project)
         || !nullableString(value.startedAt)
         || !nullableString(value.endedAt)
         || !nullableString(value.gitBranch)
         || !nullableString(value.version)
-        || !nullableString(value.threadTitle)) {
+        || !nullableString(value.threadTitle)
+        || (keys.length === 9 && (!isRecord(value.duplicateProof)
+          || !Array.isArray(value.duplicateProof.paths)
+          || !value.duplicateProof.paths.every((path: unknown) => typeof path === 'string')
+          || !Array.isArray(value.duplicateProof.signatures)
+          || !value.duplicateProof.signatures.every((signature: unknown) => typeof signature === 'string')
+          || value.duplicateProof.signatures.length !== value.duplicateProof.paths.length
+          || typeof value.duplicateProof.digest !== 'string'
+          || !/^[a-f0-9]{64}$/.test(value.duplicateProof.digest)))) {
         return { status: 'invalid' };
       }
       return {
@@ -344,6 +353,10 @@ function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
           gitBranch: value.gitBranch,
           version: value.version,
           threadTitle: value.threadTitle,
+          ...(isRecord(value.duplicateProof) && Array.isArray(value.duplicateProof.paths)
+            && Array.isArray(value.duplicateProof.signatures) && typeof value.duplicateProof.digest === 'string'
+            ? { duplicateProof: { paths: value.duplicateProof.paths, digest: value.duplicateProof.digest,
+              signatures: value.duplicateProof.signatures } } : {}),
         },
       };
     }
@@ -1338,6 +1351,15 @@ function discoverAtRoot(
                   rootScope,
                 ) ?? '';
                 if (!targetSessionIds.has(cachedSessionId)) continue;
+                const parentThreadId = zstMeta.kind === 'child' ? zstMeta.parentThreadId : null;
+                const indexedEntry = sessionIndex.get(zstMeta.threadRawId);
+                matched.push({
+                  key: file.path,
+                  sessionId: cachedSessionId,
+                  meta: { source: 'codex', guardian: false, parentThreadId, threadRawId: zstMeta.threadRawId,
+                    rootScope, storeSuffix, indexedTitle: indexedEntry?.title, indexedUpdatedAt: indexedEntry?.updatedAt },
+                });
+                continue;
               } else {
                 const exactIds = indexedIdsByExactPath.get(file.path);
                 if (exactIds !== undefined && exactIds.length > 0) {
@@ -1368,6 +1390,7 @@ function discoverAtRoot(
     });
   }
   const pass1Evaluated = new Map<string, { unit: IndexUnit | null; readFailed: boolean }>();
+  let opaqueIdentityIncomplete = false;
   const verifiedShiftPaths = new Set<string>();
   const unchangedInventory: { path: string; cursor: Cursor }[] = [];
   const openedPaths = new Set<string>();
@@ -1377,15 +1400,28 @@ function discoverAtRoot(
       const fileChanged = changedFiles.has(normalize(file.path));
       const scopeMigration = forcedMigrationPaths.has(canonical(file.path)) || historicalAliasesByPath.has(canonical(file.path));
       if (ctx.changedPaths !== undefined && !sessionIndexChanged && !fileChanged && !scopeMigration
-        && unmigratedSessionsInRoot.length === 0) return [];
+        && unmigratedSessionsInRoot.length === 0) {
+        const cursor = ctx.lastCursor(file.path);
+        const meta = decodeCodexZstMeta(cursor);
+        const needsIdentity = cursor !== null && isCodexCompressedPath(file.path)
+          && parseCodexZstMeta(cursor).status === 'absent';
+        if (meta?.kind === 'root' && meta.duplicateProof
+          && meta.duplicateProof.paths.some(path => changedFiles.has(normalize(path)))) {
+          unchangedInventory.push({ path: file.path, cursor });
+        }
+        if (!needsIdentity) return [];
+      }
       const cursor = ctx.lastCursor(file.path);
       const priorCursor = isCensusPass ? null : (ctx.previousCursor?.(file.path) ?? cursor);
       const unchangedSource = cursor !== null && !codexCursorSignatureDiffers(cursor, file.path, rootScope);
       const cursorStoreStatus = parseCodexStore(cursor).status;
       const unchangedStore = cursorStoreStatus !== 'invalid'
         && (storeSuffix === undefined || !cursor?.includes(CODEX_STORE_CURSOR_TAG) || cursor.endsWith(storeSuffix));
+      const opaqueLegacy = cursor !== null && isCodexCompressedPath(file.path)
+        && parseCodexZstMeta(cursor).status === 'absent';
+      const identityOnly = unchangedSource && unchangedStore && opaqueLegacy;
       const indexedSessionId = indexedByPath.get(file.path);
-      if (unchangedSource && !scopeMigration && !sessionIndexChanged && !fileChanged && indexedSessionId !== undefined
+      if (unchangedSource && !identityOnly && !scopeMigration && !sessionIndexChanged && !fileChanged && indexedSessionId !== undefined
         && storeSuffix !== undefined && cursorStoreStatus === 'absent'
         && cursorIdentifiesCodexFile(cursor, file.path, { unshared: true })) {
         if (!isCensusPass && ctx.changedPaths === undefined) unchangedInventory.push({ path: file.path, cursor });
@@ -1400,15 +1436,20 @@ function discoverAtRoot(
         if (checkpoint !== null) {
           const parentId = codexParentThreadId(checkpoint.meta);
           const indexed = sessionIndex.get(checkpoint.threadRawId);
+          const sessionId = codexDbId(parentId || checkpoint.threadRawId, rootScope) ?? '';
           return [{
             key: file.path,
-            sessionId: codexDbId(parentId || checkpoint.threadRawId, rootScope) ?? '',
+            sessionId,
             meta: {
               source: 'codex', guardian: false, parentThreadId: parentId, threadRawId: checkpoint.threadRawId,
               rootScope,
               storeSuffix,
               indexedTitle: indexed?.title,
               indexedUpdatedAt: indexed?.updatedAt,
+              metadataEligible: !parentId && trustedCursorIdentity(checkpoint)
+                && checkpoint.threadRawId === codexRawId(checkpoint.meta.id)
+                && checkpoint.sourceInode === checkpoint.inode
+                && indexedBySessionId.get(sessionId)?.jsonlPath === file.path,
             },
           }];
         }
@@ -1429,6 +1470,7 @@ function discoverAtRoot(
                 indexedTitle: indexed?.title,
                 indexedUpdatedAt: indexed?.updatedAt,
                 sessionIndexChanged: true,
+                metadataOnly: indexedBySessionId.get(codexDbId(zstMeta.threadRawId, rootScope) ?? '')?.jsonlPath === file.path,
               },
             }];
           }
@@ -1439,7 +1481,7 @@ function discoverAtRoot(
       // matches cannot have changed status. Pre-v3 databases may still hold
       // guardian session rows; the v3 marker bump forces one full replay that
       // retracts them.
-      if (!sessionIndexChanged && !fileChanged && !scopeMigration && unchangedSource && unchangedStore) {
+      if (!sessionIndexChanged && !fileChanged && !scopeMigration && unchangedSource && unchangedStore && !identityOnly) {
         if (!isCensusPass && ctx.changedPaths === undefined) unchangedInventory.push({ path: file.path, cursor });
         return [];
       }
@@ -1454,14 +1496,21 @@ function discoverAtRoot(
       ]);
       let guardian: { threadRawId: string; lineNum: number } | null;
       let meta: any;
+      let identityStat: CodexStats | undefined;
       try {
+        if (identityOnly) identityStat = codexStatSync(file.path);
         const info = readCodexRolloutInfo(file.path);
+        if (identityStat !== undefined && (!sameStat(identityStat, codexStatSync(file.path))
+          || codexCursorSignatureDiffers(cursor!, file.path, rootScope))) {
+          throw new RetryableSourceReadError(file.path, 'Legacy Codex archive changed during identity discovery');
+        }
         openedPaths.add(file.path);
         guardian = info.guardian;
         meta = info.meta;
         pass1Evaluated.set(file.path, { unit: buildCensusUnit(file.path, info), readFailed: false });
       } catch (error) {
         pass1ReadIncomplete = true;
+        if (opaqueLegacy) opaqueIdentityIncomplete = true;
         pass1Evaluated.set(file.path, { unit: null, readFailed: true });
         if (!isCensusPass && priorCursor !== null) {
           quarantineSession(fallbackSessionIds, sourceInventoryIssue(file.path, error));
@@ -1471,7 +1520,8 @@ function discoverAtRoot(
         return [];
       }
       const rawId = meta ? codexRawId(meta.id) : null;
-      if (rawId === null && guardian === null && priorCursor !== null) {
+      if (rawId === null && guardian === null && priorCursor !== null
+        && (!identityOnly || fallbackSessionIds.size > 0)) {
         quarantineSession(fallbackSessionIds, { path: file.path, error: 'Previously indexed rollout has no readable session identity' });
         return [];
       }
@@ -1568,10 +1618,26 @@ function discoverAtRoot(
           indexedUpdatedAt: indexed?.updatedAt,
           sessionIndexChanged,
           guardChildProjection: (indexedBySessionId.get(unitSessionId)?.memberSessionIds?.length ?? 0) > 0,
+          ...(identityOnly ? { identityOnly: true, identityStat } : {}),
         },
       }];
     })
   ));
+  const directlyQuarantinedSessionIds = new Set(quarantinedSessionIds);
+  const safeMetadata = opaqueIdentityIncomplete ? rawDiscovered.filter(unit => {
+    const meta = unit.meta as { metadataOnly?: boolean; metadataEligible?: boolean };
+    return (meta.metadataOnly === true || meta.metadataEligible === true)
+      && !directlyQuarantinedSessionIds.has(unit.sessionId);
+  }).map(unit => ({ ...unit, preserveSessionHistory: true, meta: { ...(unit.meta as object), metadataOnly: true } })) : [];
+  const safeMetadataIds = new Set(safeMetadata.map(unit => unit.sessionId));
+  if (opaqueIdentityIncomplete) {
+    for (const session of indexedList) {
+      if (pathInside(rootDir, session.jsonlPath)) {
+        if (!safeMetadataIds.has(session.sessionId)) ctx.retainSession?.(session.sessionId);
+        quarantinedSessionIds.add(session.sessionId);
+      }
+    }
+  }
   if (!isCensusPass) {
     const readableRootIds = new Set<string>();
     const readableRawMembersBySession = new Map<string, Set<string>>();
@@ -1720,7 +1786,6 @@ function discoverAtRoot(
     indexedByCanonicalPath.set(key, ids);
   }
   const transitions = new Map<string, { unitKeys: Set<string>; retractSessionIds: Set<string> }>();
-  const rootReplacedSessions = new Set<string>();
   for (const unit of discovered) {
     const meta = unit.meta as { guardian?: boolean; parentThreadId?: string | null; threadRawId?: string };
     if (meta.guardian || !unit.sessionId) continue;
@@ -1755,7 +1820,6 @@ function discoverAtRoot(
           || (ctx.readMode === 'strict' && hasKnownChildren
             && codexCursorSignatureDiffers(cursor, unit.key, rootScope)
             && !codexPrefixMatchesCursor(unit.key, stat.size, prior)));
-      if (rootReplaced) rootReplacedSessions.add(unit.sessionId);
       archiveTransition = normalize(previous.jsonlPath) !== normalize(unit.key) || rootReplaced
         || (hasKnownChildren && verifiedDeviceShift && !isCodexCompressedPath(unit.key) && prior?.verifiedPrefix !== true)
         || (isCodexCompressedPath(unit.key) && cursor !== null && codexCursorSignatureDiffers(cursor, unit.key, rootScope));
@@ -1767,8 +1831,32 @@ function discoverAtRoot(
     for (const id of retractions) transition.retractSessionIds.add(id);
     transitions.set(unit.sessionId, transition);
   }
-  if (transitions.size === 0) return discovered;
-  const targetSessionIds = new Set(transitions.keys());
+  // Every newly observed compressed root may collide with an unchanged root.
+  // Legacy cursors are also examined once when their cached identities show an
+  // ambiguous group; individual file checkpoints do not prove equivalence.
+  const duplicateCandidates = new Set<string>();
+  const observedRoots = new Map<string, number>();
+  for (const unit of discovered) {
+    const meta = unit.meta as { guardian?: boolean; parentThreadId?: string | null };
+    if (unit.sessionId && !meta.guardian && !meta.parentThreadId && isCodexCompressedPath(unit.key)) {
+      observedRoots.set(unit.sessionId, (observedRoots.get(unit.sessionId) ?? 0) + 1);
+      if (indexed.has(unit.sessionId)) duplicateCandidates.add(unit.sessionId);
+    }
+  }
+  const unchangedRoots = new Map<string, number>();
+  for (const { cursor } of unchangedInventory) {
+    const meta = decodeCodexZstMeta(cursor);
+    if (meta?.kind !== 'root') continue;
+    const id = codexDbId(meta.threadRawId, rootScope);
+    if (id === null) continue;
+    unchangedRoots.set(id, (unchangedRoots.get(id) ?? 0) + 1);
+    observedRoots.set(id, (observedRoots.get(id) ?? 0) + 1);
+    if (meta.duplicateProof) duplicateCandidates.add(id);
+  }
+  for (const [id, count] of unchangedRoots) if (count > 1) duplicateCandidates.add(id);
+  for (const [id, count] of observedRoots) if (count > 1) duplicateCandidates.add(id);
+  const targetSessionIds = new Set([...transitions.keys(), ...duplicateCandidates]);
+  if (targetSessionIds.size === 0) return [...discovered, ...safeMetadata];
   const provenanceIds = new Set<string>(targetSessionIds);
   for (const { unitKeys, retractSessionIds } of transitions.values()) {
     for (const id of retractSessionIds) provenanceIds.add(id);
@@ -1776,7 +1864,7 @@ function discoverAtRoot(
       for (const alias of historicalAliasesByPath.get(canonical(key)) ?? []) provenanceIds.add(alias.sessionId);
     }
   }
-  const allTargetsGuaranteedChildless = ctx.indexedSessions !== undefined
+  const allTargetsGuaranteedChildless = duplicateCandidates.size === 0 && ctx.indexedSessions !== undefined
     && [...provenanceIds].every(id => {
       const priorSession = indexed.get(id);
       return priorSession !== undefined && (priorSession.memberSessionIds?.length ?? 0) === 0;
@@ -1790,17 +1878,55 @@ function discoverAtRoot(
       ctx.reportIncompleteInventory?.(issue);
     },
   });
-  const remaining = discovered.filter(unit => !transitions.has(unit.sessionId));
   const families = new Map<string, IndexUnit[]>();
   for (const unit of complete) {
-    if (!transitions.has(unit.sessionId)) continue;
+    if (!targetSessionIds.has(unit.sessionId)) continue;
     const family = families.get(unit.sessionId) ?? [];
     family.push(unit);
     families.set(unit.sessionId, family);
   }
+  for (const sessionId of duplicateCandidates) {
+    const roots = (families.get(sessionId) ?? []).filter(unit => {
+      const meta = unit.meta as { parentThreadId?: string | null };
+      return !meta.parentThreadId && isCodexCompressedPath(unit.key);
+    });
+    if (roots.length === 0) continue;
+    const paths = roots.map(unit => unit.key).sort();
+    try {
+      const proofs = roots.map(unit => {
+        const cursor = ctx.lastCursor(unit.key);
+        if (cursor === null || codexCursorSignatureDiffers(cursor, unit.key, rootScope)) return null;
+        const meta = decodeCodexZstMeta(cursor);
+        return meta?.kind === 'root' ? meta.duplicateProof ?? null : null;
+      });
+      const proof = proofs[0];
+      if (proof && JSON.stringify(proof.paths) === JSON.stringify(paths)) {
+        if (proof.signatures.every((signature, index) => signature === codexDuplicateStatSignature(codexStatSync(paths[index]!)))
+          && proofs.every(item => item !== null && JSON.stringify(item) === JSON.stringify(proof))) continue;
+      }
+      if (roots.length === 1 && !proof) continue;
+    } catch (error) {
+      ctx.retainSession?.(sessionId);
+      const pending = transitions.get(sessionId);
+      for (const id of pending?.retractSessionIds ?? []) ctx.retainSession?.(id);
+      ctx.reportIncompleteInventory?.(sourceInventoryIssue(paths.join(', '), error));
+      transitions.set(sessionId, pending ?? { unitKeys: new Set(paths), retractSessionIds: new Set() });
+      families.delete(sessionId);
+      continue;
+    }
+    const transition = transitions.get(sessionId) ?? { unitKeys: new Set<string>(), retractSessionIds: new Set<string>() };
+    for (const unit of roots) transition.unitKeys.add(unit.key);
+    transitions.set(sessionId, transition);
+  }
+  const remaining = discovered.filter(unit => !transitions.has(unit.sessionId));
   for (const [sessionId, { unitKeys, retractSessionIds }] of transitions) {
     const family = families.get(sessionId) ?? [];
-    const root = family.find(unit => !(unit.meta as { parentThreadId?: string | null }).parentThreadId);
+    const roots = family.filter(unit => !(unit.meta as { parentThreadId?: string | null }).parentThreadId)
+      .sort((a, b) => a.key.localeCompare(b.key));
+    const oldPath = indexed.get(sessionId)?.jsonlPath;
+    const root = roots.find(unit => unit.key === oldPath)
+      ?? roots.find(unit => oldPath !== undefined && unit.key === `${oldPath}.zst`)
+      ?? roots[0];
     const memberKeys = new Set(family.map(unit => unit.key));
     if (!censusComplete || root === undefined || [...unitKeys].some(key => !memberKeys.has(key))) {
       ctx.retainSession?.(sessionId);
@@ -1809,6 +1935,34 @@ function discoverAtRoot(
         ctx.reportIncompleteInventory?.({ path: root?.key ?? rootDir, error: 'Missing contributor during Codex session reconciliation' });
       }
       continue;
+    }
+    let duplicateEvidence: { paths: string[]; digest: string; stats: CodexStats[] } | undefined;
+    if (roots.length > 1) {
+      const paths = roots.map(unit => unit.key).sort();
+      try {
+        if (!paths.every(isCodexCompressedPath)) throw new Error('Multiple root representations cannot be verified as compressed duplicates');
+        const stats: CodexStats[] = [];
+        const digests = paths.map(path => {
+          const before = codexStatSync(path);
+          const hash = createHash('sha256');
+          readZstdLines(path, () => {}, {
+            verifyFd: identity => {
+              if (!sameDescriptor(identity, before)) throw new Error('Archive identity changed during verification');
+            },
+            onDecodedChunk: chunk => { hash.update(chunk); },
+          });
+          if (!sameStat(before, codexStatSync(path))) throw new Error('Archive changed during verification');
+          stats.push(before);
+          return hash.digest('hex');
+        });
+        if (!digests.every(digest => digest === digests[0])) throw new Error('Decompressed contents differ');
+        duplicateEvidence = { paths, digest: digests[0]!, stats };
+      } catch (error) {
+        ctx.retainSession?.(sessionId);
+        for (const id of retractSessionIds) ctx.retainSession?.(id);
+        ctx.reportIncompleteInventory?.({ path: paths.join(', '), error: `Conflicting or unverifiable Codex roots ${sessionId}: ${String(error)}` });
+        continue;
+      }
     }
     const memberPaths = new Map(family.flatMap(unit => {
       const meta = unit.meta as { parentThreadId?: string | null; threadRawId?: string };
@@ -1854,8 +2008,7 @@ function discoverAtRoot(
       ctx.reportIncompleteInventory?.({ path: root.key, error: 'Codex alias family no longer matches its historical sources' });
       continue;
     }
-    const archivedUnitVerifiedShift = verifiedContinuityByKey.has(root.key);
-    if (rootReplacedSessions.has(sessionId) || archivedUnitVerifiedShift) {
+    {
       const previous = indexed.get(sessionId);
       const availableIds = new Set(family.flatMap(unit => {
         const meta = unit.meta as { threadRawId?: string };
@@ -1891,6 +2044,7 @@ function discoverAtRoot(
           ...(unit.meta as object),
           forceSnapshot: true,
           replaceSnapshot: isRootUnit,
+          ...(duplicateEvidence === undefined ? {} : { duplicateEvidence, duplicateRoot: roots.some(candidate => candidate.key === unit.key) && !isRootUnit }),
           ...(unitContinuity === undefined ? {} : { verifiedDeviceShift: true, verifiedContinuity: unitContinuity }),
           historicalAliases: [
             ...historicalAliasesByPath.get(canonical(unit.key)) ?? [],
@@ -1900,7 +2054,7 @@ function discoverAtRoot(
       });
     }
   }
-  return remaining;
+  return [...remaining, ...safeMetadata];
 }
 
 export function discover(ctx: DiscoverContext): IndexUnit[] {
@@ -2197,6 +2351,10 @@ function sameStat(a: CodexStats, b: CodexStats): boolean {
     && a.birthtimeNsExact === b.birthtimeNsExact;
 }
 
+function codexDuplicateStatSignature(stat: CodexStats): string {
+  return [stat.devExact, stat.inoExact, stat.birthtimeNsExact, stat.size, stat.mtimeNsExact, stat.ctimeNsExact].join(':');
+}
+
 // The descriptor a reader was given, against the artifact the caller started
 // from. Birth time separates a recycled inode of the same device and size;
 // filesystems that report none compare the other three fields.
@@ -2329,6 +2487,10 @@ export function* parse(
     verifiedDeviceShift?: boolean;
     verifiedContinuity?: CodexVerifiedContinuityToken;
     historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
+    duplicateEvidence?: { paths: string[]; digest: string; stats: CodexStats[] };
+    duplicateRoot?: boolean;
+    identityOnly?: boolean;
+    identityStat?: CodexStats;
     [key: string]: unknown;
   } | undefined;
   const verifiedContinuity = sourceMeta?.verifiedContinuity;
@@ -2340,7 +2502,63 @@ export function* parse(
   const rootScope = typeof sourceMeta?.rootScope === 'string' && sourceMeta.rootScope.length > 0
     ? sourceMeta.rootScope
     : null;
+  if (!compressed && sourceMeta?.metadataOnly) {
+    const prior = decodeCodexCursor(_cursor);
+    if (prior === null || !trustedCursorIdentity(prior) || codexParentThreadId(prior.meta)
+      || prior.threadRawId !== codexRawId(prior.meta.id) || prior.sourceInode !== prior.inode
+      || codexDbId(prior.threadRawId, rootScope) !== unit.sessionId
+      || codexCursorSignatureDiffers(_cursor!, unit.key, rootScope)) {
+      throw new RetryableSourceReadError(unit.key, 'Codex source changed during metadata refresh');
+    }
+    const indexed = sourceMeta as { indexedTitle?: string; indexedUpdatedAt?: string | null };
+    const updatedAt = normalizeTranscriptTimestamp(indexed.indexedUpdatedAt);
+    const endedAt = updatedAt && (!prior.endedAt || updatedAt > prior.endedAt) ? updatedAt : prior.endedAt;
+    yield {
+      kind: 'session', id: unit.sessionId, title: prior.threadTitle ?? indexed.indexedTitle ?? null,
+      project: projectSlugFromPath(normalizeObservedCwd(prior.meta.cwd)),
+      started_at: prior.startedAt, ended_at: endedAt, git_branch: prior.gitBranch,
+      version: prior.version, message_count: 0, countMode: 'delta', jsonl_path: unit.key, source: 'codex',
+    };
+    return _cursor;
+  }
+  if (sourceMeta?.identityOnly && !sourceMeta.forceSnapshot) {
+    if (sourceMeta.identityStat === undefined || !sameStat(sourceMeta.identityStat, stat)) {
+      throw new RetryableSourceReadError(unit.key, 'Legacy Codex archive changed during identity verification');
+    }
+    const fresh = parse({ ...unit, meta: { ...sourceMeta, identityOnly: false } }, null, metrics, testHooks);
+    const records: TranscriptRecord[] = [];
+    let step = fresh.next();
+    while (!step.done) { records.push(step.value); step = fresh.next(); }
+    const meta = decodeCodexZstMeta(step.value);
+    const expectedRawId = sourceMeta.threadRawId;
+    const expectedParent = sourceMeta.parentThreadId ?? null;
+    const identityMatches = sourceMeta.guardian
+      ? meta?.kind === 'guardian'
+      : meta?.kind === 'empty' && expectedRawId === null
+        || (meta?.kind === 'root' || meta?.kind === 'child')
+        && meta.threadRawId === expectedRawId
+        && (meta.kind === 'child' ? meta.parentThreadId : null) === expectedParent;
+    if (!identityMatches || !sameStat(sourceMeta.identityStat, codexStatSync(unit.key))) {
+      throw new RetryableSourceReadError(unit.key, 'Legacy Codex archive identity changed during verification');
+    }
+    if (sourceMeta.sessionIndexChanged && meta?.kind === 'root') {
+      for (const record of records) {
+        if (record.kind === 'session') yield { ...record, message_count: 0, countMode: 'delta' };
+      }
+    }
+    return step.value;
+  }
   if (sourceMeta?.forceSnapshot) {
+    const evidence = sourceMeta.duplicateEvidence;
+    const verifyDuplicates = () => {
+      if (evidence === undefined) return;
+      for (const [index, path] of evidence.paths.entries()) {
+        if (!sameStat(evidence.stats[index]!, codexStatSync(path))) {
+          throw new RetryableSourceReadError(path, 'Codex duplicate root changed during family publication');
+        }
+      }
+    };
+    verifyDuplicates();
     // A null fresh cursor can mean a torn/unstable source, not an empty
     // contribution. Stage and validate the whole snapshot before publishing
     // anything; otherwise root retraction could commit without its child.
@@ -2361,7 +2579,7 @@ export function* parse(
     let step = fresh.next();
     while (!step.done) { records.push(step.value); step = fresh.next(); }
     const childId = sourceMeta.parentThreadId ? codexDbId(sourceMeta.threadRawId, rootScope) : null;
-    const identified = sourceMeta.replaceSnapshot
+    const identified = sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot
       ? records.some(record => record.kind === 'session' && record.id === unit.sessionId)
       : childId !== null && records.some(record =>
         (record.kind === 'subagent' && record.agent_id === childId && record.session_id === unit.sessionId)
@@ -2369,11 +2587,26 @@ export function* parse(
     if (step.value === null || !identified) {
       throw new RetryableSourceReadError(unit.key, 'Archive contributor did not produce a complete stable snapshot');
     }
+    verifyDuplicates();
     if (sourceMeta.replaceSnapshot) yield { kind: 'delete-session', sessionId: unit.sessionId };
-    yield* records;
+    if (!sourceMeta.duplicateRoot) yield* records;
+    verifyDuplicates();
+    if (evidence !== undefined && (sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot)) {
+      const meta = decodeCodexZstMeta(step.value);
+      if (meta?.kind !== 'root') throw new RetryableSourceReadError(unit.key, 'Duplicate root lacks a valid archive cursor');
+      const base = step.value.split(CODEX_ZST_META_CURSOR_TAG)[0]!;
+      return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify({
+        ...meta, duplicateProof: { paths: evidence.paths, digest: evidence.digest,
+          signatures: evidence.stats.map(codexDuplicateStatSignature) },
+      })).toString('base64url')}`;
+    }
     return step.value;
   }
-  if (compressed && !sourceMeta?.guardian && _cursor !== null && !codexCursorSignatureDiffers(_cursor, unit.key, rootScope)) {
+  if (compressed && !sourceMeta?.guardian && _cursor !== null
+    && (sourceMeta?.metadataOnly || !codexCursorSignatureDiffers(_cursor, unit.key, rootScope))) {
+    if (sourceMeta?.metadataOnly && codexCursorSignatureDiffers(_cursor, unit.key, rootScope)) {
+      throw new RetryableSourceReadError(unit.key, 'Codex archive changed during metadata refresh');
+    }
     if (sourceMeta?.sessionIndexChanged) {
       const zstMeta = decodeCodexZstMeta(_cursor);
       if (zstMeta !== null) {

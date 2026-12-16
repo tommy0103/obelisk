@@ -398,6 +398,719 @@ test('discoverAt reports incomplete inventory on corrupt compressed file', () =>
   assert.equal(reported[0].path, corruptPath);
 });
 
+test('duplicate compressed roots reconcile without losing the existing family', () => {
+  const root = makeTempDir('obelisk-codex-duplicate-root-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const plain = join(dir, 'a-root.jsonl');
+  const first = `${plain}.zst`;
+  const second = join(dir, 'b-root.jsonl.zst');
+  const child = join(dir, 'c-child.jsonl.zst');
+  const bytes = writePlainRollout(plain);
+  const childLines = sampleRolloutLines();
+  childLines[0] = { ...childLines[0], payload: { ...META, id: 'duplicate-root-child',
+    source: { subagent: { thread_spawn: { parent_thread_id: META.id } } } } };
+  childLines[1].payload.message = 'unique child archive';
+  writeCompressedRollout(child, childLines);
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const db = freshDb();
+  const run = changedPaths => {
+    const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+  try {
+    run();
+    writeFileSync(first, zstdCompressSync(bytes));
+    writeFileSync(second, zstdCompressSync(bytes));
+    unlinkSync(plain);
+    const plan = run([plain, first, second]);
+    assert.equal(plan.incompleteProviders.has('codex'), false);
+    assert.equal(db.prepare('SELECT count(*) n FROM sessions').get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='hello codex'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='unique child archive' AND agent_id=?")
+      .get('codex:duplicate-root-child').n, 1);
+    assert.equal(run().incompleteProviders.has('codex'), false);
+  } finally { db.close(); }
+});
+
+test('adding a duplicate root retains a missing historical child and its cursor', () => {
+  const root = makeTempDir('obelisk-codex-missing-child-alias-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const first = join(dir, 'a.jsonl.zst');
+  const alias = join(dir, 'b.jsonl.zst');
+  const child = join(dir, 'child.jsonl.zst');
+  writeCompressedRollout(first);
+  const childLines = sampleRolloutLines();
+  childLines[0] = { ...childLines[0], payload: { ...META, id: 'missing-child',
+    source: { subagent: { thread_spawn: { parent_thread_id: META.id } } } } };
+  childLines[1].payload.message = 'unique missing child';
+  writeCompressedRollout(child, childLines);
+  const db = freshDb();
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const run = () => {
+    const plan = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+  try {
+    run();
+    const cursor = db.prepare('SELECT cursor, replay_required FROM index_state WHERE jsonl_path=?').get(child);
+    unlinkSync(child);
+    run();
+    writeFileSync(alias, readFileSync(first));
+    assert.equal(run().incompleteProviders.has('codex'), true);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='unique missing child'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'missing'").get().n, 1);
+    assert.deepEqual(db.prepare('SELECT cursor, replay_required FROM index_state WHERE jsonl_path=?').get(child), cursor);
+  } finally { db.close(); }
+});
+
+test('removing a duplicate retains a missing historical child until it can be replayed', () => {
+  const root = makeTempDir('obelisk-codex-missing-child-remove-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const first = join(dir, 'a.jsonl.zst');
+  const alias = join(dir, 'b.jsonl.zst');
+  const child = join(dir, 'child.jsonl.zst');
+  const healthy = join(dir, 'healthy.jsonl.zst');
+  writeCompressedRollout(first);
+  writeFileSync(alias, readFileSync(first));
+  const childLines = sampleRolloutLines();
+  childLines[0] = { ...childLines[0], payload: { ...META, id: 'removed-alias-child',
+    source: { subagent: { thread_spawn: { parent_thread_id: META.id } } } } };
+  childLines[1].payload.message = 'retained child';
+  writeCompressedRollout(child, childLines);
+  const childBytes = readFileSync(child);
+  const db = freshDb();
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const run = () => {
+    const plan = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+  try {
+    run();
+    const cursor = db.prepare('SELECT cursor, replay_required FROM index_state WHERE jsonl_path=?').get(child);
+    unlinkSync(child);
+    run();
+    unlinkSync(alias);
+    const independent = sampleRolloutLines();
+    independent[0] = { ...independent[0], payload: { ...META, id: 'remove-independent' } };
+    independent[1].payload.message = 'healthy remove';
+    writeCompressedRollout(healthy, independent);
+    assert.equal(run().incompleteProviders.has('codex'), true);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='retained child'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'retained'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='healthy remove'").get().n, 1);
+    assert.deepEqual(db.prepare('SELECT cursor, replay_required FROM index_state WHERE jsonl_path=?').get(child), cursor);
+    writeFileSync(child, childBytes);
+    assert.equal(run().incompleteProviders.has('codex'), false);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='retained child'").get().n, 1);
+  } finally { db.close(); }
+});
+
+test('legacy empty archives upgrade while an independent archive is indexed', () => {
+  const root = makeTempDir('obelisk-codex-legacy-empty-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const empty = join(dir, 'empty.jsonl.zst');
+  const healthy = join(dir, 'healthy.jsonl.zst');
+  writeFileSync(empty, zstdCompressSync(Buffer.alloc(0)));
+  const db = freshDb();
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const run = changedPaths => {
+    const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+  try {
+    run();
+    const cursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(empty).cursor;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(cursor.replace(/:codex-zst-meta-v1:[^:]+/, ''), empty);
+    writeCompressedRollout(healthy);
+    assert.equal(run([healthy]).incompleteProviders.has('codex'), false);
+    const upgraded = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(empty).cursor;
+    assert.match(upgraded, /:codex-zst-meta-v1:/);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'hello'").get().n, 1);
+    assert.equal(run().items.length, 0);
+  } finally { db.close(); }
+});
+
+test('legacy archive identity upgrade also publishes session index metadata', () => {
+  const root = makeTempDir('obelisk-codex-legacy-index-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const archive = join(dir, 'root.jsonl.zst');
+  const child = join(dir, 'child.jsonl.zst');
+  const sessionIndex = join(root, 'session_index.jsonl');
+  writeCompressedRollout(archive);
+  const childLines = sampleRolloutLines();
+  childLines[0] = { ...childLines[0], payload: { ...META, id: 'index-child',
+    source: { subagent: { thread_spawn: { parent_thread_id: META.id } } } } };
+  writeCompressedRollout(child, childLines);
+  const db = freshDb();
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const run = changedPaths => {
+    const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+  try {
+    run();
+    const before = db.prepare('SELECT message_count FROM sessions WHERE id=?').get(`codex:${META.id}`).message_count;
+    const cursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(archive).cursor;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(cursor.replace(/:codex-zst-meta-v1:[^:]+/, ''), archive);
+    writeFileSync(sessionIndex, JSON.stringify({ id: META.id, thread_name: 'Manual title', updated_at: '2026-06-11T12:00:00Z' }) + '\n');
+    assert.equal(run([sessionIndex]).incompleteProviders.has('codex'), false);
+    const row = db.prepare('SELECT title, ended_at, message_count FROM sessions WHERE id=?').get(`codex:${META.id}`);
+    assert.equal(row.title, 'Manual title');
+    assert.equal(row.ended_at, '2026-06-11T12:00:00.000Z');
+    assert.equal(row.message_count, before);
+    assert.equal(db.prepare('SELECT count(*) n FROM subagents WHERE session_id=?').get(`codex:${META.id}`).n, 1);
+    assert.match(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(archive).cursor, /:codex-zst-meta-v1:/);
+    assert.equal(run().items.length, 0);
+  } finally { db.close(); }
+});
+
+test('unreadable legacy archive retains history while a notified independent archive advances', t => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('chmod cannot enforce read denial');
+  const root = makeTempDir('obelisk-codex-legacy-denied-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const first = join(dir, 'a.jsonl.zst');
+  const alias = join(dir, 'b.jsonl.zst');
+  const healthy = join(dir, 'healthy.jsonl.zst');
+  const conflict = join(dir, 'conflict.jsonl.zst');
+  writeCompressedRollout(first);
+  writeFileSync(alias, readFileSync(first));
+  const db = freshDb();
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const run = changedPaths => {
+    const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+  try {
+    run();
+    const cursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(alias).cursor;
+    const stripped = cursor.replace(/:codex-zst-meta-v1:[^:]+/, '');
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(stripped, alias);
+    fs.chmodSync(alias, 0);
+    const lines = sampleRolloutLines();
+    lines[0] = { ...lines[0], payload: { ...META, id: 'denied-independent' } };
+    lines[1].payload.message = 'independent permission';
+    writeCompressedRollout(healthy, lines);
+    const plan = run([healthy]);
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.ok(plan.inventoryIssues.some(issue => issue.path === alias && /EACCES/.test(issue.error)));
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='hello codex'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='independent permission'").get().n, 1);
+    assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(alias).cursor, stripped);
+    const conflictingLines = sampleRolloutLines();
+    conflictingLines[1].payload.message = 'unsafe conflicting root';
+    writeCompressedRollout(conflict, conflictingLines);
+    assert.equal(run([conflict]).incompleteProviders.has('codex'), true);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='unsafe conflicting root'").get().n, 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='hello codex'").get().n, 1);
+  } finally { fs.chmodSync(alias, 0o600); db.close(); }
+});
+
+test('unreadable legacy archive does not block independent session index metadata', t => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('chmod cannot enforce read denial');
+  const root = makeTempDir('obelisk-codex-denied-metadata-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const denied = join(dir, 'denied.jsonl.zst');
+  const healthy = join(dir, 'healthy.jsonl.zst');
+  const native = join(dir, 'native.jsonl.zst');
+  const child = join(dir, 'healthy-child.jsonl.zst');
+  const sessionIndex = join(root, 'session_index.jsonl');
+  writeCompressedRollout(denied);
+  const lines = sampleRolloutLines();
+  lines[0] = { ...lines[0], payload: { ...META, id: 'healthy-metadata' } };
+  lines[1].payload.message = 'healthy metadata';
+  writeCompressedRollout(healthy, lines);
+  const nativeLines = sampleRolloutLines();
+  nativeLines[0] = { ...nativeLines[0], payload: { ...META, id: 'native-metadata' } };
+  nativeLines.splice(1, 0, { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z',
+    payload: { type: 'thread_name_updated', thread_name: 'Native title' } });
+  writeCompressedRollout(native, nativeLines);
+  const childLines = structuredClone(lines);
+  childLines[0].payload.id = 'healthy-metadata-child';
+  childLines[0].payload.source = { subagent: { thread_spawn: { parent_thread_id: 'healthy-metadata' } } };
+  childLines[1].payload.message = 'healthy metadata child';
+  writeCompressedRollout(child, childLines);
+  const db = freshDb();
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const run = changedPaths => {
+    const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+  try {
+    run();
+    const before = db.prepare('SELECT message_count, jsonl_path FROM sessions WHERE id=?').get('codex:healthy-metadata');
+    const cursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(denied).cursor;
+    const stripped = cursor.replace(/:codex-zst-meta-v1:[^:]+/, '');
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(stripped, denied);
+    fs.chmodSync(denied, 0);
+    writeFileSync(sessionIndex, [
+      JSON.stringify({ id: 'healthy-metadata', thread_name: 'Independent title', updated_at: '2026-06-11T12:00:00Z' }),
+      JSON.stringify({ id: 'native-metadata', thread_name: 'Ignored title', updated_at: '2026-06-11T12:00:00Z' }),
+      '',
+    ].join('\n'));
+    const plan = run([sessionIndex]);
+    assert.ok(plan.inventoryIssues.some(issue => issue.path === denied && /EACCES/.test(issue.error)));
+    const row = db.prepare('SELECT title, ended_at, message_count, jsonl_path FROM sessions WHERE id=?').get('codex:healthy-metadata');
+    assert.equal(row.title, 'Independent title');
+    assert.equal(row.ended_at, '2026-06-11T12:00:00.000Z');
+    assert.equal(row.message_count, before.message_count);
+    assert.equal(row.jsonl_path, before.jsonl_path);
+    assert.equal(db.prepare('SELECT title FROM sessions WHERE id=?').get('codex:native-metadata').title, 'Native title');
+    assert.equal(db.prepare('SELECT count(*) n FROM subagents WHERE session_id=?').get('codex:healthy-metadata').n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'healthy'").get().n, 2);
+    assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(denied).cursor, stripped);
+    fs.chmodSync(denied, 0o600);
+    run();
+    assert.equal(db.prepare('SELECT title FROM sessions WHERE id=?').get('codex:healthy-metadata').title, 'Independent title');
+  } finally { fs.chmodSync(denied, 0o600); db.close(); }
+});
+
+for (const mode of ['normal', 'strict']) for (const format of ['plain', 'compressed']) {
+  test(`independent ${format} metadata survives an unreadable archive in ${mode} mode`, t => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('chmod cannot enforce read denial');
+    const root = makeTempDir('obelisk-independent-metadata-');
+    const dir = join(root, 'sessions');
+    mkdirSync(dir);
+    const denied = join(dir, 'denied.jsonl.zst');
+    const healthy = join(dir, format === 'plain' ? 'healthy.jsonl' : 'healthy.jsonl.zst');
+    const native = join(dir, format === 'plain' ? 'native.jsonl' : 'native.jsonl.zst');
+    const index = join(root, 'session_index.jsonl');
+    writeCompressedRollout(denied);
+    const lines = sampleRolloutLines();
+    lines[0] = { ...lines[0], payload: { ...META, id: 'independent-metadata' } };
+    lines[1].payload.message = 'independent searchable';
+    const nativeLines = structuredClone(lines);
+    nativeLines[0].payload.id = 'independent-native';
+    nativeLines.splice(1, 0, { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'thread_name_updated', thread_name: 'Native title' } });
+    const write = format === 'plain' ? writePlainRollout : writeCompressedRollout;
+    write(healthy, lines);
+    write(native, nativeLines);
+    const db = freshDb();
+    const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+    const run = changedPaths => {
+      const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: mode });
+      db.exec('BEGIN');
+      try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+      catch (error) { db.exec('ROLLBACK'); throw error; }
+      return plan;
+    };
+    try {
+      run();
+      const before = db.prepare('SELECT message_count, jsonl_path FROM sessions WHERE id=?').get('codex:independent-metadata');
+      const healthyCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(healthy).cursor;
+      const deniedCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(denied).cursor.replace(/:codex-zst-meta-v1:[^:]+/, '');
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(deniedCursor, denied);
+      const messages = db.prepare('SELECT count(*) n FROM messages').get().n;
+      fs.chmodSync(denied, 0);
+      writeFileSync(index, [
+        JSON.stringify({ id: 'independent-metadata', thread_name: 'Independent title', updated_at: '2026-06-11T12:00:00Z' }),
+        JSON.stringify({ id: 'independent-native', thread_name: 'Ignored title', updated_at: '2026-06-11T12:00:00Z' }), '',
+      ].join('\n'));
+      const plan = run([index]);
+      assert.ok(plan.inventoryIssues.some(issue => issue.path === denied && /EACCES/.test(issue.error)));
+      const row = db.prepare('SELECT title, ended_at, message_count, jsonl_path FROM sessions WHERE id=?').get('codex:independent-metadata');
+      assert.equal(row.title, 'Independent title');
+      assert.equal(row.ended_at, '2026-06-11T12:00:00.000Z');
+      assert.equal(row.message_count, before.message_count);
+      assert.equal(row.jsonl_path, before.jsonl_path);
+      assert.equal(db.prepare('SELECT title FROM sessions WHERE id=?').get('codex:independent-native').title, 'Native title');
+      assert.equal(db.prepare('SELECT count(*) n FROM messages').get().n, messages);
+      assert.equal(db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'searchable'").get().n, 2);
+      assert.equal(db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'hello'").get().n, 1);
+      assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(healthy).cursor, healthyCursor);
+      assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(denied).cursor, deniedCursor);
+      fs.chmodSync(denied, 0o600);
+      run();
+      assert.equal(db.prepare('SELECT title FROM sessions WHERE id=?').get('codex:independent-metadata').title, 'Independent title');
+    } finally { fs.chmodSync(denied, 0o600); db.close(); }
+  });
+}
+
+test('metadata-only refresh rejects a source changed after planning', t => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('chmod cannot enforce read denial');
+  const root = makeTempDir('obelisk-codex-metadata-race-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const denied = join(dir, 'denied.jsonl.zst');
+  const healthy = join(dir, 'healthy.jsonl.zst');
+  const sessionIndex = join(root, 'session_index.jsonl');
+  writeCompressedRollout(denied);
+  const lines = sampleRolloutLines();
+  lines[0] = { ...lines[0], payload: { ...META, id: 'race-metadata' } };
+  lines[1].payload.message = 'before metadata race';
+  writeCompressedRollout(healthy, lines);
+  const db = freshDb();
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const apply = plan => {
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+  };
+  try {
+    apply(createProviderIndexPlan(db, registry, { readMode: 'strict' }));
+    const cursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(denied).cursor;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(cursor.replace(/:codex-zst-meta-v1:[^:]+/, ''), denied);
+    fs.chmodSync(denied, 0);
+    writeFileSync(sessionIndex, JSON.stringify({ id: 'race-metadata', thread_name: 'Index title' }) + '\n');
+    const plan = createProviderIndexPlan(db, registry, { changedPaths: [sessionIndex], readMode: 'strict' });
+    assert.ok(plan.items.some(item => item.unit.key === healthy));
+    lines[1].payload.message = 'changed after metadata plan';
+    writeCompressedRollout(healthy, lines);
+    assert.throws(() => apply(plan), /changed during metadata refresh/);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='before metadata race'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='changed after metadata plan'").get().n, 0);
+  } finally { fs.chmodSync(denied, 0o600); db.close(); }
+});
+
+for (const mode of ['normal', 'strict']) for (const mutation of ['rewrite', 'remove', 'replace']) {
+  test(`plain metadata rejects ${mutation} after planning in ${mode} mode`, t => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('chmod cannot enforce read denial');
+    const root = makeTempDir('obelisk-plain-metadata-race-');
+    const dir = join(root, 'sessions');
+    mkdirSync(dir);
+    const denied = join(dir, 'denied.jsonl.zst');
+    const healthy = join(dir, 'healthy.jsonl');
+    const index = join(root, 'session_index.jsonl');
+    writeCompressedRollout(denied);
+    const lines = sampleRolloutLines();
+    lines[0] = { ...lines[0], payload: { ...META, id: 'plain-metadata-race' } };
+    lines[1].payload.message = 'original plain race';
+    writePlainRollout(healthy, lines);
+    const db = freshDb();
+    const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+    const apply = plan => {
+      db.exec('BEGIN');
+      try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+      catch (error) { db.exec('ROLLBACK'); throw error; }
+    };
+    try {
+      apply(createProviderIndexPlan(db, registry, { readMode: mode }));
+      const original = readFileSync(healthy);
+      const cursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(healthy).cursor;
+      const deniedCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(denied).cursor;
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(deniedCursor.replace(/:codex-zst-meta-v1:[^:]+/, ''), denied);
+      fs.chmodSync(denied, 0);
+      writeFileSync(index, JSON.stringify({ id: 'plain-metadata-race', thread_name: 'Index title' }) + '\n');
+      const plan = createProviderIndexPlan(db, registry, { changedPaths: [index], readMode: mode });
+      assert.ok(plan.items.some(item => item.unit.key === healthy));
+      if (mutation === 'remove') unlinkSync(healthy);
+      if (mutation === 'replace') {
+        const replacement = join(dir, 'replacement.tmp');
+        writeFileSync(replacement, original);
+        fs.renameSync(replacement, healthy);
+      }
+      if (mutation === 'rewrite') {
+        lines[1].payload.message = 'changed plain race';
+        writePlainRollout(healthy, lines);
+      }
+      assert.throws(() => apply(plan), /metadata refresh|ENOENT/);
+      assert.equal(db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'original'").get().n, 1);
+      assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='changed plain race'").get().n, 0);
+      assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(healthy).cursor, cursor);
+      fs.chmodSync(denied, 0o600);
+      if (mutation === 'remove') writeFileSync(healthy, original);
+      apply(createProviderIndexPlan(db, registry, { changedPaths: [healthy, index], readMode: mode }));
+      const expected = mutation === 'rewrite' ? 'changed plain race' : 'original plain race';
+      assert.equal(db.prepare('SELECT count(*) n FROM messages WHERE text=?').get(expected).n, 1);
+    } finally { fs.chmodSync(denied, 0o600); db.close(); }
+  });
+}
+
+test('plain metadata is not released when its checkpoint identity is inconsistent', t => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('chmod cannot enforce read denial');
+  const root = makeTempDir('obelisk-plain-metadata-identity-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const denied = join(dir, 'denied.jsonl.zst');
+  const healthy = join(dir, 'healthy.jsonl');
+  const index = join(root, 'session_index.jsonl');
+  writeCompressedRollout(denied);
+  const lines = sampleRolloutLines();
+  lines[0] = { ...lines[0], payload: { ...META, id: 'inconsistent-identity' } };
+  writePlainRollout(healthy, lines);
+  const db = freshDb();
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  try {
+    const initial = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+    db.exec('BEGIN');
+    indexProviderPlanStrict({ db, plan: initial });
+    db.exec('COMMIT');
+    const cursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(healthy).cursor;
+    const parts = cursor.split(':');
+    const state = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+    state.sourceInode = (BigInt(state.sourceInode) + 1n).toString();
+    parts[5] = Buffer.from(JSON.stringify(state)).toString('base64url');
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(parts.join(':'), healthy);
+    const deniedCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(denied).cursor;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(deniedCursor.replace(/:codex-zst-meta-v1:[^:]+/, ''), denied);
+    fs.chmodSync(denied, 0);
+    writeFileSync(index, JSON.stringify({ id: 'inconsistent-identity', thread_name: 'Unsafe title' }) + '\n');
+    const plan = createProviderIndexPlan(db, registry, { changedPaths: [index], readMode: 'strict' });
+    assert.equal(plan.items.some(item => item.unit.key === healthy), false);
+    assert.equal(db.prepare('SELECT title FROM sessions WHERE id=?').get('codex:inconsistent-identity').title, null);
+  } finally { fs.chmodSync(denied, 0o600); db.close(); }
+});
+
+for (const [phase, code] of [['early', 'ENOENT'], ['final', 'ENOENT'], ['early', 'EACCES'], ['final', 'EACCES']]) test(`a proof ${phase} check reporting ${code} retains history and permits an independent archive`, async t => {
+  const root = makeTempDir('obelisk-codex-proof-disappears-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const first = join(dir, 'a.jsonl.zst');
+  const alias = join(dir, 'b.jsonl.zst');
+  const healthy = join(dir, 'healthy.jsonl.zst');
+  writeCompressedRollout(first);
+  writeFileSync(alias, readFileSync(first));
+  let removeAtProof = false;
+  const fsMock = t.mock.module('node:fs', { namedExports: { ...fs, statSync: (path, options) => {
+    const stack = removeAtProof && path === first ? new Error().stack : '';
+    if (stack && (phase === 'early' ? stack.includes('codexCursorSignatureDiffers') && stack.includes('Array.map') : stack.includes('Array.every'))) {
+      removeAtProof = false;
+      if (code === 'EACCES') throw Object.assign(new Error('EACCES: permission denied'), { code });
+      unlinkSync(first);
+    }
+    return statSync(path, options);
+  } } });
+  t.after(() => fsMock.restore());
+  const { createCodexProvider: mockProvider } = await import(`../packages/core/src/providers/codex.ts?proof-disappears-${phase}-${code}`);
+  const db = freshDb();
+  const registry = createProviderRegistry([mockProvider({ rootDir: root })]);
+  const run = () => {
+    const plan = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+  try {
+    run();
+    const lines = sampleRolloutLines();
+    lines[0] = { ...lines[0], payload: { ...META, id: 'proof-independent' } };
+    lines[1].payload.message = 'independent proof';
+    writeCompressedRollout(healthy, lines);
+    removeAtProof = true;
+    const plan = run();
+    assert.equal(removeAtProof, false);
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.ok(plan.inventoryIssues.some(issue => issue.error.includes(code)));
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='hello codex'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='independent proof'").get().n, 1);
+    assert.equal(run().incompleteProviders.has('codex'), false);
+  } finally { db.close(); }
+});
+
+test('conflicting compressed roots are not published in a fresh index', () => {
+  const root = makeTempDir('obelisk-codex-conflicting-root-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  writeCompressedRollout(join(dir, 'a-root.jsonl.zst'));
+  const lines = sampleRolloutLines();
+  lines[1].payload.message = 'conflicting root';
+  writeCompressedRollout(join(dir, 'b-root.jsonl.zst'), lines);
+  const unrelated = sampleRolloutLines();
+  unrelated[0] = { ...unrelated[0], payload: { ...META, id: 'unrelated-root' } };
+  unrelated[1].payload.message = 'unrelated history';
+  writeCompressedRollout(join(dir, 'c-root.jsonl.zst'), unrelated);
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const db = freshDb();
+  try {
+    const plan = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(db.prepare('SELECT count(*) n FROM sessions').get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='unrelated history'").get().n, 1);
+    assert.equal(db.prepare('SELECT count(*) n FROM sessions WHERE id=?').get(`codex:${META.id}`).n, 0);
+  } finally { db.close(); }
+});
+
+test('a new conflicting compressed root retains the indexed root in changed-path mode', () => {
+  const root = makeTempDir('obelisk-codex-conflicting-increment-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const first = join(dir, 'a-root.jsonl.zst');
+  const second = join(dir, 'b-root.jsonl.zst');
+  writeCompressedRollout(first);
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const db = freshDb();
+  const run = changedPaths => {
+    const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+    return plan;
+  };
+  try {
+    run();
+    const lines = sampleRolloutLines();
+    lines[1].payload.message = 'conflicting root';
+    writeCompressedRollout(second, lines);
+    const plan = run([second]);
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='hello codex'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='conflicting root'").get().n, 0);
+  } finally { db.close(); }
+});
+
+test('verified duplicate roots converge, retain history on divergence, and switch representative', () => {
+  const root = makeTempDir('obelisk-codex-duplicate-lifecycle-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const first = join(dir, 'a-root.jsonl.zst');
+  const second = join(dir, 'b-root.jsonl.zst');
+  const bytes = Buffer.from(sampleRolloutLines().map(JSON.stringify).join('\n') + '\n');
+  writeFileSync(first, zstdCompressSync(bytes));
+  writeFileSync(second, zstdCompressSync(bytes, { params: { [zlibConstants.ZSTD_c_compressionLevel]: 7 } }));
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const db = freshDb();
+  const plan = changedPaths => createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+  const apply = value => {
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan: value }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+  };
+  try {
+    apply(plan());
+    assert.equal(db.prepare('SELECT jsonl_path FROM sessions').get().jsonl_path, first);
+    assert.equal(plan().items.length, 0, 'verified unchanged archives need no replay');
+    assert.equal(plan().items.length, 0);
+    for (const row of db.prepare('SELECT jsonl_path, cursor FROM index_state').all()) {
+      if (row.cursor === null) continue;
+      const [base, encoded] = row.cursor.split(':codex-zst-meta-v1:');
+      if (!encoded) continue;
+      const [metaText, store] = encoded.split(':codex-store-v1:');
+      const meta = JSON.parse(Buffer.from(metaText, 'base64url').toString());
+      delete meta.duplicateProof;
+      const cursor = `${base}:codex-zst-meta-v1:${Buffer.from(JSON.stringify(meta)).toString('base64url')}`
+        + (store ? `:codex-store-v1:${store}` : '');
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(cursor, row.jsonl_path);
+    }
+    const legacy = plan();
+    assert.equal(legacy.items.length, 2, 'legacy checkpoints require one group verification');
+    apply(legacy);
+    assert.equal(plan().items.length, 0, 'verified legacy group converges');
+    for (const row of db.prepare('SELECT jsonl_path, cursor FROM index_state').all()) {
+      if (!row.cursor?.includes(':codex-zst-meta-v1:')) continue;
+      const [base, rest] = row.cursor.split(':codex-zst-meta-v1:');
+      const store = rest.split(':codex-store-v1:')[1];
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(
+        base + (store ? `:codex-store-v1:${store}` : ''), row.jsonl_path,
+      );
+    }
+    const opaqueLegacy = plan();
+    assert.equal(opaqueLegacy.items.length, 2, 'legacy archives without identity metadata require verification');
+    apply(opaqueLegacy);
+    assert.equal(plan().items.length, 0, 'opaque legacy group converges after verification');
+    const lines = sampleRolloutLines();
+    lines[1].payload.message = 'divergent root';
+    writeCompressedRollout(second, lines);
+    const conflict = plan([second]);
+    assert.equal(conflict.incompleteProviders.has('codex'), true);
+    apply(conflict);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='hello codex'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='divergent root'").get().n, 0);
+    writeFileSync(second, zstdCompressSync(bytes));
+    const pending = plan([second]);
+    writeFileSync(second, zstdCompressSync(Buffer.concat([bytes, Buffer.from(' ')])));
+    assert.throws(() => apply(pending), /changed during family publication/);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='hello codex'").get().n, 1);
+    writeFileSync(second, zstdCompressSync(bytes));
+    apply(plan([second]));
+    unlinkSync(first);
+    const moved = plan([first]);
+    assert.equal(moved.incompleteProviders.has('codex'), false);
+    apply(moved);
+    assert.equal(db.prepare('SELECT jsonl_path FROM sessions').get().jsonl_path, second);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='hello codex'").get().n, 1);
+  } finally { db.close(); }
+});
+
+test('opaque legacy archives are identified once even on a single-path notification', () => {
+  const root = makeTempDir('obelisk-codex-opaque-mixed-');
+  const dir = join(root, 'sessions');
+  mkdirSync(dir);
+  const first = join(dir, 'unrelated-name-one.jsonl.zst');
+  const second = join(dir, 'unrelated-name-two.jsonl.zst');
+  const third = join(dir, 'unrelated-name-three.jsonl.zst');
+  writeCompressedRollout(first);
+  writeCompressedRollout(second);
+  const other = sampleRolloutLines();
+  other[0] = { ...other[0], payload: { ...META, id: 'different-session' } };
+  other[1].payload.message = 'independent archive';
+  writeCompressedRollout(third, other);
+  const registry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
+  const db = freshDb();
+  const plan = changedPaths => createProviderIndexPlan(db, registry, { changedPaths, readMode: 'strict' });
+  const apply = value => {
+    db.exec('BEGIN');
+    try { indexProviderPlanStrict({ db, plan: value }); db.exec('COMMIT'); }
+    catch (error) { db.exec('ROLLBACK'); throw error; }
+  };
+  try {
+    apply(plan());
+    for (const path of [second, third]) {
+      const cursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor;
+      const [base, rest] = cursor.split(':codex-zst-meta-v1:');
+      const store = rest.split(':codex-store-v1:')[1];
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(
+        base + (store ? `:codex-store-v1:${store}` : ''), path,
+      );
+    }
+    const upgrade = plan([second]);
+    assert.equal(upgrade.incompleteProviders.has('codex'), false);
+    assert.equal(upgrade.items.length, 3);
+    const before = readFileSync(third);
+    writeCompressedRollout(third, sampleRolloutLines());
+    assert.throws(() => apply(upgrade), /changed during identity verification/);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='independent archive'").get().n, 1);
+    writeFileSync(third, before);
+    apply(plan([second, third]));
+    assert.equal(db.prepare('SELECT count(*) n FROM sessions').get().n, 2);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='hello codex'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='independent archive'").get().n, 1);
+    assert.equal(plan().items.length, 0);
+    assert.equal(plan().items.length, 0);
+    const lastCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(third).cursor;
+    const [base, rest] = lastCursor.split(':codex-zst-meta-v1:');
+    const store = rest.split(':codex-store-v1:')[1];
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(
+      base + (store ? `:codex-store-v1:${store}` : ''), third,
+    );
+    writeFileSync(third, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00]));
+    const unreadable = plan([third]);
+    assert.equal(unreadable.incompleteProviders.has('codex'), true);
+    assert.equal(unreadable.items.length, 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE text='independent archive'").get().n, 1);
+  } finally { db.close(); }
+});
+
 test('Plain to Compressed to Resumed Plaintext atomically preserves unchanged child contributors', () => {
   const root = makeTempDir('obelisk-codex-archive-family-');
   const dir = join(root, 'sessions');
@@ -939,8 +1652,8 @@ test('archive transition census skips unrelated unchanged .jsonl.zst archives wh
     db.exec('COMMIT');
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM subagents WHERE session_id=?').get(`codex:${targetParentId}`).n, 1);
 
-    // 2. Legacy metadata-less codex-zst-v2 cursors: a childless archive transition
-    //    still skips unrelated unchanged legacy archives.
+    // 2. Metadata-less legacy cursors need one identity pass before they can
+    //    be excluded from a duplicate-root family, regardless of filenames.
     for (const legacyPath of [otherRootZst, otherChildZst, guardianZst]) {
       const row = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(legacyPath);
       const stripped = row.cursor.replace(/:codex-zst-meta-v1:[^:]+/, '');
@@ -955,10 +1668,23 @@ test('archive transition census skips unrelated unchanged .jsonl.zst archives wh
       readMode: 'strict',
     });
     assert.equal(soloPlan.incompleteProviders.size, 0);
-    assert.deepEqual(soloPlan.items.map(item => item.unit.key), [soloZst]);
-    assert.equal(opened.includes(otherRootZst), false, 'legacy unrelated root archive is not opened');
-    assert.equal(opened.includes(otherChildZst), false, 'legacy unrelated child archive is not opened for childless target');
-    assert.equal(opened.includes(guardianZst), false, 'legacy unrelated guardian archive is not opened for childless target');
+    assert.deepEqual(soloPlan.items.map(item => item.unit.key).sort(),
+      [soloZst, otherRootZst, otherChildZst, guardianZst].sort());
+    db.exec('BEGIN');
+    indexProviderPlanStrict({ db, plan: soloPlan });
+    db.exec('COMMIT');
+    for (const path of [otherRootZst, otherChildZst, guardianZst]) {
+      assert.match(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor, /:codex-zst-meta-v1:/);
+    }
+    opened.length = 0;
+    const settled = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+    assert.equal(settled.incompleteProviders.size, 0);
+    assert.ok([otherRootZst, otherChildZst, guardianZst].every(path => !opened.includes(path)));
+    writeFileSync(soloPlain, soloBytes);
+    unlinkSync(soloZst);
+    run([soloPlain, soloZst]);
+    writeFileSync(soloZst, zstdCompressSync(soloBytes));
+    unlinkSync(soloPlain);
 
     // 3. Fail-closed safety: a modified/corrupted file outside changedPaths is still
     //    detected during census and withholds root replacement.
