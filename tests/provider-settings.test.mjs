@@ -313,3 +313,39 @@ test('providerRoots.codex accepts validated non-empty root arrays and rejects in
   assert.equal(hermesArrayRuntime.roots.hermes, undefined);
   assert.equal(hermesArrayRuntime.registry.get('hermes').descriptor.requiresExplicitRoot, true);
 });
+
+test('retired Hermes preserves indexed sessions without discovering or watching sources', () => {
+  const homeDir = makeTempDir('obelisk-retired-hermes-');
+  const settings = { hermesRetired: true };
+  const { registry, roots } = createConfiguredBuiltinProviderRuntime(settings, {
+    homeDir,
+    openHermesStore: () => { throw new Error('Hermes store must not open'); },
+  });
+  const hermes = registry.get('hermes');
+  const retained = [];
+  assert.deepEqual(hermes.watchTargets(roots.hermes), []);
+  assert.deepEqual(hermes.watchHints(roots.hermes), []);
+  assert.deepEqual(hermes.discover({
+    indexedSessions: () => [{ sessionId: 'old-id', jsonlPath: '/missing/state.db' }],
+    retainSession: id => retained.push(id),
+    reportIncompleteInventory: () => { throw new Error('retired source must not report inventory'); },
+    lastCursor: () => null,
+    previousCursor: () => null,
+    force: true,
+  }), []);
+  assert.deepEqual(retained, ['old-id']);
+  assert.equal(typeof hermes.raw, 'function');
+  setPersistedSetting(settings, 'editorScheme', 'cursor');
+  assert.equal(settings.hermesRetired, true);
+});
+
+test('settings reader rejects non-boolean Hermes retirement', () => {
+  const directory = makeTempDir('obelisk-retired-hermes-settings-');
+  const settingsPath = join(directory, 'settings.json');
+  for (const hermesRetired of ['true', 1, null, {}, []]) {
+    writeFileSync(settingsPath, JSON.stringify({ hermesRetired }));
+    const result = readPersistedProviderSettings(settingsPath);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /hermesRetired.*boolean/);
+  }
+});

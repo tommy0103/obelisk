@@ -1082,3 +1082,32 @@ for (const force of [false, true]) {
     db.close();
   });
 }
+
+test('desktop replacement retains retired Hermes history and schedules old checkpoints for replay', () => {
+  const home = makeTempDir('obelisk-app-retired-hermes-');
+  const claudeDir = join(home, '.claude');
+  const oldPath = join(home, 'old.sqlite');
+  const newPath = join(home, 'replacement.sqlite');
+  const options = { claudeDir, DatabaseImpl: TestDatabase, providerSettings: { hermesRetired: true } };
+  buildIndex({ ...options, dbPath: oldPath });
+  const old = new TestDatabase(oldPath);
+  old.prepare('INSERT INTO sessions (id,source,jsonl_path) VALUES (?,?,?)')
+    .run('hermes:old', 'hermes', join(home, 'missing', 'state.db'));
+  old.prepare('INSERT INTO messages (uuid,session_id,type,role,text,source) VALUES (?,?,?,?,?,?)')
+    .run('hermes-message', 'hermes:old', 'user', 'user', 'retainedhermesword', 'hermes');
+  old.prepare('INSERT INTO summaries (id,session_id,content,source) VALUES (?,?,?,?)')
+    .run('hermes-summary', 'hermes:old', 'summary', 'hermes');
+  old.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,?,?)')
+    .run('hermes-unit:hermes:old', 1, 1, 'legacy-cursor');
+  old.close();
+  const result = buildIndex({ ...options, dbPath: newPath, preserveDbPath: oldPath, force: true });
+  assert.equal(result.complete, true);
+  const db = new TestDatabase(newPath);
+  assert.equal(db.prepare('SELECT id FROM sessions WHERE id=?').get('hermes:old').id, 'hermes:old');
+  assert.equal(db.prepare('SELECT uuid FROM messages_fts WHERE messages_fts MATCH ?').get('retainedhermesword').uuid, 'hermes-message');
+  assert.equal(db.prepare('SELECT content FROM summaries WHERE id=?').get('hermes-summary').content, 'summary');
+  const checkpoint = db.prepare('SELECT cursor,replay_required FROM index_state WHERE jsonl_path=?').get('hermes-unit:hermes:old');
+  assert.equal(checkpoint.cursor, 'legacy-cursor');
+  assert.equal(checkpoint.replay_required, 1);
+  db.close();
+});

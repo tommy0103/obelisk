@@ -56,6 +56,16 @@ or index default source roots while the settings are unknown. Correct the
 reported settings read failure, then retry; no permission or configuration is
 changed automatically.
 
+### Retiring Hermes
+
+Set `"hermesRetired": true` in the same `settings.json` to stop indexing and
+watching all Hermes homes and profiles. Already indexed Hermes sessions remain
+searchable, including after `obelisk --build` or a desktop rebuild. Messages
+that were never indexed are not preserved, and `raw()` cannot read a source
+that has been removed. Remove the setting or set it to `false` to resume
+indexing and missing-source diagnostics. Start a new CLI process or restart
+the desktop background service after changing the setting.
+
 ### Agent skill
 
 `obelisk install` installs the separate docs-only agent skill from

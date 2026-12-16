@@ -215,6 +215,10 @@ export function readPersistedProviderSettings(
       return { ok: false, settings: {}, error: `Obelisk settings are not an object: ${settingsPath}` };
     }
     const roots = (parsed as PersistedProviderSettings).providerRoots;
+    const retired = (parsed as PersistedProviderSettings).hermesRetired;
+    if (retired !== undefined && typeof retired !== 'boolean') {
+      return { ok: false, settings: {}, error: `Obelisk hermesRetired must be a boolean: ${settingsPath}` };
+    }
     if (
       roots !== undefined
       && roots !== null
@@ -319,6 +323,17 @@ export function createConfiguredBuiltinProviderRuntime(
   return {
     roots,
     registry: createProviderRegistry(configured.list().map((provider) => {
+      if (provider.name === 'hermes' && persisted.hermesRetired === true) {
+        return {
+          ...provider,
+          watchHints: () => [],
+          watchTargets: () => [],
+          discover: (ctx) => {
+            for (const session of ctx.indexedSessions?.() ?? []) ctx.retainSession?.(session.sessionId);
+            return [];
+          },
+        };
+      }
       const explicitRoot = hasExplicitProviderRoot(persisted, provider.name);
       if (provider.name === 'dsbot') {
         if (dsbotDuplicatesDeepseekRoot) {
