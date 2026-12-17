@@ -36,6 +36,8 @@ export function runCli(args, { home, env = {}, cwd = repoRoot } = {}) {
   // Keep inherited MiniMax data root overrides from pointing CLI tests at a real store.
   if (!Object.hasOwn(env, 'MINIMAX_DATA_DIR')) delete childEnv.MINIMAX_DATA_DIR;
   if (!Object.hasOwn(env, 'MAVIS_DATA_DIR')) delete childEnv.MAVIS_DATA_DIR;
+  // Keep an inherited DIMCODE_HOME from pointing CLI tests at a real Dim store.
+  if (!Object.hasOwn(env, 'DIMCODE_HOME')) delete childEnv.DIMCODE_HOME;
   return spawnSync(process.execPath, [
     '--disable-warning=ExperimentalWarning',
     cliEntry,

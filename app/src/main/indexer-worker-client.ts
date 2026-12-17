@@ -9,7 +9,7 @@ import type { RawLookup } from '../../../packages/core/src/providers/types.ts';
 
 type BuildIndexArgs = NonNullable<Parameters<typeof buildIndexInWorker>[0]>;
 type BuildIndexResult = ReturnType<typeof buildIndexInWorker>;
-type WorkerOperation = 'buildIndex' | 'readZcodeMessageText' | 'readHermesMessageText' | 'readKiroMessageText' | 'readOpencodeMessageText' | 'readDevinMessageText';
+type WorkerOperation = 'buildIndex' | 'readZcodeMessageText' | 'readHermesMessageText' | 'readKiroMessageText' | 'readOpencodeMessageText' | 'readDevinMessageText' | 'readDimMessageText';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -82,6 +82,7 @@ function createWorkerBuildIndex({
   const readKiroMessageText = (args: RawLookup & { rootDir?: string }) => request<string | null>('readKiroMessageText', args);
   const readOpencodeMessageText = (args: RawLookup) => request<string | null>('readOpencodeMessageText', args);
   const readDevinMessageText = (args: RawLookup & { rootDir?: string }) => request<string | null>('readDevinMessageText', args);
+  const readDimMessageText = (args: RawLookup & { rootDir?: string }) => request<string | null>('readDimMessageText', args);
 
   const stop = () => {
     const current = worker;
@@ -91,7 +92,7 @@ function createWorkerBuildIndex({
     return termination;
   };
 
-  return { buildIndex, readZcodeMessageText, readHermesMessageText, readKiroMessageText, readOpencodeMessageText, readDevinMessageText, stop };
+  return { buildIndex, readZcodeMessageText, readHermesMessageText, readKiroMessageText, readOpencodeMessageText, readDevinMessageText, readDimMessageText, stop };
 }
 
 export { createWorkerBuildIndex };

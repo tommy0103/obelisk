@@ -12,7 +12,7 @@
 [![CLI version](https://img.shields.io/npm/v/%40obelisk-apps%2Fcli?label=CLI&style=flat-square)](https://www.npmjs.com/package/@obelisk-apps/cli)
 [![license](https://img.shields.io/badge/license-AGPL--3.0-blue.svg?style=flat-square)](LICENSE)
 
-Past Antigravity, Antigravity CLI, Claude Code, Codex, GitHub Copilot, DeepSeek Harness, Devin, DS Bot, Hermes Agent, Kiro, Kimi Code, OMP, OpenCode, Pi, and ZCode sessions -- queryable by your agent, browsable by you.
+Past Antigravity, Antigravity CLI, Claude Code, Codex, GitHub Copilot, DeepSeek Harness, Devin, Dim, DS Bot, Hermes Agent, Kiro, Kimi Code, OMP, OpenCode, Pi, and ZCode sessions -- queryable by your agent, browsable by you.
 
 **English** · [中文](README.zh-CN.md)
 
@@ -204,8 +204,8 @@ where the source tool has the concept:
 | **Sessions** | Title, project, timestamps, git branch, source | all providers |
 | **Messages** | Full text, model, token usage, parent chain | all providers |
 | **Tool calls** | Tool name, input, file paths | all providers |
-| **Subagents** | Agent type, description, full conversation | Claude Code, Codex, DeepSeek Harness, Devin, DS Bot, Hermes Agent, Kiro V3, Kimi Code, OpenCode, ZCode |
-| **Summaries** | Session summaries emitted by the provider | Devin, Kiro V3, Kimi Code, MiniMax Code, OpenCode |
+| **Subagents** | Agent type, description, full conversation | Claude Code, Codex, DeepSeek Harness, Devin, Dim, DS Bot, Hermes Agent, Kiro V3, Kimi Code, OpenCode, ZCode |
+| **Summaries** | Session summaries emitted by the provider | Devin, Dim, Kiro V3, Kimi Code, MiniMax Code, OpenCode |
 | **Workflows** | Workflow script, result, and per-agent transcripts | Claude Code |
 | **Memories** | Conclusions linked to source sessions | registered markdown files |
 
@@ -226,6 +226,7 @@ non-Claude IDs are provider-prefixed so they cannot collide.
 | GitHub Copilot | VS Code `User` data roots (Chronicle store + workspace transcripts) |
 | DeepSeek Harness | `~/.dsh/sessions` (or `$DSH_HOME/sessions`) |
 | Devin | `~/.local/share/devin/cli/sessions.db` (or `$XDG_DATA_HOME/devin/cli`; `%APPDATA%\devin\cli` on Windows), shared by Devin CLI and Desktop |
+| Dim | `~/.dimcode/rust/dimcode.sqlite` (or `$DIMCODE_HOME/rust/dimcode.sqlite`) |
 | DS Bot | `~/.ds-bot/sessions` (override via `providerRoots.dsbot` in `settings.json`) |
 | Hermes Agent | `~/.hermes/state.db` (or `$HERMES_HOME/state.db`) |
 | Kiro | `~/.kiro/sessions` and the platform `kiro-cli/data.sqlite3` store |
@@ -249,6 +250,7 @@ rows that normal queries omit; supported query helpers can opt in with
 | Hermes Agent | Superseded history is not split: compaction-archived and rewound rows are both stored as `inactive` |
 | OpenCode | Session revert state attests inactive history |
 | Devin | Messages no live chain reaches (rewound turns, compacted history) are inactive |
+| Dim | Non-default timeline branches are inactive; pre-compaction history stays visible |
 | Claude Code | The source does not attest rewind or current-leaf state |
 | Codex | Sessions have no branching semantics |
 
