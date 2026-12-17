@@ -2864,6 +2864,13 @@ export function* parse(
           return;
         }
       }
+      if (entry.kind === 'response-assistant' && timeline.length > 0) {
+        const last = timeline[timeline.length - 1]!;
+        if (last.kind === 'response-assistant' && last.key === entry.key) {
+          last.line = entry.line;
+          return;
+        }
+      }
       timeline.push(entry);
       if (timeline.length > CODEX_MAX_TOKEN_TIMELINE_ENTRIES) {
         timeline.length = 0;
@@ -3179,6 +3186,7 @@ export function* parse(
   let lastTextAssistant = previous?.lastTextAssistant === null || previous?.lastTextAssistant === undefined
     ? null
     : { ...previous.lastTextAssistant };
+  let pendingTokenUpdate: MessageRecord | null = null;
   const countDuringProcess = !compressed;
 
   const updateBounds = (ts: string | null) => {
@@ -3213,6 +3221,11 @@ export function* parse(
     };
     sm.lastMessageUuid = uuid;
     if (!agentId && visibility === 'visible') sm.n++;
+    if (pendingTokenUpdate !== null && (type === 'user' || (type === 'assistant' && contentType === 'text'))) {
+      if (metrics && countDuringProcess) metrics.emittedRecords++;
+      yield pendingTokenUpdate;
+      pendingTokenUpdate = null;
+    }
     if (type === 'assistant' && contentType === 'text') {
       sm.lastTextAssistantUuid = uuid;
       lastTextAssistant = rec;
@@ -3271,6 +3284,11 @@ export function* parse(
         return;
       }
       if (payload.type === 'task_complete') {
+        if (pendingTokenUpdate !== null) {
+          if (metrics && countDuringProcess) metrics.emittedRecords++;
+          yield pendingTokenUpdate;
+          pendingTokenUpdate = null;
+        }
         if (sm.lastTextAssistantUuid && payload.duration_ms !== undefined) {
           if (metrics && countDuringProcess) metrics.emittedRecords++;
           yield { kind: 'message-turn-duration', uuid: sm.lastTextAssistantUuid, turn_duration_ms: payload.duration_ms || null };
@@ -3283,17 +3301,23 @@ export function* parse(
         if (usage.inputTokens != null) sm.totalInputTokens = usage.inputTokens;
         if (usage.outputTokens != null) sm.totalOutputTokens = usage.outputTokens;
         if (lastTextAssistant !== null && (usage.inputTokens != null || usage.outputTokens != null)) {
-          lastTextAssistant = {
-            ...lastTextAssistant,
-            input_tokens: usage.inputTokens,
-            output_tokens: usage.outputTokens,
-          };
-          // Full snapshots within the timeline budget already pre-collected final
-          // per-message tokens in scan(); incremental appends and over-budget
-          // snapshots re-yield so streaming persistence upserts the updated tokens.
-          if (fast || snapshotAssistantTokens === null) {
-            if (metrics && countDuringProcess) metrics.emittedRecords++;
-            yield lastTextAssistant;
+          if (compressed) {
+            // Compressed rollouts buffer the full projection in zstRecords, so
+            // mutate the retained record in-place instead of appending duplicates.
+            lastTextAssistant.input_tokens = usage.inputTokens;
+            lastTextAssistant.output_tokens = usage.outputTokens;
+          } else {
+            lastTextAssistant = {
+              ...lastTextAssistant,
+              input_tokens: usage.inputTokens,
+              output_tokens: usage.outputTokens,
+            };
+            // Full snapshots within the timeline budget already pre-collected final
+            // per-message tokens in scan(); incremental appends and over-budget
+            // snapshots coalesce into a single O(1) pendingTokenUpdate per assistant.
+            if (fast || snapshotAssistantTokens === null) {
+              pendingTokenUpdate = lastTextAssistant;
+            }
           }
         }
         return;
@@ -3419,6 +3443,11 @@ export function* parse(
       if (metrics) metrics.emittedRecords++;
       yield rec;
     }
+  }
+  if (pendingTokenUpdate !== null) {
+    if (metrics && countDuringProcess) metrics.emittedRecords++;
+    yield pendingTokenUpdate;
+    pendingTokenUpdate = null;
   }
   let afterParse: CodexStats;
   try {

@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { appendFileSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 
 import { persist } from '../packages/core/src/persist.ts';
 import { createProviderIndexPlan, indexProviderPlan, indexProviderPlanStrict } from '../packages/core/src/provider-indexing.ts';
@@ -1425,4 +1426,90 @@ test('Codex snapshot collapses consecutive token_counts and falls back cleanly o
     { input_tokens: null, output_tokens: null },
   );
   dbOverflow.close();
+});
+
+test('Codex .zst snapshot updates retained assistant tokens in-place without duplicating zstRecords', () => {
+  const path = join(makeTempDir('obelisk-codex-zst-token-inplace-'), 'rollout.jsonl.zst');
+  const content = [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META }) + '\n',
+    (JSON.stringify({ type: 'response_item', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'B' }] } }) + '\n').repeat(32_769),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'agent_message', message: 'B' } }) + '\n',
+    (JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:00:03Z', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 41, output_tokens: 42 } } } }) + '\n').repeat(10_000),
+  ].join('');
+  writeFileSync(path, zstdCompressSync(Buffer.from(content, 'utf8')));
+
+  const db = freshDb();
+  const metrics = createCodexParseMetrics();
+  persist(db, unit(path), parse(unit(path), null, metrics));
+  assert.equal(metrics.emittedRecords, 2, 'zst must emit only 1 message + 1 session without duplicating token_count upserts');
+  const msgs = db.prepare('SELECT text, input_tokens, output_tokens FROM messages').all();
+  assert.equal(msgs.length, 1);
+  assert.deepEqual({ ...msgs[0] }, { text: 'B', input_tokens: 41, output_tokens: 42 });
+  db.close();
+});
+
+test('Codex snapshot collapses 32769 repeated response digests for zero-UPDATE replay and coalesces over-budget token_counts', () => {
+  const path = join(makeTempDir('obelisk-codex-digest-collapse-'), 'rollout.jsonl');
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    ...Array.from({ length: 32_769 }, () => ({
+      type: 'response_item', timestamp: '2026-06-15T10:00:01Z',
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'B' }] },
+    })),
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'agent_message', message: 'assistant-A' } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:03Z', payload: { type: 'task_complete', duration_ms: 1500 } },
+    ...Array.from({ length: 4096 }, (_, index) => ({
+      type: 'event_msg', timestamp: '2026-06-15T10:00:04Z',
+      payload: { type: 'token_count', info: { last_token_usage: index % 2 === 0 ? { input_tokens: 51, output_tokens: 52 } : { input_tokens: 41, output_tokens: 42 } } },
+    })),
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:05Z', payload: { type: 'agent_message', message: 'B' } },
+    { type: 'response_item', timestamp: '2026-06-15T10:00:06Z', payload: { type: 'message', role: 1, content: [{ type: 'output_text', text: 'num-S' }] } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:07Z', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 10, output_tokens: 11 } } } },
+  ]);
+
+  const db = freshDb();
+  db.exec(`
+    CREATE TABLE update_log (n INTEGER);
+    INSERT INTO update_log VALUES (0);
+    CREATE TRIGGER count_collapse_digest_updates AFTER UPDATE ON messages BEGIN
+      UPDATE update_log SET n = n + 1;
+    END;
+  `);
+
+  persist(db, unit(path), parse(unit(path), null));
+  assert.deepEqual(
+    { ...db.prepare("SELECT input_tokens, output_tokens, turn_duration_ms FROM messages WHERE text = 'assistant-A'").get() },
+    { input_tokens: 41, output_tokens: 42, turn_duration_ms: 1500 },
+  );
+  assert.deepEqual(
+    { ...db.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'B'").get() },
+    { input_tokens: null, output_tokens: null },
+  );
+  assert.deepEqual(
+    { ...db.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'num-S'").get() },
+    { input_tokens: 10, output_tokens: 11 },
+  );
+
+  // Second identical fresh snapshot must trigger 0 UPDATEs on messages (zero write amplification).
+  db.exec('UPDATE update_log SET n = 0');
+  persist(db, unit(path), parse(unit(path), null));
+  assert.equal(db.prepare('SELECT n FROM update_log').get().n, 0);
+  db.close();
+
+  // Over-budget distinct assistants (>32,768) + 4,096 token_counts must coalesce to a single token-update yield.
+  const pathCoalesce = join(makeTempDir('obelisk-codex-token-coalesce-'), 'rollout.jsonl');
+  writeJsonl(pathCoalesce, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    ...Array.from({ length: 32_770 }, (_, index) => ({
+      type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'agent_message', message: `distinct-${index}` },
+    })),
+    ...Array.from({ length: 4096 }, (_, index) => ({
+      type: 'event_msg', timestamp: '2026-06-15T10:00:02Z',
+      payload: { type: 'token_count', info: { last_token_usage: { input_tokens: index + 1, output_tokens: index + 2 } } },
+    })),
+  ]);
+  const coalesceMetrics = createCodexParseMetrics();
+  drain(parse(unit(pathCoalesce), null, coalesceMetrics));
+  // 32,770 messages + 1 coalesced token update + 1 session = 32,772 (not 32,770 + 4,096 + 1).
+  assert.equal(coalesceMetrics.emittedRecords, 32_772);
 });
