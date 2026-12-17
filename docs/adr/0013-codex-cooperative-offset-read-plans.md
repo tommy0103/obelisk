@@ -49,15 +49,21 @@ conservatively replay and never qualify for offset resumption.
 
 The parser checks source stability after fingerprinting and after scanning; any
 pre-emit read-time mutation or invalid boundary returns the old cursor without
-yielding records. During emission, small snapshots (`<= 24 MiB`) are staged once
-and streamed directly, while larger snapshots, cross-boundary fallbacks, and
-incremental appends stream-yield records line by line without buffering the full
-projection in memory. A late source mutation detected after streaming emission
-begins throws `RetryableSourceReadError` so the per-unit transaction rolls back
-cleanly instead of committing a partial projection under the old cursor. When a
-`verified-append` candidate fails prefix verification, fingerprinting exits
-early on the first mismatch and the fallback snapshot hashes and (within the
-staging budget) stages the source in a single scan pass. An unterminated partial tail never
+yielding records. On plain JSONL sources, small snapshots (`<= 24 MiB` estimated
+retained projected-object memory, not disk size) are staged once and streamed
+directly, while larger snapshots, cross-boundary fallbacks, and incremental
+appends stream-yield records line by line without buffering the full projection
+in memory; `.zst` compressed rollouts and forced family snapshots still buffer
+their projection. A late source mutation or source disappearance (`ENOENT`)
+detected after streaming emission begins throws `RetryableSourceReadError` so
+the per-unit transaction rolls back cleanly instead of committing a partial
+projection under the old cursor, and consumer-side persistence unwinds the
+generator so open descriptors close on write failures. When a `verified-append`
+candidate fails prefix verification, fingerprinting exits early on the first
+mismatch and the fallback snapshot hashes and (within the staging budget) stages
+the source in a single scan pass; a `verified-append` candidate that falls back
+to snapshot due to cross-boundary deduplication retains `verifiedPrefix` from its
+completed hash verification. An unterminated partial tail never
 advances `completeLineOffset`, so once completed the next pass indexes it
 without skipping (replaying a full snapshot whenever `terminated: false` was
 checkpointed). A newline-terminated line that fails `JSON.parse` is finalized in

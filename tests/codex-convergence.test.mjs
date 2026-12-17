@@ -9,7 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { appendFileSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { persist } from '../packages/core/src/persist.ts';
@@ -907,20 +907,31 @@ test('Codex streaming emit throws RetryableSourceReadError on late-mutation and 
   const savedRows = detailRows(db);
   const savedCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(path).cursor;
 
-  // Append a new turn, then mutate the file mid-stream during the next strict index.
-  appendFileSync(path, `${suffixLines().map(l => JSON.stringify(l)).join('\n')}\n`);
+  // Append >250 records so persist() flushes a batch to SQLite mid-stream before the mutation.
+  const batchAppends = Array.from({ length: 350 }, (_, index) => ({
+    type: 'event_msg', timestamp: '2026-06-15T10:00:10Z', payload: { type: 'user_message', message: `batch-msg-${index}` },
+  }));
+  appendFileSync(path, `${batchAppends.map(l => JSON.stringify(l)).join('\n')}\n`);
+
+  let observedFlushedRowInTxn = false;
   let mutatedDuringEmit = false;
+  let seenMessages = 0;
   const mutatingProvider = {
     ...baseProvider,
     *parse(unitArg, cursorArg) {
       const gen = baseProvider.parse(unitArg, cursorArg);
       let step = gen.next();
       while (!step.done) {
-        if (!mutatedDuringEmit && step.value.kind === 'message') {
-          mutatedDuringEmit = true;
-          appendFileSync(path, `${JSON.stringify({
-            type: 'event_msg', timestamp: '2026-06-15T10:00:20Z', payload: { type: 'agent_message', message: 'late concurrent write' },
-          })}\n`);
+        if (step.value.kind === 'message') {
+          seenMessages++;
+          if (seenMessages === 300 && !mutatedDuringEmit) {
+            const countInTxn = db.prepare('SELECT COUNT(*) AS n FROM messages WHERE session_id = ?').get(SESSION_ID).n;
+            observedFlushedRowInTxn = countInTxn > savedRows.messages.length;
+            mutatedDuringEmit = true;
+            appendFileSync(path, `${JSON.stringify({
+              type: 'event_msg', timestamp: '2026-06-15T10:00:20Z', payload: { type: 'agent_message', message: 'late concurrent write' },
+            })}\n`);
+          }
         }
         yield step.value;
         step = gen.next();
@@ -938,6 +949,7 @@ test('Codex streaming emit throws RetryableSourceReadError on late-mutation and 
   });
   assert.equal(retryResult.complete, false);
   assert.equal(retryResult.stopped?.error?.name, 'RetryableSourceReadError');
+  assert.equal(observedFlushedRowInTxn, true, 'persist() must have flushed a 250-record batch to SQLite before late mutation');
   assert.equal(mutatedDuringEmit, true);
   assert.deepEqual(detailRows(db), savedRows, 'transaction rollback must preserve prior DB rows');
   assert.equal(
@@ -1047,4 +1059,139 @@ test('Codex >24 MiB overflow streaming emit converges with raw() and incremental
   assert.deepEqual(detailRows(db), detailRows(dbFresh));
   db.close();
   dbFresh.close();
+});
+
+test('Codex streaming emit preserves [A, tool, thinking] rowid order and persists token_count across 250-record batch flushes', () => {
+  const path = join(makeTempDir('obelisk-codex-token-batch-'), 'rollout.jsonl');
+  const lines = [
+    { type: 'session_meta', payload: META },
+    { type: 'event_msg', payload: { type: 'agent_message', message: 'assistant-A' } },
+    { type: 'response_item', payload: { type: 'function_call', call_id: 'call_order', name: 'shell', arguments: '{}' } },
+    { type: 'event_msg', payload: { type: 'agent_reasoning', text: 'thinking-after-tool' } },
+    ...Array.from({ length: 261 }, (_, index) => ({
+      type: 'event_msg', payload: { type: 'user_message', message: `filler-${index}` },
+    })),
+    { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 42, output_tokens: 7 } } } },
+  ];
+  writeJsonl(path, lines);
+
+  const db = freshDb();
+  persist(db, unit(path), parse(unit(path), null));
+
+  const assistant = db.prepare("SELECT uuid, input_tokens, output_tokens FROM messages WHERE text = 'assistant-A'").get();
+  assert.equal(assistant.input_tokens, 42);
+  assert.equal(assistant.output_tokens, 7);
+
+  const firstThree = db.prepare('SELECT content_type, text FROM messages WHERE session_id = ? ORDER BY rowid LIMIT 3').all(SESSION_ID);
+  assert.deepEqual(
+    firstThree.map(row => ({ content_type: row.content_type, text: row.text })),
+    [
+      { content_type: 'text', text: 'assistant-A' },
+      { content_type: 'tool_use', text: null },
+      { content_type: 'thinking', text: 'thinking-after-tool' },
+    ],
+  );
+  db.close();
+});
+
+test('persist() closes streaming rollout FD via iterator.return() when SQLite write aborts', () => {
+  const path = join(makeTempDir('obelisk-codex-fd-leak-'), 'rollout.jsonl');
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'user_message', message: 'seed' } },
+  ]);
+
+  const db = freshDb();
+  const cursor = persist(db, unit(path), parse(unit(path), null));
+
+  const padLine = { type: 'turn_context', payload: {}, padding: 'x'.repeat(100 * 1024) };
+  const appended = [
+    ...Array.from({ length: 300 }, (_, index) => ({
+      type: 'event_msg', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'user_message', message: `abort-${index}` },
+    })),
+    padLine,
+  ];
+  appendFileSync(path, `${appended.map(l => JSON.stringify(l)).join('\n')}\n`);
+  db.exec(`
+    CREATE TRIGGER abort_mid_batch BEFORE INSERT ON messages
+    WHEN NEW.text = 'abort-200'
+    BEGIN
+      SELECT RAISE(ABORT, 'injected sqlite abort');
+    END;
+  `);
+
+  const fdDir = existsSync('/proc/self/fd') ? '/proc/self/fd' : '/dev/fd';
+  const baselineFds = readdirSync(fdDir).length;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    assert.throws(
+      () => persist(db, unit(path), parse(unit(path), cursor)),
+      /injected sqlite abort/,
+    );
+  }
+  const afterFds = readdirSync(fdDir).length;
+  assert.equal(afterFds <= baselineFds + 1, true, `expected no FD leak across failed persist() calls (before=${baselineFds}, after=${afterFds})`);
+  db.close();
+});
+
+test('Codex strict append cross-boundary duplicate fallback retains verifiedPrefix=true for next verified-append', () => {
+  const path = join(makeTempDir('obelisk-codex-strict-xbound-vp-'), 'rollout.jsonl');
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'user_message', message: 'initial prompt' } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'agent_message', message: 'cross-boundary duplicate' } },
+  ]);
+
+  const db = freshDb();
+  const strictUnit = { key: path, sessionId: '', meta: { readMode: 'strict' } };
+  const c1 = persist(db, strictUnit, parse(strictUnit, null));
+
+  // Append a matching response_item under strict mode -> cross-boundary duplicate triggers snapshot fallback.
+  appendFileSync(path, `${JSON.stringify({
+    type: 'response_item', timestamp: '2026-06-15T10:00:01Z',
+    payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'cross-boundary duplicate' }] },
+  })}\n`);
+  const m2 = createCodexParseMetrics();
+  const c2 = persist(db, strictUnit, parse(strictUnit, c1, m2));
+  assert.equal(m2.plan, 'snapshot');
+  assert.equal(JSON.parse(Buffer.from(c2.split(':')[5], 'base64url').toString('utf8')).verifiedPrefix, true);
+
+  // Next strict append must select verified-append rather than falling back to snapshot again.
+  appendFileSync(path, `${JSON.stringify({
+    type: 'event_msg', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'user_message', message: 'after xbound' },
+  })}\n`);
+  const m3 = createCodexParseMetrics();
+  persist(db, strictUnit, parse(strictUnit, c2, m3));
+  assert.equal(m3.plan, 'verified-append');
+  db.close();
+});
+
+test('Codex overflow replay wraps ENOENT during streaming readLinesIter open as RetryableSourceReadError', () => {
+  const path = join(makeTempDir('obelisk-codex-overflow-enoent-'), 'rollout.jsonl');
+  const padLine = { type: 'turn_context', payload: {}, padding: 'x'.repeat(13 * 1024 * 1024) };
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'agent_message', message: 'dup-before-overflow' } },
+    padLine,
+    padLine,
+  ]);
+
+  const first = drain(parse(unit(path), null));
+  // Append a cross-boundary duplicate so the overflow replay emits delete-session before opening readLinesIter.
+  appendFileSync(path, `${JSON.stringify({
+    type: 'response_item', timestamp: '2026-06-15T10:00:01Z',
+    payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'dup-before-overflow' }] },
+  })}\n`);
+  const gen = parse(unit(path), first.ret);
+  const firstRecord = gen.next();
+  assert.equal(firstRecord.done, false);
+  assert.equal(firstRecord.value.kind, 'delete-session');
+
+  unlinkSync(path);
+  assert.throws(
+    () => {
+      let step = gen.next();
+      while (!step.done) step = gen.next();
+    },
+    error => error.name === 'RetryableSourceReadError',
+  );
 });

@@ -425,8 +425,13 @@ function assembleTranscriptRecords(records: Iterable<TranscriptRecord>): Session
             ? (record as MessageRecord & { turn_duration_ms: number }).turn_duration_ms
             : null,
         };
-        messages.push(message);
-        messagesByUuid.set(message.uuid, message);
+        const existing = messagesByUuid.get(message.uuid);
+        if (existing) {
+          Object.assign(existing, message);
+        } else {
+          messages.push(message);
+          messagesByUuid.set(message.uuid, message);
+        }
         // A child with its own session is a first-class detail page as well
         // as a subagent of its parent. Its agent id equals its session id.
         if (record.agent_id === null || record.agent_id === record.session_id) {

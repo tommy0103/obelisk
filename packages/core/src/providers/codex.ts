@@ -3095,10 +3095,7 @@ export function* parse(
   let lastTextAssistant = previous?.lastTextAssistant === null || previous?.lastTextAssistant === undefined
     ? null
     : { ...previous.lastTextAssistant };
-  // Hold only the latest un-flushed text assistant record (O(1)) so a trailing
-  // token_count can populate its tokens before yielding.
-  let pendingTextAssistant: MessageRecord | null = null;
-  let emittedLastTextAssistant = false;
+  const countDuringProcess = !compressed;
 
   const updateBounds = (ts: string | null) => {
     if (!ts) return;
@@ -3127,21 +3124,12 @@ export function* parse(
     };
     sm.lastMessageUuid = uuid;
     if (!agentId && visibility === 'visible') sm.n++;
-    if (pendingTextAssistant !== null && (type === 'user' || (type === 'assistant' && contentType === 'text'))) {
-      if (metrics) metrics.emittedRecords++;
-      yield pendingTextAssistant;
-      pendingTextAssistant = null;
-      emittedLastTextAssistant = true;
-    }
     if (type === 'assistant' && contentType === 'text') {
-      pendingTextAssistant = rec;
       sm.lastTextAssistantUuid = uuid;
       lastTextAssistant = rec;
-      emittedLastTextAssistant = false;
-    } else {
-      if (metrics) metrics.emittedRecords++;
-      yield rec;
     }
+    if (metrics && countDuringProcess) metrics.emittedRecords++;
+    yield rec;
     updateBounds(timestamp);
     return uuid;
   }
@@ -3184,23 +3172,17 @@ export function* parse(
           description, subagent_type: payload.new_agent_role || 'Agent', prompt: payload.prompt || '',
           new_thread_id: payload.new_thread_id, model: payload.model || null, reasoning_effort: payload.reasoning_effort || null,
         };
-        if (metrics) metrics.emittedRecords++;
+        if (metrics && countDuringProcess) metrics.emittedRecords++;
         yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name: 'Agent', presentation: 'default', input_json: truncJson(input) as string, file_path: null };
         callMessageUuids.set(toolId, uuid);
         rememberOpenCall(toolId, uuid);
-        if (metrics) metrics.emittedRecords++;
+        if (metrics && countDuringProcess) metrics.emittedRecords++;
         yield { kind: 'subagent', agent_id: codexDbId(payload.new_thread_id, rootScope) as string, session_id: sessionId, parent_tool_use_id: toolId, agent_type: payload.new_agent_role || null, description };
         return;
       }
       if (payload.type === 'task_complete') {
-        if (pendingTextAssistant !== null) {
-          if (metrics) metrics.emittedRecords++;
-          yield pendingTextAssistant;
-          pendingTextAssistant = null;
-          emittedLastTextAssistant = true;
-        }
         if (sm.lastTextAssistantUuid && payload.duration_ms !== undefined) {
-          if (metrics) metrics.emittedRecords++;
+          if (metrics && countDuringProcess) metrics.emittedRecords++;
           yield { kind: 'message-turn-duration', uuid: sm.lastTextAssistantUuid, turn_duration_ms: payload.duration_ms || null };
         }
         updateBounds(ts);
@@ -3211,13 +3193,13 @@ export function* parse(
         if (usage.inputTokens != null) sm.totalInputTokens = usage.inputTokens;
         if (usage.outputTokens != null) sm.totalOutputTokens = usage.outputTokens;
         if (lastTextAssistant !== null && (usage.inputTokens != null || usage.outputTokens != null)) {
-          lastTextAssistant.input_tokens = usage.inputTokens;
-          lastTextAssistant.output_tokens = usage.outputTokens;
-          if (pendingTextAssistant !== lastTextAssistant && !emittedLastTextAssistant) {
-            emittedLastTextAssistant = true;
-            if (metrics) metrics.emittedRecords++;
-            yield lastTextAssistant;
-          }
+          lastTextAssistant = {
+            ...lastTextAssistant,
+            input_tokens: usage.inputTokens,
+            output_tokens: usage.outputTokens,
+          };
+          if (metrics && countDuringProcess) metrics.emittedRecords++;
+          yield lastTextAssistant;
         }
         return;
       }
@@ -3256,7 +3238,7 @@ export function* parse(
       const uuid = yield* insertMessage({ uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
       const name = payload.name || payload.tool || payload.type.replace(/_call$/, '');
       const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
-      if (metrics) metrics.emittedRecords++;
+      if (metrics && countDuringProcess) metrics.emittedRecords++;
       yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name, presentation: name === 'Skill' ? 'skill' : 'default', input_json: truncJson(codexToolInput(payload)) as string, file_path: null };
       callMessageUuids.set(toolId, uuid);
       rememberOpenCall(toolId, uuid);
@@ -3268,7 +3250,7 @@ export function* parse(
       // Preserve the source result even when malformed input has no matching
       // call. An empty anchor is explicit evidence of the missing association;
       // silently dropping the source record would create a timeline hole.
-      if (metrics) metrics.emittedRecords++;
+      if (metrics && countDuringProcess) metrics.emittedRecords++;
       yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(codexToolOutput(payload) || ''), file_path: null, is_error: payload.is_error ? 1 : 0 };
       openCallMessageUuids.delete(toolId);
     }
@@ -3283,26 +3265,36 @@ export function* parse(
     stagedSnapshot = null;
   } else if (!compressed) {
     const emitStart = fast ? prior!.size : 0;
-    for (const { line, terminated } of readLinesIter(unit.key, {
-      start: emitStart,
-      onBytesRead: (bytes) => {
-        if (metrics) {
-          metrics.sourceBytesRead += bytes;
-          if (emitStart > 0) metrics.suffixBytesRead += bytes;
+    try {
+      for (const { line, terminated } of readLinesIter(unit.key, {
+        start: emitStart,
+        onBytesRead: (bytes) => {
+          if (metrics) {
+            metrics.sourceBytesRead += bytes;
+            if (emitStart > 0) metrics.suffixBytesRead += bytes;
+          }
+        },
+      })) {
+        if (!terminated) continue;
+        currentLine++;
+        let obj: unknown;
+        try {
+          obj = JSON.parse(line);
+          if (metrics) metrics.jsonLinesParsed++;
+        } catch {
+          // Preserve the physical line number for message IDs and raw().
+          continue;
         }
-      },
-    })) {
-      if (!terminated) continue;
-      currentLine++;
-      let obj: unknown;
-      try {
-        obj = JSON.parse(line);
-        if (metrics) metrics.jsonLinesParsed++;
-      } catch {
-        // Preserve the physical line number for message IDs and raw().
-        continue;
+        yield* processRecord(currentLine, obj);
       }
-      yield* processRecord(currentLine, obj);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        if (verifiedContinuity !== undefined) {
+          assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+        }
+        throw new RetryableSourceReadError(unit.key, 'Codex rollout disappeared during streaming emit', { cause: error });
+      }
+      throw error;
     }
   } else {
     const emitStart = fast ? prior!.size : 0;
@@ -3328,12 +3320,10 @@ export function* parse(
         }
       },
     });
-    yield* zstRecords;
-  }
-  if (pendingTextAssistant !== null) {
-    if (metrics) metrics.emittedRecords++;
-    yield pendingTextAssistant;
-    pendingTextAssistant = null;
+    for (const rec of zstRecords) {
+      if (metrics) metrics.emittedRecords++;
+      yield rec;
+    }
   }
   let afterParse: CodexStats;
   try {
@@ -3378,9 +3368,8 @@ export function* parse(
 
   const checkpointSize = completeLineOffset;
   const isVerifiedCursor = checkpointFingerprint.complete
-    && (fast
-      ? (!cooperativeAppend && checkpointFingerprint.prefixMatches)
-      : scanFingerprint !== null);
+    && !cooperativeAppend
+    && (scanFingerprint !== null || checkpointFingerprint.prefixMatches);
   const outCursor = compressed
     ? encodeCodexZstCursor(
       stat,

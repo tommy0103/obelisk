@@ -65,15 +65,16 @@ test('codex parse() yields a deduped, tool-aware record stream with a total sess
   const { values } = drain(parse({ key: path, sessionId: '' }, null));
   const byKind = k => values.filter(r => r.kind === k);
 
-  // Three messages: user, assistant text, assistant tool_use. The duplicate
-  // response_item 'hi there' was deduped.
+  // Three unique messages: user, assistant text, assistant tool_use. The duplicate
+  // response_item 'hi there' was deduped; token_count re-yields the text assistant
+  // record so streaming persistence upserts tokens after batch flushes.
   const msgs = byKind('message');
-  assert.equal(msgs.length, 3);
-  assert.equal(msgs.filter(m => m.text === 'hi there').length, 1, 'agent_message deduped against response_item');
+  assert.equal(new Set(msgs.map(m => m.uuid)).size, 3);
+  assert.equal(new Set(msgs.filter(m => m.text === 'hi there').map(m => m.uuid)).size, 1, 'agent_message deduped against response_item');
   assert.equal(msgs.every(m => m.source === 'codex'), true);
 
-  // token_count patched the last text-assistant message's tokens.
-  const textAssistant = msgs.find(m => m.role === 'assistant' && m.content_type === 'text');
+  // token_count yielded an updated text-assistant message with tokens.
+  const textAssistant = msgs.findLast(m => m.role === 'assistant' && m.content_type === 'text');
   assert.equal(textAssistant.input_tokens, 100);
   assert.equal(textAssistant.output_tokens, 50);
 
