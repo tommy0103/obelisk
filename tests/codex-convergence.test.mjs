@@ -13,7 +13,7 @@ import { appendFileSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSy
 import { join } from 'node:path';
 
 import { persist } from '../packages/core/src/persist.ts';
-import { createProviderIndexPlan, indexProviderPlanStrict } from '../packages/core/src/provider-indexing.ts';
+import { createProviderIndexPlan, indexProviderPlan, indexProviderPlanStrict } from '../packages/core/src/provider-indexing.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { createCodexParseMetrics, createCodexProvider, parse } from '../packages/core/src/providers/codex.ts';
@@ -877,4 +877,174 @@ test('Codex direct parse() and discovery reject invalid JSON field types, numeri
     );
   }
   db.close();
+});
+
+test('Codex streaming emit throws RetryableSourceReadError on late-mutation and rolls back prior DB rows and cursor', () => {
+  const dir = makeTempDir('obelisk-codex-late-mutation-');
+  const rolloutDir = join(dir, 'sessions', '2026', '06', '15');
+  mkdirSync(rolloutDir, { recursive: true });
+  const path = join(rolloutDir, 'rollout.jsonl');
+  writeJsonl(path, prefixLines());
+
+  const db = freshDb();
+  const baseProvider = createCodexProvider({ rootDir: dir });
+  const runTxn = (_label, work) => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const value = work();
+      db.exec('COMMIT');
+      return value;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  };
+
+  // Initial index establishes persisted rows and cursor.
+  const initialRegistry = createProviderRegistry([baseProvider]);
+  const initialPlan = createProviderIndexPlan(db, initialRegistry, { readMode: 'strict' });
+  assert.equal(indexProviderPlanStrict({ db, plan: initialPlan, runTransaction: runTxn }).complete, true);
+  const savedRows = detailRows(db);
+  const savedCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(path).cursor;
+
+  // Append a new turn, then mutate the file mid-stream during the next strict index.
+  appendFileSync(path, `${suffixLines().map(l => JSON.stringify(l)).join('\n')}\n`);
+  let mutatedDuringEmit = false;
+  const mutatingProvider = {
+    ...baseProvider,
+    *parse(unitArg, cursorArg) {
+      const gen = baseProvider.parse(unitArg, cursorArg);
+      let step = gen.next();
+      while (!step.done) {
+        if (!mutatedDuringEmit && step.value.kind === 'message') {
+          mutatedDuringEmit = true;
+          appendFileSync(path, `${JSON.stringify({
+            type: 'event_msg', timestamp: '2026-06-15T10:00:20Z', payload: { type: 'agent_message', message: 'late concurrent write' },
+          })}\n`);
+        }
+        yield step.value;
+        step = gen.next();
+      }
+      return step.value;
+    },
+  };
+
+  const retryPlan = createProviderIndexPlan(db, createProviderRegistry([mutatingProvider]), { readMode: 'strict' });
+  const retryResult = indexProviderPlan({
+    db,
+    plan: retryPlan,
+    runTransaction: runTxn,
+    onError: () => 'stop',
+  });
+  assert.equal(retryResult.complete, false);
+  assert.equal(retryResult.stopped?.error?.name, 'RetryableSourceReadError');
+  assert.equal(mutatedDuringEmit, true);
+  assert.deepEqual(detailRows(db), savedRows, 'transaction rollback must preserve prior DB rows');
+  assert.equal(
+    db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(path).cursor,
+    savedCursor,
+    'transaction rollback must preserve prior cursor',
+  );
+
+  // Subsequent clean run converges to all appended messages.
+  const recoverPlan = createProviderIndexPlan(db, initialRegistry, { readMode: 'strict' });
+  assert.equal(indexProviderPlan({ db, plan: recoverPlan, runTransaction: runTxn }).complete, true);
+  assert.equal(detailRows(db).messages.some(m => m.text === 'late concurrent write'), true);
+  db.close();
+});
+
+test('Codex verified-prefix rewrite fallback exits fingerprinting early and avoids 3x source reads', () => {
+  const path = join(makeTempDir('obelisk-codex-verified-rewrite-'), 'rollout.jsonl');
+  const padding = 'p'.repeat(3 * 1024 * 1024);
+  const lines = [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'user_message', message: 'original prompt' } },
+    ...Array.from({ length: 3 }, (_, index) => ({
+      type: 'turn_context', timestamp: '2026-06-15T10:00:02Z', payload: { index, padding },
+    })),
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:03Z', payload: { type: 'agent_message', message: 'original answer' } },
+  ];
+  writeJsonl(path, lines);
+
+  const db = freshDb();
+  const initialCursor = persist(db, unit(path), parse(unit(path), null));
+  const initialSize = statSync(path).size;
+  assert.ok(initialSize > 8 * 1024 * 1024, 'fixture must span multiple 8 MiB fingerprint chunks');
+
+  // Rewrite chunk 0 so verified-prefix fails on the first 8 MiB chunk.
+  const rewrittenLines = [...lines];
+  rewrittenLines[1] = { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'user_message', message: 'rewritten prompt' } };
+  writeJsonl(path, rewrittenLines);
+  const rewrittenSize = statSync(path).size;
+
+  const metrics = createCodexParseMetrics();
+  const strictUnit = { key: path, sessionId: '', meta: { readMode: 'strict' } };
+  const res = drain(parse(strictUnit, initialCursor, metrics));
+
+  assert.equal(metrics.plan, 'snapshot');
+  assert.ok(
+    metrics.sourceBytesRead <= rewrittenSize + 8 * 1024 * 1024,
+    `expected early-exit 8 MiB fingerprint + single staged scan (<= ${rewrittenSize + 8 * 1024 * 1024}), got ${metrics.sourceBytesRead}`,
+  );
+  assert.ok(
+    metrics.sourceBytesRead < rewrittenSize * 2,
+    `expected sourceBytesRead (${metrics.sourceBytesRead}) well below 2x/3x (${rewrittenSize * 2})`,
+  );
+  const nextState = JSON.parse(Buffer.from(res.ret.split(':')[5], 'base64url').toString('utf8'));
+  assert.equal(nextState.verifiedPrefix, true, 'fallback snapshot must re-establish verifiedPrefix');
+  assert.equal(res.values.find(r => r.kind === 'message' && r.role === 'user')?.text, 'rewritten prompt');
+  db.close();
+});
+
+test('Codex >24 MiB overflow streaming emit converges with raw() and incremental append', () => {
+  const dir = makeTempDir('obelisk-codex-overflow-stream-');
+  const rolloutDir = join(dir, 'sessions', '2026', '06', '15');
+  mkdirSync(rolloutDir, { recursive: true });
+  const path = join(rolloutDir, 'rollout.jsonl');
+  const padLine = { type: 'turn_context', payload: {}, padding: 'x'.repeat(13 * 1024 * 1024) };
+  const lines = [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'user_message', message: 'before overflow' } },
+    padLine,
+    padLine,
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'agent_message', message: 'after overflow' } },
+  ];
+  writeJsonl(path, lines);
+  const size = statSync(path).size;
+  assert.ok(size > 24 * 1024 * 1024, 'fixture must exceed 24 MiB staging budget');
+
+  const db = freshDb();
+  const metrics = createCodexParseMetrics();
+  const cursor = persist(db, unit(path), parse(unit(path), null, metrics));
+  assert.equal(metrics.plan, 'snapshot');
+  assert.equal(metrics.sourceBytesRead, size * 2);
+
+  // ADR-0007 canonical round-trip check.
+  const direct = assembleSessionDetail(parse(unit(path), null));
+  const persisted = {
+    session: db.prepare('SELECT id, title, project, started_at, ended_at, git_branch, version, message_count, jsonl_path, source FROM sessions WHERE id=?').get(SESSION_ID),
+    messages: db.prepare('SELECT uuid, type, timestamp, text, content_type, is_meta, session_id, cwd, turn_duration_ms FROM messages WHERE session_id=? ORDER BY timestamp, uuid').all(SESSION_ID),
+  };
+  assert.equal(persisted.session.message_count, direct.session.message_count);
+  assert.deepEqual(persisted.messages.map(m => ({ uuid: m.uuid, text: m.text })), direct.messages.map(m => ({ uuid: m.uuid, text: m.text })));
+
+  // raw() line lookup after overflow padding must resolve exact JSONL line 5.
+  const provider = createCodexProvider({ rootDir: dir });
+  const afterOverflowMsg = persisted.messages.find(m => m.text === 'after overflow');
+  const rawResult = provider.raw({
+    source: 'codex', messageUuid: afterOverflowMsg.uuid, agentId: null, session: persisted.session, cursor,
+  });
+  assert.equal(JSON.parse(rawResult.text).payload.message, 'after overflow');
+
+  // Subsequent incremental append converges with a fresh snapshot.
+  appendFileSync(path, `${JSON.stringify({
+    type: 'event_msg', timestamp: '2026-06-15T10:00:03Z', payload: { type: 'user_message', message: 'appended after overflow' },
+  })}\n`);
+  const nextCursor = persist(db, unit(path), parse(unit(path), cursor));
+  assert.equal(Number(nextCursor.split(':')[1]), 6);
+  const dbFresh = freshDb();
+  persist(dbFresh, unit(path), parse(unit(path), null));
+  assert.deepEqual(detailRows(db), detailRows(dbFresh));
+  db.close();
+  dbFresh.close();
 });
