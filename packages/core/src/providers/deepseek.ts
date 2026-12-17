@@ -925,7 +925,9 @@ function discoverAt(rootDir: string, ctx: DiscoverContext, sourceName: string): 
       .map(indexed => indexed.sessionId));
     const previousState = decodeCursorState(ctx.previousCursor?.(rootPath) ?? ctx.lastCursor(rootPath));
     const identityChanged = previousState !== null && previousState.sessionId !== sessionId;
-    if (identityChanged) replacedIds.add(previousState.sessionId);
+    if (identityChanged && previousState.sessionId.startsWith(`${sourceName}:`)) {
+      replacedIds.add(previousState.sessionId);
+    }
     for (const member of members) {
       if (member.isSubagent && (ctx.indexedSessions?.() ?? []).some(indexed => indexed.sessionId === member.dbId)) {
         replacedIds.add(member.dbId);

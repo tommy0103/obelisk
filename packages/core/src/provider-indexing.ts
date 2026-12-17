@@ -155,7 +155,10 @@ function buildRetiredHintExclusion(
   const retiredSessionDirs: string[] = [];
 
   if (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'").get()) {
-    const sessionRows = db.prepare('SELECT id, source, jsonl_path FROM sessions').all();
+    const hasSource = db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'source');
+    const sessionRows = db.prepare(
+      `SELECT id, ${hasSource ? "COALESCE(source, 'claude')" : "'claude'"} AS source, jsonl_path FROM sessions`,
+    ).all();
     for (const row of sessionRows) {
       const source = typeof row.source === 'string' ? row.source : '';
       const jsonlPath = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';

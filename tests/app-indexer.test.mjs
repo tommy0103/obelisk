@@ -1154,4 +1154,17 @@ test('desktop buildIndex omits existing JSONL watchHints for retired Claude prov
   });
   assert.equal(retired.complete, true);
   assert.equal(retired.watchHints.includes(jsonlPath), false);
+
+  // Legacy Claude sessions with NULL source must also be treated as retired Claude.
+  const legacyDb = new TestDatabase(dbPath);
+  legacyDb.prepare('UPDATE sessions SET source = NULL').run();
+  legacyDb.close();
+  const retiredLegacy = buildIndex({
+    dbPath,
+    claudeDir,
+    DatabaseImpl: TestDatabase,
+    providerSettings: { providerRoots: isolatedRoots, retiredProviders: ['claude'] },
+  });
+  assert.equal(retiredLegacy.complete, true);
+  assert.equal(retiredLegacy.watchHints.includes(jsonlPath), false);
 });

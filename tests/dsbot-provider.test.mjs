@@ -585,6 +585,41 @@ test('retiring deepseek or dsbot on the same physical root preserves deepseek ow
     } finally {
       sepDb2.close();
     }
+
+    // 4. Independent dsbot root -> merge onto shared root with deepseek while retiring dsbot:
+    // deepseek must not retract retired dsbot sessions via the shared index_state checkpoint.
+    const mergedDbPath = join(dir, 'merged-retire-dsbot.sqlite');
+    const emptyDeepseek = join(dir, 'empty-deepseek-initial');
+    mkdirSync(emptyDeepseek, { recursive: true });
+    const initialDsbotOnly = createConfiguredBuiltinProviderRuntime(
+      { providerRoots: { deepseek: emptyDeepseek, dsbot: sharedSessions } },
+      { homeDir: fakeHome, baseRoots },
+    );
+    assert.equal(buildAppIndex({ dbPath: mergedDbPath, DatabaseImpl: TestDatabase, providerRegistry: initialDsbotOnly.registry, force: true }).complete, true);
+    const merged0 = new DatabaseSync(mergedDbPath, { readOnly: true });
+    try {
+      assert.equal(merged0.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'dsbot'").get().count, 2);
+      assert.equal(merged0.prepare("SELECT count(*) AS count FROM messages WHERE source = 'dsbot'").get().count, 16);
+    } finally {
+      merged0.close();
+    }
+
+    const mergedRetireDsbot = createConfiguredBuiltinProviderRuntime(
+      { providerRoots: { deepseek: sharedSessions, dsbot: sharedSessions }, retiredProviders: ['dsbot'] },
+      { homeDir: fakeHome, baseRoots },
+    );
+    for (const force of [false, true]) {
+      assert.equal(buildAppIndex({ dbPath: mergedDbPath, DatabaseImpl: TestDatabase, providerRegistry: mergedRetireDsbot.registry, force }).complete, true);
+      const mergedDb = new DatabaseSync(mergedDbPath, { readOnly: true });
+      try {
+        assert.equal(mergedDb.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'dsbot'").get().count, 2);
+        assert.equal(mergedDb.prepare("SELECT count(*) AS count FROM messages WHERE source = 'dsbot'").get().count, 16);
+        assert.equal(mergedDb.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'deepseek'").get().count, 2);
+        assert.equal(mergedDb.prepare("SELECT count(*) AS count FROM messages WHERE source = 'deepseek'").get().count, 16);
+      } finally {
+        mergedDb.close();
+      }
+    }
   } finally {
     if (priorDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = priorDshHome;
