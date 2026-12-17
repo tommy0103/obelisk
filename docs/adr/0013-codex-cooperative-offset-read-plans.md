@@ -49,12 +49,12 @@ conservatively replay and never qualify for offset resumption.
 
 The parser checks source stability after fingerprinting and after scanning; any
 pre-emit read-time mutation or invalid boundary returns the old cursor without
-yielding records. On plain JSONL sources, small snapshots (`<= 24 MiB` estimated
-retained projected-object memory, not disk size) are staged once and streamed
-directly, while larger snapshots, cross-boundary fallbacks, and incremental
-appends stream-yield records line by line without buffering the full projection
-in memory; `.zst` compressed rollouts and forced family snapshots still buffer
-their projection. A late source mutation or source disappearance (`ENOENT`)
+yielding records. On plain JSONL sources, snapshots and cross-boundary full scans within the
+`24 MiB` estimated retained projected-object memory budget (not disk size) are
+staged once and streamed directly, while larger snapshots, overflowing
+cross-boundary fallbacks, and incremental appends stream-yield records line by
+line without buffering the full projection in memory; `.zst` compressed rollouts
+and forced family snapshots still buffer their projection. A late source mutation or source disappearance (`ENOENT`)
 detected after streaming emission begins throws `RetryableSourceReadError` so
 the per-unit transaction rolls back cleanly instead of committing a partial
 projection under the old cursor, and consumer-side persistence unwinds the

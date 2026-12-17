@@ -427,7 +427,8 @@ function assembleTranscriptRecords(records: Iterable<TranscriptRecord>): Session
         };
         const existing = messagesByUuid.get(message.uuid);
         if (existing) {
-          Object.assign(existing, message);
+          const turnDurationMs = message.turn_duration_ms ?? existing.turn_duration_ms;
+          Object.assign(existing, message, { turn_duration_ms: turnDurationMs });
         } else {
           messages.push(message);
           messagesByUuid.set(message.uuid, message);

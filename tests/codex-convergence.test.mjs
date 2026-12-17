@@ -1120,16 +1120,30 @@ test('persist() closes streaming rollout FD via iterator.return() when SQLite wr
     END;
   `);
 
-  const fdDir = existsSync('/proc/self/fd') ? '/proc/self/fd' : '/dev/fd';
-  const baselineFds = readdirSync(fdDir).length;
+  const fdDir = existsSync('/proc/self/fd')
+    ? '/proc/self/fd'
+    : (existsSync('/dev/fd') ? '/dev/fd' : null);
+  const baselineFds = fdDir !== null ? readdirSync(fdDir).length : null;
+  let activeStreams = 0;
+  function* trackedParse(unitArg, cursorArg) {
+    activeStreams++;
+    try {
+      return yield* parse(unitArg, cursorArg);
+    } finally {
+      activeStreams--;
+    }
+  }
   for (let attempt = 0; attempt < 6; attempt++) {
     assert.throws(
-      () => persist(db, unit(path), parse(unit(path), cursor)),
+      () => persist(db, unit(path), trackedParse(unit(path), cursor)),
       /injected sqlite abort/,
     );
+    assert.equal(activeStreams, 0, `attempt ${attempt} must unwind streaming iterator via finally`);
   }
-  const afterFds = readdirSync(fdDir).length;
-  assert.equal(afterFds <= baselineFds + 1, true, `expected no FD leak across failed persist() calls (before=${baselineFds}, after=${afterFds})`);
+  if (fdDir !== null && baselineFds !== null) {
+    const afterFds = readdirSync(fdDir).length;
+    assert.equal(afterFds <= baselineFds + 1, true, `expected no FD leak across failed persist() calls (before=${baselineFds}, after=${afterFds})`);
+  }
   db.close();
 });
 
@@ -1194,4 +1208,53 @@ test('Codex overflow replay wraps ENOENT during streaming readLinesIter open as 
     },
     error => error.name === 'RetryableSourceReadError',
   );
+});
+
+test('Codex snapshot preserves durationMs across multi-token_count and causes zero message UPDATEs on identical replay', () => {
+  const path = join(makeTempDir('obelisk-codex-snapshot-zero-update-'), 'rollout.jsonl');
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'agent_message', message: 'assistant-A' } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'task_complete', duration_ms: 1500 } },
+    ...Array.from({ length: 261 }, (_, index) => ({
+      type: 'event_msg', timestamp: '2026-06-15T10:00:03Z', payload: { type: 'user_message', message: `user-${index}` },
+    })),
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:04Z', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 41, output_tokens: 42 } } } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:05Z', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 42, output_tokens: 43 } } } },
+  ]);
+
+  const direct = assembleSessionDetail(parse(unit(path), null));
+  const directA = direct.messages.find(m => m.text === 'assistant-A');
+  assert.equal(directA.turn_duration_ms, 1500);
+
+  const db = freshDb();
+  db.exec(`
+    CREATE TABLE update_log (n INTEGER);
+    INSERT INTO update_log VALUES (0);
+    CREATE TRIGGER count_msg_updates AFTER UPDATE ON messages BEGIN
+      UPDATE update_log SET n = n + 1;
+    END;
+  `);
+
+  persist(db, unit(path), parse(unit(path), null));
+  const persistedA = db.prepare("SELECT input_tokens, output_tokens, turn_duration_ms FROM messages WHERE text = 'assistant-A'").get();
+  assert.deepEqual({ ...persistedA }, { input_tokens: 42, output_tokens: 43, turn_duration_ms: 1500 });
+
+  // Second identical fresh snapshot must trigger 0 UPDATEs on messages (zero write amplification).
+  db.exec('UPDATE update_log SET n = 0');
+  persist(db, unit(path), parse(unit(path), null));
+  assert.equal(db.prepare('SELECT n FROM update_log').get().n, 0);
+
+  // Direct session-detail assembly also preserves turn_duration_ms when a token-only upsert message arrives.
+  const syntheticWithUpsert = assembleSessionDetail([
+    ...parse(unit(path), null),
+    {
+      kind: 'message', uuid: directA.uuid, session_id: SESSION_ID, type: 'assistant', parent_uuid: null,
+      timestamp: '2026-06-15T10:00:01Z', role: 'assistant', text: 'assistant-A', content_type: 'text',
+      is_meta: 0, harness_kind: null, visibility: 'visible', model: null, is_sidechain: 0, agent_id: null,
+      input_tokens: 42, output_tokens: 43, cwd: '/tmp/codex-convergence', skill: null, source: 'codex',
+    },
+  ]);
+  assert.equal(syntheticWithUpsert.messages.find(m => m.uuid === directA.uuid).turn_duration_ms, 1500);
+  db.close();
 });

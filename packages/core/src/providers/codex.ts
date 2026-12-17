@@ -2580,10 +2580,17 @@ export function* parse(
       throw new RetryableSourceReadError(unit.key, 'Codex alias no longer matches its historical source');
     }
     const freshUnit = { ...unit, meta: { ...sourceMeta, forceSnapshot: false, replaceSnapshot: false } };
-    const fresh = parse(freshUnit, null, metrics, testHooks);
+    const innerMetrics = metrics ? createCodexParseMetrics() : undefined;
+    const fresh = parse(freshUnit, null, innerMetrics, testHooks);
     const records: TranscriptRecord[] = [];
     let step = fresh.next();
     while (!step.done) { records.push(step.value); step = fresh.next(); }
+    if (metrics && innerMetrics) {
+      metrics.sourceBytesRead += innerMetrics.sourceBytesRead;
+      metrics.suffixBytesRead += innerMetrics.suffixBytesRead;
+      metrics.jsonLinesParsed += innerMetrics.jsonLinesParsed;
+      metrics.plan = innerMetrics.plan;
+    }
     const childId = sourceMeta.parentThreadId ? codexDbId(sourceMeta.threadRawId, rootScope) : null;
     const identified = sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot
       ? records.some(record => record.kind === 'session' && record.id === unit.sessionId)
@@ -2594,8 +2601,16 @@ export function* parse(
       throw new RetryableSourceReadError(unit.key, 'Archive contributor did not produce a complete stable snapshot');
     }
     verifyDuplicates();
-    if (sourceMeta.replaceSnapshot) yield { kind: 'delete-session', sessionId: unit.sessionId };
-    if (!sourceMeta.duplicateRoot) yield* records;
+    if (sourceMeta.replaceSnapshot) {
+      if (metrics) metrics.emittedRecords++;
+      yield { kind: 'delete-session', sessionId: unit.sessionId };
+    }
+    if (!sourceMeta.duplicateRoot) {
+      for (const record of records) {
+        if (metrics) metrics.emittedRecords++;
+        yield record;
+      }
+    }
     verifyDuplicates();
     if (evidence !== undefined && (sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot)) {
       const meta = decodeCodexZstMeta(step.value);
@@ -2820,6 +2835,7 @@ export function* parse(
   let sawUserMessageEvent = false;
   let stagedSnapshot: { line: number; obj: Record<string, any> }[] | null = scanFingerprint === null ? null : [];
   let stagedBytes = 0;
+  let snapshotAssistantTokens: Map<number, { inputTokens: number | null; outputTokens: number | null }> | null = null;
   const scan = (start: number, collectAppendedResponses: boolean, onChunk?: (chunk: Buffer) => void): {
     lineCount: number; completeLineCount: number; completeLineOffset: number; terminated: boolean;
   } => {
@@ -2827,6 +2843,9 @@ export function* parse(
     let scannedCompleteLineCount = start === 0 ? 0 : (appendCandidate ? prior!.lineCount : 0);
     let scannedCompleteLineOffset = start === 0 ? 0 : (appendCandidate ? prior!.completeLineOffset! : 0);
     let scannedTerminated = start === 0 ? true : (appendCandidate ? prior!.terminated : true);
+    let scanLastTextAssistantLine: number | null = null;
+    const scanTokens = start === 0 ? new Map<number, { inputTokens: number | null; outputTokens: number | null }>() : null;
+    snapshotAssistantTokens = scanTokens;
     readSourceLines((line: string, lineTerminated: boolean, endOffset?: number) => {
       scannedTerminated = lineTerminated;
       if (!lineTerminated) return;
@@ -2859,16 +2878,32 @@ export function* parse(
           if (text !== null) {
             const key = visibleMessageDigest(payload.type === 'user_message' ? 'user' : 'assistant', text);
             eventMessageKeys.add(key);
+            if (scanTokens !== null && payload.type === 'agent_message') {
+              scanLastTextAssistantLine = scannedLineNum;
+            }
             if (collectAppendedResponses) {
               appendedEventMessageKeys.add(key);
               if (payload.type === 'user_message') appendedUserPromptKeys.add(visibleMessageDigest('user-prompt', text));
             }
           }
+        } else if (scanTokens !== null && payload.type === 'token_count' && scanLastTextAssistantLine !== null) {
+          const usage = codexUsage(payload);
+          if (usage.inputTokens != null || usage.outputTokens != null) {
+            scanTokens.set(scanLastTextAssistantLine, usage);
+          }
         }
-      } else if (collectAppendedResponses && obj.type === 'response_item'
-        && isProjectedResponseMessage(payload)) {
+      } else if (obj.type === 'response_item' && isProjectedResponseMessage(payload)) {
         const text = codexMessagePayloadText(payload);
-        if (text !== null) appendedResponseMessageKeys.add(visibleMessageDigest(payload.role || 'assistant', text));
+        if (text !== null) {
+          const role = payload.role || 'assistant';
+          const key = visibleMessageDigest(role, text);
+          if (scanTokens !== null && role === 'assistant' && !eventMessageKeys.has(key)) {
+            scanLastTextAssistantLine = scannedLineNum;
+          }
+          if (collectAppendedResponses) {
+            appendedResponseMessageKeys.add(key);
+          }
+        }
       }
       if (stagedSnapshot === null || !isRecord(obj)) return;
       const resultType = obj.type === 'response_item' ? CODEX_TOOL_RESULT_TYPES.find(type => type === payload.type) : undefined;
@@ -3104,8 +3139,8 @@ export function* parse(
     if (!rolloutEndedAt || ts > rolloutEndedAt) rolloutEndedAt = ts;
   };
 
-  function* insertMessage({ uuid, type, role, text = null, contentType = 'text', timestamp, isMeta = 0 }: {
-    uuid: string; type: string; role: string; text?: string | null; contentType?: string; timestamp: string | null; isMeta?: 0 | 1;
+  function* insertMessage({ lineNumForTokens, uuid, type, role, text = null, contentType = 'text', timestamp, isMeta = 0 }: {
+    lineNumForTokens?: number; uuid: string; type: string; role: string; text?: string | null; contentType?: string; timestamp: string | null; isMeta?: 0 | 1;
   }): Generator<TranscriptRecord, string> {
     const visibility = messageVisibility(role, text);
     const skillInstructions = role === 'user' && isSkillInstructions(text);
@@ -3114,13 +3149,18 @@ export function* parse(
     const harnessKind = skillInstructions ? 'skill'
       : visibility === 'hidden' ? 'reminder'
         : extractHarnessKind({}, text) ?? (isMeta ? 'other' : null);
+    const preTokens = (type === 'assistant' && contentType === 'text' && lineNumForTokens !== undefined)
+      ? snapshotAssistantTokens?.get(lineNumForTokens)
+      : undefined;
     const rec: MessageRecord = {
       kind: 'message', uuid, session_id: sessionId, type, parent_uuid: sm.lastMessageUuid,
       timestamp: timestamp || null, role, text: trunc(text),
       content_type: skillInstructions ? 'skill_instructions' : contentType,
       is_meta: harnessKind === null ? 0 : 1, harness_kind: harnessKind, visibility,
       model: currentModel, is_sidechain: isSidechain, agent_id: agentId,
-      input_tokens: null, output_tokens: null, cwd: currentCwd, skill: null, source: 'codex',
+      input_tokens: preTokens?.inputTokens ?? null,
+      output_tokens: preTokens?.outputTokens ?? null,
+      cwd: currentCwd, skill: null, source: 'codex',
     };
     sm.lastMessageUuid = uuid;
     if (!agentId && visibility === 'visible') sm.n++;
@@ -3157,6 +3197,7 @@ export function* parse(
         if (text === null) return;
         const isReasoning = payload.type === 'agent_reasoning';
         yield* insertMessage({
+          lineNumForTokens: currentLine,
           uuid: lineUuid(currentLine),
           type: payload.type === 'user_message' ? 'user' : 'assistant',
           role: payload.type === 'user_message' ? 'user' : 'assistant',
@@ -3198,8 +3239,12 @@ export function* parse(
             input_tokens: usage.inputTokens,
             output_tokens: usage.outputTokens,
           };
-          if (metrics && countDuringProcess) metrics.emittedRecords++;
-          yield lastTextAssistant;
+          // Full snapshots already pre-collected final per-message tokens in scan(),
+          // avoiding duplicate message yields and FTS write amplification on replay.
+          if (fast) {
+            if (metrics && countDuringProcess) metrics.emittedRecords++;
+            yield lastTextAssistant;
+          }
         }
         return;
       }
@@ -3226,7 +3271,7 @@ export function* parse(
         const possibleHumanPrompt = promptKey !== null && (eventMessageKeys.has(promptKey)
           || (fast && bloomMightContain(priorEventBloom, promptKey)));
         const injected = role === 'user' && userMessageEvents && !possibleHumanPrompt;
-        yield* insertMessage({ uuid: lineUuid(currentLine), type: role === 'user' ? 'user' : 'assistant', role, text, contentType: 'text', timestamp: ts, isMeta: injected ? 1 : 0 });
+        yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: role === 'user' ? 'user' : 'assistant', role, text, contentType: 'text', timestamp: ts, isMeta: injected ? 1 : 0 });
         bloomAdd(responseMessageBloom, key);
         if (promptText !== null && promptText !== text) {
           bloomAdd(responseMessageBloom, visibleMessageDigest('user-prompt', promptText));
