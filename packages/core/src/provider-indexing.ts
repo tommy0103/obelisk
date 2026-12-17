@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { readdirSync, statSync, type Dirent } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
 import { RetryableSourceReadError } from './providers/source-read-error.ts';
 import { persist } from './persist.ts';
@@ -135,6 +135,71 @@ function expandHintDirectory(dir: string): string[] {
     .map(({ file }) => file);
 }
 
+function isPathWithin(candidatePath: string, rootPath: string): boolean {
+  const normalizedCandidate = normalize(resolve(candidatePath));
+  const normalizedRoot = normalize(resolve(rootPath));
+  if (normalizedCandidate === normalizedRoot) return true;
+  const rel = relative(normalizedRoot, normalizedCandidate);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+function buildRetiredHintExclusion(
+  db: SqliteDb,
+  adapters: readonly ProviderAdapter[],
+  retiredAdapters: readonly ProviderAdapter[],
+): (key: string) => boolean {
+  const retiredByName = new Map(retiredAdapters.map(adapter => [adapter.name, adapter]));
+  const activeAdapters = adapters.filter(adapter => adapter.retired !== true);
+  const activeSessionPaths = new Set<string>();
+  const retiredExactKeys = new Set<string>();
+  const retiredSessionDirs: string[] = [];
+
+  if (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'").get()) {
+    const sessionRows = db.prepare('SELECT id, source, jsonl_path FROM sessions').all();
+    for (const row of sessionRows) {
+      const source = typeof row.source === 'string' ? row.source : '';
+      const jsonlPath = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';
+      if (!jsonlPath) continue;
+      if (!retiredByName.has(source)) {
+        activeSessionPaths.add(jsonlPath);
+      }
+    }
+    for (const row of sessionRows) {
+      const id = typeof row.id === 'string' ? row.id : '';
+      const source = typeof row.source === 'string' ? row.source : '';
+      const jsonlPath = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';
+      const adapter = retiredByName.get(source);
+      if (!adapter || !jsonlPath) continue;
+      if (!activeSessionPaths.has(jsonlPath)) {
+        retiredExactKeys.add(jsonlPath);
+        if (jsonlPath.endsWith('.jsonl')) {
+          retiredSessionDirs.push(jsonlPath.slice(0, -'.jsonl'.length));
+        }
+      }
+      if (id) {
+        retiredExactKeys.add(providerSessionUnitKey(adapter, { sessionId: id, jsonlPath }));
+      }
+    }
+  }
+
+  const activeWatchPaths = activeAdapters.flatMap(adapter =>
+    adapter.watchTargets(adapter.descriptor.defaultRoot).map(target => target.path),
+  );
+  const retiredWatchPaths = retiredAdapters.flatMap(adapter =>
+    adapter.retiredWatchPaths ?? adapter.watchTargets(adapter.descriptor.defaultRoot).map(target => target.path),
+  );
+
+  return (key: string) => {
+    if (activeSessionPaths.has(key)) return false;
+    if (retiredExactKeys.has(key)) return true;
+    for (const dir of retiredSessionDirs) {
+      if (key === dir || key.startsWith(`${dir}${sep}`)) return true;
+    }
+    if (activeWatchPaths.some(activeRoot => isPathWithin(key, activeRoot))) return false;
+    return retiredWatchPaths.some(retiredRoot => isPathWithin(key, retiredRoot));
+  };
+}
+
 export function readRecentTranscriptHints(db: SqliteDb, limit = WATCH_HINT_LIMIT, registry?: ProviderRegistry): string[] {
   const statement = db.prepare(
     "SELECT jsonl_path FROM index_state WHERE jsonl_path NOT LIKE '\\_\\_%' ESCAPE '\\' ORDER BY mtime DESC",
@@ -151,9 +216,14 @@ export function readRecentTranscriptHints(db: SqliteDb, limit = WATCH_HINT_LIMIT
     hints.push(file);
   };
   const adapters = registry?.list() ?? [];
+  const retiredAdapters = adapters.filter(provider => provider.retired === true);
+  const shouldSkipRetired = retiredAdapters.length > 0
+    ? buildRetiredHintExclusion(db, adapters, retiredAdapters)
+    : null;
   for (const row of rows) {
     if (hints.length >= limit) break;
     const key = String(row.jsonl_path);
+    if (shouldSkipRetired?.(key)) continue;
     const providerFiles = adapters.flatMap(provider => provider.watchHints?.(key) ?? []);
     if (providerFiles.length > 0) {
       // An adapter may include a currently absent WAL: polling must also see
@@ -366,7 +436,8 @@ export function createProviderIndexPlan(
       });
     }
     if (
-      marker !== undefined
+      !provider.retired
+      && marker !== undefined
       && (force || markerMissing)
       && (inventoryComplete || indexedSessions.length > 0)
     ) {

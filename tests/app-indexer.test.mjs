@@ -1121,3 +1121,37 @@ test('desktop replacement retains retired provider history and schedules old che
   assert.equal(db.prepare('SELECT uuid FROM messages_fts WHERE messages_fts MATCH ?').get('retainedcodexword').uuid, 'codex-message');
   db.close();
 });
+
+test('desktop buildIndex omits existing JSONL watchHints for retired Claude provider', () => {
+  const home = makeTempDir('obelisk-app-retired-watch-hints-');
+  const claudeDir = join(home, '.claude');
+  const projectDir = join(claudeDir, 'projects', 'demo-proj');
+  mkdirSync(projectDir, { recursive: true });
+  const jsonlPath = join(projectDir, '11111111-1111-4111-8111-111111111111.jsonl');
+  writeFileSync(jsonlPath, `${JSON.stringify({
+    type: 'user',
+    uuid: 'u-1',
+    sessionId: '11111111-1111-4111-8111-111111111111',
+    timestamp: '2026-01-01T00:00:00.000Z',
+    message: { role: 'user', content: 'claude watch hint check' },
+  })}\n`);
+  const dbPath = join(home, 'index.sqlite');
+  const isolatedRoots = { claude: claudeDir };
+  const active = buildIndex({
+    dbPath,
+    claudeDir,
+    DatabaseImpl: TestDatabase,
+    providerSettings: { providerRoots: isolatedRoots },
+  });
+  assert.equal(active.complete, true);
+  assert.ok(active.watchHints.includes(jsonlPath));
+
+  const retired = buildIndex({
+    dbPath,
+    claudeDir,
+    DatabaseImpl: TestDatabase,
+    providerSettings: { providerRoots: isolatedRoots, retiredProviders: ['claude'] },
+  });
+  assert.equal(retired.complete, true);
+  assert.equal(retired.watchHints.includes(jsonlPath), false);
+});

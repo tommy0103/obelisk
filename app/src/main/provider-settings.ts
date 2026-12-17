@@ -1,6 +1,7 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { isValidRetiredProviders } from '../../../packages/core/src/provider-settings.ts';
 import type { ProviderRegistry } from '../../../packages/core/src/providers/registry.ts';
 
 type PersistedSettings = Record<string, unknown> & {
@@ -24,6 +25,12 @@ interface BuildSourceCatalogOptions {
   stats?: ReadonlyMap<string, SourceStats>;
   sourceIssues?: readonly ProviderSourceIssue[];
   pathExists?: (path: string) => boolean;
+}
+
+export function assertValidPersistedSetting(key: string, value: unknown): void {
+  if (key === 'retiredProviders' && value !== null && !isValidRetiredProviders(value)) {
+    throw new Error('retiredProviders must be an array of non-empty strings');
+  }
 }
 
 export function setPersistedSetting(

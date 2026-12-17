@@ -9,12 +9,14 @@ import { join, normalize, resolve } from 'node:path';
 import {
   createConfiguredBuiltinProviderRuntime,
   getCopilotEditions,
+  isValidRetiredProviders,
   readPersistedProviderSettings,
   resolveProviderRoots,
   resolveCodexConfiguredRoots,
 } from '../packages/core/src/provider-settings.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import {
+  assertValidPersistedSetting,
   buildSourceCatalog,
   setPersistedSetting,
 } from '../app/src/main/provider-settings.ts';
@@ -377,4 +379,14 @@ test('settings reader validates retiredProviders and allows empty or duplicate e
   const dupRuntime = createConfiguredBuiltinProviderRuntime(dupResult.settings, { homeDir: directory });
   assert.deepEqual(dupRuntime.registry.get('hermes').watchTargets(dupRuntime.roots.hermes), []);
   assert.deepEqual(dupRuntime.registry.get('codex').watchTargets(dupRuntime.roots.codex), []);
+
+  // Sparse arrays must be rejected by both core and desktop IPC input validators.
+  // eslint-disable-next-line no-sparse-arrays
+  const sparseWithHole = ['hermes', , 'codex'];
+  assert.equal(isValidRetiredProviders(new Array(1)), false);
+  assert.equal(isValidRetiredProviders(sparseWithHole), false);
+  assert.throws(() => assertValidPersistedSetting('retiredProviders', new Array(1)), /retiredProviders/);
+  assert.throws(() => assertValidPersistedSetting('retiredProviders', sparseWithHole), /retiredProviders/);
+  assert.doesNotThrow(() => assertValidPersistedSetting('retiredProviders', []));
+  assert.doesNotThrow(() => assertValidPersistedSetting('retiredProviders', ['hermes']));
 });

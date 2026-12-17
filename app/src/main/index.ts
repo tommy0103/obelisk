@@ -38,6 +38,7 @@ import {
   warnLegacyStorageIgnored,
 } from '../../../packages/core/src/paths.ts';
 import {
+  assertValidPersistedSetting,
   buildSourceCatalog,
   setPersistedSetting,
   type ProviderSourceIssue,
@@ -794,6 +795,7 @@ ipcMain.handle('settings:get', async () => {
 // updateLifecycle still tracks queued saves immediately so update cleanup waits for them.
 let settingsWriteTail: Promise<unknown> = Promise.resolve();
 ipcMain.handle('settings:set', (_, key, value) => updateLifecycle.mutate(() => {
+  assertValidPersistedSetting(key, value);
   const write = settingsWriteTail.then(async () => {
     const currentRead = readPersistedProviderSettings(SETTINGS_PATH);
     const persisted = loadPersistedSettings(currentRead);
@@ -817,13 +819,6 @@ ipcMain.handle('settings:set', (_, key, value) => updateLifecycle.mutate(() => {
       && Array.isArray(persistedRoots?.[multiRootGuard.field])
     ) {
       throw new Error(`Multiple ${multiRootGuard.label} roots are configured in settings.json; edit settings.json to update or remove them`);
-    }
-    if (
-      key === 'retiredProviders'
-      && value !== null
-      && (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || entry.trim().length === 0))
-    ) {
-      throw new Error('retiredProviders must be an array of non-empty strings');
     }
     const providerRootChanged = setPersistedSetting(persisted, key, value);
     await savePersistedSettings(persisted);

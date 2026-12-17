@@ -296,7 +296,8 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
         throw indexAccessFailure(error);
       }
       const claudeProvider = registry.get('claude');
-      const shouldReconcileClaude = claudeProvider?.indexVersionMarker === CLAUDE_CANONICAL_TRANSCRIPT_MARKER
+      const shouldReconcileClaude = !claudeProvider?.retired
+        && claudeProvider?.indexVersionMarker === CLAUDE_CANONICAL_TRANSCRIPT_MARKER
         && !db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get(CLAUDE_CANONICAL_TRANSCRIPT_MARKER);
       const claudeMigration = shouldReconcileClaude
         ? planLegacyClaudeRootIdentityMigration(db, claudeProvider.descriptor.defaultRoot,
