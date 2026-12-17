@@ -2841,7 +2841,7 @@ export function* parse(
   let stagedBytes = 0;
   type SnapshotTokenTimelineEntry =
     | { kind: 'event-assistant'; line: number }
-    | { kind: 'response-assistant'; line: number; role: unknown; text: string }
+    | { kind: 'response-assistant'; line: number; key: string }
     | { kind: 'token'; usage: { inputTokens: number | null; outputTokens: number | null } };
   let scanTokenTimeline = null as SnapshotTokenTimelineEntry[] | null;
   const scan = (start: number, collectAppendedResponses: boolean, onChunk?: (chunk: Buffer) => void): {
@@ -2904,7 +2904,11 @@ export function* parse(
         if (text !== null) {
           const role = payload.role || 'assistant';
           if (timeline !== null && role !== 'user') {
-            timeline.push({ kind: 'response-assistant', line: scannedLineNum, role, text });
+            try {
+              timeline.push({ kind: 'response-assistant', line: scannedLineNum, key: visibleMessageDigest(role, text) });
+            } catch {
+              // Defer malformed non-coercible role errors to emit so guardian retractions still succeed.
+            }
           }
           if (collectAppendedResponses) {
             appendedResponseMessageKeys.add(visibleMessageDigest(role, text));
@@ -3095,10 +3099,7 @@ export function* parse(
       if (entry.kind === 'event-assistant') {
         lastAssistantLine = entry.line;
       } else if (entry.kind === 'response-assistant') {
-        if (typeof entry.role === 'string') {
-          const key = visibleMessageDigest(entry.role, entry.text);
-          if (!eventMessageKeys.has(key)) lastAssistantLine = entry.line;
-        }
+        if (!eventMessageKeys.has(entry.key)) lastAssistantLine = entry.line;
       } else if (entry.kind === 'token' && lastAssistantLine !== null) {
         snapshotAssistantTokens.set(lastAssistantLine, entry.usage);
       }

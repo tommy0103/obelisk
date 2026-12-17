@@ -7,6 +7,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { appendFileSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -1325,4 +1326,48 @@ test('Codex forceSnapshot merges innerMetrics when inner projection throws', () 
   assert.ok(metrics.sourceBytesRead >= statSync(path).size);
   assert.equal(metrics.jsonLinesParsed, 2);
   assert.equal(metrics.emittedRecords, 0);
+});
+
+test('Codex snapshot attributes token_count to non-string response_item role=1', () => {
+  const path = join(makeTempDir('obelisk-codex-numeric-role-tokens-'), 'rollout.jsonl');
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'agent_message', message: 'msg-A' } },
+    { type: 'response_item', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'message', role: 1, content: [{ type: 'output_text', text: 'num-S' }] } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:03Z', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 41, output_tokens: 42 } } } },
+  ]);
+
+  const db = freshDb();
+  persist(db, unit(path), parse(unit(path), null));
+  const rowA = db.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'msg-A'").get();
+  const rowS = db.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'num-S'").get();
+  assert.deepEqual({ ...rowA }, { input_tokens: null, output_tokens: null });
+  assert.deepEqual({ ...rowS }, { input_tokens: 41, output_tokens: 42 });
+  db.close();
+});
+
+test('Codex snapshot does not retain 134 MB of repeated response_item text in scan() under 96 MiB heap cap', () => {
+  const dir = makeTempDir('obelisk-codex-oom-cap-');
+  const rolloutDir = join(dir, 'sessions', '2026', '06', '15');
+  mkdirSync(rolloutDir, { recursive: true });
+  const path = join(rolloutDir, 'rollout.jsonl');
+  const bigText = 'r'.repeat(64 * 1024);
+  const metaLine = JSON.stringify({ type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META });
+  const respLine = JSON.stringify({
+    type: 'response_item', timestamp: '2026-06-15T10:00:01Z',
+    payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: bigText }] },
+  });
+  const evtLine = JSON.stringify({
+    type: 'event_msg', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'agent_message', message: bigText },
+  });
+  writeFileSync(path, `${[metaLine, ...Array.from({ length: 2048 }, () => respLine), evtLine].join('\n')}\n`);
+
+  const codexModuleUrl = new URL('../packages/core/src/providers/codex.ts', import.meta.url).href;
+  const script = `
+    import { parse } from ${JSON.stringify(codexModuleUrl)};
+    let count = 0;
+    for (const _ of parse({ key: ${JSON.stringify(path)}, sessionId: '' }, null)) count++;
+    if (count < 2) throw new Error('expected emitted records');
+  `;
+  execFileSync(process.execPath, ['--max-old-space-size=96', '--input-type=module', '-e', script], { stdio: 'pipe' });
 });
