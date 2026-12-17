@@ -1258,3 +1258,71 @@ test('Codex snapshot preserves durationMs across multi-token_count and causes ze
   assert.equal(syntheticWithUpsert.messages.find(m => m.uuid === directA.uuid).turn_duration_ms, 1500);
   db.close();
 });
+
+test('Codex snapshot attributes token_count to A on reverse duplicate (A -> response_item B -> token_count -> agent_message B)', () => {
+  const path = join(makeTempDir('obelisk-codex-reverse-dup-tokens-'), 'rollout.jsonl');
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'agent_message', message: 'msg-A' } },
+    { type: 'response_item', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'msg-B' }] } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:03Z', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 41, output_tokens: 42 } } } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:04Z', payload: { type: 'agent_message', message: 'msg-B' } },
+  ]);
+
+  const db = freshDb();
+  persist(db, unit(path), parse(unit(path), null));
+  const rowA = db.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'msg-A'").get();
+  const rowB = db.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'msg-B'").get();
+  assert.deepEqual({ ...rowA }, { input_tokens: 41, output_tokens: 42 });
+  assert.deepEqual({ ...rowB }, { input_tokens: null, output_tokens: null });
+  db.close();
+});
+
+test('Codex snapshot attributes token_count to non-user response_item role=system', () => {
+  const path = join(makeTempDir('obelisk-codex-system-role-tokens-'), 'rollout.jsonl');
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'agent_message', message: 'msg-A' } },
+    { type: 'response_item', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'message', role: 'system', content: [{ type: 'output_text', text: 'sys-S' }] } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:03Z', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 41, output_tokens: 42 } } } },
+  ]);
+
+  const db = freshDb();
+  persist(db, unit(path), parse(unit(path), null));
+  const rowA = db.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'msg-A'").get();
+  const rowS = db.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'sys-S'").get();
+  assert.deepEqual({ ...rowA }, { input_tokens: null, output_tokens: null });
+  assert.deepEqual({ ...rowS }, { input_tokens: 41, output_tokens: 42 });
+  db.close();
+});
+
+test('Codex guardian snapshot with malformed role object emits delete-session without throwing TypeError', () => {
+  const path = join(makeTempDir('obelisk-codex-guardian-bad-role-'), 'rollout.jsonl');
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: { ...META, source: { subagent: { other: 'guardian' } } } },
+    { type: 'response_item', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'message', role: { toString: null }, content: [{ type: 'output_text', text: 'x' }] } },
+  ]);
+
+  const metrics = createCodexParseMetrics();
+  const res = drain(parse({ key: path, sessionId: '', meta: { guardian: true } }, null, metrics));
+  assert.deepEqual(res.values, [{ kind: 'delete-session', sessionId: SESSION_ID }]);
+  assert.equal(metrics.emittedRecords, 1);
+});
+
+test('Codex forceSnapshot merges innerMetrics when inner projection throws', () => {
+  const path = join(makeTempDir('obelisk-codex-forcesnap-metrics-'), 'rollout.jsonl');
+  writeJsonl(path, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'response_item', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'function_call', name: 'tool', call_id: { toString: null } } },
+  ]);
+
+  const metrics = createCodexParseMetrics();
+  assert.throws(
+    () => drain(parse({ key: path, sessionId: SESSION_ID, meta: { forceSnapshot: true, replaceSnapshot: true } }, null, metrics)),
+    TypeError,
+  );
+  assert.equal(metrics.plan, 'snapshot');
+  assert.ok(metrics.sourceBytesRead >= statSync(path).size);
+  assert.equal(metrics.jsonLinesParsed, 2);
+  assert.equal(metrics.emittedRecords, 0);
+});

@@ -2583,13 +2583,17 @@ export function* parse(
     const innerMetrics = metrics ? createCodexParseMetrics() : undefined;
     const fresh = parse(freshUnit, null, innerMetrics, testHooks);
     const records: TranscriptRecord[] = [];
-    let step = fresh.next();
-    while (!step.done) { records.push(step.value); step = fresh.next(); }
-    if (metrics && innerMetrics) {
-      metrics.sourceBytesRead += innerMetrics.sourceBytesRead;
-      metrics.suffixBytesRead += innerMetrics.suffixBytesRead;
-      metrics.jsonLinesParsed += innerMetrics.jsonLinesParsed;
-      metrics.plan = innerMetrics.plan;
+    let step: IteratorResult<TranscriptRecord, string | null>;
+    try {
+      step = fresh.next();
+      while (!step.done) { records.push(step.value); step = fresh.next(); }
+    } finally {
+      if (metrics && innerMetrics) {
+        metrics.sourceBytesRead += innerMetrics.sourceBytesRead;
+        metrics.suffixBytesRead += innerMetrics.suffixBytesRead;
+        metrics.jsonLinesParsed += innerMetrics.jsonLinesParsed;
+        metrics.plan = innerMetrics.plan;
+      }
     }
     const childId = sourceMeta.parentThreadId ? codexDbId(sourceMeta.threadRawId, rootScope) : null;
     const identified = sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot
@@ -2835,7 +2839,11 @@ export function* parse(
   let sawUserMessageEvent = false;
   let stagedSnapshot: { line: number; obj: Record<string, any> }[] | null = scanFingerprint === null ? null : [];
   let stagedBytes = 0;
-  let snapshotAssistantTokens: Map<number, { inputTokens: number | null; outputTokens: number | null }> | null = null;
+  type SnapshotTokenTimelineEntry =
+    | { kind: 'event-assistant'; line: number }
+    | { kind: 'response-assistant'; line: number; role: unknown; text: string }
+    | { kind: 'token'; usage: { inputTokens: number | null; outputTokens: number | null } };
+  let scanTokenTimeline = null as SnapshotTokenTimelineEntry[] | null;
   const scan = (start: number, collectAppendedResponses: boolean, onChunk?: (chunk: Buffer) => void): {
     lineCount: number; completeLineCount: number; completeLineOffset: number; terminated: boolean;
   } => {
@@ -2843,9 +2851,8 @@ export function* parse(
     let scannedCompleteLineCount = start === 0 ? 0 : (appendCandidate ? prior!.lineCount : 0);
     let scannedCompleteLineOffset = start === 0 ? 0 : (appendCandidate ? prior!.completeLineOffset! : 0);
     let scannedTerminated = start === 0 ? true : (appendCandidate ? prior!.terminated : true);
-    let scanLastTextAssistantLine: number | null = null;
-    const scanTokens = start === 0 ? new Map<number, { inputTokens: number | null; outputTokens: number | null }>() : null;
-    snapshotAssistantTokens = scanTokens;
+    const timeline: SnapshotTokenTimelineEntry[] | null = start === 0 ? [] : null;
+    scanTokenTimeline = timeline;
     readSourceLines((line: string, lineTerminated: boolean, endOffset?: number) => {
       scannedTerminated = lineTerminated;
       if (!lineTerminated) return;
@@ -2878,30 +2885,29 @@ export function* parse(
           if (text !== null) {
             const key = visibleMessageDigest(payload.type === 'user_message' ? 'user' : 'assistant', text);
             eventMessageKeys.add(key);
-            if (scanTokens !== null && payload.type === 'agent_message') {
-              scanLastTextAssistantLine = scannedLineNum;
+            if (timeline !== null && payload.type === 'agent_message') {
+              timeline.push({ kind: 'event-assistant', line: scannedLineNum });
             }
             if (collectAppendedResponses) {
               appendedEventMessageKeys.add(key);
               if (payload.type === 'user_message') appendedUserPromptKeys.add(visibleMessageDigest('user-prompt', text));
             }
           }
-        } else if (scanTokens !== null && payload.type === 'token_count' && scanLastTextAssistantLine !== null) {
+        } else if (timeline !== null && payload.type === 'token_count') {
           const usage = codexUsage(payload);
           if (usage.inputTokens != null || usage.outputTokens != null) {
-            scanTokens.set(scanLastTextAssistantLine, usage);
+            timeline.push({ kind: 'token', usage });
           }
         }
       } else if (obj.type === 'response_item' && isProjectedResponseMessage(payload)) {
         const text = codexMessagePayloadText(payload);
         if (text !== null) {
           const role = payload.role || 'assistant';
-          const key = visibleMessageDigest(role, text);
-          if (scanTokens !== null && role === 'assistant' && !eventMessageKeys.has(key)) {
-            scanLastTextAssistantLine = scannedLineNum;
+          if (timeline !== null && role !== 'user') {
+            timeline.push({ kind: 'response-assistant', line: scannedLineNum, role, text });
           }
           if (collectAppendedResponses) {
-            appendedResponseMessageKeys.add(key);
+            appendedResponseMessageKeys.add(visibleMessageDigest(role, text));
           }
         }
       }
@@ -3072,8 +3078,32 @@ export function* parse(
     // `delete-session` is intentionally keyed by the child db id: persist()
     // deletes rows where that value is `agent_id`, while preserving the shared
     // parent session and sibling/root contributions.
+    if (metrics) metrics.emittedRecords++;
     yield { kind: 'delete-session', sessionId: codexDbId(threadRawId, rootScope) as string };
     return basicCursor('guardian');
+  }
+
+  // Resolve snapshot token attribution after scan() has collected the complete
+  // eventMessageKeys set and after guardian classification, matching emit's
+  // exact duplicate resolution and non-user assistant role mapping.
+  const snapshotAssistantTokens = !fast && scanTokenTimeline !== null
+    ? new Map<number, { inputTokens: number | null; outputTokens: number | null }>()
+    : null;
+  if (snapshotAssistantTokens !== null && scanTokenTimeline !== null) {
+    let lastAssistantLine: number | null = null;
+    for (const entry of scanTokenTimeline) {
+      if (entry.kind === 'event-assistant') {
+        lastAssistantLine = entry.line;
+      } else if (entry.kind === 'response-assistant') {
+        if (typeof entry.role === 'string') {
+          const key = visibleMessageDigest(entry.role, entry.text);
+          if (!eventMessageKeys.has(key)) lastAssistantLine = entry.line;
+        }
+      } else if (entry.kind === 'token' && lastAssistantLine !== null) {
+        snapshotAssistantTokens.set(lastAssistantLine, entry.usage);
+      }
+    }
+    scanTokenTimeline.length = 0;
   }
 
   const parentRawId = codexParentThreadId(meta);
