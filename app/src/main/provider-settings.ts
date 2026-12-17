@@ -44,6 +44,11 @@ export function setPersistedSetting(
     else persisted.copilotEditions = editions;
     return true;
   }
+  if (key === 'retiredProviders') {
+    if (value === null) delete persisted.retiredProviders;
+    else persisted.retiredProviders = value;
+    return true;
+  }
   const providerMatch = /^providerRoots\.(.+)$/.exec(key);
   if (providerMatch === null) {
     if (value === null) delete persisted[key];

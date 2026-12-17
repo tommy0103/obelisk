@@ -314,38 +314,67 @@ test('providerRoots.codex accepts validated non-empty root arrays and rejects in
   assert.equal(hermesArrayRuntime.registry.get('hermes').descriptor.requiresExplicitRoot, true);
 });
 
-test('retired Hermes preserves indexed sessions without discovering or watching sources', () => {
-  const homeDir = makeTempDir('obelisk-retired-hermes-');
-  const settings = { hermesRetired: true };
+test('retiredProviders preserves indexed sessions without discovering or watching sources and resumes when removed', () => {
+  const homeDir = makeTempDir('obelisk-retired-providers-');
+  const settings = { retiredProviders: ['hermes', 'codex'] };
   const { registry, roots } = createConfiguredBuiltinProviderRuntime(settings, {
     homeDir,
     openHermesStore: () => { throw new Error('Hermes store must not open'); },
   });
-  const hermes = registry.get('hermes');
-  const retained = [];
-  assert.deepEqual(hermes.watchTargets(roots.hermes), []);
-  assert.deepEqual(hermes.watchHints(roots.hermes), []);
-  assert.deepEqual(hermes.discover({
-    indexedSessions: () => [{ sessionId: 'old-id', jsonlPath: '/missing/state.db' }],
-    retainSession: id => retained.push(id),
-    reportIncompleteInventory: () => { throw new Error('retired source must not report inventory'); },
-    lastCursor: () => null,
-    previousCursor: () => null,
-    force: true,
-  }), []);
-  assert.deepEqual(retained, ['old-id']);
-  assert.equal(typeof hermes.raw, 'function');
-  setPersistedSetting(settings, 'editorScheme', 'cursor');
-  assert.equal(settings.hermesRetired, true);
+  for (const [providerId, sessionId, jsonlPath] of [
+    ['hermes', 'old-hermes-id', '/missing/state.db'],
+    ['codex', 'old-codex-id', '/missing/codex.jsonl'],
+  ]) {
+    const provider = registry.get(providerId);
+    const retained = [];
+    assert.deepEqual(provider.watchTargets(roots[providerId]), []);
+    assert.deepEqual(provider.watchHints(roots[providerId]), []);
+    assert.deepEqual(provider.discover({
+      indexedSessions: () => [{ sessionId, jsonlPath }],
+      retainSession: id => retained.push(id),
+      reportIncompleteInventory: () => { throw new Error('retired source must not report inventory'); },
+      lastCursor: () => null,
+      previousCursor: () => null,
+      force: true,
+    }), []);
+    assert.deepEqual(retained, [sessionId]);
+    assert.equal(typeof provider.raw, 'function');
+  }
+  assert.equal(setPersistedSetting(settings, 'editorScheme', 'cursor'), false);
+  assert.deepEqual(settings.retiredProviders, ['hermes', 'codex']);
+  assert.equal(setPersistedSetting(settings, 'retiredProviders', ['hermes']), true);
+  assert.deepEqual(settings.retiredProviders, ['hermes']);
+
+  const resumed = createConfiguredBuiltinProviderRuntime(settings, { homeDir });
+  assert.notEqual(resumed.registry.get('codex').watchTargets(resumed.roots.codex).length, 0);
+
+  assert.equal(setPersistedSetting(settings, 'retiredProviders', null), true);
+  assert.equal('retiredProviders' in settings, false);
 });
 
-test('settings reader rejects non-boolean Hermes retirement', () => {
-  const directory = makeTempDir('obelisk-retired-hermes-settings-');
+test('settings reader validates retiredProviders and allows empty or duplicate entries', () => {
+  const directory = makeTempDir('obelisk-retired-providers-settings-');
   const settingsPath = join(directory, 'settings.json');
-  for (const hermesRetired of ['true', 1, null, {}, []]) {
-    writeFileSync(settingsPath, JSON.stringify({ hermesRetired }));
+  for (const retiredProviders of ['hermes', true, 1, null, {}, [123], [null], ['hermes', false], [''], ['   '], ['hermes', '  ']]) {
+    writeFileSync(settingsPath, JSON.stringify({ retiredProviders }));
     const result = readPersistedProviderSettings(settingsPath);
     assert.equal(result.ok, false);
-    assert.match(result.error, /hermesRetired.*boolean/);
+    assert.deepEqual(result.settings, {});
+    assert.match(result.error, /retiredProviders/);
   }
+
+  writeFileSync(settingsPath, JSON.stringify({ retiredProviders: [] }));
+  const emptyResult = readPersistedProviderSettings(settingsPath);
+  assert.equal(emptyResult.ok, true);
+  assert.deepEqual(emptyResult.settings.retiredProviders, []);
+  const emptyRuntime = createConfiguredBuiltinProviderRuntime(emptyResult.settings, { homeDir: directory });
+  assert.notEqual(emptyRuntime.registry.get('hermes').watchTargets(emptyRuntime.roots.hermes).length, 0);
+
+  writeFileSync(settingsPath, JSON.stringify({ retiredProviders: ['hermes', 'hermes', ' codex '] }));
+  const dupResult = readPersistedProviderSettings(settingsPath);
+  assert.equal(dupResult.ok, true);
+  assert.deepEqual(dupResult.settings.retiredProviders, ['hermes', 'hermes', ' codex ']);
+  const dupRuntime = createConfiguredBuiltinProviderRuntime(dupResult.settings, { homeDir: directory });
+  assert.deepEqual(dupRuntime.registry.get('hermes').watchTargets(dupRuntime.roots.hermes), []);
+  assert.deepEqual(dupRuntime.registry.get('codex').watchTargets(dupRuntime.roots.codex), []);
 });

@@ -818,6 +818,13 @@ ipcMain.handle('settings:set', (_, key, value) => updateLifecycle.mutate(() => {
     ) {
       throw new Error(`Multiple ${multiRootGuard.label} roots are configured in settings.json; edit settings.json to update or remove them`);
     }
+    if (
+      key === 'retiredProviders'
+      && value !== null
+      && (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || entry.trim().length === 0))
+    ) {
+      throw new Error('retiredProviders must be an array of non-empty strings');
+    }
     const providerRootChanged = setPersistedSetting(persisted, key, value);
     await savePersistedSettings(persisted);
     if (backupPath !== null) {

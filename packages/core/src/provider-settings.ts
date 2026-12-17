@@ -30,6 +30,7 @@ import type { AntigravityDatabaseOpener } from './providers/antigravity.ts';
 export type PersistedProviderSettings = Record<string, unknown> & {
   providerRoots?: Record<string, unknown>;
   copilotEditions?: Record<string, unknown>;
+  retiredProviders?: readonly string[];
 };
 
 export function getCopilotEditions(persisted: PersistedProviderSettings) {
@@ -215,9 +216,16 @@ export function readPersistedProviderSettings(
       return { ok: false, settings: {}, error: `Obelisk settings are not an object: ${settingsPath}` };
     }
     const roots = (parsed as PersistedProviderSettings).providerRoots;
-    const retired = (parsed as PersistedProviderSettings).hermesRetired;
-    if (retired !== undefined && typeof retired !== 'boolean') {
-      return { ok: false, settings: {}, error: `Obelisk hermesRetired must be a boolean: ${settingsPath}` };
+    const retired = (parsed as PersistedProviderSettings).retiredProviders;
+    if (retired !== undefined) {
+      if (!Array.isArray(retired)) {
+        return { ok: false, settings: {}, error: `Obelisk retiredProviders must be an array of non-empty strings: ${settingsPath}` };
+      }
+      for (const entry of retired) {
+        if (typeof entry !== 'string' || entry.trim().length === 0) {
+          return { ok: false, settings: {}, error: `Obelisk retiredProviders must contain only non-empty strings: ${settingsPath}` };
+        }
+      }
     }
     if (
       roots !== undefined
@@ -239,6 +247,18 @@ export function readPersistedProviderSettings(
       error: `Unable to read Obelisk settings at ${settingsPath}: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
+}
+
+function resolveRetiredProviders(persisted: PersistedProviderSettings): Set<string> {
+  const retired = persisted.retiredProviders;
+  if (!Array.isArray(retired)) return new Set();
+  const names = new Set<string>();
+  for (const entry of retired) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed.length > 0) names.add(trimmed);
+  }
+  return names;
 }
 
 export function createConfiguredBuiltinProviderRuntime(
@@ -312,18 +332,24 @@ export function createConfiguredBuiltinProviderRuntime(
       resolveCanonicalRoot,
     },
   );
+  const retiredProviders = resolveRetiredProviders(persisted);
+  const dsbotRetired = retiredProviders.has('dsbot');
+  const deepseekRetired = retiredProviders.has('deepseek');
   const dsbotExplicitRoot = hasExplicitProviderRoot(persisted, 'dsbot');
-  const deepseekRoot = roots['deepseek'];
-  const dsbotRoot = roots['dsbot']
-    ?? (dsbotExplicitRoot ? undefined : defaults.get('dsbot')?.descriptor.defaultRoot);
-  const dsbotDuplicatesDeepseekRoot = deepseekRoot !== undefined
+  const deepseekRoot = deepseekRetired ? undefined : roots['deepseek'];
+  const dsbotRoot = dsbotRetired
+    ? undefined
+    : (roots['dsbot'] ?? (dsbotExplicitRoot ? undefined : defaults.get('dsbot')?.descriptor.defaultRoot));
+  const dsbotDuplicatesDeepseekRoot = !dsbotRetired
+    && !deepseekRetired
+    && deepseekRoot !== undefined
     && dsbotRoot !== undefined
     && resolveCanonicalRoot(deepseekRoot) === resolveCanonicalRoot(dsbotRoot);
   const duplicateDsbotReason = `DS Bot root resolves to the same directory as DeepSeek Harness (${deepseekRoot})`;
   return {
     roots,
     registry: createProviderRegistry(configured.list().map((provider) => {
-      if (provider.name === 'hermes' && persisted.hermesRetired === true) {
+      if (retiredProviders.has(provider.name)) {
         return {
           ...provider,
           watchHints: () => [],

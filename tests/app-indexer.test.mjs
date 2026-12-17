@@ -1083,12 +1083,12 @@ for (const force of [false, true]) {
   });
 }
 
-test('desktop replacement retains retired Hermes history and schedules old checkpoints for replay', () => {
-  const home = makeTempDir('obelisk-app-retired-hermes-');
+test('desktop replacement retains retired provider history and schedules old checkpoints for replay', () => {
+  const home = makeTempDir('obelisk-app-retired-providers-');
   const claudeDir = join(home, '.claude');
   const oldPath = join(home, 'old.sqlite');
   const newPath = join(home, 'replacement.sqlite');
-  const options = { claudeDir, DatabaseImpl: TestDatabase, providerSettings: { hermesRetired: true } };
+  const options = { claudeDir, DatabaseImpl: TestDatabase, providerSettings: { retiredProviders: ['hermes', 'codex'] } };
   buildIndex({ ...options, dbPath: oldPath });
   const old = new TestDatabase(oldPath);
   old.prepare('INSERT INTO sessions (id,source,jsonl_path) VALUES (?,?,?)')
@@ -1099,6 +1099,13 @@ test('desktop replacement retains retired Hermes history and schedules old check
     .run('hermes-summary', 'hermes:old', 'summary', 'hermes');
   old.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,?,?)')
     .run('hermes-unit:hermes:old', 1, 1, 'legacy-cursor');
+
+  old.prepare('INSERT INTO sessions (id,source,jsonl_path) VALUES (?,?,?)')
+    .run('codex:old', 'codex', join(home, 'missing', 'codex.jsonl'));
+  old.prepare('INSERT INTO messages (uuid,session_id,type,role,text,source) VALUES (?,?,?,?,?,?)')
+    .run('codex-message', 'codex:old', 'user', 'user', 'retainedcodexword', 'codex');
+  old.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,?,?)')
+    .run(join(home, 'missing', 'codex.jsonl'), 1, 1, '1:1');
   old.close();
   const result = buildIndex({ ...options, dbPath: newPath, preserveDbPath: oldPath, force: true });
   assert.equal(result.complete, true);
@@ -1109,5 +1116,8 @@ test('desktop replacement retains retired Hermes history and schedules old check
   const checkpoint = db.prepare('SELECT cursor,replay_required FROM index_state WHERE jsonl_path=?').get('hermes-unit:hermes:old');
   assert.equal(checkpoint.cursor, 'legacy-cursor');
   assert.equal(checkpoint.replay_required, 1);
+
+  assert.equal(db.prepare('SELECT id FROM sessions WHERE id=?').get('codex:old').id, 'codex:old');
+  assert.equal(db.prepare('SELECT uuid FROM messages_fts WHERE messages_fts MATCH ?').get('retainedcodexword').uuid, 'codex-message');
   db.close();
 });
