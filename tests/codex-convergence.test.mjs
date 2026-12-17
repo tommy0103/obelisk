@@ -1371,3 +1371,58 @@ test('Codex snapshot does not retain 134 MB of repeated response_item text in sc
   `;
   execFileSync(process.execPath, ['--max-old-space-size=96', '--input-type=module', '-e', script], { stdio: 'pipe' });
 });
+
+test('Codex snapshot collapses consecutive token_counts and falls back cleanly over timeline budget with reverse duplicate', () => {
+  // Part A: consecutive token_counts collapse into 1 entry so zero-UPDATE replay still holds.
+  const pathCollapse = join(makeTempDir('obelisk-codex-token-collapse-'), 'rollout.jsonl');
+  writeJsonl(pathCollapse, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'agent_message', message: 'collapse-A' } },
+    ...Array.from({ length: 50 }, (_, index) => ({
+      type: 'event_msg',
+      timestamp: '2026-06-15T10:00:02Z',
+      payload: { type: 'token_count', info: { last_token_usage: { input_tokens: index + 50, output_tokens: index + 39 } } },
+    })),
+  ]);
+  const dbCollapse = freshDb();
+  dbCollapse.exec(`
+    CREATE TABLE update_log (n INTEGER);
+    INSERT INTO update_log VALUES (0);
+    CREATE TRIGGER count_collapse_updates AFTER UPDATE ON messages BEGIN
+      UPDATE update_log SET n = n + 1;
+    END;
+  `);
+  persist(dbCollapse, unit(pathCollapse), parse(unit(pathCollapse), null));
+  assert.deepEqual(
+    { ...dbCollapse.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'collapse-A'").get() },
+    { input_tokens: 99, output_tokens: 88 },
+  );
+  dbCollapse.exec('UPDATE update_log SET n = 0');
+  persist(dbCollapse, unit(pathCollapse), parse(unit(pathCollapse), null));
+  assert.equal(dbCollapse.prepare('SELECT n FROM update_log').get().n, 0);
+  dbCollapse.close();
+
+  // Part B: exceeding 32,768 timeline entries falls back to streaming re-yield and preserves reverse-dup token attribution.
+  const pathOverflow = join(makeTempDir('obelisk-codex-timeline-overflow-'), 'rollout.jsonl');
+  writeJsonl(pathOverflow, [
+    { type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: META },
+    ...Array.from({ length: 32_770 }, (_, index) => ({
+      type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'agent_message', message: `filler-${index}` },
+    })),
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:02Z', payload: { type: 'agent_message', message: 'msg-A' } },
+    { type: 'response_item', timestamp: '2026-06-15T10:00:03Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'msg-B' }] } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:04Z', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 41, output_tokens: 42 } } } },
+    { type: 'event_msg', timestamp: '2026-06-15T10:00:05Z', payload: { type: 'agent_message', message: 'msg-B' } },
+  ]);
+  const dbOverflow = freshDb();
+  persist(dbOverflow, unit(pathOverflow), parse(unit(pathOverflow), null));
+  assert.deepEqual(
+    { ...dbOverflow.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'msg-A'").get() },
+    { input_tokens: 41, output_tokens: 42 },
+  );
+  assert.deepEqual(
+    { ...dbOverflow.prepare("SELECT input_tokens, output_tokens FROM messages WHERE text = 'msg-B'").get() },
+    { input_tokens: null, output_tokens: null },
+  );
+  dbOverflow.close();
+});

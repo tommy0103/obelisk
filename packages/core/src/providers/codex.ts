@@ -2073,6 +2073,7 @@ const CODEX_MAX_OPEN_CALLS = 4096;
 // This limits estimated retained staging data, in addition to the parser's
 // existing record buffer and the transient allocation for a single JSON line.
 const CODEX_SNAPSHOT_STAGING_BYTES = 24 * 1024 * 1024;
+const CODEX_MAX_TOKEN_TIMELINE_ENTRIES = 32_768;
 const CODEX_TOOL_RESULT_TYPES = ['function_call_output', 'custom_tool_call_output', 'tool_search_output'];
 const CODEX_TOOL_CALL_TYPES = ['function_call', 'custom_tool_call', 'tool_search_call', 'web_search_call'];
 const CODEX_PROJECTED_EVENT_TYPES = [
@@ -2851,8 +2852,25 @@ export function* parse(
     let scannedCompleteLineCount = start === 0 ? 0 : (appendCandidate ? prior!.lineCount : 0);
     let scannedCompleteLineOffset = start === 0 ? 0 : (appendCandidate ? prior!.completeLineOffset! : 0);
     let scannedTerminated = start === 0 ? true : (appendCandidate ? prior!.terminated : true);
-    const timeline: SnapshotTokenTimelineEntry[] | null = start === 0 ? [] : null;
+    let timeline = null as SnapshotTokenTimelineEntry[] | null;
+    if (start === 0) timeline = [];
     scanTokenTimeline = timeline;
+    const pushTimeline = (entry: SnapshotTokenTimelineEntry): void => {
+      if (timeline === null) return;
+      if (entry.kind === 'token' && timeline.length > 0) {
+        const last = timeline[timeline.length - 1]!;
+        if (last.kind === 'token') {
+          last.usage = entry.usage;
+          return;
+        }
+      }
+      timeline.push(entry);
+      if (timeline.length > CODEX_MAX_TOKEN_TIMELINE_ENTRIES) {
+        timeline.length = 0;
+        timeline = null;
+        scanTokenTimeline = null;
+      }
+    };
     readSourceLines((line: string, lineTerminated: boolean, endOffset?: number) => {
       scannedTerminated = lineTerminated;
       if (!lineTerminated) return;
@@ -2886,7 +2904,7 @@ export function* parse(
             const key = visibleMessageDigest(payload.type === 'user_message' ? 'user' : 'assistant', text);
             eventMessageKeys.add(key);
             if (timeline !== null && payload.type === 'agent_message') {
-              timeline.push({ kind: 'event-assistant', line: scannedLineNum });
+              pushTimeline({ kind: 'event-assistant', line: scannedLineNum });
             }
             if (collectAppendedResponses) {
               appendedEventMessageKeys.add(key);
@@ -2896,7 +2914,7 @@ export function* parse(
         } else if (timeline !== null && payload.type === 'token_count') {
           const usage = codexUsage(payload);
           if (usage.inputTokens != null || usage.outputTokens != null) {
-            timeline.push({ kind: 'token', usage });
+            pushTimeline({ kind: 'token', usage });
           }
         }
       } else if (obj.type === 'response_item' && isProjectedResponseMessage(payload)) {
@@ -2905,7 +2923,7 @@ export function* parse(
           const role = payload.role || 'assistant';
           if (timeline !== null && role !== 'user') {
             try {
-              timeline.push({ kind: 'response-assistant', line: scannedLineNum, key: visibleMessageDigest(role, text) });
+              pushTimeline({ kind: 'response-assistant', line: scannedLineNum, key: visibleMessageDigest(role, text) });
             } catch {
               // Defer malformed non-coercible role errors to emit so guardian retractions still succeed.
             }
@@ -3270,9 +3288,10 @@ export function* parse(
             input_tokens: usage.inputTokens,
             output_tokens: usage.outputTokens,
           };
-          // Full snapshots already pre-collected final per-message tokens in scan(),
-          // avoiding duplicate message yields and FTS write amplification on replay.
-          if (fast) {
+          // Full snapshots within the timeline budget already pre-collected final
+          // per-message tokens in scan(); incremental appends and over-budget
+          // snapshots re-yield so streaming persistence upserts the updated tokens.
+          if (fast || snapshotAssistantTokens === null) {
             if (metrics && countDuringProcess) metrics.emittedRecords++;
             yield lastTextAssistant;
           }
