@@ -4,14 +4,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import { buildIndex } from '../app/src/main/indexer.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
-import { antigravityCliSessionId, antigravitySessionId } from '../packages/core/src/providers/antigravity.ts';
+import {
+  antigravityCliSessionId, antigravitySessionId, createAntigravityCliProvider,
+} from '../packages/core/src/providers/antigravity.ts';
+import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const requireFromApp = createRequire(new URL('../app/package.json', import.meta.url));
@@ -79,6 +82,53 @@ function queryRows(dbPath, sql, ...params) {
     db.close();
   }
 }
+
+for (const force of [false, true]) test(`app ${force ? 'force rebuild' : 'refresh'} keeps cached Antigravity history if a shorter transcript is still being written`, () => {
+  const home = makeTempDir('obelisk-app-ag-shrinking-');
+  const convId = '66666666-6666-4666-8666-666666666666';
+  const first = {
+    step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+    created_at: '2026-11-23T10:00:00Z', content: '<USER_REQUEST>\nKeep my first turn\n</USER_REQUEST>',
+  };
+  const transcript = seedTranscript(home, convId, [
+    first,
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Keep my reply.' },
+  ]);
+  const dbPath = join(home, '.obelisk', 'obelisk.sqlite');
+  const provider = createAntigravityCliProvider({ rootDir: home });
+  const runBuild = (force, adapter = provider) => buildIndex({
+    claudeDir: join(home, '.claude'),
+    dbPath,
+    force,
+    providerRegistry: createProviderRegistry([adapter]),
+  });
+  const users = () => queryRows(dbPath, 'SELECT text FROM messages ORDER BY uuid');
+  const cursor = () => queryRows(dbPath, 'SELECT cursor FROM index_state WHERE jsonl_path = ?', transcript);
+
+  assert.equal(runBuild(true).complete, true);
+  const cached = users();
+  const published = cursor();
+  assert.equal(cached.length, 2);
+  assert.equal(published.length, 1);
+  clearDebounce(dbPath);
+
+  truncateSync(transcript, Buffer.byteLength(JSON.stringify(first) + '\n'));
+  const result = runBuild(force, {
+    ...provider,
+    discover(ctx) {
+      const units = provider.discover(ctx);
+      assert.equal(units.length, 1);
+      appendFileSync(transcript, '{"step_index":');
+      return units;
+    },
+  });
+  assert.equal(result.complete, false);
+  assert.deepEqual(users(), cached);
+  assert.deepEqual(cursor(), published);
+  rmSync(transcript);
+  assert.equal(runBuild(true).complete, true);
+  assert.deepEqual(users(), cached);
+});
 
 for (const [source, sessionIdOf] of [['antigravity', antigravitySessionId], ['antigravity-cli', antigravityCliSessionId]]) test(`app indexer indexes ${source} via better-sqlite3, preserves metadata under lock, and retains deleted transcripts`, () => {
   const home = makeTempDir(`obelisk-app-${source}-`);
