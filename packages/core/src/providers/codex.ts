@@ -17,7 +17,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, posix, relative, resolve, win32 } from 'node:path';
 
 import {
-  trunc, truncJson, readLines, tryRealpath, extractHarnessKind,
+  trunc, truncJson, readLines, readLinesIter, tryRealpath, extractHarnessKind,
   discoverCodexJsonlFiles, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue,
   codexRawId, codexDbId, codexCallId, codexLineUuid, codexParentThreadId,
   codexIsGuardianThread, codexAgentNickname, codexAgentRole, codexUsage,
@@ -670,7 +670,7 @@ function verifyCodexPrefix(
     const checkCursor: DecodedCodexCursor = prior.verifiedPrefix
       ? prior
       : { ...prior, verifiedPrefix: true, sourceSize: priorSourceSize };
-    return { status: fingerprintCodexFile(filePath, priorSourceSize, checkCursor).prefixMatches ? 'match' : 'mismatch' };
+    return { status: fingerprintCodexFile(filePath, priorSourceSize, checkCursor, undefined, { stopOnMismatch: true }).prefixMatches ? 'match' : 'mismatch' };
   } catch (error) {
     return { status: 'error', error };
   }
@@ -2073,6 +2073,7 @@ const CODEX_MAX_OPEN_CALLS = 4096;
 // This limits estimated retained staging data, in addition to the parser's
 // existing record buffer and the transient allocation for a single JSON line.
 const CODEX_SNAPSHOT_STAGING_BYTES = 24 * 1024 * 1024;
+const CODEX_MAX_TOKEN_TIMELINE_ENTRIES = 32_768;
 const CODEX_TOOL_RESULT_TYPES = ['function_call_output', 'custom_tool_call_output', 'tool_search_output'];
 const CODEX_TOOL_CALL_TYPES = ['function_call', 'custom_tool_call', 'tool_search_call', 'web_search_call'];
 const CODEX_PROJECTED_EVENT_TYPES = [
@@ -2435,6 +2436,9 @@ function createCodexFingerprint(size: number, prior: DecodedCodexCursor | null) 
         }
       }
     },
+    matchesSoFar(): boolean {
+      return prefixMatches;
+    },
     finish() {
       if (chunkBytes > 0) finishChunk();
       const complete = position <= maxBytes;
@@ -2448,6 +2452,7 @@ function fingerprintCodexFile(
   size: number,
   prior: DecodedCodexCursor | null,
   metrics?: CodexParseMetrics,
+  { stopOnMismatch = false }: { stopOnMismatch?: boolean } = {},
 ) {
   const fd = openSync(filePath, 'r');
   const buffer = Buffer.allocUnsafe(CODEX_FINGERPRINT_CHUNK_BYTES);
@@ -2455,11 +2460,13 @@ function fingerprintCodexFile(
   try {
     let position = 0;
     while (position < size) {
+      if (stopOnMismatch && prior !== null && !fingerprint.matchesSoFar()) break;
       const count = readSync(fd, buffer, 0, Math.min(buffer.length, size - position), position);
       if (count === 0) break;
       if (metrics) metrics.sourceBytesRead += count;
       fingerprint.push(buffer.subarray(0, count));
       position += count;
+      if (stopOnMismatch && prior !== null && !fingerprint.matchesSoFar()) break;
     }
   } finally {
     closeSync(fd);
@@ -2574,10 +2581,21 @@ export function* parse(
       throw new RetryableSourceReadError(unit.key, 'Codex alias no longer matches its historical source');
     }
     const freshUnit = { ...unit, meta: { ...sourceMeta, forceSnapshot: false, replaceSnapshot: false } };
-    const fresh = parse(freshUnit, null, metrics, testHooks);
+    const innerMetrics = metrics ? createCodexParseMetrics() : undefined;
+    const fresh = parse(freshUnit, null, innerMetrics, testHooks);
     const records: TranscriptRecord[] = [];
-    let step = fresh.next();
-    while (!step.done) { records.push(step.value); step = fresh.next(); }
+    let step: IteratorResult<TranscriptRecord, string | null>;
+    try {
+      step = fresh.next();
+      while (!step.done) { records.push(step.value); step = fresh.next(); }
+    } finally {
+      if (metrics && innerMetrics) {
+        metrics.sourceBytesRead += innerMetrics.sourceBytesRead;
+        metrics.suffixBytesRead += innerMetrics.suffixBytesRead;
+        metrics.jsonLinesParsed += innerMetrics.jsonLinesParsed;
+        metrics.plan = innerMetrics.plan;
+      }
+    }
     const childId = sourceMeta.parentThreadId ? codexDbId(sourceMeta.threadRawId, rootScope) : null;
     const identified = sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot
       ? records.some(record => record.kind === 'session' && record.id === unit.sessionId)
@@ -2588,8 +2606,16 @@ export function* parse(
       throw new RetryableSourceReadError(unit.key, 'Archive contributor did not produce a complete stable snapshot');
     }
     verifyDuplicates();
-    if (sourceMeta.replaceSnapshot) yield { kind: 'delete-session', sessionId: unit.sessionId };
-    if (!sourceMeta.duplicateRoot) yield* records;
+    if (sourceMeta.replaceSnapshot) {
+      if (metrics) metrics.emittedRecords++;
+      yield { kind: 'delete-session', sessionId: unit.sessionId };
+    }
+    if (!sourceMeta.duplicateRoot) {
+      for (const record of records) {
+        if (metrics) metrics.emittedRecords++;
+        yield record;
+      }
+    }
     verifyDuplicates();
     if (evidence !== undefined && (sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot)) {
       const meta = decodeCodexZstMeta(step.value);
@@ -2771,7 +2797,7 @@ export function* parse(
     && prior.completeLineOffset === prior.size;
   // If the snapshot has already been selected, hash the bytes as the scan reads
   // them. An append candidate still needs verification before seeking past the prefix.
-  const scanFingerprint = !compressed && !cooperativeAppend && !verifiedCandidate
+  let scanFingerprint = !compressed && !cooperativeAppend && !verifiedCandidate
     ? createCodexFingerprint(stat.size, prior)
     : null;
   const fingerprint = compressed
@@ -2783,10 +2809,11 @@ export function* parse(
         bytesRead: 0,
         complete: stat.size <= CODEX_MAX_CURSOR_CHUNK_HASHES * CODEX_FINGERPRINT_CHUNK_BYTES,
       }
-      : scanFingerprint === null ? fingerprintCodexFile(unit.key, stat.size, prior, metrics) : null;
+      : scanFingerprint === null ? fingerprintCodexFile(unit.key, stat.size, prior, metrics, { stopOnMismatch: true }) : null;
   if (fingerprint !== null) {
     const afterFingerprint = codexStatSync(unit.key);
-    if ((!cooperativeAppend && (fingerprint.bytesRead !== stat.size || !sameStat(stat, afterFingerprint)))
+    const shortRead = !cooperativeAppend && fingerprint.prefixMatches && fingerprint.bytesRead !== stat.size;
+    if (shortRead || !sameStat(stat, afterFingerprint)
       || (cooperativeAppend && !sameSource(stat, afterFingerprint))) {
       if (verifiedContinuity !== undefined) {
         assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
@@ -2795,6 +2822,10 @@ export function* parse(
     }
   }
   const appendCandidate = cooperativeAppend || (verifiedCandidate && fingerprint?.prefixMatches === true);
+  if (!appendCandidate && scanFingerprint === null && !compressed) {
+    // Prefix verification failed and exited early; hash the full snapshot in the single scan pass.
+    scanFingerprint = createCodexFingerprint(stat.size, null);
+  }
   if (verifiedContinuity !== undefined && !appendCandidate) {
     assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
   }
@@ -2809,6 +2840,11 @@ export function* parse(
   let sawUserMessageEvent = false;
   let stagedSnapshot: { line: number; obj: Record<string, any> }[] | null = scanFingerprint === null ? null : [];
   let stagedBytes = 0;
+  type SnapshotTokenTimelineEntry =
+    | { kind: 'event-assistant'; line: number }
+    | { kind: 'response-assistant'; line: number; key: string }
+    | { kind: 'token'; usage: { inputTokens: number | null; outputTokens: number | null } };
+  let scanTokenTimeline = null as SnapshotTokenTimelineEntry[] | null;
   const scan = (start: number, collectAppendedResponses: boolean, onChunk?: (chunk: Buffer) => void): {
     lineCount: number; completeLineCount: number; completeLineOffset: number; terminated: boolean;
   } => {
@@ -2816,6 +2852,32 @@ export function* parse(
     let scannedCompleteLineCount = start === 0 ? 0 : (appendCandidate ? prior!.lineCount : 0);
     let scannedCompleteLineOffset = start === 0 ? 0 : (appendCandidate ? prior!.completeLineOffset! : 0);
     let scannedTerminated = start === 0 ? true : (appendCandidate ? prior!.terminated : true);
+    let timeline = null as SnapshotTokenTimelineEntry[] | null;
+    if (start === 0) timeline = [];
+    scanTokenTimeline = timeline;
+    const pushTimeline = (entry: SnapshotTokenTimelineEntry): void => {
+      if (timeline === null) return;
+      if (entry.kind === 'token' && timeline.length > 0) {
+        const last = timeline[timeline.length - 1]!;
+        if (last.kind === 'token') {
+          last.usage = entry.usage;
+          return;
+        }
+      }
+      if (entry.kind === 'response-assistant' && timeline.length > 0) {
+        const last = timeline[timeline.length - 1]!;
+        if (last.kind === 'response-assistant' && last.key === entry.key) {
+          last.line = entry.line;
+          return;
+        }
+      }
+      timeline.push(entry);
+      if (timeline.length > CODEX_MAX_TOKEN_TIMELINE_ENTRIES) {
+        timeline.length = 0;
+        timeline = null;
+        scanTokenTimeline = null;
+      }
+    };
     readSourceLines((line: string, lineTerminated: boolean, endOffset?: number) => {
       scannedTerminated = lineTerminated;
       if (!lineTerminated) return;
@@ -2848,16 +2910,35 @@ export function* parse(
           if (text !== null) {
             const key = visibleMessageDigest(payload.type === 'user_message' ? 'user' : 'assistant', text);
             eventMessageKeys.add(key);
+            if (timeline !== null && payload.type === 'agent_message') {
+              pushTimeline({ kind: 'event-assistant', line: scannedLineNum });
+            }
             if (collectAppendedResponses) {
               appendedEventMessageKeys.add(key);
               if (payload.type === 'user_message') appendedUserPromptKeys.add(visibleMessageDigest('user-prompt', text));
             }
           }
+        } else if (timeline !== null && payload.type === 'token_count') {
+          const usage = codexUsage(payload);
+          if (usage.inputTokens != null || usage.outputTokens != null) {
+            pushTimeline({ kind: 'token', usage });
+          }
         }
-      } else if (collectAppendedResponses && obj.type === 'response_item'
-        && isProjectedResponseMessage(payload)) {
+      } else if (obj.type === 'response_item' && isProjectedResponseMessage(payload)) {
         const text = codexMessagePayloadText(payload);
-        if (text !== null) appendedResponseMessageKeys.add(visibleMessageDigest(payload.role || 'assistant', text));
+        if (text !== null) {
+          const role = payload.role || 'assistant';
+          if (timeline !== null && role !== 'user') {
+            try {
+              pushTimeline({ kind: 'response-assistant', line: scannedLineNum, key: visibleMessageDigest(role, text) });
+            } catch {
+              // Defer malformed non-coercible role errors to emit so guardian retractions still succeed.
+            }
+          }
+          if (collectAppendedResponses) {
+            appendedResponseMessageKeys.add(visibleMessageDigest(role, text));
+          }
+        }
       }
       if (stagedSnapshot === null || !isRecord(obj)) return;
       const resultType = obj.type === 'response_item' ? CODEX_TOOL_RESULT_TYPES.find(type => type === payload.type) : undefined;
@@ -3026,8 +3107,29 @@ export function* parse(
     // `delete-session` is intentionally keyed by the child db id: persist()
     // deletes rows where that value is `agent_id`, while preserving the shared
     // parent session and sibling/root contributions.
+    if (metrics) metrics.emittedRecords++;
     yield { kind: 'delete-session', sessionId: codexDbId(threadRawId, rootScope) as string };
     return basicCursor('guardian');
+  }
+
+  // Resolve snapshot token attribution after scan() has collected the complete
+  // eventMessageKeys set and after guardian classification, matching emit's
+  // exact duplicate resolution and non-user assistant role mapping.
+  const snapshotAssistantTokens = !fast && scanTokenTimeline !== null
+    ? new Map<number, { inputTokens: number | null; outputTokens: number | null }>()
+    : null;
+  if (snapshotAssistantTokens !== null && scanTokenTimeline !== null) {
+    let lastAssistantLine: number | null = null;
+    for (const entry of scanTokenTimeline) {
+      if (entry.kind === 'event-assistant') {
+        lastAssistantLine = entry.line;
+      } else if (entry.kind === 'response-assistant') {
+        if (!eventMessageKeys.has(entry.key)) lastAssistantLine = entry.line;
+      } else if (entry.kind === 'token' && lastAssistantLine !== null) {
+        snapshotAssistantTokens.set(lastAssistantLine, entry.usage);
+      }
+    }
+    scanTokenTimeline.length = 0;
   }
 
   const parentRawId = codexParentThreadId(meta);
@@ -3050,7 +3152,6 @@ export function* parse(
     }
   };
 
-  const out: TranscriptRecord[] = [];
   // A child rollout contributes to its parent projection. Replaying only this
   // child cannot safely retract the whole parent session; leave destructive
   // replacement to orchestration that replays the complete contributing tree.
@@ -3059,9 +3160,10 @@ export function* parse(
     throw new RetryableSourceReadError(unit.key, 'Codex parent replay requires a complete family snapshot');
   }
   const canRetract = (sourceMeta?.replaceSnapshot || (_cursor !== null && !fast && !labelsOnlyReplay)) && !agentId;
-  if (canRetract) out.push({ kind: 'delete-session', sessionId });
-  const msgByUuid = new Map<string, MessageRecord>();
-  const emittedMessageUuids = new Set<string>();
+  if (canRetract) {
+    if (metrics) metrics.emittedRecords++;
+    yield { kind: 'delete-session', sessionId };
+  }
   const initialTimestamp = normalizeTranscriptTimestamp(meta.timestamp || capturedMeta.obj.timestamp);
   const indexedUpdatedAt = indexedMeta?.indexedUpdatedAt ?? null;
   let rolloutEndedAt = previous?.endedAt ?? initialTimestamp;
@@ -3084,7 +3186,8 @@ export function* parse(
   let lastTextAssistant = previous?.lastTextAssistant === null || previous?.lastTextAssistant === undefined
     ? null
     : { ...previous.lastTextAssistant };
-  if (lastTextAssistant !== null) msgByUuid.set(lastTextAssistant.uuid, lastTextAssistant);
+  let pendingTokenUpdate: MessageRecord | null = null;
+  const countDuringProcess = !compressed;
 
   const updateBounds = (ts: string | null) => {
     if (!ts) return;
@@ -3093,9 +3196,9 @@ export function* parse(
     if (!rolloutEndedAt || ts > rolloutEndedAt) rolloutEndedAt = ts;
   };
 
-  const insertMessage = ({ uuid, type, role, text = null, contentType = 'text', timestamp, isMeta = 0 }: {
-    uuid: string; type: string; role: string; text?: string | null; contentType?: string; timestamp: string | null; isMeta?: 0 | 1;
-  }) => {
+  function* insertMessage({ lineNumForTokens, uuid, type, role, text = null, contentType = 'text', timestamp, isMeta = 0 }: {
+    lineNumForTokens?: number; uuid: string; type: string; role: string; text?: string | null; contentType?: string; timestamp: string | null; isMeta?: 0 | 1;
+  }): Generator<TranscriptRecord, string> {
     const visibility = messageVisibility(role, text);
     const skillInstructions = role === 'user' && isSkillInstructions(text);
     // A hidden message is one of Codex's context envelopes. A user-role item
@@ -3103,28 +3206,37 @@ export function* parse(
     const harnessKind = skillInstructions ? 'skill'
       : visibility === 'hidden' ? 'reminder'
         : extractHarnessKind({}, text) ?? (isMeta ? 'other' : null);
+    const preTokens = (type === 'assistant' && contentType === 'text' && lineNumForTokens !== undefined)
+      ? snapshotAssistantTokens?.get(lineNumForTokens)
+      : undefined;
     const rec: MessageRecord = {
       kind: 'message', uuid, session_id: sessionId, type, parent_uuid: sm.lastMessageUuid,
       timestamp: timestamp || null, role, text: trunc(text),
       content_type: skillInstructions ? 'skill_instructions' : contentType,
       is_meta: harnessKind === null ? 0 : 1, harness_kind: harnessKind, visibility,
       model: currentModel, is_sidechain: isSidechain, agent_id: agentId,
-      input_tokens: null, output_tokens: null, cwd: currentCwd, skill: null, source: 'codex',
+      input_tokens: preTokens?.inputTokens ?? null,
+      output_tokens: preTokens?.outputTokens ?? null,
+      cwd: currentCwd, skill: null, source: 'codex',
     };
-    out.push(rec);
-    emittedMessageUuids.add(uuid);
-    msgByUuid.set(uuid, rec);
     sm.lastMessageUuid = uuid;
     if (!agentId && visibility === 'visible') sm.n++;
+    if (pendingTokenUpdate !== null && (type === 'user' || (type === 'assistant' && contentType === 'text'))) {
+      if (metrics && countDuringProcess) metrics.emittedRecords++;
+      yield pendingTokenUpdate;
+      pendingTokenUpdate = null;
+    }
     if (type === 'assistant' && contentType === 'text') {
       sm.lastTextAssistantUuid = uuid;
       lastTextAssistant = rec;
     }
+    if (metrics && countDuringProcess) metrics.emittedRecords++;
+    yield rec;
     updateBounds(timestamp);
     return uuid;
-  };
+  }
 
-  const processRecord = (currentLine: number, obj: unknown): void => {
+  function* processRecord(currentLine: number, obj: unknown): Generator<TranscriptRecord> {
     if (!isRecord(obj)) return;
     const ts = normalizeTranscriptTimestamp(obj.timestamp);
     if (obj.type === 'session_meta') {
@@ -3146,7 +3258,8 @@ export function* parse(
         const text = codexEventText(payload);
         if (text === null) return;
         const isReasoning = payload.type === 'agent_reasoning';
-        insertMessage({
+        yield* insertMessage({
+          lineNumForTokens: currentLine,
           uuid: lineUuid(currentLine),
           type: payload.type === 'user_message' ? 'user' : 'assistant',
           role: payload.type === 'user_message' ? 'user' : 'assistant',
@@ -3155,22 +3268,30 @@ export function* parse(
         return;
       }
       if (payload.type === 'collab_agent_spawn_end' && payload.call_id && payload.new_thread_id) {
-        const uuid = insertMessage({ uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
+        const uuid = yield* insertMessage({ uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
         const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
         const description = payload.new_agent_nickname || payload.new_agent_role || 'Agent';
         const input = {
           description, subagent_type: payload.new_agent_role || 'Agent', prompt: payload.prompt || '',
           new_thread_id: payload.new_thread_id, model: payload.model || null, reasoning_effort: payload.reasoning_effort || null,
         };
-        out.push({ kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name: 'Agent', presentation: 'default', input_json: truncJson(input) as string, file_path: null });
+        if (metrics && countDuringProcess) metrics.emittedRecords++;
+        yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name: 'Agent', presentation: 'default', input_json: truncJson(input) as string, file_path: null };
         callMessageUuids.set(toolId, uuid);
         rememberOpenCall(toolId, uuid);
-        out.push({ kind: 'subagent', agent_id: codexDbId(payload.new_thread_id, rootScope) as string, session_id: sessionId, parent_tool_use_id: toolId, agent_type: payload.new_agent_role || null, description });
+        if (metrics && countDuringProcess) metrics.emittedRecords++;
+        yield { kind: 'subagent', agent_id: codexDbId(payload.new_thread_id, rootScope) as string, session_id: sessionId, parent_tool_use_id: toolId, agent_type: payload.new_agent_role || null, description };
         return;
       }
       if (payload.type === 'task_complete') {
+        if (pendingTokenUpdate !== null) {
+          if (metrics && countDuringProcess) metrics.emittedRecords++;
+          yield pendingTokenUpdate;
+          pendingTokenUpdate = null;
+        }
         if (sm.lastTextAssistantUuid && payload.duration_ms !== undefined) {
-          out.push({ kind: 'message-turn-duration', uuid: sm.lastTextAssistantUuid, turn_duration_ms: payload.duration_ms || null });
+          if (metrics && countDuringProcess) metrics.emittedRecords++;
+          yield { kind: 'message-turn-duration', uuid: sm.lastTextAssistantUuid, turn_duration_ms: payload.duration_ms || null };
         }
         updateBounds(ts);
         return;
@@ -3179,14 +3300,23 @@ export function* parse(
         const usage = codexUsage(payload);
         if (usage.inputTokens != null) sm.totalInputTokens = usage.inputTokens;
         if (usage.outputTokens != null) sm.totalOutputTokens = usage.outputTokens;
-        if (sm.lastTextAssistantUuid && (usage.inputTokens != null || usage.outputTokens != null)) {
-          const rec = msgByUuid.get(sm.lastTextAssistantUuid);
-          if (rec) {
-            rec.input_tokens = usage.inputTokens;
-            rec.output_tokens = usage.outputTokens;
-            if (!emittedMessageUuids.has(rec.uuid)) {
-              out.push(rec);
-              emittedMessageUuids.add(rec.uuid);
+        if (lastTextAssistant !== null && (usage.inputTokens != null || usage.outputTokens != null)) {
+          if (compressed) {
+            // Compressed rollouts buffer the full projection in zstRecords, so
+            // mutate the retained record in-place instead of appending duplicates.
+            lastTextAssistant.input_tokens = usage.inputTokens;
+            lastTextAssistant.output_tokens = usage.outputTokens;
+          } else {
+            lastTextAssistant = {
+              ...lastTextAssistant,
+              input_tokens: usage.inputTokens,
+              output_tokens: usage.outputTokens,
+            };
+            // Full snapshots within the timeline budget already pre-collected final
+            // per-message tokens in scan(); incremental appends and over-budget
+            // snapshots coalesce into a single O(1) pendingTokenUpdate per assistant.
+            if (fast || snapshotAssistantTokens === null) {
+              pendingTokenUpdate = lastTextAssistant;
             }
           }
         }
@@ -3215,7 +3345,7 @@ export function* parse(
         const possibleHumanPrompt = promptKey !== null && (eventMessageKeys.has(promptKey)
           || (fast && bloomMightContain(priorEventBloom, promptKey)));
         const injected = role === 'user' && userMessageEvents && !possibleHumanPrompt;
-        insertMessage({ uuid: lineUuid(currentLine), type: role === 'user' ? 'user' : 'assistant', role, text, contentType: 'text', timestamp: ts, isMeta: injected ? 1 : 0 });
+        yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: role === 'user' ? 'user' : 'assistant', role, text, contentType: 'text', timestamp: ts, isMeta: injected ? 1 : 0 });
         bloomAdd(responseMessageBloom, key);
         if (promptText !== null && promptText !== text) {
           bloomAdd(responseMessageBloom, visibleMessageDigest('user-prompt', promptText));
@@ -3224,10 +3354,11 @@ export function* parse(
       return;
     }
     if (CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
-      const uuid = insertMessage({ uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
+      const uuid = yield* insertMessage({ uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
       const name = payload.name || payload.tool || payload.type.replace(/_call$/, '');
       const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
-      out.push({ kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name, presentation: name === 'Skill' ? 'skill' : 'default', input_json: truncJson(codexToolInput(payload)) as string, file_path: null });
+      if (metrics && countDuringProcess) metrics.emittedRecords++;
+      yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name, presentation: name === 'Skill' ? 'skill' : 'default', input_json: truncJson(codexToolInput(payload)) as string, file_path: null };
       callMessageUuids.set(toolId, uuid);
       rememberOpenCall(toolId, uuid);
       return;
@@ -3238,20 +3369,55 @@ export function* parse(
       // Preserve the source result even when malformed input has no matching
       // call. An empty anchor is explicit evidence of the missing association;
       // silently dropping the source record would create a timeline hole.
-      out.push({ kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(codexToolOutput(payload) || ''), file_path: null, is_error: payload.is_error ? 1 : 0 });
+      if (metrics && countDuringProcess) metrics.emittedRecords++;
+      yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(codexToolOutput(payload) || ''), file_path: null, is_error: payload.is_error ? 1 : 0 };
       openCallMessageUuids.delete(toolId);
     }
-  };
+  }
 
   let currentLine = fast ? prior!.lineCount : 0;
   if (stagedSnapshot !== null) {
     for (const { line, obj } of stagedSnapshot) {
-      processRecord(line, obj);
+      yield* processRecord(line, obj);
     }
     currentLine = lineNum;
     stagedSnapshot = null;
+  } else if (!compressed) {
+    const emitStart = fast ? prior!.size : 0;
+    try {
+      for (const { line, terminated } of readLinesIter(unit.key, {
+        start: emitStart,
+        onBytesRead: (bytes) => {
+          if (metrics) {
+            metrics.sourceBytesRead += bytes;
+            if (emitStart > 0) metrics.suffixBytesRead += bytes;
+          }
+        },
+      })) {
+        if (!terminated) continue;
+        currentLine++;
+        let obj: unknown;
+        try {
+          obj = JSON.parse(line);
+          if (metrics) metrics.jsonLinesParsed++;
+        } catch {
+          // Preserve the physical line number for message IDs and raw().
+          continue;
+        }
+        yield* processRecord(currentLine, obj);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        if (verifiedContinuity !== undefined) {
+          assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+        }
+        throw new RetryableSourceReadError(unit.key, 'Codex rollout disappeared during streaming emit', { cause: error });
+      }
+      throw error;
+    }
   } else {
     const emitStart = fast ? prior!.size : 0;
+    const zstRecords: TranscriptRecord[] = [];
     readSourceLines((line: string, lineTerminated: boolean) => {
       if (!lineTerminated) return;
       currentLine++;
@@ -3263,7 +3429,7 @@ export function* parse(
         // Preserve the physical line number for message IDs and raw().
         return;
       }
-      processRecord(currentLine, obj);
+      for (const rec of processRecord(currentLine, obj)) zstRecords.push(rec);
     }, {
       start: emitStart,
       onBytesRead: (bytes) => {
@@ -3273,36 +3439,61 @@ export function* parse(
         }
       },
     });
+    for (const rec of zstRecords) {
+      if (metrics) metrics.emittedRecords++;
+      yield rec;
+    }
   }
-  const afterParse = codexStatSync(unit.key);
-  // `out` is only a staging buffer. If the source changed during projection,
-  // abandon before adding aggregates or yielding anything; returning an
-  // old cursor after emitting a mixed view would split source and projection.
+  if (pendingTokenUpdate !== null) {
+    if (metrics && countDuringProcess) metrics.emittedRecords++;
+    yield pendingTokenUpdate;
+    pendingTokenUpdate = null;
+  }
+  let afterParse: CodexStats;
+  try {
+    afterParse = codexStatSync(unit.key);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+      if (verifiedContinuity !== undefined) {
+        assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+      }
+      throw new RetryableSourceReadError(unit.key, 'Codex rollout disappeared during streaming emit');
+    }
+    throw error;
+  }
+  // Records have already been streamed to the caller/transaction. A late
+  // source mutation must throw RetryableSourceReadError so runTransaction()
+  // rolls back instead of committing a partial projection under the old cursor.
   if (currentLine !== lineNum || !sameStat(stat, afterParse)) {
     if (verifiedContinuity !== undefined) {
       assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
     }
-    return _cursor;
+    throw new RetryableSourceReadError(unit.key, 'Codex rollout changed during streaming emit');
   }
 
   if (agentId) {
     const started = sm.started_at ? new Date(sm.started_at).getTime() : null;
     const ended = sm.ended_at ? new Date(sm.ended_at).getTime() : null;
     const tokenTotal = (sm.totalInputTokens || 0) + (sm.totalOutputTokens || 0);
-    out.push({
+    if (metrics) metrics.emittedRecords++;
+    yield {
       kind: 'subagent', agent_id: agentId, session_id: sessionId,
       agent_type: codexAgentRole(meta), description: codexAgentNickname(meta),
       duration_ms: started && ended ? ended - started : null, total_tokens: tokenTotal || null,
-    });
+    };
   } else {
-    out.push({
+    if (metrics) metrics.emittedRecords++;
+    yield {
       kind: 'session', id: sessionId, title: sm.threadTitle ?? indexedMeta?.indexedTitle ?? null, project,
       started_at: sm.started_at, ended_at: sm.ended_at, git_branch: sm.git_branch, version: sm.version,
       message_count: sm.n, countMode: 'total', jsonl_path: unit.key, source: 'codex',
-    });
+    };
   }
 
   const checkpointSize = completeLineOffset;
+  const isVerifiedCursor = checkpointFingerprint.complete
+    && !cooperativeAppend
+    && (scanFingerprint !== null || checkpointFingerprint.prefixMatches);
   const outCursor = compressed
     ? encodeCodexZstCursor(
       stat,
@@ -3331,18 +3522,16 @@ export function* parse(
         dev: stat.devExact,
         sourceInode: stat.inoExact,
         sourceIdentityEncoding: 'uint64-decimal-v1',
-        // A complete initial snapshot is verified by definition. Cooperative
-        // append keeps the old hashes only as stale metadata and must not claim
-        // that the enlarged prefix was verified.
-        verifiedPrefix: !cooperativeCandidate
-          && checkpointFingerprint.complete
-          && (prior === null || checkpointFingerprint.prefixMatches),
-        verifiedSourceSize: !cooperativeCandidate && checkpointFingerprint.complete && (prior === null || checkpointFingerprint.prefixMatches)
+        // A complete initial or fallback snapshot is verified by definition.
+        // Cooperative append keeps the old hashes only as stale metadata and
+        // must not claim that the enlarged prefix was verified.
+        verifiedPrefix: isVerifiedCursor,
+        verifiedSourceSize: isVerifiedCursor
           ? stat.size
           : cooperativeAppend
             ? prior?.verifiedSourceSize ?? (prior?.verifiedPrefix ? prior.sourceSize : undefined)
             : undefined,
-        verifiedCompleteLineOffset: !cooperativeCandidate && checkpointFingerprint.complete && (prior === null || checkpointFingerprint.prefixMatches)
+        verifiedCompleteLineOffset: isVerifiedCursor
           ? checkpointSize
           : cooperativeAppend
             ? prior?.verifiedCompleteLineOffset ?? (prior?.verifiedPrefix ? prior.completeLineOffset : undefined)
@@ -3369,8 +3558,6 @@ export function* parse(
         totalInputTokens: sm.totalInputTokens,
         totalOutputTokens: sm.totalOutputTokens,
       });
-  if (metrics) metrics.emittedRecords += out.length;
-  yield* out;
   return outCursor;
 }
 

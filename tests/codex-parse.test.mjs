@@ -72,7 +72,7 @@ test('codex parse() yields a deduped, tool-aware record stream with a total sess
   assert.equal(msgs.filter(m => m.text === 'hi there').length, 1, 'agent_message deduped against response_item');
   assert.equal(msgs.every(m => m.source === 'codex'), true);
 
-  // token_count patched the last text-assistant message's tokens.
+  // token_count populated the last text-assistant message's tokens.
   const textAssistant = msgs.find(m => m.role === 'assistant' && m.content_type === 'text');
   assert.equal(textAssistant.input_tokens, 100);
   assert.equal(textAssistant.output_tokens, 50);

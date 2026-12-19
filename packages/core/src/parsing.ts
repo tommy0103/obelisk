@@ -268,6 +268,41 @@ function readLines(
   }
 }
 
+/**
+ * Generator counterpart to `readLines`: reads 64 KiB chunks and yields lines
+ * without buffering the full file in memory.
+ */
+function* readLinesIter(
+  filePath: string,
+  { start = 0, onBytesRead, onChunk }: ReadLinesOptions = {},
+): Generator<{ line: string; terminated: boolean; endOffset?: number }> {
+  const fd = openSync(filePath, 'r');
+  const bufSize = 64 * 1024;
+  const buf = Buffer.allocUnsafe(bufSize);
+  const chunkLines: { line: string; terminated: boolean; endOffset?: number }[] = [];
+  const splitter = createLineSplitter((line, terminated, endOffset) => {
+    chunkLines.push({ line, terminated, endOffset });
+  }, start);
+  let bytesRead: number;
+  let position = start;
+  try {
+    while ((bytesRead = readSync(fd, buf, 0, bufSize, position)) > 0) {
+      onBytesRead?.(bytesRead);
+      position += bytesRead;
+      const chunk = buf.subarray(0, bytesRead);
+      onChunk?.(chunk);
+      splitter.push(chunk);
+      for (const item of chunkLines) yield item;
+      chunkLines.length = 0;
+    }
+    splitter.end();
+    for (const item of chunkLines) yield item;
+    chunkLines.length = 0;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function isCodexCompressedPath(path: string): boolean {
   return path.endsWith('.jsonl.zst');
 }
@@ -776,7 +811,7 @@ function codexToolOutput(payload: JsonRecord): string | null {
 
 export {
   CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, getTextLimit, setTextLimit,
-  trunc, truncJson, extractText, extractContentType, extractHarnessKind, extractMessageIsMeta, isSkillInstructions, filePath, isDir, readLines, tryRealpath,
+  trunc, truncJson, extractText, extractContentType, extractHarnessKind, extractMessageIsMeta, isSkillInstructions, filePath, isDir, readLines, readLinesIter, tryRealpath,
   isCodexCompressedPath, isCodexTranscriptPath, readZstdLines, readCodexBufferLines, readCodexLines,
   normalizeObservedCwd, projectSlugFromPath, inferProjectPath,
   discoverJsonlFiles, discoverCodexJsonlFiles, sourceInventoryIssue, normalizeTranscriptTimestamp,

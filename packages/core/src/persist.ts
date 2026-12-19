@@ -363,20 +363,31 @@ export function persist(db: SqliteDb, unit: IndexUnit, gen: Generator<Transcript
     batch = [];
   };
 
-  let step = gen.next();
-  while (!step.done) {
-    // A stream-level deletion invalidates any prefetched state for the session.
-    // Flush around it so records after the tombstone observe the deletion.
-    if (step.value.kind === 'delete-session') {
-      flush();
-      write(step.value, null);
-    } else {
-      batch.push(step.value);
-      if (batch.length >= REPLAY_FILTER_THRESHOLD) flush();
-    }
+  let step: IteratorResult<TranscriptRecord, Cursor> | undefined;
+  try {
     step = gen.next();
+    while (!step.done) {
+      // A stream-level deletion invalidates any prefetched state for the session.
+      // Flush around it so records after the tombstone observe the deletion.
+      if (step.value.kind === 'delete-session') {
+        flush();
+        write(step.value, null);
+      } else {
+        batch.push(step.value);
+        if (batch.length >= REPLAY_FILTER_THRESHOLD) flush();
+      }
+      step = gen.next();
+    }
+    flush();
+  } finally {
+    if (step && !step.done) {
+      try {
+        gen.return?.(undefined as unknown as Cursor);
+      } catch {
+        // Never mask the original persistence exception.
+      }
+    }
   }
-  flush();
   if (redirect !== undefined) {
     const getMessage = db.prepare('SELECT 1 FROM messages WHERE uuid = ? AND session_id = ?');
     const getMemories = db.prepare('SELECT message_start, message_end FROM memories WHERE session_id = ?');
