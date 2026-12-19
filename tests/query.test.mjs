@@ -20,6 +20,7 @@ import { copilotSessionId } from '../packages/core/src/providers/copilot.ts';
 import { canonicalSessionId as zcodeSessionId } from '../packages/core/src/providers/zcode.ts';
 import { opencodeSessionId } from '../packages/core/src/providers/opencode-identity.ts';
 import { devinSessionId } from '../packages/core/src/providers/devin.ts';
+import { dimSessionId } from '../packages/core/src/providers/dim-identity.ts';
 import { minimaxSessionId } from '../packages/core/src/providers/minimax.ts';
 import { createQueryApi, createAttuneApi } from '../packages/core/src/query.ts';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -779,6 +780,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   const rawAntigravityCli = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const rawNativeAntigravity = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const rawDevin = 'brave-otter';
+  const rawDim = 'sess-leader-01';
   const rawMinimax = 'mvs_88888888888848888888888888888888';
   const kiroHeader = JSON.parse(readFileSync(new URL('./fixtures/kiro/v3/session.json', import.meta.url), 'utf8'));
   const rawKiro = kiroHeader.id;
@@ -802,6 +804,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   const canonicalNativeAntigravity = antigravitySessionId(rawNativeAntigravity);
   const canonicalOpencode = opencodeSessionId(rawOpencode, '/Users/me/opencode/db.sqlite');
   const canonicalDevin = devinSessionId('/Users/me/.local/share/devin/cli/sessions.db', rawDevin);
+  const canonicalDim = dimSessionId(rawDim, '/Users/me/.dimcode/rust/dimcode.sqlite');
   const canonicalMinimax = minimaxSessionId(rawMinimax);
   const insertSession = db.prepare(`
     INSERT INTO sessions (id, title, project, project_path, started_at, ended_at, git_branch, message_count, source)
@@ -819,6 +822,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   insertSession.run(canonicalHermes, 'Hermes session', '-Users-me-hermes', '/Users/me/hermes', '2026-09-18T01:00:00Z', '2026-09-18T02:00:00Z', null, 1, 'hermes');
   insertSession.run(canonicalKiro, kiroHeader.title, '-workspace-demo', kiroHeader.workspacePaths[0], kiroHeader.createdAt, kiroHeader.lastModifiedAt, null, 1, 'kiro');
   insertSession.run(canonicalDevin, 'Devin session', '-Users-me-devin', '/Users/me/devin', '2026-09-18T00:35:00Z', '2026-09-18T00:40:00Z', null, 1, 'devin');
+  insertSession.run(canonicalDim, 'Dim session', '-Users-me-dim', '/Users/me/dim', '2026-09-18T00:34:00Z', '2026-09-18T00:41:00Z', null, 1, 'dim');
   insertSession.run(canonicalDsbot, 'DS Bot session', '-Users-me-dsbot', '/Users/me/dsbot', '2026-09-18T04:30:00Z', '2026-09-18T05:30:00Z', null, 1, 'dsbot');
   insertSession.run(canonicalMinimax, 'Minimax session', '-Users-me-minimax', '/Users/me/minimax', '2026-09-18T00:32:00Z', '2026-09-18T00:42:00Z', null, 1, 'minimax');
   insertSession.run(canonicalOpencode, 'Opencode session', '-Users-me-opencode', '/Users/me/opencode', '2026-09-18T00:30:00Z', '2026-09-18T00:45:00Z', null, 1, 'opencode');
@@ -847,6 +851,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
     copilot: [rawCopilot, [canonicalCopilot]],
     deepseek: [rawDeepseek, [canonicalDeepseek]],
     devin: [rawDevin, [canonicalDevin]],
+    dim: [rawDim, [canonicalDim]],
     dsbot: [rawDsbot, [canonicalDsbot]],
     hermes: [rawHermes, [canonicalHermes]],
     kimi: [rawKimi, [canonicalKimi]],
@@ -928,6 +933,7 @@ test('every provider embeds the native session id verbatim in its canonical id',
     dsbot: canonicalDeepseekTreeSessionId(native, deepseekProjectScope('/Users/me/obelisk'), 'dsbot'),
     copilot: copilotSessionId(native, '/Users/me/obelisk'),
     devin: devinSessionId('/Users/me/.local/share/devin/cli/sessions.db', native),
+    dim: dimSessionId(native, '/Users/me/.dimcode/rust/dimcode.sqlite'),
     zcode: zcodeSessionId('/Users/me/obelisk/db/db.sqlite', native),
   };
   assert.deepEqual(Object.keys(canonical).sort(), createBuiltinProviderRegistry().catalog().map(provider => provider.id).sort());

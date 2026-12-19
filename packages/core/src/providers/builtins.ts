@@ -11,6 +11,7 @@ import { createCodexHostAntigravityProvider } from './codexhost-antigravity.ts';
 import { createCopilotProvider, type CopilotChronicleOpener } from './copilot.ts';
 import { createDeepseekProvider } from './deepseek.ts';
 import { createDevinProvider, type DevinDatabaseOpener } from './devin.ts';
+import { createDimProvider, type DimDatabaseOpener } from './dim.ts';
 import { createDsBotProvider } from './dsbot.ts';
 import { createHermesProvider, type HermesStoreOpener } from './hermes.ts';
 import { createKimiProvider } from './kimi.ts';
@@ -53,6 +54,7 @@ export function createBuiltinProviderRegistry(
     openMinimaxDatabase,
     openOpencodeDatabase,
     openDevinDatabase,
+    openDimDatabase,
     openAntigravityDatabase,
     dedupeDsbotRoot = true,
     resolveCanonicalRoot = canonicalProviderRoot,
@@ -71,6 +73,7 @@ export function createBuiltinProviderRegistry(
     openMinimaxDatabase?: MinimaxDatabaseOpener;
     openOpencodeDatabase?: OpencodeDatabaseOpener;
     openDevinDatabase?: DevinDatabaseOpener;
+    openDimDatabase?: DimDatabaseOpener;
     openAntigravityDatabase?: AntigravityDatabaseOpener;
     dedupeDsbotRoot?: boolean;
     resolveCanonicalRoot?: CanonicalRootResolver;
@@ -110,6 +113,7 @@ export function createBuiltinProviderRegistry(
     createCopilotProvider({ rootDir: roots['copilot'], userDataRoots: copilotUserDataRoots, openChronicle: openCopilotChronicle }),
     deepseekProvider,
     createDevinProvider({ rootDir: roots['devin'], homeDir, openDatabase: openDevinDatabase }),
+    createDimProvider({ rootDir: roots['dim'], homeDir, openDatabase: openDimDatabase }),
     effectiveDsbotProvider,
     createHermesProvider({ rootDir: roots['hermes'], openStore: openHermesStore }),
     createKimiProvider({ rootDir: roots['kimi'] }),

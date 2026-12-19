@@ -248,6 +248,32 @@ async function run() {
   assert(minimaxMessages === 2, `the Electron binding indexes both MiniMax messages, got ${minimaxMessages}`);
   minimaxIndex.close();
 
+  console.log('--- Test 8: Dim store opens through the Electron SQLite binding ---');
+  const dimRoot = join(home, 'dim');
+  mkdirSync(join(dimRoot, 'rust'), { recursive: true });
+  const dimStore = new Database(join(dimRoot, 'rust', 'dimcode.sqlite'));
+  dimStore.pragma('journal_mode = WAL');
+  dimStore.exec(readFileSync(new URL('../../tests/fixtures/dim/upstream-v65-schema.sql', import.meta.url), 'utf8'));
+  dimStore.exec(readFileSync(new URL('../../tests/fixtures/dim/captured-rows.sql', import.meta.url), 'utf8'));
+  const dimIndexPath = join(home, 'dim-index.sqlite');
+  const dimResult = buildIndex({
+    force: true,
+    claudeDir: join(home, '.missing-claude'),
+    codexDir: join(home, '.missing-codex'),
+    projectsDir: join(home, '.missing-claude', 'projects'),
+    providerRoots: { dim: dimRoot },
+    dbPath: dimIndexPath,
+    DatabaseImpl: Database,
+  });
+  dimStore.close();
+  const dimIndex = new Database(dimIndexPath, { readonly: true });
+  const dimSessions = dimIndex.prepare("SELECT COUNT(*) c FROM sessions WHERE source='dim'").get().c;
+  const dimSubagents = dimIndex.prepare("SELECT COUNT(*) c FROM subagents WHERE agent_id LIKE 'dim:%'").get().c;
+  assert(dimResult.complete === true, 'the Electron Dim inventory is complete');
+  assert(dimSessions === 4, `the Electron binding indexes all 4 Dim sessions while the WAL store is open, got ${dimSessions}`);
+  assert(dimSubagents === 1, `the Electron binding preserves the Dim collaborative member subagent, got ${dimSubagents}`);
+  dimIndex.close();
+
   rmSync(home, { recursive: true, force: true });
   console.log('---');
   console.log(failures ? `${failures} TEST(S) FAILED` : 'ALL TESTS PASSED');

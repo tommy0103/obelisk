@@ -33,7 +33,9 @@ test('worker build client resolves build results from a worker thread', async ()
               ? 'complete Hermes text'
               : message.operation === 'readKiroMessageText'
                 ? 'complete Kiro text'
-                : { files: 1, reason: message.args.reason },
+                : message.operation === 'readDimMessageText'
+                  ? 'complete Dim text'
+                  : { files: 1, reason: message.args.reason },
         });
       });
     }
@@ -60,6 +62,11 @@ test('worker build client resolves build results from a worker thread', async ()
   assert.equal(kiroText, 'complete Kiro text');
   assert.equal(instances[0].messages[3].operation, 'readKiroMessageText');
   assert.equal(instances[0].messages[3].args.rootDir, '/workspace/kiro');
+
+  const dimText = await client.readDimMessageText({ source: 'dim', messageUuid: 'dim:message', rootDir: '/workspace/dim' });
+  assert.equal(dimText, 'complete Dim text');
+  assert.equal(instances[0].messages[4].operation, 'readDimMessageText');
+  assert.equal(instances[0].messages[4].args.rootDir, '/workspace/dim');
 
   client.stop();
   assert.equal(instances[0].terminated, true);
