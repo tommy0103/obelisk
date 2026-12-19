@@ -3,17 +3,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { types as utilTypes } from 'node:util';
 
 import {
   DB_PATH,
+  SESSION_SNAPSHOT_EXTENSION,
   buildIndex,
   searchText,
   executeQuery,
   executeAttune,
+  shareSession,
 } from '../../core/src/core.ts';
 
 async function main() {
@@ -144,7 +146,185 @@ async function main() {
     }
     return;
   }
-  process.stderr.write('Usage:\n  obelisk install [skills options]\n  obelisk --build\n  obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]\n  obelisk --query <file.js>\n  obelisk --attune <file.js>\n');
+  if (args[0] === 'share') {
+    try {
+      const rest = args.slice(1);
+      let sessionId: string | undefined;
+      let outArg: string | undefined;
+      let redact = true;
+      let yes = false;
+      let htmlOnly = false;
+      let jsonlOnly = false;
+      let dryRun = false;
+
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i];
+        if (arg === '--out') {
+          if (!rest[i + 1]) throw new Error('--out requires a path or directory');
+          outArg = rest[++i];
+        } else if (arg === '--redact') {
+          redact = true;
+        } else if (arg === '--no-redact') {
+          redact = false;
+        } else if (arg === '--yes' || arg === '-y') {
+          yes = true;
+        } else if (arg === '--html-only') {
+          htmlOnly = true;
+        } else if (arg === '--jsonl-only') {
+          jsonlOnly = true;
+        } else if (arg === '--dry-run' || arg === '--preview') {
+          dryRun = true;
+        } else if (arg.startsWith('-')) {
+          throw new Error(`Unknown option for share: ${arg}`);
+        } else if (!sessionId) {
+          sessionId = arg;
+        } else {
+          throw new Error(`Unexpected extra argument for share: ${arg}`);
+        }
+      }
+
+      if (!sessionId) {
+        throw new Error('share requires <session-id>');
+      }
+      if (htmlOnly && jsonlOnly) {
+        throw new Error('--html-only and --jsonl-only cannot be used together');
+      }
+
+      const packageJson = JSON.parse(
+        readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
+      ) as { version: string };
+
+      const result = shareSession(sessionId, {
+        redact,
+        surface: 'cli',
+        exporterVersion: packageJson.version,
+      });
+
+      const safeStem = sessionId.replace(/[^A-Za-z0-9._-]+/g, '_');
+      let prefix: string;
+      if (!outArg) {
+        prefix = resolve(process.cwd(), safeStem);
+      } else {
+        const endsWithSep = outArg.endsWith('/') || outArg.endsWith('\\');
+        const resolvedOut = resolve(outArg);
+        const isExistingDir = existsSync(resolvedOut) && statSync(resolvedOut).isDirectory();
+        if (endsWithSep || isExistingDir) {
+          prefix = join(resolvedOut, safeStem);
+        } else if (resolvedOut.endsWith(SESSION_SNAPSHOT_EXTENSION)) {
+          prefix = resolvedOut.slice(0, -SESSION_SNAPSHOT_EXTENSION.length);
+        } else if (resolvedOut.endsWith('.jsonl')) {
+          prefix = resolvedOut.slice(0, -'.jsonl'.length);
+        } else if (resolvedOut.endsWith('.html')) {
+          prefix = resolvedOut.slice(0, -'.html'.length);
+        } else {
+          prefix = resolvedOut;
+        }
+      }
+
+      const htmlPath = htmlOnly || !jsonlOnly ? `${prefix}.html` : null;
+      const jsonlPath = jsonlOnly || !htmlOnly ? `${prefix}${SESSION_SNAPSHOT_EXTENSION}` : null;
+
+      if (!dryRun && !redact && result.privacy.highRiskCount > 0 && !yes) {
+        process.stderr.write(
+          `Warning: detected ${result.privacy.highRiskCount} high-risk secret(s) with --no-redact; pass --yes to export unredacted.\n`,
+        );
+        const err = new Error(
+          `Refusing to write unredacted snapshot with ${result.privacy.highRiskCount} high-risk secret(s); re-run with --redact or pass --yes`,
+        );
+        process.stdout.write(JSON.stringify({
+          error: err.message,
+          stack: err.stack,
+          high_risk_count: result.privacy.highRiskCount,
+          findings: result.privacy.findings,
+        }, null, 2) + '\n');
+        process.exitCode = 1;
+        return;
+      }
+
+      if (!dryRun) {
+        const writes: Array<{ target: string; tmp: string; content: string }> = [];
+        if (jsonlPath) {
+          writes.push({
+            target: jsonlPath,
+            tmp: `${jsonlPath}.${process.pid}.tmp`,
+            content: result.jsonl,
+          });
+        }
+        if (htmlPath) {
+          writes.push({
+            target: htmlPath,
+            tmp: `${htmlPath}.${process.pid}.tmp`,
+            content: result.html,
+          });
+        }
+
+        const committed: Array<{ target: string; backup?: string }> = [];
+        try {
+          for (const w of writes) {
+            mkdirSync(dirname(w.target), { recursive: true });
+            writeFileSync(w.tmp, w.content, 'utf8');
+          }
+          for (const w of writes) {
+            let backup: string | undefined;
+            if (existsSync(w.target) && !statSync(w.target).isDirectory()) {
+              backup = `${w.target}.${process.pid}.bak.tmp`;
+              renameSync(w.target, backup);
+            }
+            try {
+              renameSync(w.tmp, w.target);
+            } catch (renameErr) {
+              if (backup) {
+                try { renameSync(backup, w.target); } catch { /* best-effort restore */ }
+              }
+              throw renameErr;
+            }
+            committed.push({ target: w.target, backup });
+          }
+          for (const c of committed) {
+            if (c.backup) {
+              try { unlinkSync(c.backup); } catch { /* best-effort cleanup */ }
+            }
+          }
+        } catch (writeErr) {
+          for (const c of committed.reverse()) {
+            try {
+              if (c.backup) {
+                renameSync(c.backup, c.target);
+              } else {
+                unlinkSync(c.target);
+              }
+            } catch { /* best-effort rollback */ }
+          }
+          for (const w of writes) {
+            try { unlinkSync(w.tmp); } catch { /* best-effort cleanup */ }
+          }
+          throw writeErr;
+        }
+      }
+
+      emit({
+        ok: true,
+        dry_run: dryRun,
+        session_id: sessionId,
+        snapshot_id: result.snapshot.header.snapshot_id,
+        format: result.snapshot.header.format,
+        files: {
+          html: dryRun ? null : htmlPath,
+          jsonl: dryRun ? null : jsonlPath,
+        },
+        planned_files: {
+          html: htmlPath,
+          jsonl: jsonlPath,
+        },
+        boundary: result.snapshot.header.boundary,
+        omitted: result.snapshot.header.omitted,
+        redaction: result.snapshot.header.redaction,
+        privacy_findings: result.privacy.findings,
+      });
+    } catch (error) { fail(error); }
+    return;
+  }
+  process.stderr.write('Usage:\n  obelisk install [skills options]\n  obelisk --build\n  obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]\n  obelisk --query <file.js>\n  obelisk --attune <file.js>\n  obelisk share <session-id> [--out <path-or-dir>] [--redact|--no-redact] [--yes] [--html-only|--jsonl-only] [--dry-run]\n');
   process.exitCode = 1;
 }
 
