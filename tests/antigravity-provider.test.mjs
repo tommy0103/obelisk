@@ -7,7 +7,8 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -19,6 +20,7 @@ import {
   createAntigravityProvider,
 } from '../packages/core/src/providers/antigravity.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
+import { RetryableSourceReadError } from '../packages/core/src/providers/source-read-error.ts';
 import { createProviderIndexPlan, indexProviderPlan } from '../packages/core/src/provider-indexing.ts';
 import { ensureFtsReady, refreshSessionProjectPaths } from '../packages/core/src/index-finalize.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
@@ -58,18 +60,110 @@ function writeTranscript(rootDir, conversationId, request) {
     { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-12-01T10:00:03Z', content: '# README' },
     { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T10:00:04Z', content: 'Done.' },
   ];
-  writeFileSync(join(logsDir, 'transcript_full.jsonl'), lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
+  const transcript = join(logsDir, 'transcript_full.jsonl');
+  writeFileSync(transcript, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
+  return transcript;
 }
 
 function runIndex(db, providers) {
   const plan = createProviderIndexPlan(db, createProviderRegistry(providers), {});
+  publishPlan(db, plan);
+  return plan;
+}
+
+function publishPlan(db, plan) {
   db.exec('BEGIN IMMEDIATE');
   indexProviderPlan({ db, plan, runTransaction: (_label, work) => work(), onError: (error) => { throw error; } });
   db.exec('COMMIT');
   refreshSessionProjectPaths(db, null);
   ensureFtsReady(db, {});
-  return plan;
 }
+
+for (const [source, createProvider] of [['antigravity', createAntigravityProvider], ['antigravity-cli', createAntigravityCliProvider]]) {
+  const nextTurn = JSON.stringify({
+    step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+    created_at: '2026-12-01T10:00:05Z', content: '<USER_REQUEST>\nSecond turn\n</USER_REQUEST>',
+  }) + '\n';
+
+  test(`${source} publishes discovered turns while the transcript grows and picks up the append on the next refresh`, () => {
+    const rootDir = makeTempDir('obelisk-ag-append-');
+    const transcript = writeTranscript(rootDir, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'First turn');
+    const provider = createProvider({ rootDir });
+    const db = new DatabaseSync(':memory:');
+    db.exec(INDEX_SCHEMA);
+    const userTurns = () => db.prepare("SELECT text FROM messages WHERE role = 'user' ORDER BY uuid").all().map(row => row.text);
+
+    const plan = createProviderIndexPlan(db, createProviderRegistry([provider]), {});
+    appendFileSync(transcript, nextTurn);
+    publishPlan(db, plan);
+    assert.deepEqual(userTurns(), ['First turn']);
+    runIndex(db, [provider]);
+    assert.deepEqual(userTurns(), ['First turn', 'Second turn']);
+    assert.equal(runIndex(db, [provider]).items.length, 0);
+    db.close();
+  });
+
+  test(`${source} rejects a longer transcript that rewrites a discovered turn`, () => {
+    const rootDir = makeTempDir('obelisk-ag-rewrite-');
+    const convId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    writeTranscript(rootDir, convId, 'First turn');
+    const provider = createProvider({ rootDir });
+    const [unit] = provider.discover({ lastCursor: () => null });
+    const rewritten = writeTranscript(rootDir, convId, 'Other turn');
+    appendFileSync(rewritten, nextTurn);
+    assert.throws(() => [...provider.parse(unit, null)], RetryableSourceReadError);
+  });
+}
+
+test('Antigravity rejects a growing rewrite during discovery rather than validating only its prefix', () => {
+  const rootDir = makeTempDir('obelisk-ag-discover-race-');
+  const convId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const transcript = writeTranscript(rootDir, convId, 'First turn');
+  const provider = createAntigravityProvider({ rootDir });
+  const issues = [];
+  const read = fs.readFileSync;
+  try {
+    fs.readFileSync = (path, ...options) => {
+      if (path === transcript) {
+        writeTranscript(rootDir, convId, 'Other turn');
+        appendFileSync(transcript, '{"step_index":');
+      }
+      return read(path, ...options);
+    };
+    syncBuiltinESMExports();
+    const units = provider.discover({ lastCursor: () => null, reportIncompleteInventory: (issue) => issues.push(issue) });
+    assert.equal(units.length, 0);
+    assert.match(issues[0]?.error, /transcript changed during indexing/);
+  } finally {
+    fs.readFileSync = read;
+    syncBuiltinESMExports();
+  }
+});
+
+for (const suffix of ['', '{"step_index":']) test(`Antigravity rejects a ${suffix ? 'growing' : 'equal-size'} rewrite during the parse read`, () => {
+  const rootDir = makeTempDir('obelisk-ag-read-race-');
+  const convId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const transcript = writeTranscript(rootDir, convId, 'First turn');
+  utimesSync(transcript, 1, 1);
+  const provider = createAntigravityProvider({ rootDir });
+  const [unit] = provider.discover({ lastCursor: () => null });
+  const read = fs.readFileSync;
+  try {
+    fs.readFileSync = (path, ...options) => {
+      const bytes = read(path, ...options);
+      if (path === transcript) {
+        writeTranscript(rootDir, convId, 'Other turn');
+        if (suffix) appendFileSync(transcript, suffix);
+      }
+      return bytes;
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => [...provider.parse(unit, null)], RetryableSourceReadError);
+  } finally {
+    fs.readFileSync = read;
+    syncBuiltinESMExports();
+  }
+});
 
 test('desktop and CLI roots index as separate sources even for the same conversation id', () => {
   const home = makeTempDir('obelisk-ag-desktop-home-');
@@ -152,8 +246,7 @@ test('antigravity-cli keeps the cursor and marker it persisted before the parser
   const rootDir = makeTempDir('obelisk-ag-cli-upgrade-');
   const convId = '0d0d0d0d-1111-4222-8333-444444444444';
   createSummaryDb(rootDir, [{ id: convId, title: 'CLI title' }]);
-  writeTranscript(rootDir, convId, 'CLI request');
-  const transcript = join(rootDir, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl');
+  const transcript = writeTranscript(rootDir, convId, 'CLI request');
   const stat = statSync(transcript);
   // Literal values written by the antigravity-cli provider before this change.
   const meta = Buffer.from(JSON.stringify(['CLI title', null, 0])).toString('base64url');

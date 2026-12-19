@@ -12,6 +12,7 @@
 // Cached sessions stay searchable even after Antigravity prunes local logs,
 // and temporary summary DB locks preserve previously observed metadata.
 
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync, type Stats } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
@@ -71,7 +72,9 @@ const SUMMARY_COLUMNS = ['conversation_id', 'title', 'workspace_uris', 'parent_c
 interface TranscriptUnitMeta extends ConversationMeta {
   readonly conversationId: string;
   readonly path: string;
-  readonly expectedFingerprint: string;
+  readonly stat: Stats;
+  readonly digest: string;
+  readonly allowGrowth: boolean;
   readonly currentCursor: string;
 }
 
@@ -221,7 +224,10 @@ function encodeMeta(meta: ConversationMeta): string {
   return Buffer.from(JSON.stringify([meta.title, meta.cwd, meta.startedByAgent ? 1 : 0])).toString('base64url');
 }
 
-function decodeCursorMeta(cursor: Cursor | undefined, cursorTag: string): ConversationMeta | null {
+function decodeCheckpoint(cursor: Cursor | undefined, cursorTag: string): {
+  meta: ConversationMeta;
+  size: number | null;
+} | null {
   if (typeof cursor !== 'string') return null;
   const parts = cursor.split(':');
   if (parts.length < 7 || parts[2] !== cursorTag) return null;
@@ -231,15 +237,48 @@ function decodeCursorMeta(cursor: Cursor | undefined, cursorTag: string): Conver
     const title = typeof parsed[0] === 'string' ? parsed[0] : null;
     const cwd = typeof parsed[1] === 'string' ? parsed[1] : null;
     const startedByAgent = parsed[2] === 1 || parsed[2] === true;
-    return { title, cwd, startedByAgent };
+    const size = Number(parts[4]);
+    return {
+      meta: { title, cwd, startedByAgent },
+      size: /^\d+$/.test(parts[4]!) && Number.isSafeInteger(size) ? size : null,
+    };
   } catch {
     // Unrecognized legacy or corrupt cursor metadata cannot be reused.
     return null;
   }
 }
 
-function fileFingerprint(stat: Stats): string {
-  return `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${stat.ino}`;
+function transcriptDigest(buffer: Buffer): string {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+function sameFile(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function sameRevision(a: Stats, b: Stats): boolean {
+  return sameFile(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+function transcriptStat(path: string): Stats {
+  try {
+    return statSync(path);
+  } catch (error) {
+    throw new RetryableSourceReadError(path, 'Antigravity transcript is unavailable', { cause: error });
+  }
+}
+
+function readStablePrefix(path: string, before: Stats, size = before.size): Buffer {
+  let buffer: Buffer;
+  try {
+    buffer = readFileSync(path).subarray(0, size);
+  } catch (error) {
+    throw new RetryableSourceReadError(path, 'Antigravity transcript is unavailable', { cause: error });
+  }
+  if (!sameRevision(before, transcriptStat(path)) || buffer.length !== size) {
+    throw new RetryableSourceReadError(path, 'Antigravity transcript changed during indexing');
+  }
+  return buffer;
 }
 
 // mtime + ctime + size + inode + encoded metadata so a rewrite or summary
@@ -624,28 +663,29 @@ function createProvider(product: Product, {
       }
       const key = normalize(file);
       const priorKey = prior ? normalize(prior.jsonlPath) : null;
-      const priorMeta = decodeCursorMeta(
-        ctx.previousCursor?.(key)
+      const priorCursor = ctx.previousCursor?.(key)
         ?? ctx.lastCursor(key)
-        ?? (priorKey && priorKey !== key ? (ctx.previousCursor?.(priorKey) ?? ctx.lastCursor(priorKey)) : null),
-        product.cursorTag,
-      );
+        ?? (priorKey && priorKey !== key ? (ctx.previousCursor?.(priorKey) ?? ctx.lastCursor(priorKey)) : null);
+      const previous = decodeCheckpoint(priorCursor, product.cursorTag);
       const meta = summariesResult.ok
         ? (summariesResult.summaries.get(entry.name) ?? NO_META)
-        : (priorMeta ?? NO_META);
+        : (previous?.meta ?? NO_META);
       const cursor = cursorFor(stat, meta, product.cursorTag);
       if (ctx.lastCursor(key) === cursor) {
         live.add(id);
         continue;
       }
 
-      let validation: TranscriptValidation;
+      // Bind the validated prefix to the cursor sampled before the read.
+      // Keep only its digest in the plan, not every session's transcript.
+      let buffer: Buffer;
       try {
-        validation = validateTranscriptBuffer(readFileSync(file));
+        buffer = readStablePrefix(file, stat);
       } catch (error) {
         ctx.reportIncompleteInventory?.(sourceInventoryIssue(file, error));
         continue;
       }
+      const validation = validateTranscriptBuffer(buffer);
       if (!validation.ok) {
         ctx.reportIncompleteInventory?.(sourceInventoryIssue(file, validation.reason));
         continue;
@@ -660,7 +700,12 @@ function createProvider(product: Product, {
           ...meta,
           conversationId: entry.name,
           path: file,
-          expectedFingerprint: fileFingerprint(stat),
+          stat,
+          digest: transcriptDigest(buffer),
+          // A short snapshot may be an in-progress rewrite of indexed history.
+          allowGrowth: previous?.size == null
+            ? prior === undefined && priorCursor === null
+            : stat.size >= previous.size,
           currentCursor: cursor,
         } satisfies TranscriptUnitMeta,
         retractSessionIds: [id],
@@ -676,33 +721,24 @@ function createProvider(product: Product, {
 
   function* parse(unit: IndexUnit, _cursor: Cursor): Generator<TranscriptRecord, Cursor> {
     const meta = unit.meta as TranscriptUnitMeta;
-    const assertStable = (): Stats => {
-      let current: Stats;
-      try {
-        current = statSync(meta.path);
-      } catch (error) {
-        throw new RetryableSourceReadError(meta.path, 'Antigravity transcript is unavailable', { cause: error });
-      }
-      if (fileFingerprint(current) !== meta.expectedFingerprint) {
-        throw new RetryableSourceReadError(meta.path, 'Antigravity transcript changed during indexing');
-      }
-      return current;
-    };
-    const before = assertStable();
-    let buffer: Buffer;
-    try {
-      buffer = readFileSync(meta.path);
-    } catch (error) {
-      assertStable();
-      throw new RetryableSourceReadError(meta.path, 'Antigravity transcript is unavailable', { cause: error });
+    const before = transcriptStat(meta.path);
+    // The two reads must each be stable. Growth between them is safe only
+    // if the same file still has the validated prefix and no cached tail is lost.
+    const grew = meta.allowGrowth && sameFile(before, meta.stat) && before.size > meta.stat.size;
+    if (!grew && !sameRevision(before, meta.stat)) {
+      throw new RetryableSourceReadError(meta.path, 'Antigravity transcript changed during indexing');
     }
-    assertStable();
+    const buffer = readStablePrefix(meta.path, before, meta.stat.size);
+    if (transcriptDigest(buffer) !== meta.digest) {
+      throw new RetryableSourceReadError(meta.path, 'Antigravity transcript changed during indexing');
+    }
     const validation = validateTranscriptBuffer(buffer);
     if (!validation.ok) {
       throw new RetryableSourceReadError(meta.path, validation.reason);
     }
     yield* projectedRecords({ ...meta, lines: validation.lines }, unit.sessionId, product.name);
-    return cursorFor(before, meta, product.cursorTag);
+    // A later append must still schedule this session on the next refresh.
+    return meta.currentCursor;
   }
 
   function raw(input: RawLookup): RawRecord | null {
