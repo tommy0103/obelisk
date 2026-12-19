@@ -2752,3 +2752,74 @@ test('main process watches all configured providerRoots.codex roots, honors CODE
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('settings:set rejects invalid or sparse retiredProviders before touching or preserving settings.json', async () => {
+  const originalHome = process.env.HOME;
+  const originalProfile = process.env.USERPROFILE;
+  const home = makeTempDir('obelisk-main-retired-validation-');
+  const obeliskDir = join(home, '.obelisk');
+  const settingsPath = join(obeliskDir, 'settings.json');
+  mkdirSync(obeliskDir, { recursive: true });
+  writeFileSync(join(obeliskDir, 'obelisk.sqlite'), '');
+  const corruptText = '{ "editorScheme": "broken"';
+  writeFileSync(settingsPath, corruptText);
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+
+  const ipcHandlers = new Map();
+  class FakeDatabase {
+    function() {}
+    pragma() {}
+    exec() {}
+    close() {}
+    prepare() {
+      return { get: () => null, all: () => [], run: () => ({}) };
+    }
+  }
+  class FakeBrowserWindow {
+    constructor() {
+      this.webContents = { on() {}, setWindowOpenHandler() {}, getURL() { return ''; }, setZoomLevel() {}, openDevTools() {}, send() {} };
+    }
+    loadFile() {}
+    on() {}
+    loadURL() {}
+    close() {}
+    static getAllWindows() { return []; }
+    static fromWebContents() { return null; }
+  }
+  const restore = registerMocks([
+    [ELECTRON_URL, {
+      namedExports: electronNamespace({
+        BrowserWindow: FakeBrowserWindow,
+        ipcMain: { handle(channel, handler) { ipcHandlers.set(channel, handler); } },
+      }),
+    }],
+    [DATABASE_URL, { defaultExport: FakeDatabase }],
+    [WATCHER_URL, { namedExports: noopWatcher() }],
+    [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
+    [INDEXER_SERVICE_URL, {
+      namedExports: {
+        createIndexerService: () => ({ start() {}, stop() {}, idle: async () => {}, runBuildNow: () => Promise.resolve() }),
+      },
+    }],
+    [INDEXER_WORKER_URL, { namedExports: defaultIndexerWorkerClient() }],
+  ]);
+
+  try {
+    await importMain();
+    for (const invalid of [new Array(1), 'hermes', [''], ['   '], [123]]) {
+      await assert.rejects(
+        () => ipcHandlers.get('settings:set')(null, 'retiredProviders', invalid),
+        /retiredProviders/,
+      );
+    }
+    assert.equal(readFileSync(settingsPath, 'utf8'), corruptText);
+    const backups = readdirSync(obeliskDir).filter((name) => name.startsWith('settings.json.corrupt-'));
+    assert.deepEqual(backups, []);
+  } finally {
+    restore();
+    restoreEnvVar('HOME', originalHome);
+    restoreEnvVar('USERPROFILE', originalProfile);
+    rmSync(home, { recursive: true, force: true });
+  }
+});

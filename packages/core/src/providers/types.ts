@@ -380,6 +380,10 @@ export interface WatchTarget {
 /** Complete adapter interface used by every indexing and presentation caller. */
 export interface ProviderAdapter extends Provider {
   readonly descriptor: ProviderDescriptor;
+  /** True when the provider is explicitly retired via settings.retiredProviders. */
+  readonly retired?: boolean;
+  /** Configured watch paths captured before retirement suppresses watchTargets(). */
+  readonly retiredWatchPaths?: readonly string[];
   /** Optional index semantics marker; absence forces one provider-owned replay. */
   readonly indexVersionMarker?: string;
   /**

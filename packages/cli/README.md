@@ -56,6 +56,18 @@ or index default source roots while the settings are unknown. Correct the
 reported settings read failure, then retry; no permission or configuration is
 changed automatically.
 
+### Retiring providers
+
+Set `"retiredProviders": ["hermes"]` (or any list of built-in provider IDs) in
+the same `settings.json` to stop indexing and watching those providers' source
+directories. Already indexed sessions for retired providers remain searchable,
+including after `obelisk --build` or a desktop rebuild. Messages that were never
+indexed are not preserved, and `raw()` cannot read a source that has been
+removed. Remove a provider ID from `retiredProviders` (or set it to `[]` or
+remove the key) to resume indexing and missing-source diagnostics. Start a new
+CLI process or restart the desktop background service after changing the
+setting.
+
 ### Agent skill
 
 `obelisk install` installs the separate docs-only agent skill from

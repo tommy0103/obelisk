@@ -1082,3 +1082,89 @@ for (const force of [false, true]) {
     db.close();
   });
 }
+
+test('desktop replacement retains retired provider history and schedules old checkpoints for replay', () => {
+  const home = makeTempDir('obelisk-app-retired-providers-');
+  const claudeDir = join(home, '.claude');
+  const oldPath = join(home, 'old.sqlite');
+  const newPath = join(home, 'replacement.sqlite');
+  const options = { claudeDir, DatabaseImpl: TestDatabase, providerSettings: { retiredProviders: ['hermes', 'codex'] } };
+  buildIndex({ ...options, dbPath: oldPath });
+  const old = new TestDatabase(oldPath);
+  old.prepare('INSERT INTO sessions (id,source,jsonl_path) VALUES (?,?,?)')
+    .run('hermes:old', 'hermes', join(home, 'missing', 'state.db'));
+  old.prepare('INSERT INTO messages (uuid,session_id,type,role,text,source) VALUES (?,?,?,?,?,?)')
+    .run('hermes-message', 'hermes:old', 'user', 'user', 'retainedhermesword', 'hermes');
+  old.prepare('INSERT INTO summaries (id,session_id,content,source) VALUES (?,?,?,?)')
+    .run('hermes-summary', 'hermes:old', 'summary', 'hermes');
+  old.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,?,?)')
+    .run('hermes-unit:hermes:old', 1, 1, 'legacy-cursor');
+
+  old.prepare('INSERT INTO sessions (id,source,jsonl_path) VALUES (?,?,?)')
+    .run('codex:old', 'codex', join(home, 'missing', 'codex.jsonl'));
+  old.prepare('INSERT INTO messages (uuid,session_id,type,role,text,source) VALUES (?,?,?,?,?,?)')
+    .run('codex-message', 'codex:old', 'user', 'user', 'retainedcodexword', 'codex');
+  old.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,?,?)')
+    .run(join(home, 'missing', 'codex.jsonl'), 1, 1, '1:1');
+  old.close();
+  const result = buildIndex({ ...options, dbPath: newPath, preserveDbPath: oldPath, force: true });
+  assert.equal(result.complete, true);
+  const db = new TestDatabase(newPath);
+  assert.equal(db.prepare('SELECT id FROM sessions WHERE id=?').get('hermes:old').id, 'hermes:old');
+  assert.equal(db.prepare('SELECT uuid FROM messages_fts WHERE messages_fts MATCH ?').get('retainedhermesword').uuid, 'hermes-message');
+  assert.equal(db.prepare('SELECT content FROM summaries WHERE id=?').get('hermes-summary').content, 'summary');
+  const checkpoint = db.prepare('SELECT cursor,replay_required FROM index_state WHERE jsonl_path=?').get('hermes-unit:hermes:old');
+  assert.equal(checkpoint.cursor, 'legacy-cursor');
+  assert.equal(checkpoint.replay_required, 1);
+
+  assert.equal(db.prepare('SELECT id FROM sessions WHERE id=?').get('codex:old').id, 'codex:old');
+  assert.equal(db.prepare('SELECT uuid FROM messages_fts WHERE messages_fts MATCH ?').get('retainedcodexword').uuid, 'codex-message');
+  db.close();
+});
+
+test('desktop buildIndex omits existing JSONL watchHints for retired Claude provider', () => {
+  const home = makeTempDir('obelisk-app-retired-watch-hints-');
+  const claudeDir = join(home, '.claude');
+  const projectDir = join(claudeDir, 'projects', 'demo-proj');
+  mkdirSync(projectDir, { recursive: true });
+  const jsonlPath = join(projectDir, '11111111-1111-4111-8111-111111111111.jsonl');
+  writeFileSync(jsonlPath, `${JSON.stringify({
+    type: 'user',
+    uuid: 'u-1',
+    sessionId: '11111111-1111-4111-8111-111111111111',
+    timestamp: '2026-01-01T00:00:00.000Z',
+    message: { role: 'user', content: 'claude watch hint check' },
+  })}\n`);
+  const dbPath = join(home, 'index.sqlite');
+  const isolatedRoots = { claude: claudeDir };
+  const active = buildIndex({
+    dbPath,
+    claudeDir,
+    DatabaseImpl: TestDatabase,
+    providerSettings: { providerRoots: isolatedRoots },
+  });
+  assert.equal(active.complete, true);
+  assert.ok(active.watchHints.includes(jsonlPath));
+
+  const retired = buildIndex({
+    dbPath,
+    claudeDir,
+    DatabaseImpl: TestDatabase,
+    providerSettings: { providerRoots: isolatedRoots, retiredProviders: ['claude'] },
+  });
+  assert.equal(retired.complete, true);
+  assert.equal(retired.watchHints.includes(jsonlPath), false);
+
+  // Legacy Claude sessions with NULL source must also be treated as retired Claude.
+  const legacyDb = new TestDatabase(dbPath);
+  legacyDb.prepare('UPDATE sessions SET source = NULL').run();
+  legacyDb.close();
+  const retiredLegacy = buildIndex({
+    dbPath,
+    claudeDir,
+    DatabaseImpl: TestDatabase,
+    providerSettings: { providerRoots: isolatedRoots, retiredProviders: ['claude'] },
+  });
+  assert.equal(retiredLegacy.complete, true);
+  assert.equal(retiredLegacy.watchHints.includes(jsonlPath), false);
+});

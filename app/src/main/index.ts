@@ -38,6 +38,7 @@ import {
   warnLegacyStorageIgnored,
 } from '../../../packages/core/src/paths.ts';
 import {
+  assertValidPersistedSetting,
   buildSourceCatalog,
   setPersistedSetting,
   type ProviderSourceIssue,
@@ -794,6 +795,7 @@ ipcMain.handle('settings:get', async () => {
 // updateLifecycle still tracks queued saves immediately so update cleanup waits for them.
 let settingsWriteTail: Promise<unknown> = Promise.resolve();
 ipcMain.handle('settings:set', (_, key, value) => updateLifecycle.mutate(() => {
+  assertValidPersistedSetting(key, value);
   const write = settingsWriteTail.then(async () => {
     const currentRead = readPersistedProviderSettings(SETTINGS_PATH);
     const persisted = loadPersistedSettings(currentRead);

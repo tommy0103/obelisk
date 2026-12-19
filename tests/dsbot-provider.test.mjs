@@ -488,6 +488,144 @@ test('dsbot stays enabled when an invalid deepseek root shares its default physi
   }
 });
 
+test('retiring deepseek or dsbot on the same physical root preserves deepseek ownership and history without hijacking', () => {
+  const dir = makeTempDir('obelisk-dsbot-deepseek-same-root-retire-');
+  const fakeHome = join(dir, 'home');
+  const sharedSessions = join(dir, 'shared-sessions');
+  const separateDsbot = join(dir, 'separate-dsbot-sessions');
+  const baseRoots = Object.fromEntries(
+    createBuiltinProviderRegistry().catalog()
+      .filter((provider) => provider.id !== 'deepseek' && provider.id !== 'dsbot')
+      .map((provider) => [provider.id, join(dir, 'unused-roots', provider.id)]),
+  );
+  cpSync(FIXTURES_ROOT, sharedSessions, { recursive: true });
+  cpSync(FIXTURES_ROOT, separateDsbot, { recursive: true });
+
+  const priorDshHome = process.env.DSH_HOME;
+  delete process.env.DSH_HOME;
+  try {
+    const dbPath = join(dir, 'shared-root.sqlite');
+    const sameRootSettings = { providerRoots: { deepseek: sharedSessions, dsbot: sharedSessions } };
+    const initialRuntime = createConfiguredBuiltinProviderRuntime(sameRootSettings, { homeDir: fakeHome, baseRoots });
+    assert.equal(buildAppIndex({ dbPath, DatabaseImpl: TestDatabase, providerRegistry: initialRuntime.registry, force: true }).complete, true);
+    const db0 = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(db0.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'deepseek'").get().count, 2);
+      assert.equal(db0.prepare("SELECT count(*) AS count FROM messages WHERE source = 'deepseek'").get().count, 16);
+      assert.equal(db0.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'dsbot'").get().count, 0);
+    } finally {
+      db0.close();
+    }
+
+    // 1. Retire deepseek while dsbot points to the exact same physical root:
+    // dsbot must remain deduplicated/disabled and never hijack deepseek's history.
+    const deepseekRetiredRuntime = createConfiguredBuiltinProviderRuntime(
+      { ...sameRootSettings, retiredProviders: ['deepseek'] },
+      { homeDir: fakeHome, baseRoots },
+    );
+    assert.equal(deepseekRetiredRuntime.registry.get('dsbot')?.descriptor.requiresExplicitRoot, true);
+    assert.deepEqual(deepseekRetiredRuntime.registry.get('deepseek')?.watchTargets(sharedSessions), []);
+    for (const force of [false, true]) {
+      assert.equal(buildAppIndex({ dbPath, DatabaseImpl: TestDatabase, providerRegistry: deepseekRetiredRuntime.registry, force }).complete, true);
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        assert.equal(db.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'deepseek'").get().count, 2);
+        assert.equal(db.prepare("SELECT count(*) AS count FROM messages WHERE source = 'deepseek'").get().count, 16);
+        assert.equal(db.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'dsbot'").get().count, 0);
+        assert.equal(db.prepare("SELECT count(*) AS count FROM messages WHERE source = 'dsbot'").get().count, 0);
+      } finally {
+        db.close();
+      }
+    }
+
+    // 2. Switch to retiring dsbot while deepseek is active on the same shared root:
+    // deepseek continues indexing its 2 sessions / 16 messages cleanly.
+    const dsbotRetiredRuntime = createConfiguredBuiltinProviderRuntime(
+      { ...sameRootSettings, retiredProviders: ['dsbot'] },
+      { homeDir: fakeHome, baseRoots },
+    );
+    assert.equal(buildAppIndex({ dbPath, DatabaseImpl: TestDatabase, providerRegistry: dsbotRetiredRuntime.registry, force: true }).complete, true);
+    const db2 = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(db2.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'deepseek'").get().count, 2);
+      assert.equal(db2.prepare("SELECT count(*) AS count FROM messages WHERE source = 'deepseek'").get().count, 16);
+    } finally {
+      db2.close();
+    }
+
+    // 3. Separate physical roots: retiring one leaves the other active and retains retired history.
+    const separateDbPath = join(dir, 'separate-roots.sqlite');
+    const separateSettings = { providerRoots: { deepseek: sharedSessions, dsbot: separateDsbot } };
+    const sepInitial = createConfiguredBuiltinProviderRuntime(separateSettings, { homeDir: fakeHome, baseRoots });
+    assert.equal(buildAppIndex({ dbPath: separateDbPath, DatabaseImpl: TestDatabase, providerRegistry: sepInitial.registry, force: true }).complete, true);
+
+    const sepDeepseekRetired = createConfiguredBuiltinProviderRuntime(
+      { ...separateSettings, retiredProviders: ['deepseek'] },
+      { homeDir: fakeHome, baseRoots },
+    );
+    assert.equal(sepDeepseekRetired.registry.get('dsbot')?.descriptor.requiresExplicitRoot, undefined);
+    assert.equal(buildAppIndex({ dbPath: separateDbPath, DatabaseImpl: TestDatabase, providerRegistry: sepDeepseekRetired.registry, force: true }).complete, true);
+    const sepDb1 = new DatabaseSync(separateDbPath, { readOnly: true });
+    try {
+      assert.equal(sepDb1.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'deepseek'").get().count, 2);
+      assert.equal(sepDb1.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'dsbot'").get().count, 2);
+    } finally {
+      sepDb1.close();
+    }
+
+    const sepBothRetired = createConfiguredBuiltinProviderRuntime(
+      { ...separateSettings, retiredProviders: ['deepseek', 'dsbot'] },
+      { homeDir: fakeHome, baseRoots },
+    );
+    assert.equal(buildAppIndex({ dbPath: separateDbPath, DatabaseImpl: TestDatabase, providerRegistry: sepBothRetired.registry, force: true }).complete, true);
+    const sepDb2 = new DatabaseSync(separateDbPath, { readOnly: true });
+    try {
+      assert.equal(sepDb2.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'deepseek'").get().count, 2);
+      assert.equal(sepDb2.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'dsbot'").get().count, 2);
+    } finally {
+      sepDb2.close();
+    }
+
+    // 4. Independent dsbot root -> merge onto shared root with deepseek while retiring dsbot:
+    // deepseek must not retract retired dsbot sessions via the shared index_state checkpoint.
+    const mergedDbPath = join(dir, 'merged-retire-dsbot.sqlite');
+    const emptyDeepseek = join(dir, 'empty-deepseek-initial');
+    mkdirSync(emptyDeepseek, { recursive: true });
+    const initialDsbotOnly = createConfiguredBuiltinProviderRuntime(
+      { providerRoots: { deepseek: emptyDeepseek, dsbot: sharedSessions } },
+      { homeDir: fakeHome, baseRoots },
+    );
+    assert.equal(buildAppIndex({ dbPath: mergedDbPath, DatabaseImpl: TestDatabase, providerRegistry: initialDsbotOnly.registry, force: true }).complete, true);
+    const merged0 = new DatabaseSync(mergedDbPath, { readOnly: true });
+    try {
+      assert.equal(merged0.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'dsbot'").get().count, 2);
+      assert.equal(merged0.prepare("SELECT count(*) AS count FROM messages WHERE source = 'dsbot'").get().count, 16);
+    } finally {
+      merged0.close();
+    }
+
+    const mergedRetireDsbot = createConfiguredBuiltinProviderRuntime(
+      { providerRoots: { deepseek: sharedSessions, dsbot: sharedSessions }, retiredProviders: ['dsbot'] },
+      { homeDir: fakeHome, baseRoots },
+    );
+    for (const force of [false, true]) {
+      assert.equal(buildAppIndex({ dbPath: mergedDbPath, DatabaseImpl: TestDatabase, providerRegistry: mergedRetireDsbot.registry, force }).complete, true);
+      const mergedDb = new DatabaseSync(mergedDbPath, { readOnly: true });
+      try {
+        assert.equal(mergedDb.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'dsbot'").get().count, 2);
+        assert.equal(mergedDb.prepare("SELECT count(*) AS count FROM messages WHERE source = 'dsbot'").get().count, 16);
+        assert.equal(mergedDb.prepare("SELECT count(*) AS count FROM sessions WHERE source = 'deepseek'").get().count, 2);
+        assert.equal(mergedDb.prepare("SELECT count(*) AS count FROM messages WHERE source = 'deepseek'").get().count, 16);
+      } finally {
+        mergedDb.close();
+      }
+    }
+  } finally {
+    if (priorDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = priorDshHome;
+  }
+});
+
 test('deepseek v5->v6 marker replay backfills relayed messages while preserving dsbot sessions', () => {
   const dir = makeTempDir('obelisk-dsbot-v5-v6-');
   const dshDir = join(dir, 'dsh-sessions');

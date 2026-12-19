@@ -1073,6 +1073,65 @@ test('claude migration: custom single-root pre-v7 bare IDs migrate atomically (i
   }
 });
 
+test('claude migration: retiring claude before v8 migration does not publish v8 marker until un-retired', () => {
+  const home = makeTempDir('obelisk-claude-retire-before-migrate-');
+  const customA = join(home, 'profiles', 'work');
+  const customB = join(home, 'profiles', 'second');
+  const mainA = copyRealFixture(customA);
+
+  const obeliskDir = join(home, '.obelisk');
+  mkdirSync(obeliskDir, { recursive: true });
+  const dbPath = join(obeliskDir, 'obelisk.sqlite');
+  const seedDb = new DatabaseSync(dbPath);
+  seedDb.exec(SCHEMA);
+  seedDb.prepare(`
+    INSERT INTO sessions (id, title, project, started_at, ended_at, message_count, jsonl_path, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'claude')
+  `).run(REAL_SID, 'obelisk fixture capture', REAL_SLUG, REAL_FIXTURE_USER.timestamp, REAL_FIXTURE_USER.timestamp, 1, mainA);
+  seedDb.prepare(`
+    INSERT INTO messages (uuid, session_id, type, timestamp, role, text, content_type, is_meta, visibility, is_sidechain, source)
+    VALUES (?, ?, 'user', ?, 'user', ?, 'text', 0, 'visible', 0, 'claude')
+  `).run(REAL_FIXTURE_USER.uuid, REAL_SID, REAL_FIXTURE_USER.timestamp, REAL_FIXTURE_USER.message.content);
+  seedDb.prepare(`
+    INSERT INTO memories (id, session_id, project, path, summary, created_at)
+    VALUES ('mem-1', ?, ?, 'notes/work.md', 'remember custom root work', '2026-09-14T18:10:00.000Z')
+  `).run(REAL_SID, REAL_SLUG);
+  seedDb.prepare("INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__claude_canonical_transcript_v6__', 1, 0)").run();
+  seedDb.prepare('INSERT INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, 1, 4, ?)')
+    .run(mainA, checkpointFor(mainA));
+  seedDb.close();
+
+  copyRealFixture(customB);
+  writeSettings(home, {
+    providerRoots: { claude: [customA, customB] },
+    retiredProviders: ['claude'],
+  });
+  const retiredBuild = runCli(['--build'], { home });
+  assert.equal(retiredBuild.status, 0, retiredBuild.stderr + retiredBuild.stdout);
+
+  const dbDuringRetire = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(dbDuringRetire.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get(CLAUDE_CANONICAL_TRANSCRIPT_MARKER), undefined);
+  assert.equal(dbDuringRetire.prepare('SELECT session_id FROM memories WHERE id = ?').get('mem-1').session_id, REAL_SID);
+  dbDuringRetire.close();
+
+  // Un-retire claude and rebuild: v8 marker and legacy ID + memory migration must run now.
+  writeSettings(home, {
+    providerRoots: { claude: [customA, customB] },
+    retiredProviders: [],
+  });
+  const resumedBuild = runCli(['--build'], { home });
+  assert.equal(resumedBuild.status, 0, resumedBuild.stderr + resumedBuild.stdout);
+
+  const expectedSidA = canonicalSessionId(REAL_SID, rootTagFor(customA, join(home, '.claude')));
+  const expectedSidB = canonicalSessionId(REAL_SID, rootTagFor(customB, join(home, '.claude')));
+  const dbAfterResume = new DatabaseSync(dbPath, { readOnly: true });
+  const sessionIds = dbAfterResume.prepare("SELECT id FROM sessions WHERE source='claude' ORDER BY id").all().map((r) => r.id);
+  assert.deepEqual(sessionIds, [expectedSidA, expectedSidB].sort());
+  assert.equal(dbAfterResume.prepare('SELECT session_id FROM memories WHERE id = ?').get('mem-1').session_id, expectedSidA);
+  assert.ok(dbAfterResume.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get(CLAUDE_CANONICAL_TRANSCRIPT_MARKER));
+  dbAfterResume.close();
+});
+
 test('claude migration: default root upgrading to explicit array keeps bare IDs intact', () => {
   const home = makeTempDir('obelisk-claude-default-upgrade-');
   const defaultRoot = join(home, '.claude');
