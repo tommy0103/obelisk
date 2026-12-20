@@ -1796,7 +1796,7 @@ export function createMinimaxProvider({
       const targetRoot = resolveMinimaxRoot(configuredRoot, homeDir);
       const targetSqlite = join(targetRoot, 'v2', 'sqlite', 'runtime-state.sqlite');
       return [
-        { kind: 'tree', path: join(targetRoot, 'v2', 'sessions'), fileNames: ['manifest.json', 'messages.jsonl'] },
+        { kind: 'tree', path: join(targetRoot, 'v2', 'sessions'), filter: /^(?:manifest\.json|messages\.jsonl)$/ },
         { kind: 'file', path: targetSqlite },
         { kind: 'file', path: `${targetSqlite}-wal` },
       ] satisfies WatchTarget[];

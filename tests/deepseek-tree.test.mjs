@@ -181,7 +181,7 @@ for (const style of ['absolute', 'tilde-slash', 'tilde-backslash', 'relative', '
       process.env.DSH_HOME = value;
       const provider = createDeepseekProvider();
       assert.equal(provider.descriptor.defaultRoot, sessions);
-      assert.deepEqual(provider.watchTargets(provider.descriptor.defaultRoot), [{ kind: 'tree', path: sessions }]);
+      assert.deepEqual(provider.watchTargets(provider.descriptor.defaultRoot), [{ kind: 'tree', path: sessions, filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ }]);
       const issues = [];
       const units = provider.discover({ lastCursor: () => null, reportIncompleteInventory: issue => issues.push(issue) });
       assert.deepEqual(issues, []);

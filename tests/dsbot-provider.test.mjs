@@ -95,7 +95,7 @@ test('createDsBotProvider exposes dsbot defaults and ignores DSH_HOME', () => {
     assert.equal(provider.descriptor.defaultRoot, join(homedir(), '.ds-bot', 'sessions'));
     assert.equal(provider.indexVersionMarker, '__dsbot_canonical_transcript_v1__');
     assert.deepEqual(provider.watchTargets(provider.descriptor.defaultRoot), [
-      { kind: 'tree', path: provider.descriptor.defaultRoot },
+      { kind: 'tree', path: provider.descriptor.defaultRoot, filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
     ]);
   } finally {
     if (prior === undefined) delete process.env.DSH_HOME;

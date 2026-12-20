@@ -901,7 +901,7 @@ test('fault tolerance: corrupt or busy database does not tombstone prior session
   assert.match(busyIssues[0].error, /busy|locked|unreadable/i);
 });
 
-test('watchTargets() includes db, wal and channel db fileNames without shm', () => {
+test('watchTargets() declares stateless RegExp filter for db, wal and channel db without shm or non-enumerable closures', () => {
   const home = makeTempDir('opencode-watch-');
   const dir = join(home, 'data');
   mkdirSync(dir, { recursive: true });
@@ -917,10 +917,13 @@ test('watchTargets() includes db, wal and channel db fileNames without shm', () 
 
   assert.equal(fileTargets.some(t => t.path.endsWith('opencode.db-shm')), false);
   assert.ok(treeTargets.length > 0);
-  assert.ok(treeTargets[0].fileNames.includes('opencode.db'));
-  assert.ok(treeTargets[0].matches('opencode-dev.db'));
-  assert.ok(treeTargets[0].matches('opencode-dev.db-wal'));
-  assert.equal(treeTargets[0].matches('opencode.db-shm'), false);
+  assert.equal(Object.getOwnPropertyDescriptor(treeTargets[0], 'matches'), undefined);
+  assert.ok(treeTargets[0].filter instanceof RegExp);
+  assert.ok(treeTargets[0].filter.test('opencode.db'));
+  assert.ok(treeTargets[0].filter.test('opencode.db-wal'));
+  assert.ok(treeTargets[0].filter.test('opencode-dev.db'));
+  assert.ok(treeTargets[0].filter.test('opencode-dev.db-wal'));
+  assert.equal(treeTargets[0].filter.test('opencode.db-shm'), false);
 });
 
 test('parses real captured OpenCode V1 and V2 store rows from fixtures', () => {
@@ -1623,11 +1626,12 @@ test('P2-9: OPENCODE_DB absolute path configures symmetric watchTargets, and new
     const dirTargets = standardProvider.watchTargets(dir);
     const treeTarget = dirTargets.find(t => t.kind === 'tree');
     assert.ok(treeTarget);
-    assert.ok(typeof treeTarget.matches === 'function');
-    assert.equal(treeTarget.matches('opencode-dev.db'), true);
-    assert.equal(treeTarget.matches('opencode-dev.db-wal'), true);
-    assert.equal(treeTarget.matches('opencode-dev.db-shm'), false);
-    assert.equal(treeTarget.matches('random.txt'), false);
+    assert.ok(treeTarget.filter instanceof RegExp);
+    assert.equal(Object.getOwnPropertyDescriptor(treeTarget, 'matches'), undefined);
+    assert.equal(treeTarget.filter.test('opencode-dev.db'), true);
+    assert.equal(treeTarget.filter.test('opencode-dev.db-wal'), true);
+    assert.equal(treeTarget.filter.test('opencode-dev.db-shm'), false);
+    assert.equal(treeTarget.filter.test('random.txt'), false);
   } finally {
     if (prevEnv !== undefined) process.env.OPENCODE_DB = prevEnv; else delete process.env.OPENCODE_DB;
   }

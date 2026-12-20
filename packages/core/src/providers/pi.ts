@@ -13,6 +13,7 @@ import {
 } from 'node:path';
 
 import {
+  TRANSCRIPT_FILE_FILTER,
   getTextLimit,
   normalizeObservedCwd,
   projectSlugFromPath,
@@ -1647,7 +1648,7 @@ export function createPiFamilyProvider({
     watchTargets: (configuredRoot) => {
       if (rootResolution.requiresExplicitRoot) return [];
       const absolute = configuredAbsolutePath(configuredRoot, homedir());
-      return absolute === null ? [] : [{ kind: 'tree', path: absolute }];
+      return absolute === null ? [] : [{ kind: 'tree', path: absolute, filter: TRANSCRIPT_FILE_FILTER }];
     },
     discover(ctx: DiscoverContext): IndexUnit[] {
       if (rootResolution.requiresExplicitRoot) {

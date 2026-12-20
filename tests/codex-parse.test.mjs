@@ -813,8 +813,8 @@ test('codex provider discovers, watches, and reads archived sessions', () => {
 
   assert.deepEqual(units.map(unit => unit.key), [path]);
   assert.deepEqual(provider.watchTargets(root), [
-    { kind: 'tree', path: join(root, 'sessions') },
-    { kind: 'tree', path: archiveDir },
+    { kind: 'tree', path: join(root, 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
+    { kind: 'tree', path: archiveDir, filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
     { kind: 'file', path: join(root, 'session_index.jsonl') },
   ]);
   const raw = provider.raw({

@@ -9,7 +9,8 @@
   },
   "include": [
     "src/**/*.ts",
-    "../core/src/**/*.ts"
+    "../core/src/**/*.ts",
+    "../adaptive-watcher/src/**/*.ts"
   ],
   "exclude": [
     "../core/src/runtime.ts"

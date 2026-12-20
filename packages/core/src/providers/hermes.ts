@@ -1217,10 +1217,10 @@ export function createHermesProvider({
       const targets: WatchTarget[] = [
         { kind: 'file', path: join(home, STORE_FILE) },
         { kind: 'file', path: join(home, WAL_FILE) },
-        // The caller forwards these store files from the profiles tree and promotes active ones
-        // to its bounded poller. This also covers profiles created after the watcher starts,
-        // without synchronously enumerating the directory on Electron's main thread.
-        { kind: 'tree', path: profilesDir, fileNames: [STORE_FILE, WAL_FILE] },
+        // The watcher matches profile database stores (`state.db` / `state.db-wal`) under the
+        // profiles tree and promotes active stores into bounded hot polling without enumerating
+        // directories synchronously on Electron's main thread.
+        { kind: 'tree', path: profilesDir, filter: /^state\.db(?:-wal)?$/ },
       ];
       // `state.db-shm` is deliberately absent: SQLite rewrites it on every read, so declaring it
       // would only produce events that carry no new rows.

@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
@@ -49,4 +49,11 @@ test('build:core emits an importable package with its schema resource', async ()
   assert.equal(assembled.sessions[0].session.turns[0].steps[0].content, 'hello');
   assert.deepEqual(usf.validateUsf(assembled.sessions[0].session), []);
   assert.deepEqual(usf.validateUsf(usf.publishedUsf(assembled.sessions[0].session), { profile: 'published' }), []);
+
+  // Self-contained flat dist layout vendors _adaptive-watcher and rewrites relative declaration specifiers.
+  assert.ok(existsSync(join(coreDist, '_adaptive-watcher', 'index.js')), 'compiled Core is missing vendored _adaptive-watcher/index.js');
+  assert.ok(existsSync(join(coreDist, '_adaptive-watcher', 'index.d.ts')), 'compiled Core is missing vendored _adaptive-watcher/index.d.ts');
+  const typesDts = readFileSync(join(coreDist, 'providers', 'types.d.ts'), 'utf8');
+  assert.equal(typesDts.includes('adaptive-watcher/src/'), false, 'compiled types.d.ts must not leak source-tree adaptive-watcher paths');
+  assert.ok(typesDts.includes('../_adaptive-watcher/index.js'), 'compiled types.d.ts must reference vendored _adaptive-watcher');
 });

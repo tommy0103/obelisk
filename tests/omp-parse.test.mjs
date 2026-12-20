@@ -61,7 +61,7 @@ test('OMP provider defaults to the OMP session root and rejects relative overrid
   assert.equal(provider.descriptor.id, 'omp');
   assert.equal(provider.descriptor.name, 'OMP');
   assert.deepEqual(provider.watchTargets(provider.descriptor.defaultRoot), [
-    { kind: 'tree', path: join(home, '.omp', 'agent', 'sessions') },
+    { kind: 'tree', path: join(home, '.omp', 'agent', 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
   ]);
 
   const unresolved = createOmpProvider({ rootDir: 'relative-sessions', homeDir: home });

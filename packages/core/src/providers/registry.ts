@@ -17,6 +17,31 @@ export interface ProviderRegistry {
   raw(input: RawLookup): RawRecord | null;
 }
 
+type TreeWatchTarget = Extract<WatchTarget, { readonly kind: 'tree' }>;
+
+function mergeTreeFilters(a: RegExp | undefined, b: RegExp | undefined): RegExp | undefined {
+  if (a === undefined || b === undefined) return undefined;
+  const aFlags = a.flags.replace(/[gy]/g, '');
+  const bFlags = b.flags.replace(/[gy]/g, '');
+  if (a.source === b.source && aFlags === bFlags) {
+    return a.flags === aFlags ? a : new RegExp(a.source, aFlags);
+  }
+  const unionFlags = [...new Set([...aFlags, ...bFlags])].sort().join('');
+  return new RegExp(`(?:${a.source})|(?:${b.source})`, unionFlags);
+}
+
+function mergeTreeTargets(previous: TreeWatchTarget, next: TreeWatchTarget): TreeWatchTarget {
+  const filter = mergeTreeFilters(previous.filter, next.filter);
+  const hasExplicitHot = previous.hot !== undefined || next.hot !== undefined;
+  const hot = (previous.hot ?? true) || (next.hot ?? true);
+  return {
+    kind: 'tree',
+    path: previous.path,
+    ...(filter !== undefined ? { filter } : {}),
+    ...(hasExplicitHot ? { hot } : {}),
+  };
+}
+
 export function createProviderRegistry(providers: readonly ProviderAdapter[]): ProviderRegistry {
   const byId = new Map<string, ProviderAdapter>();
   for (const provider of providers) {
@@ -41,28 +66,8 @@ export function createProviderRegistry(providers: readonly ProviderAdapter[]): P
           const previous = byKey.get(key);
           if (previous === undefined) {
             byKey.set(key, target);
-          } else if (target.kind === 'tree' && (previous.fileNames || target.fileNames || (previous as any).matches || (target as any).matches)) {
-            const prevMatches = (previous as any).matches;
-            const nextMatches = (target as any).matches;
-            const combinedMatches = prevMatches && nextMatches
-              ? (fn: string) => prevMatches(fn) || nextMatches(fn)
-              : (prevMatches ?? nextMatches);
-            const fileNames = previous.fileNames || target.fileNames
-              ? [...new Set([...(previous.fileNames ?? []), ...(target.fileNames ?? [])])].sort()
-              : undefined;
-            const mergedTarget: WatchTarget = {
-              ...previous,
-              ...(fileNames ? { fileNames } : {}),
-            };
-            if (combinedMatches) {
-              Object.defineProperty(mergedTarget, 'matches', {
-                value: combinedMatches,
-                enumerable: false,
-                writable: true,
-                configurable: true,
-              });
-            }
-            byKey.set(key, mergedTarget);
+          } else if (previous.kind === 'tree' && target.kind === 'tree') {
+            byKey.set(key, mergeTreeTargets(previous, target));
           }
         }
       }

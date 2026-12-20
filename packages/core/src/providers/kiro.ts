@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, dirname, join, normalize, win32 } from 'node:path';
 
-import { normalizeObservedCwd, projectSlugFromPath, readLines, trunc, truncJson } from '../parsing.ts';
+import { TRANSCRIPT_FILE_FILTER, normalizeObservedCwd, projectSlugFromPath, readLines, trunc, truncJson } from '../parsing.ts';
 import type { SqliteDb, SqliteRow } from '../sqlite-types.ts';
 import type {
   Cursor, DiscoverContext, HarnessKind, IndexUnit, MessageRecord, ProviderAdapter,
@@ -600,7 +600,7 @@ export function createKiroProvider({
     sessionUnitKey: session => `kiro-unit:${session.sessionId}`,
     watchTargets(configuredRoot): WatchTarget[] {
       const store = normalize(configuredRoot) === root ? dbPath : join(configuredRoot, 'data.sqlite3');
-      return [{ kind: 'tree', path: join(configuredRoot, 'sessions') }, { kind: 'file', path: store }, { kind: 'file', path: `${store}-wal` }];
+      return [{ kind: 'tree', path: join(configuredRoot, 'sessions'), filter: TRANSCRIPT_FILE_FILTER }, { kind: 'file', path: store }, { kind: 'file', path: `${store}-wal` }];
     },
     discover: ctx => discoverAt(root, dbPath, ctx, openDatabase),
     *parse(unit: IndexUnit, _cursor: Cursor): Generator<TranscriptRecord, Cursor> {
