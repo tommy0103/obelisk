@@ -2819,11 +2819,7 @@ test('settings:set rejects invalid or sparse retiredProviders before touching or
     [DATABASE_URL, { defaultExport: FakeDatabase }],
     [WATCHER_URL, { namedExports: noopWatcher() }],
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
-    [INDEXER_SERVICE_URL, {
-      namedExports: {
-        createIndexerService: () => ({ start() {}, stop() {}, idle: async () => {}, runBuildNow: () => Promise.resolve() }),
-      },
-    }],
+    [INDEXER_SERVICE_URL, { namedExports: defaultIndexerService() }],
     [INDEXER_WORKER_URL, { namedExports: defaultIndexerWorkerClient() }],
   ]);
 
