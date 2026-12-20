@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { join } from 'node:path';
 
-import { createIndexerService } from '../app/src/main/indexer-service.ts';
+import { createWatchRunner } from '../packages/core/src/watch-runner.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
@@ -65,11 +65,11 @@ test('default watcher reports deep new files in freshly created directories', as
   }
 
   const builds = [];
-  const service = createIndexerService({
+  const service = createWatchRunner({
     watchTargets: [{ kind: 'tree', path: root }],
     debounceMs: 10,
     stabilityMs: 0,
-    buildIndex: (args) => { builds.push(args); },
+    runBatch: (args) => { builds.push(args); },
     writeHeartbeat: () => {},
     logger: { warn: () => {} },
   });
@@ -103,11 +103,11 @@ test('default watcher reports deep new files in freshly created directories', as
 test('default watcher filters non-transcript files', async () => {
   const root = makeTempDir('obelisk-parcelwatch-filter-');
   const builds = [];
-  const service = createIndexerService({
+  const service = createWatchRunner({
     watchTargets: [{ kind: 'tree', path: root }],
     debounceMs: 10,
     stabilityMs: 0,
-    buildIndex: (args) => { builds.push(args); },
+    runBatch: (args) => { builds.push(args); },
     writeHeartbeat: () => {},
     logger: { warn: () => {} },
   });
@@ -170,9 +170,9 @@ test('a subscription that errors is re-attached by the watch retry loop', async 
     subscriptions.push(sub);
     return Promise.resolve(sub);
   };
-  const service = createIndexerService({
+  const service = createWatchRunner({
     watchTargets: [{ kind: 'tree', path: root }],
-    buildIndex: async () => {},
+    runBatch: async () => {},
     subscribe,
     writeHeartbeat: () => {},
     logger: { warn: () => {} },
@@ -204,9 +204,9 @@ test('silently missed watcher events are reconciled by a periodic full-inventory
   const root = makeTempDir('obelisk-watch-reconcile-');
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
+  const service = createWatchRunner({
     watchTargets: [{ kind: 'tree', path: root }],
-    buildIndex: async (args) => calls.push(args),
+    runBatch: async (args) => { calls.push(args); },
     subscribe: () => Promise.resolve({ unsubscribe: () => Promise.resolve() }),
     writeHeartbeat: () => {},
     timers,
@@ -223,7 +223,7 @@ test('silently missed watcher events are reconciled by a periodic full-inventory
     reconcile.fn();
     timers.flush();
     await service.idle();
-    assert.deepEqual(calls, [{ reason: 'reconcile', changedPaths: undefined }],
+    assert.deepEqual(calls, [{ reason: 'reconcile', batch: { kind: 'full' }, changedPaths: undefined }],
       'the reconcile build is a full-inventory build, not a changed-paths build');
   } finally {
     await service.stop();
@@ -237,9 +237,9 @@ test('build watchHints are promoted into the hot set and polled for later append
   fs.writeFileSync(hinted, '{"line":0}\n');
   const timers = manualTimers();
   const builds = [];
-  const service = createIndexerService({
+  const service = createWatchRunner({
     watchTargets: [{ kind: 'tree', path: root }],
-    buildIndex: async (args) => { builds.push(args); return { watchHints: [hinted] }; },
+    runBatch: async (args) => { builds.push(args); return { watchHints: [hinted] }; },
     subscribe: () => Promise.resolve({ unsubscribe: () => Promise.resolve() }),
     writeHeartbeat: () => {},
     logger: { warn: () => {} },
@@ -292,9 +292,9 @@ test('an evicted hot file is re-seeded by a later reconcile hint', async () => {
   const timers = manualTimers();
   const builds = [];
   let nextHints = [hinted];
-  const service = createIndexerService({
+  const service = createWatchRunner({
     watchTargets: [{ kind: 'tree', path: root }],
-    buildIndex: async (args) => { builds.push(args); return { watchHints: nextHints }; },
+    runBatch: async (args) => { builds.push(args); return { watchHints: nextHints }; },
     subscribe: () => Promise.resolve({ unsubscribe: () => Promise.resolve() }),
     writeHeartbeat: () => {},
     logger: { warn: () => {} },
@@ -370,11 +370,11 @@ test('review regression: app startup seeds existing channel DB and WAL and detec
   const registry = createProviderRegistry([provider]);
   const indexPath = join(home, 'index.sqlite');
   const builds = [];
-  const service = createIndexerService({
+  const service = createWatchRunner({
     watchTargets: registry.watchTargets(), hotPolling: true, watchPollMs: 20,
     debounceMs: 0, stabilityMs: 0, reconcileMs: 0,
     subscribe: async () => ({ unsubscribe: async () => {} }),
-    buildIndex: async args => {
+    runBatch: async args => {
       const result = buildIndex({ ...args, claudeDir: join(home, '.claude'), dbPath: indexPath, providerRegistry: registry, DatabaseImpl: TestDatabase });
       builds.push(result); return result;
     },

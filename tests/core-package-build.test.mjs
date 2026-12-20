@@ -56,4 +56,10 @@ test('build:core emits an importable package with its schema resource', async ()
   const typesDts = readFileSync(join(coreDist, 'providers', 'types.d.ts'), 'utf8');
   assert.equal(typesDts.includes('adaptive-watcher/src/'), false, 'compiled types.d.ts must not leak source-tree adaptive-watcher paths');
   assert.ok(typesDts.includes('../_adaptive-watcher/index.js'), 'compiled types.d.ts must reference vendored _adaptive-watcher');
+
+  const watchRunner = await import('@obelisk/core/watch-runner');
+  assert.equal(typeof watchRunner.createWatchRunner, 'function');
+  const watchRunnerJs = readFileSync(join(coreDist, 'watch-runner.js'), 'utf8');
+  assert.equal(watchRunnerJs.includes('adaptive-watcher/src/'), false, 'compiled watch-runner.js must not leak source-tree adaptive-watcher paths');
+  assert.ok(watchRunnerJs.includes('./_adaptive-watcher/index.js'), 'compiled watch-runner.js must import vendored _adaptive-watcher');
 });
