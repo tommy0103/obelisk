@@ -25,7 +25,6 @@ export default defineConfig({
           'update-lifecycle': resolve('src/main/update-lifecycle.ts'),
           'file-reference': resolve('src/main/file-reference.ts'),
           indexer: resolve('src/main/indexer.ts'),
-          'indexer-service': resolve('src/main/indexer-service.ts'),
           'indexer-worker': resolve('src/main/indexer-worker.ts'),
           'indexer-worker-client': resolve('src/main/indexer-worker-client.ts'),
           'recap-capture-query': resolve('src/main/recap-capture-query.ts'),

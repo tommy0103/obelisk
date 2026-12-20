@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { writeHeartbeat } from './indexer.ts';
-import { createIndexerService } from './indexer-service.ts';
+import { createWatchRunner } from '../../../packages/core/src/watch-runner.ts';
 import { createAdaptiveWatcher } from '../../../packages/adaptive-watcher/src/index.ts';
 import { createWorkerBuildIndex } from './indexer-worker-client.ts';
 import { registerSessionQueryHandlers, querySessionFileRoots } from './session-queries.ts';
@@ -80,7 +80,7 @@ function detectClaudeDir() {
 const DEFAULT_CLAUDE_DIR = detectClaudeDir();
 
 let db: Database.Database | null = null;
-let indexerService: ReturnType<typeof createIndexerService> | null = null;
+let indexerService: ReturnType<typeof createWatchRunner> | null = null;
 let indexerWorker: ReturnType<typeof createWorkerBuildIndex> | null = null;
 let latestSourceIssues: ProviderSourceIssue[] = [];
 let latestSettingsError: string | null = null;
@@ -294,10 +294,9 @@ function startIndexerService({ buildOnStart = false } = {}) {
   const paths = getRuntimePaths();
   if (latestSettingsError !== null) return null;
   migrateLegacyDbIfNeeded(paths);
-  const service = createIndexerService({
-    projectsDir: paths.projectsDir,
+  const service = createWatchRunner({
     watchTargets: paths.providerRegistry.watchTargets(paths.providerRoots),
-    buildIndex: async ({ reason, changedPaths, retrySessionIds }) => {
+    runBatch: async ({ reason, changedPaths, retrySessionIds }) => {
       if (!indexerWorker) throw new Error('Obelisk indexer worker is not running');
       const result = await indexerWorker.buildIndex({
         reason,
@@ -372,8 +371,6 @@ async function stopBackgroundResourcesNow({ stopWorker = false } = {}) {
   if (obeliskWatcher) {
     const watcher = obeliskWatcher;
     obeliskWatcher = null;
-    if (obeliskNotifyTimer) { clearTimeout(obeliskNotifyTimer); obeliskNotifyTimer = null; }
-    pendingObeliskChanges.clear();
     watcherClosed = watcher.close();
     // Attach immediately so a rejection during service.idle() is observed.
     void watcherClosed.catch(() => {});
@@ -456,15 +453,6 @@ function createWindow() {
 }
 
 let obeliskWatcher: ReturnType<typeof createAdaptiveWatcher> | null = null;
-let obeliskNotifyTimer: ReturnType<typeof setTimeout> | null = null;
-const pendingObeliskChanges = new Set<string>();
-
-function flushObeliskChanges() {
-  obeliskNotifyTimer = null;
-  const changedPaths = [...pendingObeliskChanges];
-  pendingObeliskChanges.clear();
-  for (const changedPath of changedPaths) onObeliskChange(changedPath);
-}
 
 function startObeliskWatcher() {
   if (obeliskWatcher) return obeliskWatcher;
@@ -474,18 +462,11 @@ function startObeliskWatcher() {
   // is no ordering dependency between the two.
   void fs.promises.mkdir(OBELISK_DIR, { recursive: true }).catch(() => {});
   obeliskWatcher = createAdaptiveWatcher({
-    targets: [{ kind: 'tree', path: OBELISK_DIR }],
+    targets: [{ kind: 'tree', path: OBELISK_DIR, filter: /\.(?:md|json)$/, hot: false }],
+    coalesce: { debounceMs: 300 },
     onInvalidate: (invalidation) => {
       if (invalidation.type !== 'paths') return;
-      for (const changedPath of invalidation.paths) {
-        if (!changedPath.endsWith('.md') && !changedPath.endsWith('.json')) continue;
-        // True trailing debounce — reset on every event so an actively written
-        // file notifies only after its writes settle (the awaitWriteFinish
-        // replacement). Without the reset this would be a throttle.
-        pendingObeliskChanges.add(changedPath);
-        if (obeliskNotifyTimer) clearTimeout(obeliskNotifyTimer);
-        obeliskNotifyTimer = setTimeout(flushObeliskChanges, 300);
-      }
+      for (const changedPath of invalidation.paths) onObeliskChange(changedPath);
     },
   });
   return obeliskWatcher;

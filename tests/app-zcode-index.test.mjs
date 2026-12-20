@@ -17,7 +17,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync,
 import { join } from 'node:path';
 
 import { buildIndex } from '../app/src/main/indexer.ts';
-import { createIndexerService } from '../app/src/main/indexer-service.ts';
+import { createWatchRunner } from '../packages/core/src/watch-runner.ts';
 import { createZcodeProvider } from '../packages/core/src/providers/zcode.ts';
 import { persist } from '../packages/core/src/persist.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
@@ -792,9 +792,9 @@ test('App file watcher forwards ZCode WAL changes through changedPaths into the 
   const provider = createZcodeProvider({ rootDir: join(home, '.zcode', 'cli') });
   const builds = [];
   const warnings = [];
-  const service = createIndexerService({
+  const service = createWatchRunner({
     watchTargets: provider.watchTargets(join(home, '.zcode', 'cli')),
-    buildIndex: (args) => {
+    runBatch: (args) => {
       builds.push(args);
       return build(home, { changedPaths: args.changedPaths });
     },

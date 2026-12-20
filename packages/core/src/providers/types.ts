@@ -362,7 +362,7 @@ export interface RawRecord {
   readonly messageText?: string | null;
 }
 
-import type { WatchTarget } from '../../../adaptive-watcher/src/index.ts';
+import type { WatchTarget } from '../../../adaptive-watcher/src/types.ts';
 
 export type { WatchTarget };
 
