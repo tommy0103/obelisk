@@ -2,21 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Shared single-flight filesystem watch batch scheduler (`@obelisk/core/watch-runner`).
-//
-// Couples `@obelisk/adaptive-watcher` with a single-flight batch execution loop
-// for both Electron Desktop background indexing and CLI `obelisk watch`:
-// - Backfills `TRANSCRIPT_FILE_FILTER` onto unfiltered `tree` WatchTargets by
-//   default while preserving explicit provider filters (e.g. Hermes `state.db`,
-//   OpenCode channel DBs, Antigravity `transcript*.jsonl`).
-// - Never arms burst debounce timers while a batch is already running: events
-//   arriving mid-build fold into the next semilattice batch (`full` absorbs
-//   `paths`) and run immediately when the active build settles, making phantom
-//   post-build timers structurally impossible (#86 / #103).
-// - Feeds `watchHints` (`newest-first`) straight back into `watcher.promote()`.
-// - Handles `canRun` admission and `deferred` writer-lease retries (250 ms,
-//   preserving `affectedSessionIds` as `retrySessionIds`), exponential backoff
-//   on `inventoryIssues` up to 10 minutes, periodic full-inventory `reconcile`,
-//   and optional daemon heartbeat publishing.
 
 import {
   createAdaptiveWatcher,
@@ -161,6 +146,7 @@ export function createWatchRunner({
 
   let running = false;
   let pending = false;
+  let pendingExplicitReason: string | null = null;
   let lastReason: string | null = null;
   let changedPaths = new Set<string>();
   const deferredSessionIds = new Set<string>();
@@ -196,6 +182,7 @@ export function createWatchRunner({
   };
 
   const publishHeartbeat = () => {
+    if (stopped) return false;
     try {
       return writeHeartbeat();
     } catch (error) {
@@ -205,7 +192,7 @@ export function createWatchRunner({
   };
 
   const promoteWatchHints = (hints?: readonly string[]) => {
-    if (!hints || hints.length === 0) return;
+    if (stopped || !hints || hints.length === 0) return;
     watcher?.promote(hints);
   };
 
@@ -222,6 +209,7 @@ export function createWatchRunner({
     batch: WatchBatch,
     { isDeferred, incompleteInventory }: { isDeferred: boolean; incompleteInventory: boolean },
   ) => {
+    if (stopped) return;
     if (incompleteInventory || batch.kind === 'full') requestFullInventory();
     else addChangedPath(batch.paths);
 
@@ -230,7 +218,7 @@ export function createWatchRunner({
       const retryMs = isDeferred ? deferredRetryMs : nextInventoryRetryMs;
       retryTimer = timers.setTimeout(() => {
         retryTimer = null;
-        void runBuildNow(retryReason);
+        void runBuildNow(retryReason, batch.kind === 'paths' && !incompleteInventory ? [] : undefined);
       }, retryMs);
       if (!isDeferred) {
         nextInventoryRetryMs = Math.min(
@@ -241,87 +229,115 @@ export function createWatchRunner({
     }
   };
 
-  const startBuild = (reason: string, batch: WatchBatch): Promise<void> => {
+  const executeOneBatch = async (reason: string, batch: WatchBatch): Promise<void> => {
+    if (stopped) return;
+    if (canRun) {
+      const permitted = await canRun();
+      if (stopped) return;
+      if (!permitted) {
+        requeueDeferredOrIncomplete(batch, { isDeferred: true, incompleteInventory: false });
+        return;
+      }
+    }
+
+    const retrySessionIds = [...deferredSessionIds];
+    const buildChangedPaths = batch.kind === 'full' ? undefined : batch.paths;
+    const result = await runBatch({
+      reason,
+      batch,
+      changedPaths: buildChangedPaths,
+      ...(retrySessionIds.length > 0 ? { retrySessionIds } : {}),
+    });
+    if (stopped) return;
+
+    promoteWatchHints(result?.watchHints);
+
+    if (result?.deferred) {
+      for (const sessionId of result.affectedSessionIds ?? []) {
+        deferredSessionIds.add(sessionId);
+      }
+    } else {
+      deferredSessionIds.clear();
+    }
+
+    if (result?.complete === false) {
+      for (const issue of result.inventoryIssues ?? []) {
+        logger.warn?.(
+          `Obelisk indexed a partial ${issue.provider} inventory at ${issue.path}: ${issue.error}`,
+        );
+      }
+    }
+
+    const incompleteInventory = (result?.inventoryIssues?.length ?? 0) > 0;
+    if (!result?.deferred && !incompleteInventory && batch.kind === 'full') {
+      nextInventoryRetryMs = heartbeatMs;
+    }
+
+    if (result?.deferred || incompleteInventory) {
+      requeueDeferredOrIncomplete(batch, {
+        isDeferred: Boolean(result?.deferred),
+        incompleteInventory,
+      });
+      if (result?.deferred) return;
+    }
+
+    publishHeartbeat();
+  };
+
+  const startBuild = (initialReason: string, initialBatch: WatchBatch): Promise<void> => {
     if (stopped) return idlePromise;
     clearBurstTimers();
     running = true;
     pending = false;
-    const buildChangedPaths = batch.kind === 'full' ? undefined : batch.paths;
+    pendingExplicitReason = null;
 
     idlePromise = (async () => {
-      if (canRun) {
-        const permitted = await canRun();
-        if (!permitted) {
-          requeueDeferredOrIncomplete(batch, { isDeferred: true, incompleteInventory: false });
-          return;
+      let nextReason: string | null = initialReason;
+      let nextBatch: WatchBatch | null = initialBatch;
+      while (nextBatch !== null && !stopped) {
+        const currentReason = nextReason ?? 'pending';
+        const currentBatch = nextBatch;
+        nextReason = null;
+        nextBatch = null;
+        try {
+          await executeOneBatch(currentReason, currentBatch);
+        } catch (error) {
+          if (!stopped) {
+            logger.warn?.(`Obelisk index build failed: ${(error as Error).message}`);
+          }
         }
-      }
-
-      const retrySessionIds = [...deferredSessionIds];
-      const result = await runBatch({
-        reason,
-        batch,
-        changedPaths: buildChangedPaths,
-        ...(retrySessionIds.length > 0 ? { retrySessionIds } : {}),
-      });
-
-      promoteWatchHints(result?.watchHints);
-
-      if (result?.deferred) {
-        for (const sessionId of result.affectedSessionIds ?? []) {
-          deferredSessionIds.add(sessionId);
-        }
-      } else {
-        deferredSessionIds.clear();
-      }
-
-      if (result?.complete === false) {
-        for (const issue of result.inventoryIssues ?? []) {
-          logger.warn?.(
-            `Obelisk indexed a partial ${issue.provider} inventory at ${issue.path}: ${issue.error}`,
-          );
-        }
-      }
-
-      const incompleteInventory = (result?.inventoryIssues?.length ?? 0) > 0;
-      if (!result?.deferred && !incompleteInventory && batch.kind === 'full') {
-        nextInventoryRetryMs = heartbeatMs;
-      }
-
-      if (result?.deferred || incompleteInventory) {
-        requeueDeferredOrIncomplete(batch, {
-          isDeferred: Boolean(result?.deferred),
-          incompleteInventory,
-        });
-        if (result?.deferred) return;
-      }
-
-      publishHeartbeat();
-    })()
-      .catch((error) => {
-        if (!stopped) {
-          logger.warn?.(`Obelisk index build failed: ${(error as Error).message}`);
-        }
-      })
-      .finally(() => {
-        running = false;
         if (pending && !stopped) {
           pending = false;
+          const explicitReason = pendingExplicitReason;
+          pendingExplicitReason = null;
           const followUp = takeBatch();
-          if (followUp) void startBuild('pending', followUp);
+          if (followUp !== null) {
+            nextReason = explicitReason ?? 'pending';
+            nextBatch = followUp;
+          }
         }
-      });
+      }
+    })().finally(() => {
+      running = false;
+    });
 
     return idlePromise;
   };
 
   const runBuildNow = (reason = 'manual', paths?: readonly string[]): Promise<void> => {
-    addChangedPath(paths);
+    if (paths === undefined) requestFullInventory();
+    else addChangedPath(paths);
     if (stopped) return idlePromise;
+    if (retryTimer !== null) {
+      timers.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (running) {
       pending = true;
+      pendingExplicitReason = reason;
       return idlePromise;
     }
+    clearBurstTimers();
     return startBuild(reason, takeBatch() ?? { kind: 'full' });
   };
 
@@ -368,10 +384,9 @@ export function createWatchRunner({
     }, debounceMs);
   };
 
-  const startWatching = () => {
-    if (stopped || watcher !== null || currentTargets.length === 0) return;
-    watcher = createWatcher({
-      targets: currentTargets,
+  const instantiateWatcher = (initialTargets: readonly WatchTarget[]): AdaptiveWatcher =>
+    createWatcher({
+      targets: initialTargets,
       onInvalidate: (invalidation) => {
         if (invalidation.type === 'rescan') {
           scheduleBuild('watch');
@@ -392,9 +407,14 @@ export function createWatchRunner({
       timers,
       logger,
     });
+
+  const startWatching = () => {
+    if (stopped || watcher !== null || currentTargets.length === 0) return;
+    watcher = instantiateWatcher(currentTargets);
   };
 
   const start = ({ buildOnStart = true }: { buildOnStart?: boolean } = {}) => {
+    if (started && !stopped) return;
     stopped = false;
     started = true;
     publishHeartbeat();
@@ -428,7 +448,10 @@ export function createWatchRunner({
     if (watcher !== null) {
       watcher.updateTargets(currentTargets);
     } else {
-      startWatching();
+      // Watcher had not been created yet because initial targets were empty;
+      // bootstrap empty and apply via updateTargets so added tree roots emit `rescan`.
+      watcher = instantiateWatcher([]);
+      watcher.updateTargets(currentTargets);
     }
   };
 
@@ -436,6 +459,7 @@ export function createWatchRunner({
     stopped = true;
     started = false;
     pending = false;
+    pendingExplicitReason = null;
     clearBurstTimers();
     if (retryTimer !== null) timers.clearTimeout(retryTimer);
     retryTimer = null;

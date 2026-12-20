@@ -3,25 +3,6 @@
 
 // Adaptive watcher (ADR-0009, deepened): declarative hybrid filesystem
 // invalidation engine with explicit target semantics.
-//
-// - `tree` targets subscribe recursively via @parcel/watcher (loaded lazily on
-//   first tree subscription), deduplicated by async realpath and parent-child
-//   ancestor subsumption so resource use stays O(distinct physical roots).
-//   Stateless basename `filter?: RegExp` classifies native events inside the
-//   package: transient SQLite/OS sidecars (-shm, -journal, .DS_Store,
-//   Thumbs.db) drop in O(1) with zero syscalls; other unmatched basenames use
-//   bounded-concurrency async stat() to deliver directories and ENOENT renames
-//   without polluting the hot set while dropping unrelated regular files.
-// - `file` targets are exact files tracked by an on-demand async metadata
-//   poller (bounded concurrency, zero timer wakeups when the observed set is
-//   empty).
-// - A bounded newest-first LRU hot set extends the poller to recently active
-//   files (macOS + Windows by default).
-// - Each logical tree root runs an independent 'initial' | 'retry' | 'active'
-//   state machine so a slow/stalled root never suppresses `rescan` on a
-//   sibling late-appearing root.
-// - Optional semilattice burst coalescing (`paths ⊔ rescan = rescan`) supports
-//   debounceMs, stabilityMs, and maxWaitMs ceilings.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -56,6 +37,7 @@ interface TreeRule {
 }
 
 interface LogicalRoot {
+  readonly key: string;
   readonly lexicalPath: string;
   rules: TreeRule[];
   state: 'initial' | 'retry' | 'active';
@@ -90,6 +72,23 @@ function isTransientSidecar(basename: string): boolean {
     || basename.endsWith('-journal');
 }
 
+function isWin32Path(raw: string): boolean {
+  return process.platform === 'win32'
+    || /^[a-zA-Z]:[\\/]/.test(raw)
+    || raw.startsWith('\\\\');
+}
+
+function resolveTargetPath(raw: string): string {
+  if (process.platform !== 'win32' && isWin32Path(raw)) {
+    return path.win32.resolve(raw);
+  }
+  return path.resolve(raw);
+}
+
+function pathBasename(raw: string): string {
+  return isWin32Path(raw) ? path.win32.basename(raw) : path.basename(raw);
+}
+
 function normalizeComparablePath(raw: string, win32: boolean): string {
   if (win32) {
     const slashed = raw.replace(/\//g, '\\');
@@ -101,11 +100,15 @@ function normalizeComparablePath(raw: string, win32: boolean): string {
   return raw.length > 1 ? raw.replace(/\/+$/, '') : raw;
 }
 
+function pathKey(resolvedPath: string): string {
+  return normalizeComparablePath(resolvedPath, isWin32Path(resolvedPath));
+}
+
 /** @internal Exported for tests. */
 export function isPathWithin(
   ancestor: string,
   candidate: string,
-  win32 = process.platform === 'win32',
+  win32 = isWin32Path(ancestor) || isWin32Path(candidate),
 ): boolean {
   const a = normalizeComparablePath(ancestor, win32);
   const c = normalizeComparablePath(candidate, win32);
@@ -114,24 +117,31 @@ export function isPathWithin(
   return a.endsWith(sep) ? c.startsWith(a) : c.startsWith(`${a}${sep}`);
 }
 
-function projectToLogicalPath(
-  logical: LogicalRoot,
-  eventPath: string,
-  win32 = process.platform === 'win32',
-): string | null {
+function rebaseOntoLexical(
+  lexicalBase: string,
+  matchedBase: string,
+  candidate: string,
+  win32: boolean,
+): string {
+  if (!win32 && lexicalBase === matchedBase) return candidate;
+  const candNorm = win32 ? candidate.replace(/\//g, '\\') : candidate;
+  const baseNorm = win32
+    ? matchedBase.replace(/\//g, '\\').replace(/\\+$/, '')
+    : (matchedBase.length > 1 ? matchedBase.replace(/\/+$/, '') : '');
+  const suffix = candNorm.slice(baseNorm.length).replace(/^[/\\]+/, '');
+  if (suffix.length === 0) return lexicalBase;
+  return win32
+    ? path.win32.join(lexicalBase, suffix)
+    : path.posix.join(lexicalBase, suffix);
+}
+
+function projectToLogicalPath(logical: LogicalRoot, eventPath: string): string | null {
+  const win32 = isWin32Path(logical.lexicalPath) || isWin32Path(eventPath);
   if (isPathWithin(logical.lexicalPath, eventPath, win32)) {
-    return eventPath;
+    return rebaseOntoLexical(logical.lexicalPath, logical.lexicalPath, eventPath, win32);
   }
   if (logical.physicalPath !== null && isPathWithin(logical.physicalPath, eventPath, win32)) {
-    const physNorm = win32 ? eventPath.replace(/\//g, '\\') : eventPath;
-    const baseNorm = win32
-      ? logical.physicalPath.replace(/\//g, '\\').replace(/\\+$/, '')
-      : (logical.physicalPath.length > 1 ? logical.physicalPath.replace(/\/+$/, '') : '');
-    const suffix = physNorm.slice(baseNorm.length).replace(/^[/\\]+/, '');
-    if (suffix.length === 0) return logical.lexicalPath;
-    return win32
-      ? path.win32.join(logical.lexicalPath, suffix)
-      : path.posix.join(logical.lexicalPath, suffix);
+    return rebaseOntoLexical(logical.lexicalPath, logical.physicalPath, eventPath, win32);
   }
   return null;
 }
@@ -189,15 +199,16 @@ export function createAdaptiveWatcher({
   const hotEnabled = hotPolling ?? (process.platform === 'darwin' || process.platform === 'win32');
   const effectiveConcurrency = Math.max(1, Math.floor(statConcurrency) || DEFAULT_STAT_CONCURRENCY);
 
-  let fileTargets: string[] = [];
-  const pinnedFiles = new Set<string>();
-  const hotFiles = new Map<string, null>();
+  let fileTargets: Array<readonly [string, string]> = [];
+  const pinnedFiles = new Map<string, string>();
+  const hotFiles = new Map<string, string>();
   const silentFirstBaseline = new Set<string>();
   const baselines = new Map<string, FileSignature | null | undefined>();
 
   const logicalRoots = new Map<string, LogicalRoot>();
-  const physicalSubs = new Map<string, { unsubscribe(): Promise<void> }>();
-  const subscribingPhysical = new Map<string, Set<LogicalRoot>>();
+  let everHadTreeTargets = false;
+  const physicalSubs = new Map<string, { readonly physicalPath: string; readonly sub: { unsubscribe(): Promise<void> } }>();
+  const subscribingPhysical = new Map<string, { readonly physicalPath: string; readonly waiters: Set<LogicalRoot> }>();
   const inflightSubscribes = new Set<Promise<unknown>>();
   const pendingUnsubscribes = new Set<Promise<unknown>>();
   const inflightEventProbes = new Set<Promise<unknown>>();
@@ -211,7 +222,6 @@ export function createAdaptiveWatcher({
   let pollTimer: unknown = null;
   let polling = false;
 
-  // Warn once per (subject, failure) pair until recovery.
   const lastWarned = new Map<string, string>();
   const warnOnce = (subject: string, error: unknown, message: string) => {
     const key = `${errorCode(error) ?? ''}:${message}`;
@@ -220,11 +230,25 @@ export function createAdaptiveWatcher({
     logger.warn?.(message);
   };
 
+  const isDeliverableNow = (candidatePath: string, allowDirectoryOrGone: boolean): boolean => {
+    const key = pathKey(candidatePath);
+    if (pinnedFiles.has(key)) return true;
+    const win32 = isWin32Path(candidatePath);
+    const base = pathBasename(candidatePath);
+    for (const lr of logicalRoots.values()) {
+      if (lr.removed) continue;
+      if (!isPathWithin(lr.lexicalPath, candidatePath, win32)) continue;
+      if (lr.rules.some((r) => r.filter === undefined || r.filter.test(base))) return true;
+      if (allowDirectoryOrGone && !isTransientSidecar(base)) return true;
+    }
+    return false;
+  };
+
   // ------------------------------------------------ semilattice coalescer
 
   let coalesceKind: 'none' | 'paths' | 'rescan' = 'none';
-  const coalescePaths = new Set<string>();
-  const coalesceRoots = new Set<string>();
+  const coalescePaths = new Map<string, { path: string; allowDir: boolean }>();
+  const coalesceRoots = new Map<string, string>();
   let coalesceReason = '';
   let debounceTimer: unknown = null;
   let stabilityTimer: unknown = null;
@@ -239,26 +263,31 @@ export function createAdaptiveWatcher({
     maxWaitTimer = null;
   };
 
-  const flushCoalesced = () => {
+  const resetCoalescer = () => {
     clearCoalesceTimers();
-    if (closed || coalesceKind === 'none') {
-      coalesceKind = 'none';
-      coalescePaths.clear();
-      coalesceRoots.clear();
-      coalesceReason = '';
-      return;
-    }
-    const payload: WatchInvalidation = coalesceKind === 'rescan'
-      ? { type: 'rescan', roots: [...coalesceRoots], reason: coalesceReason || 'root-established' }
-      : { type: 'paths', paths: [...coalescePaths] };
     coalesceKind = 'none';
     coalescePaths.clear();
     coalesceRoots.clear();
     coalesceReason = '';
+  };
+
+  const flushCoalesced = () => {
+    clearCoalesceTimers();
+    if (closed || coalesceKind === 'none') {
+      resetCoalescer();
+      return;
+    }
+    const payload: WatchInvalidation = coalesceKind === 'rescan'
+      ? { type: 'rescan', roots: [...coalesceRoots.values()], reason: coalesceReason || 'root-established' }
+      : { type: 'paths', paths: [...coalescePaths.values()].map((entry) => entry.path) };
+    resetCoalescer();
     onInvalidate(payload);
   };
 
-  const deliverInvalidation = (invalidation: WatchInvalidation) => {
+  const deliverInvalidation = (
+    invalidation: WatchInvalidation,
+    dirKeys?: ReadonlySet<string>,
+  ) => {
     if (closed) return;
     if (!coalesce) {
       onInvalidate(invalidation);
@@ -268,11 +297,16 @@ export function createAdaptiveWatcher({
     if (invalidation.type === 'rescan') {
       coalesceKind = 'rescan';
       coalescePaths.clear();
-      for (const root of invalidation.roots) coalesceRoots.add(root);
+      for (const root of invalidation.roots) coalesceRoots.set(pathKey(root), root);
       if (!coalesceReason) coalesceReason = invalidation.reason;
     } else if (coalesceKind !== 'rescan') {
       coalesceKind = 'paths';
-      for (const p of invalidation.paths) coalescePaths.add(p);
+      for (const p of invalidation.paths) {
+        const k = pathKey(p);
+        const prev = coalescePaths.get(k);
+        const allowDir = Boolean(prev?.allowDir || dirKeys?.has(k));
+        coalescePaths.set(k, { path: prev?.path ?? p, allowDir });
+      }
     }
 
     if (debounceTimer !== null) timers.clearTimeout(debounceTimer);
@@ -317,7 +351,7 @@ export function createAdaptiveWatcher({
     }
   };
 
-  const statFile = async (file: string): Promise<FileSignature | null> => {
+  const statFile = async (key: string, file: string): Promise<FileSignature | null> => {
     try {
       const stats = await stat(file);
       return {
@@ -332,8 +366,8 @@ export function createAdaptiveWatcher({
     } catch (error) {
       const code = errorCode(error);
       if (code === 'ENOENT' || code === 'ENOTDIR') return null;
-      warnOnce(file, error, `Obelisk watcher cannot stat ${file}: ${errorMessage(error)}`);
-      return baselines.get(file) ?? null;
+      warnOnce(key, error, `Obelisk watcher cannot stat ${file}: ${errorMessage(error)}`);
+      return baselines.get(key) ?? null;
     }
   };
 
@@ -351,51 +385,52 @@ export function createAdaptiveWatcher({
     if (pinnedFiles.size === 0 && hotFiles.size === 0) return;
     polling = true;
     try {
-      const observed: Array<readonly [string, boolean]> = [
-        ...fileTargets.map((file) => [file, false] as const),
-        ...[...hotFiles.keys()].map((file) => [file, true] as const),
+      const observed: Array<readonly [string, string, boolean]> = [
+        ...fileTargets.map(([key, file]) => [key, file, false] as const),
+        ...[...hotFiles.entries()].map(([key, file]) => [key, file, true] as const),
       ];
       const probes = await mapConcurrent(
         observed,
         effectiveConcurrency,
-        ([file]) => statFile(file),
+        ([key, file]) => statFile(key, file),
       );
       if (closed) return;
 
       const changed: string[] = [];
       for (let i = 0; i < observed.length; i += 1) {
-        const [file, isHot] = observed[i];
+        const [key, snapshotFile, isHot] = observed[i];
         const next = probes[i];
-        if (isHot && !hotFiles.has(file)) continue;
-        if (!isHot && !pinnedFiles.has(file)) continue;
+        if (isHot && !hotFiles.has(key)) continue;
+        if (!isHot && !pinnedFiles.has(key)) continue;
+        const currentFile = (isHot ? hotFiles.get(key) : pinnedFiles.get(key)) ?? snapshotFile;
 
         if (isHot && next !== null && next.isDirectory) {
-          hotFiles.delete(file);
-          baselines.delete(file);
-          silentFirstBaseline.delete(file);
+          hotFiles.delete(key);
+          baselines.delete(key);
+          silentFirstBaseline.delete(key);
           continue;
         }
 
-        const prev = baselines.get(file);
+        const prev = baselines.get(key);
         if (prev === undefined) {
-          baselines.set(file, next);
-          const silent = isHot && silentFirstBaseline.delete(file);
-          if (next !== null && !silent) changed.push(file);
+          baselines.set(key, next);
+          const silent = isHot && silentFirstBaseline.delete(key);
+          if (next !== null && !silent) changed.push(currentFile);
           continue;
         }
 
         if (signatureChanged(prev ?? null, next)) {
-          baselines.set(file, next);
-          if (next !== null) lastWarned.delete(file);
-          changed.push(file);
+          baselines.set(key, next);
+          if (next !== null) lastWarned.delete(key);
+          changed.push(currentFile);
           if (isHot) {
             if (next === null) {
-              hotFiles.delete(file);
-              baselines.delete(file);
-              silentFirstBaseline.delete(file);
+              hotFiles.delete(key);
+              baselines.delete(key);
+              silentFirstBaseline.delete(key);
             } else {
-              hotFiles.delete(file);
-              hotFiles.set(file, null);
+              hotFiles.delete(key);
+              hotFiles.set(key, currentFile);
             }
           }
         }
@@ -411,24 +446,26 @@ export function createAdaptiveWatcher({
 
   const promoteHot = (rawPath: string, { silent }: { silent: boolean }) => {
     if (!hotEnabled || closed || maxHotFiles <= 0) return;
-    const resolved = path.resolve(rawPath);
-    if (pinnedFiles.has(resolved)) return;
-    if (hotFiles.has(resolved)) {
-      hotFiles.delete(resolved);
-      hotFiles.set(resolved, null);
+    const resolved = resolveTargetPath(rawPath);
+    const key = pathKey(resolved);
+    if (pinnedFiles.has(key)) return;
+    const existingDisplay = hotFiles.get(key);
+    if (existingDisplay !== undefined) {
+      hotFiles.delete(key);
+      hotFiles.set(key, existingDisplay);
       ensurePollLoop();
       return;
     }
     while (hotFiles.size >= maxHotFiles) {
-      const oldest = hotFiles.keys().next().value;
-      if (oldest === undefined) break;
-      hotFiles.delete(oldest);
-      baselines.delete(oldest);
-      silentFirstBaseline.delete(oldest);
+      const oldestKey = hotFiles.keys().next().value;
+      if (oldestKey === undefined) break;
+      hotFiles.delete(oldestKey);
+      baselines.delete(oldestKey);
+      silentFirstBaseline.delete(oldestKey);
     }
-    hotFiles.set(resolved, null);
-    baselines.set(resolved, undefined);
-    if (silent) silentFirstBaseline.add(resolved);
+    hotFiles.set(key, resolved);
+    baselines.set(key, undefined);
+    if (silent) silentFirstBaseline.add(key);
     ensurePollLoop();
   };
 
@@ -442,13 +479,13 @@ export function createAdaptiveWatcher({
     const seen = new Set<string>();
     for (const raw of paths) {
       if (!raw) continue;
-      const resolved = path.resolve(raw);
-      if (pinnedFiles.has(resolved) || seen.has(resolved)) continue;
-      seen.add(resolved);
+      const resolved = resolveTargetPath(raw);
+      const key = pathKey(resolved);
+      if (pinnedFiles.has(key) || seen.has(key)) continue;
+      seen.add(key);
       uniqueNewestFirst.push(resolved);
       if (uniqueNewestFirst.length >= maxHotFiles) break;
     }
-    // Insert oldest -> newest so index 0 (newest) lands at the MRU tail of Map.
     for (let i = uniqueNewestFirst.length - 1; i >= 0; i -= 1) {
       promoteHot(uniqueNewestFirst[i], { silent: false });
     }
@@ -464,8 +501,9 @@ export function createAdaptiveWatcher({
   };
 
   const findCoveringActivePhysical = (phys: string): string | null => {
-    for (const activePhys of physicalSubs.keys()) {
-      if (isPathWithin(activePhys, phys)) return activePhys;
+    const win32 = isWin32Path(phys);
+    for (const entry of physicalSubs.values()) {
+      if (isPathWithin(entry.physicalPath, phys, win32)) return entry.physicalPath;
     }
     return null;
   };
@@ -517,12 +555,11 @@ export function createAdaptiveWatcher({
   const probeUnmatchedIsDirectoryOrGone = async (candidatePath: string): Promise<boolean> => {
     try {
       const st = await stat(candidatePath);
-      const isDir = typeof st.isDirectory === 'function' ? st.isDirectory() : st.isDirectory === true;
-      return isDir;
+      return typeof st.isDirectory === 'function' ? st.isDirectory() : st.isDirectory === true;
     } catch (error) {
       const code = errorCode(error);
       if (code === 'ENOENT' || code === 'ENOTDIR') return true;
-      warnOnce(candidatePath, error, `Obelisk watcher cannot stat ${candidatePath}: ${errorMessage(error)}`);
+      warnOnce(pathKey(candidatePath), error, `Obelisk watcher cannot stat ${candidatePath}: ${errorMessage(error)}`);
       return true;
     }
   };
@@ -535,45 +572,39 @@ export function createAdaptiveWatcher({
       | { readonly kind: 'probe'; readonly rawPath: string; readonly projectedPaths: readonly string[] };
 
     const items: PendingItem[] = [];
-    const probesToRun: Array<{ rawPath: string; index: number }> = [];
+    const probesToRun: string[] = [];
 
     for (const event of events) {
       if (!event?.path) continue;
-      const rawPath = path.resolve(event.path);
-      if (pinnedFiles.has(rawPath)) {
-        items.push({ kind: 'ready', paths: [rawPath] });
+      const rawPath = resolveTargetPath(event.path);
+      const rawKey = pathKey(rawPath);
+      const pinnedCanonical = pinnedFiles.get(rawKey);
+      if (pinnedCanonical !== undefined) {
+        items.push({ kind: 'ready', paths: [pinnedCanonical] });
         continue;
       }
 
-      // Project physical event onto all covering active logical roots.
-      const rulesByProjected = new Map<string, TreeRule[]>();
+      const rulesByProjected = new Map<string, { path: string; rules: TreeRule[] }>();
       for (const lr of logicalRoots.values()) {
         if (lr.state !== 'active') continue;
         const projected = projectToLogicalPath(lr, rawPath);
         if (projected === null) continue;
-        const bucket = rulesByProjected.get(projected);
-        if (bucket) bucket.push(...lr.rules);
-        else rulesByProjected.set(projected, [...lr.rules]);
+        const projKey = pathKey(projected);
+        const bucket = rulesByProjected.get(projKey);
+        if (bucket) bucket.rules.push(...lr.rules);
+        else rulesByProjected.set(projKey, { path: projected, rules: [...lr.rules] });
       }
       if (rulesByProjected.size === 0) continue;
 
-      const basename = path.basename(rawPath);
+      const basename = pathBasename(rawPath);
       const readyProjected: string[] = [];
       const probeProjected: string[] = [];
 
-      for (const [projected, rules] of rulesByProjected) {
-        const hasUnfiltered = rules.some((rule) => rule.filter === undefined);
-        if (hasUnfiltered) {
+      for (const { path: projected, rules } of rulesByProjected.values()) {
+        const matchingRules = rules.filter((rule) => rule.filter === undefined || rule.filter.test(basename));
+        if (matchingRules.length > 0) {
           readyProjected.push(projected);
-          if (hotEnabled && event.type !== 'delete' && rules.some((rule) => rule.hot)) {
-            promoteHot(projected, { silent: true });
-          }
-          continue;
-        }
-        const matchedRules = rules.filter((rule) => rule.filter!.test(basename));
-        if (matchedRules.length > 0) {
-          readyProjected.push(projected);
-          if (hotEnabled && event.type !== 'delete' && matchedRules.some((rule) => rule.hot)) {
+          if (hotEnabled && event.type !== 'delete' && matchingRules.some((rule) => rule.hot)) {
             promoteHot(projected, { silent: true });
           }
           continue;
@@ -588,22 +619,22 @@ export function createAdaptiveWatcher({
         items.push({ kind: 'ready', paths: readyProjected });
       }
       if (probeProjected.length > 0) {
-        probesToRun.push({ rawPath, index: items.length });
+        probesToRun.push(rawPath);
         items.push({ kind: 'probe', rawPath, projectedPaths: probeProjected });
       }
     }
 
     if (items.length === 0) return;
 
-    // Synchronous fast path when no unmatched directory probes are needed.
     if (probesToRun.length === 0) {
       const delivered: string[] = [];
       const seen = new Set<string>();
       for (const item of items) {
         if (item.kind !== 'ready') continue;
         for (const p of item.paths) {
-          if (!seen.has(p)) {
-            seen.add(p);
+          const k = pathKey(p);
+          if (!seen.has(k)) {
+            seen.add(k);
             delivered.push(p);
           }
         }
@@ -614,33 +645,52 @@ export function createAdaptiveWatcher({
       return;
     }
 
-    const uniqueRawPaths = [...new Set(probesToRun.map((entry) => entry.rawPath))];
+    const uniqueRawPaths: string[] = [];
+    const seenRawKeys = new Set<string>();
+    for (const rp of probesToRun) {
+      const rk = pathKey(rp);
+      if (!seenRawKeys.has(rk)) {
+        seenRawKeys.add(rk);
+        uniqueRawPaths.push(rp);
+      }
+    }
+
     const task = (async () => {
       const results = await mapConcurrent(
         uniqueRawPaths,
         effectiveConcurrency,
-        (rawPath) => probeUnmatchedIsDirectoryOrGone(rawPath),
+        (rp) => probeUnmatchedIsDirectoryOrGone(rp),
       );
       if (closed) return;
-      const keepByRaw = new Map<string, boolean>();
+      const keepByRawKey = new Map<string, boolean>();
       for (let i = 0; i < uniqueRawPaths.length; i += 1) {
-        keepByRaw.set(uniqueRawPaths[i], results[i]);
+        keepByRawKey.set(pathKey(uniqueRawPaths[i]), results[i]);
       }
       const delivered: string[] = [];
       const seen = new Set<string>();
+      const dirKeys = new Set<string>();
       for (const item of items) {
-        const pathsToAdd = item.kind === 'ready'
-          ? item.paths
-          : (keepByRaw.get(item.rawPath) ? item.projectedPaths : []);
-        for (const p of pathsToAdd) {
-          if (!seen.has(p)) {
-            seen.add(p);
-            delivered.push(p);
+        if (item.kind === 'ready') {
+          for (const p of item.paths) {
+            const k = pathKey(p);
+            if (!seen.has(k) && isDeliverableNow(p, false)) {
+              seen.add(k);
+              delivered.push(p);
+            }
+          }
+        } else if (keepByRawKey.get(pathKey(item.rawPath))) {
+          for (const p of item.projectedPaths) {
+            const k = pathKey(p);
+            if (!seen.has(k) && isDeliverableNow(p, true)) {
+              seen.add(k);
+              dirKeys.add(k);
+              delivered.push(p);
+            }
           }
         }
       }
       if (delivered.length > 0 && !closed) {
-        deliverInvalidation({ type: 'paths', paths: delivered });
+        deliverInvalidation({ type: 'paths', paths: delivered }, dirKeys);
       }
     })();
     inflightEventProbes.add(task);
@@ -648,15 +698,16 @@ export function createAdaptiveWatcher({
   };
 
   const activateCoveredLogicalRoots = (phys: string) => {
+    const win32 = isWin32Path(phys);
     const rescanRoots: string[] = [];
     for (const lr of logicalRoots.values()) {
       if (lr.removed || lr.physicalPath === null) continue;
-      if (!isPathWithin(phys, lr.physicalPath)) continue;
+      if (!isPathWithin(phys, lr.physicalPath, win32)) continue;
       lr.probing = false;
       if (lr.state !== 'active') {
         const shouldRescan = lr.state === 'retry';
         lr.state = 'active';
-        lastWarned.delete(lr.lexicalPath);
+        lastWarned.delete(lr.key);
         if (shouldRescan) rescanRoots.push(lr.lexicalPath);
       }
     }
@@ -665,16 +716,17 @@ export function createAdaptiveWatcher({
     }
   };
 
-  const handlePhysicalStreamError = (phys: string, err: Error) => {
-    const sub = physicalSubs.get(phys);
-    physicalSubs.delete(phys);
-    releaseSubscription(sub);
+  const handlePhysicalStreamError = (physKey: string, phys: string, err: Error) => {
+    const entry = physicalSubs.get(physKey);
+    physicalSubs.delete(physKey);
+    releaseSubscription(entry?.sub);
 
+    const win32 = isWin32Path(phys);
     let affectedAny = false;
     for (const lr of logicalRoots.values()) {
-      if (lr.physicalPath !== null && isPathWithin(phys, lr.physicalPath)) {
+      if (lr.physicalPath !== null && isPathWithin(phys, lr.physicalPath, win32)) {
         if (findCoveringActivePhysical(lr.physicalPath) === null) {
-          warnOnce(lr.lexicalPath, err, `Obelisk watcher failed for ${lr.lexicalPath}: ${errorMessage(err)}`);
+          warnOnce(lr.key, err, `Obelisk watcher failed for ${lr.lexicalPath}: ${errorMessage(err)}`);
           lr.state = 'retry';
           lr.physicalPath = null;
           lr.probing = false;
@@ -683,90 +735,91 @@ export function createAdaptiveWatcher({
       }
     }
     if (!affectedAny) {
-      warnOnce(phys, err, `Obelisk watcher failed for ${phys}: ${errorMessage(err)}`);
+      warnOnce(physKey, err, `Obelisk watcher failed for ${phys}: ${errorMessage(err)}`);
     }
     if (!closed) scheduleRetry();
   };
 
-  const subscribePhysical = (phys: string, initiator: LogicalRoot, subscribeFn: ParcelSubscribe) => {
-    const existingWaiters = subscribingPhysical.get(phys);
-    if (existingWaiters) {
-      existingWaiters.add(initiator);
-      return;
+  const failSubscriptionWaiters = (waiters: Iterable<LogicalRoot>, error: unknown) => {
+    let needsRetry = false;
+    for (const lr of waiters) {
+      lr.probing = false;
+      if (lr.removed) continue;
+      const covering = lr.physicalPath !== null ? findCoveringActivePhysical(lr.physicalPath) : null;
+      if (covering !== null) {
+        activateCoveredLogicalRoots(covering);
+        continue;
+      }
+      lr.state = 'retry';
+      warnOnce(lr.key, error, `Obelisk watcher failed to subscribe ${lr.lexicalPath}: ${errorMessage(error)}`);
+      needsRetry = true;
     }
-    // Also check if an ancestor physical path is currently subscribing; if not, open subscription for phys.
+    if (needsRetry && !closed) scheduleRetry();
+  };
+
+  const subscribePhysical = (phys: string, initiator: LogicalRoot, subscribeFn: ParcelSubscribe) => {
+    const physK = pathKey(phys);
+    const win32 = isWin32Path(phys);
+    for (const inflight of subscribingPhysical.values()) {
+      if (isPathWithin(inflight.physicalPath, phys, win32)) {
+        inflight.waiters.add(initiator);
+        return;
+      }
+    }
+
     const waiters = new Set<LogicalRoot>([initiator]);
-    subscribingPhysical.set(phys, waiters);
+    subscribingPhysical.set(physK, { physicalPath: phys, waiters });
 
     let result: ReturnType<ParcelSubscribe>;
     try {
       result = subscribeFn(phys, (err, events) => {
         if (closed) return;
         if (err) {
-          handlePhysicalStreamError(phys, err);
+          handlePhysicalStreamError(physK, phys, err);
           return;
         }
         handleNativeEvents(events ?? []);
       });
     } catch (error) {
-      subscribingPhysical.delete(phys);
-      for (const lr of waiters) {
-        lr.probing = false;
-        if (!lr.removed) {
-          lr.state = 'retry';
-          warnOnce(lr.lexicalPath, error, `Obelisk watcher failed to subscribe ${lr.lexicalPath}: ${errorMessage(error)}`);
-        }
-      }
-      if (!closed) scheduleRetry();
+      subscribingPhysical.delete(physK);
+      failSubscriptionWaiters(waiters, error);
       return;
     }
 
     const tracked = Promise.resolve(result).then((sub) => {
-      inflightSubscribes.delete(tracked);
-      subscribingPhysical.delete(phys);
+      subscribingPhysical.delete(physK);
 
-      // Check whether any non-removed logical root still needs this physical root,
-      // and whether a strict ancestor already became active while we were subscribing.
       const anyLogicalNeedsPhys = [...logicalRoots.values()].some(
-        (lr) => !lr.removed && lr.physicalPath !== null && isPathWithin(phys, lr.physicalPath),
+        (lr) => !lr.removed && lr.physicalPath !== null && isPathWithin(phys, lr.physicalPath, win32),
       );
-      const coveredByAncestor = findCoveringActivePhysical(phys) !== null;
+      const coveringAncestor = findCoveringActivePhysical(phys);
 
-      if (closed || !anyLogicalNeedsPhys || coveredByAncestor) {
-        if (!closed && coveredByAncestor) {
-          const covering = findCoveringActivePhysical(phys)!;
-          activateCoveredLogicalRoots(covering);
+      if (closed || !anyLogicalNeedsPhys || coveringAncestor !== null) {
+        if (!closed && coveringAncestor !== null) {
+          activateCoveredLogicalRoots(coveringAncestor);
         }
         return sub.unsubscribe().catch(() => {});
       }
 
-      physicalSubs.set(phys, sub);
+      physicalSubs.set(physK, { physicalPath: phys, sub });
 
-      // Subsumption: unsubscribe any previously established strict-descendant physical subscriptions.
-      for (const [otherPhys, otherSub] of [...physicalSubs.entries()]) {
-        if (otherPhys !== phys && isPathWithin(phys, otherPhys)) {
-          physicalSubs.delete(otherPhys);
-          releaseSubscription(otherSub);
+      for (const [otherKey, otherEntry] of [...physicalSubs.entries()]) {
+        if (otherKey !== physK && isPathWithin(phys, otherEntry.physicalPath, win32)) {
+          physicalSubs.delete(otherKey);
+          releaseSubscription(otherEntry.sub);
         }
       }
 
       activateCoveredLogicalRoots(phys);
       return undefined;
     }, (error) => {
-      inflightSubscribes.delete(tracked);
-      const currentWaiters = subscribingPhysical.get(phys) ?? waiters;
-      subscribingPhysical.delete(phys);
-      for (const lr of currentWaiters) {
-        lr.probing = false;
-        if (!lr.removed) {
-          lr.state = 'retry';
-          warnOnce(lr.lexicalPath, error, `Obelisk watcher failed to subscribe ${lr.lexicalPath}: ${errorMessage(error)}`);
-        }
-      }
-      if (!closed) scheduleRetry();
+      const current = subscribingPhysical.get(physK)?.waiters ?? waiters;
+      subscribingPhysical.delete(physK);
+      failSubscriptionWaiters(current, error);
     });
 
     inflightSubscribes.add(tracked);
+    void tracked.finally(() => inflightSubscribes.delete(tracked));
   };
 
   const probeLogicalRoot = (lr: LogicalRoot) => {
@@ -774,7 +827,7 @@ export function createAdaptiveWatcher({
     lr.probing = true;
     void (async () => {
       const subscribeFn = await ensureBackend();
-      if (subscribeFn === null || closed || lr.removed || logicalRoots.get(lr.lexicalPath) !== lr) {
+      if (subscribeFn === null || closed || lr.removed || logicalRoots.get(lr.key) !== lr) {
         lr.probing = false;
         return;
       }
@@ -783,30 +836,30 @@ export function createAdaptiveWatcher({
         await access(lr.lexicalPath);
       } catch (error) {
         lr.probing = false;
-        if (closed || lr.removed || logicalRoots.get(lr.lexicalPath) !== lr) return;
+        if (closed || lr.removed || logicalRoots.get(lr.key) !== lr) return;
         lr.state = 'retry';
         lr.physicalPath = null;
         const code = errorCode(error);
         if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-          warnOnce(lr.lexicalPath, error, `Obelisk watcher cannot access ${lr.lexicalPath}: ${errorMessage(error)}`);
+          warnOnce(lr.key, error, `Obelisk watcher cannot access ${lr.lexicalPath}: ${errorMessage(error)}`);
         }
         scheduleRetry();
         return;
       }
 
-      if (closed || lr.removed || logicalRoots.get(lr.lexicalPath) !== lr) {
+      if (closed || lr.removed || logicalRoots.get(lr.key) !== lr) {
         lr.probing = false;
         return;
       }
 
       let phys: string;
       try {
-        phys = path.resolve(await realpath(lr.lexicalPath));
+        phys = resolveTargetPath(await realpath(lr.lexicalPath));
       } catch {
         phys = lr.lexicalPath;
       }
 
-      if (closed || lr.removed || logicalRoots.get(lr.lexicalPath) !== lr) {
+      if (closed || lr.removed || logicalRoots.get(lr.key) !== lr) {
         lr.probing = false;
         return;
       }
@@ -834,61 +887,63 @@ export function createAdaptiveWatcher({
   const applyTargets = (nextTargets: readonly WatchTarget[], isInitial: boolean) => {
     if (closed) return;
 
-    const nextPinned = new Set<string>();
-    const nextTreeRules = new Map<string, TreeRule[]>();
+    const nextPinned = new Map<string, string>();
+    const nextTreeRules = new Map<string, { lexicalPath: string; rules: TreeRule[] }>();
 
     for (const target of nextTargets) {
-      const resolved = path.resolve(target.path);
+      const resolved = resolveTargetPath(target.path);
+      const key = pathKey(resolved);
       if (target.kind === 'file') {
-        nextPinned.add(resolved);
+        if (!nextPinned.has(key)) nextPinned.set(key, resolved);
       } else {
         const rule: TreeRule = {
           filter: normalizeFilter(target.filter),
           hot: target.hot !== false,
         };
-        const bucket = nextTreeRules.get(resolved);
-        if (bucket) bucket.push(rule);
-        else nextTreeRules.set(resolved, [rule]);
+        const bucket = nextTreeRules.get(key);
+        if (bucket) bucket.rules.push(rule);
+        else nextTreeRules.set(key, { lexicalPath: resolved, rules: [rule] });
       }
     }
 
+    if (nextTreeRules.size > 0) everHadTreeTargets = true;
+
     // Reconcile pinned exact-file targets.
-    for (const oldFile of [...pinnedFiles]) {
-      if (!nextPinned.has(oldFile)) {
-        pinnedFiles.delete(oldFile);
-        if (!hotFiles.has(oldFile)) baselines.delete(oldFile);
+    for (const oldKey of [...pinnedFiles.keys()]) {
+      if (!nextPinned.has(oldKey)) {
+        pinnedFiles.delete(oldKey);
+        if (!hotFiles.has(oldKey)) baselines.delete(oldKey);
       }
     }
-    for (const newFile of nextPinned) {
-      if (!pinnedFiles.has(newFile)) {
-        pinnedFiles.add(newFile);
-        if (hotFiles.has(newFile)) {
-          hotFiles.delete(newFile);
-          silentFirstBaseline.delete(newFile);
-        } else if (!baselines.has(newFile)) {
-          baselines.set(newFile, undefined);
+    for (const [newKey, newPath] of nextPinned) {
+      if (!pinnedFiles.has(newKey)) {
+        pinnedFiles.set(newKey, newPath);
+        if (hotFiles.has(newKey)) {
+          hotFiles.delete(newKey);
+          silentFirstBaseline.delete(newKey);
+        } else if (!baselines.has(newKey)) {
+          baselines.set(newKey, undefined);
         }
       }
     }
-    fileTargets = [...nextPinned];
+    fileTargets = [...pinnedFiles.entries()];
 
     // Reconcile logical tree roots.
-    const removedRoots: LogicalRoot[] = [];
-    for (const [lex, existing] of [...logicalRoots.entries()]) {
-      if (!nextTreeRules.has(lex)) {
+    for (const [key, existing] of [...logicalRoots.entries()]) {
+      if (!nextTreeRules.has(key)) {
         existing.removed = true;
-        logicalRoots.delete(lex);
-        lastWarned.delete(lex);
-        removedRoots.push(existing);
+        logicalRoots.delete(key);
+        lastWarned.delete(key);
       }
     }
-    for (const [lex, rules] of nextTreeRules) {
-      const existing = logicalRoots.get(lex);
+    for (const [key, { lexicalPath, rules }] of nextTreeRules) {
+      const existing = logicalRoots.get(key);
       if (existing) {
         existing.rules = rules;
       } else {
-        logicalRoots.set(lex, {
-          lexicalPath: lex,
+        logicalRoots.set(key, {
+          key,
+          lexicalPath,
           rules,
           state: isInitial ? 'initial' : 'retry',
           probing: false,
@@ -898,40 +953,52 @@ export function createAdaptiveWatcher({
       }
     }
 
-    // Prune hot files that belonged to removed tree roots and are no longer covered by any hot tree root.
-    if (removedRoots.length > 0 && hotFiles.size > 0) {
-      const remainingHotRoots = [...logicalRoots.values()].filter((lr) => lr.rules.some((r) => r.hot));
-      for (const hotFile of [...hotFiles.keys()]) {
-        const wasUnderRemoved = removedRoots.some(
-          (rm) => isPathWithin(rm.lexicalPath, hotFile)
-            || (rm.physicalPath !== null && isPathWithin(rm.physicalPath, hotFile)),
+    // Prune buffered coalescer entries that are no longer covered after updateTargets().
+    if (!isInitial && coalesceKind !== 'none') {
+      if (coalesceKind === 'rescan') {
+        for (const rootKey of [...coalesceRoots.keys()]) {
+          if (!logicalRoots.has(rootKey)) coalesceRoots.delete(rootKey);
+        }
+        if (coalesceRoots.size === 0) resetCoalescer();
+      } else if (coalesceKind === 'paths') {
+        for (const [k, entry] of [...coalescePaths.entries()]) {
+          if (!isDeliverableNow(entry.path, entry.allowDir)) {
+            coalescePaths.delete(k);
+          }
+        }
+        if (coalescePaths.size === 0) resetCoalescer();
+      }
+    }
+
+    // Prune hot files no longer covered by any active `hot: true` tree rule on updateTargets().
+    if (!isInitial && everHadTreeTargets && hotFiles.size > 0) {
+      for (const [hKey, hPath] of [...hotFiles.entries()]) {
+        const win32 = isWin32Path(hPath);
+        const base = pathBasename(hPath);
+        const stillHot = [...logicalRoots.values()].some(
+          (lr) => (isPathWithin(lr.lexicalPath, hPath, win32)
+            || (lr.physicalPath !== null && isPathWithin(lr.physicalPath, hPath, win32)))
+            && lr.rules.some((r) => r.hot && (r.filter === undefined || r.filter.test(base))),
         );
-        if (!wasUnderRemoved) continue;
-        const stillCovered = remainingHotRoots.some(
-          (lr) => isPathWithin(lr.lexicalPath, hotFile)
-            || (lr.physicalPath !== null && isPathWithin(lr.physicalPath, hotFile)),
-        );
-        if (!stillCovered) {
-          hotFiles.delete(hotFile);
-          baselines.delete(hotFile);
-          silentFirstBaseline.delete(hotFile);
+        if (!stillHot) {
+          hotFiles.delete(hKey);
+          baselines.delete(hKey);
+          silentFirstBaseline.delete(hKey);
         }
       }
     }
 
     // Release physical subscriptions whose root is no longer owned by any remaining logical root.
-    const desiredPhysicals = new Set<string>();
+    const desiredPhysicalKeys = new Set<string>();
     for (const lr of logicalRoots.values()) {
-      if (lr.physicalPath !== null) desiredPhysicals.add(lr.physicalPath);
+      if (lr.physicalPath !== null) desiredPhysicalKeys.add(pathKey(lr.physicalPath));
     }
-    for (const [phys, sub] of [...physicalSubs.entries()]) {
-      if (!desiredPhysicals.has(phys)) {
-        physicalSubs.delete(phys);
-        releaseSubscription(sub);
+    for (const [physKey, entry] of [...physicalSubs.entries()]) {
+      if (!desiredPhysicalKeys.has(physKey)) {
+        physicalSubs.delete(physKey);
+        releaseSubscription(entry.sub);
       }
     }
-    // Any remaining logical root that was previously covered by a just-removed parent physical sub
-    // must establish its own subscription without emitting a spurious rescan.
     for (const lr of logicalRoots.values()) {
       if (lr.state === 'active' && lr.physicalPath !== null && findCoveringActivePhysical(lr.physicalPath) === null) {
         if (resolvedSubscribe) {
@@ -972,12 +1039,9 @@ export function createAdaptiveWatcher({
       retryTimer = null;
       if (pollTimer !== null) timers.clearTimeout(pollTimer);
       pollTimer = null;
-      clearCoalesceTimers();
-      coalesceKind = 'none';
-      coalescePaths.clear();
-      coalesceRoots.clear();
+      resetCoalescer();
 
-      const subs = [...physicalSubs.values()];
+      const subs = [...physicalSubs.values()].map((entry) => entry.sub);
       physicalSubs.clear();
       subscribingPhysical.clear();
 

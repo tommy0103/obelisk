@@ -473,7 +473,8 @@ function startObeliskWatcher() {
 }
 
 function onObeliskChange(filePath: string) {
-  if (filePath.startsWith(RECAP_DIR)) {
+  const rel = path.relative(RECAP_DIR, filePath);
+  if (rel.length > 0 && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
     for (const win of BrowserWindow.getAllWindows()) {
       win.webContents.send('obelisk:recap-updated', filePath);
     }

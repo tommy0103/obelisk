@@ -1188,3 +1188,264 @@ test('isPathWithin handles POSIX boundaries and Windows drive-letter case-insens
   assert.equal(isPathWithin('C:\\', 'c:\\Users\\Alice', true), true);
   assert.equal(isPathWithin('C:\\Users\\Alice', 'C:\\Users\\Alice2\\a.jsonl', true), false);
 });
+
+test('close() awaits in-flight unsubscribe of an early-aborted subscription (Critical #1)', async () => {
+  const root = makeTempDir('obelisk-adw-abort-close-');
+  let resolveSubscribe = null;
+  let releaseUnsubscribe = null;
+  const watcher = createAdaptiveWatcher({
+    targets: [{ kind: 'tree', path: root }],
+    hotPolling: false,
+    onInvalidate: () => {},
+    subscribe: () => new Promise((resolve) => { resolveSubscribe = resolve; }),
+    logger: { warn: () => {} },
+  });
+
+  assert.ok(await waitFor(() => resolveSubscribe !== null), 'subscribe started');
+  // Remove target while subscribe is still in flight so resolution hits !anyLogicalNeedsPhys early-abort.
+  watcher.updateTargets([]);
+  resolveSubscribe({
+    unsubscribe: () => new Promise((resolve) => { releaseUnsubscribe = resolve; }),
+  });
+  assert.ok(await waitFor(() => releaseUnsubscribe !== null), 'early-abort triggered sub.unsubscribe()');
+
+  let closeSettled = false;
+  const closePromise = watcher.close().then(() => { closeSettled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(closeSettled, false, 'close() must wait for early-aborted native unsubscribe to finish');
+
+  releaseUnsubscribe();
+  await closePromise;
+  assert.equal(closeSettled, true);
+});
+
+test('Windows mixed-case realpath and events rebase onto lexicalPath and deduplicate pinned/hot sets (Important #2)', async () => {
+  const timers = fakeTimers();
+  const invalidations = [];
+  const statCalls = [];
+  let emit = null;
+  const lexicalRoot = 'c:\\Users\\alice\\data';
+  const pinnedDb = 'c:\\Users\\alice\\data\\opencode.db';
+
+  const watcher = createAdaptiveWatcher({
+    targets: [
+      { kind: 'tree', path: lexicalRoot, filter: /^opencode(?:-[a-zA-Z0-9._-]+)?\.db(?:-wal)?$/ },
+      { kind: 'file', path: pinnedDb },
+    ],
+    hotPolling: true,
+    onInvalidate: (inv) => invalidations.push(inv),
+    access: async () => {},
+    realpath: async () => 'C:\\Users\\Alice\\Data',
+    subscribe: async (_root, cb) => {
+      emit = cb;
+      return { unsubscribe: async () => {} };
+    },
+    stat: async (p) => {
+      statCalls.push(p);
+      return { dev: 1, ino: 1, size: 100, mtimeMs: 10 };
+    },
+    timers,
+    logger: { warn: () => {} },
+  });
+
+  try {
+    assert.ok(await waitFor(() => emit !== null));
+    // Native events arrive with canonical NTFS uppercase casing from @parcel/watcher.
+    emit(null, [
+      { type: 'update', path: 'C:\\Users\\Alice\\Data\\opencode.db' },
+      { type: 'create', path: 'C:\\Users\\Alice\\Data\\opencode-dev.db' },
+    ]);
+    assert.deepEqual(invalidations, [{
+      type: 'paths',
+      paths: [
+        'c:\\Users\\alice\\data\\opencode.db',
+        'c:\\Users\\alice\\data\\opencode-dev.db',
+      ],
+    }], 'delivered paths rebase onto caller lexicalPath casing');
+
+    // Re-promoting with uppercase casing must refresh the existing hot slot, not duplicate it,
+    // and pinned opencode.db must not enter hotFiles (only 2 files polled total).
+    watcher.promote('C:\\Users\\Alice\\Data\\opencode-dev.db');
+    statCalls.length = 0;
+    timers.flush();
+    assert.ok(await waitFor(() => statCalls.length >= 2));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(statCalls.length, 2, 'pinned file and hot file are each polled once without case duplication');
+  } finally {
+    await watcher.close();
+  }
+});
+
+test('updateTargets drops stale in-flight stat probes, prunes coalesced events, and evicts hot files when filter narrows or hot flips false (Important #3)', async () => {
+  const base = makeTempDir('obelisk-adw-stale-update-');
+  const rootA = join(base, 'a');
+  const rootB = join(base, 'b');
+  const subDir = join(rootA, 'dir.v2');
+  const jsonFile = join(rootA, 'meta.json');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(rootB, { recursive: true });
+  fs.writeFileSync(jsonFile, '{}');
+
+  let now = 0;
+  let nextId = 1;
+  const queue = [];
+  const clock = {
+    setTimeout(fn, ms = 0) {
+      const e = { id: nextId++, due: now + ms, fn, cancelled: false };
+      queue.push(e);
+      return e;
+    },
+    clearTimeout(e) { if (e) e.cancelled = true; },
+    advance(ms) {
+      const target = now + ms;
+      while (true) {
+        const r = queue.filter((e) => !e.cancelled && e.due <= target).sort((a, b) => a.due - b.due || a.id - b.id)[0];
+        if (!r) break;
+        r.cancelled = true;
+        now = r.due;
+        r.fn();
+      }
+      now = target;
+    },
+    get pendingCount() { return queue.filter((e) => !e.cancelled).length; },
+  };
+
+  const invalidations = [];
+  const { subscriptions, subscribe } = fakeSubscribeStore();
+  let releaseDirStat = null;
+
+  const watcher = createAdaptiveWatcher({
+    targets: [{ kind: 'tree', path: rootA, filter: /\.(?:jsonl|json)$/, hot: true }],
+    coalesce: { debounceMs: 100 },
+    hotPolling: true,
+    pollIntervalMs: 500,
+    onInvalidate: (inv) => invalidations.push(inv),
+    subscribe,
+    stat: async (p) => {
+      if (p === subDir && releaseDirStat === null) {
+        await new Promise((resolve) => { releaseDirStat = resolve; });
+        return { dev: 1, ino: 2, size: 64, mtimeMs: 1, isDirectory: true };
+      }
+      return { dev: 1, ino: 1, size: 10, mtimeMs: 1, isDirectory: false };
+    },
+    timers: clock,
+    logger: { warn: () => {} },
+  });
+
+  try {
+    assert.ok(await waitFor(() => subscriptions.length === 1));
+    // 1. Emit jsonFile (buffered in coalescer AND promoted into hotFiles) + subDir (blocked in stat).
+    subscriptions[0].callback(null, [{ type: 'create', path: jsonFile }]);
+    subscriptions[0].callback(null, [{ type: 'create', path: subDir }]);
+    assert.ok(await waitFor(() => releaseDirStat !== null));
+
+    // Narrow rootA filter to /\.jsonl$/ (excluding .json) before coalesce flushes, then remove rootA before stat finishes!
+    watcher.updateTargets([{ kind: 'tree', path: rootA, filter: /\.jsonl$/, hot: true }]);
+    clock.advance(150);
+    assert.deepEqual(invalidations, [], 'narrowing filter prunes buffered meta.json from coalescer and hotFiles');
+    assert.equal(clock.pendingCount, 0, 'evicting narrowed meta.json leaves zero poll timers');
+
+    // Remove rootA completely while subDir stat is still in flight, then release stat.
+    watcher.updateTargets([]);
+    releaseDirStat();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    clock.advance(200);
+    assert.deepEqual(invalidations, [], 'in-flight stat probe for removed rootA is dropped after updateTargets');
+  } finally {
+    if (releaseDirStat) releaseDirStat();
+    await watcher.close();
+  }
+});
+
+test('concurrent parent and child tree probes avoid redundant child subscribe and never downgrade covered child on subscribe failure (Important #4)', async () => {
+  const base = makeTempDir('obelisk-adw-parent-race-');
+  const parentRoot = join(base, 'parent');
+  const childRoot = join(parentRoot, 'child');
+  fs.mkdirSync(childRoot, { recursive: true });
+
+  const invalidations = [];
+  const subscribedRoots = [];
+  let parentCb = null;
+  let rejectChildSub = null;
+  let resolveChildAccess = null;
+  let resolveParentAccess = null;
+
+  const watcher = createAdaptiveWatcher({
+    targets: [
+      { kind: 'tree', path: parentRoot, filter: /\.md$/, hot: false },
+      { kind: 'tree', path: childRoot, filter: /\.jsonl$/, hot: false },
+    ],
+    hotPolling: false,
+    onInvalidate: (inv) => invalidations.push(inv),
+    access: (p) => new Promise((resolve) => {
+      if (p === childRoot) resolveChildAccess = resolve;
+      else resolveParentAccess = resolve;
+    }),
+    subscribe: (root, cb) => {
+      subscribedRoots.push(root);
+      if (root === childRoot) {
+        return new Promise((_resolve, reject) => { rejectChildSub = reject; });
+      }
+      parentCb = cb;
+      return Promise.resolve({ unsubscribe: async () => {} });
+    },
+    logger: { warn: () => {} },
+  });
+
+  try {
+    assert.ok(await waitFor(() => resolveChildAccess !== null && resolveParentAccess !== null));
+    // Child enters subscribe first, then parent establishes and covers child, then child's redundant subscribe rejects!
+    resolveChildAccess();
+    assert.ok(await waitFor(() => rejectChildSub !== null));
+    resolveParentAccess();
+    assert.ok(await waitFor(() => parentCb !== null));
+    // Give microtasks a turn so parent activation covers childRoot.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    rejectChildSub(new Error('redundant child subscribe failed'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Child must remain active (covered by parent) and route .jsonl events immediately!
+    parentCb(null, [{ type: 'create', path: join(childRoot, 'live.jsonl') }]);
+    assert.deepEqual(invalidations, [{
+      type: 'paths',
+      paths: [join(childRoot, 'live.jsonl')],
+    }], 'covered child root stays active and routes events despite child subscribe rejection');
+  } finally {
+    await watcher.close();
+  }
+});
+
+test('overlapping unfiltered hot:false parent and filtered hot:true child only hot-promotes files matching the hot rule (Important #5)', async () => {
+  const base = makeTempDir('obelisk-adw-hot-overlap-');
+  const parentRoot = join(base, 'parent');
+  const childRoot = join(parentRoot, 'child');
+  fs.mkdirSync(childRoot, { recursive: true });
+
+  const timers = fakeTimers();
+  const invalidations = [];
+  const { subscriptions, subscribe } = fakeSubscribeStore();
+
+  const watcher = createAdaptiveWatcher({
+    targets: [
+      { kind: 'tree', path: parentRoot, hot: false },
+      { kind: 'tree', path: childRoot, filter: /\.jsonl$/, hot: true },
+    ],
+    hotPolling: true,
+    onInvalidate: (inv) => invalidations.push(inv),
+    subscribe,
+    stat: async () => ({ dev: 1, ino: 1, size: 10, mtimeMs: 1 }),
+    timers,
+    logger: { warn: () => {} },
+  });
+
+  try {
+    assert.ok(await waitFor(() => subscriptions.filter((s) => !s.unsubscribed).length === 1));
+    const activeSub = subscriptions.find((s) => !s.unsubscribed);
+    activeSub.callback(null, [{ type: 'create', path: join(childRoot, 'notes.txt') }]);
+    assert.equal(invalidations.length, 1, 'unfiltered parent delivers notes.txt');
+    assert.equal(timers.pendingCount, 0, 'notes.txt does not match hot:true child filter and must not enter hotFiles');
+  } finally {
+    await watcher.close();
+  }
+});

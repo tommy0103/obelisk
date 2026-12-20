@@ -808,3 +808,141 @@ test('maxWaitMs 0 keeps the legacy unbounded trailing debounce', async () => {
     Array.from({ length: 18 }, (_, i) => `session-${i}.jsonl`),
   );
 });
+
+test('runBuildNow() without paths never drops or downgrades a full build while running, and idle() awaits follow-up drain (Critical #2)', async () => {
+  const timers = manualTimers();
+  const calls = [];
+  let finishFirst = null;
+  let finishSecond = null;
+
+  const runner = createWatchRunner({
+    runBatch: async (args) => {
+      calls.push(args);
+      if (calls.length === 1) {
+        await new Promise((resolve) => { finishFirst = resolve; });
+      } else if (calls.length === 2) {
+        await new Promise((resolve) => { finishSecond = resolve; });
+      }
+    },
+    writeHeartbeat: () => {},
+    timers,
+    stabilityMs: 0,
+  });
+
+  // Start partial build #1.
+  const p1 = runner.runBuildNow('watch', ['a.jsonl']);
+  assert.ok(await until(() => finishFirst !== null));
+
+  // Queue a partial path event AND an explicit full runBuildNow('manual') while build #1 is running.
+  runner.scheduleBuild('watch', 'b.jsonl');
+  let p2Resolved = false;
+  const p2 = runner.runBuildNow('manual').then(() => { p2Resolved = true; });
+
+  // Finish build #1 -> follow-up build #2 must launch as FULL (never downgraded to ['b.jsonl'])
+  // and p2 / runner.idle() must stay pending until build #2 finishes!
+  finishFirst();
+  assert.ok(await until(() => finishSecond !== null), 'follow-up build #2 started');
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(p2Resolved, false, 'runBuildNow() promise must not resolve before follow-up build #2 finishes');
+  assert.deepEqual(calls[1], {
+    reason: 'manual',
+    batch: { kind: 'full' },
+    changedPaths: undefined,
+  }, 'explicit full runBuildNow() is never dropped or downgraded to partial paths');
+
+  finishSecond();
+  await Promise.all([p1, p2, runner.idle()]);
+  assert.equal(p2Resolved, true);
+});
+
+test('stop() mid-canRun or mid-runBatch suppresses post-stop runBatch, warnings, and writeHeartbeat (Important #1)', async () => {
+  const timers = manualTimers();
+  const warnings = [];
+  let heartbeats = 0;
+  let resolveRun = null;
+
+  const runner = createWatchRunner({
+    runBatch: () => new Promise((resolve) => { resolveRun = resolve; }),
+    writeHeartbeat: () => { heartbeats += 1; },
+    logger: { warn: (msg) => warnings.push(msg) },
+    timers,
+    stabilityMs: 0,
+  });
+
+  const build = runner.runBuildNow('watch', ['x.jsonl']);
+  assert.ok(await until(() => resolveRun !== null));
+  await runner.stop();
+  resolveRun({
+    complete: false,
+    inventoryIssues: [{ provider: 'pi', path: '/tmp/locked', error: 'EACCES' }],
+  });
+  await build;
+  assert.equal(heartbeats, 0, 'stopped runner must never write a fresh daemon heartbeat after stop()');
+  assert.deepEqual(warnings, [], 'stopped runner must not log post-stop inventory warnings');
+
+  // Also test stop() while async canRun() is in flight.
+  let resolveCanRun = null;
+  let runBatchCalled = false;
+  const gatedRunner = createWatchRunner({
+    canRun: () => new Promise((resolve) => { resolveCanRun = resolve; }),
+    runBatch: () => { runBatchCalled = true; },
+    writeHeartbeat: () => { heartbeats += 1; },
+    timers,
+    stabilityMs: 0,
+  });
+  const gatedBuild = gatedRunner.runBuildNow('startup');
+  assert.ok(await until(() => resolveCanRun !== null));
+  await gatedRunner.stop();
+  resolveCanRun(true);
+  await gatedBuild;
+  assert.equal(runBatchCalled, false, 'runBatch must not start when runner stopped while awaiting canRun()');
+});
+
+test('updateTargets() from initial empty watchTargets emits rescan full build, and duplicate start() does not leak intervals (Important #6)', async () => {
+  const root = makeTempDir('obelisk-runner-empty-init-');
+  const intervals = [];
+  const baseTimers = manualTimers();
+  const timers = {
+    ...baseTimers,
+    setInterval(fn, ms) {
+      const h = { fn, ms, cleared: false };
+      intervals.push(h);
+      return h;
+    },
+    clearInterval(h) {
+      if (h) h.cleared = true;
+    },
+  };
+
+  const calls = [];
+  const runner = createWatchRunner({
+    watchTargets: [],
+    runBatch: async (args) => { calls.push(args); },
+    subscribe: async () => ({ unsubscribe: async () => {} }),
+    writeHeartbeat: () => {},
+    timers,
+    debounceMs: 0,
+    stabilityMs: 0,
+    hotPolling: false,
+  });
+
+  try {
+    runner.start({ buildOnStart: false });
+    runner.start({ buildOnStart: false });
+    assert.equal(intervals.filter((i) => !i.cleared).length, 2,
+      'idempotent start() registers only one heartbeat + one reconcile interval');
+
+    runner.updateTargets([{ kind: 'tree', path: root }]);
+    assert.ok(await until(() => {
+      timers.flush();
+      return calls.length === 1;
+    }), 'enabling first root after empty start triggers full rescan build');
+    assert.deepEqual(calls[0], {
+      reason: 'watch',
+      batch: { kind: 'full' },
+      changedPaths: undefined,
+    });
+  } finally {
+    await runner.stop();
+  }
+});
