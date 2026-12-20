@@ -103,8 +103,9 @@ function isDeclaredTreeFile(targetPath: string, targets: readonly WatchTarget[])
   const basename = path.basename(normalized);
   return targets.some(target => {
     if (target.kind !== 'tree') return false;
-    const matches = target.fileNames?.includes(basename) === true
-      || target.matches?.(basename) === true;
+    const legacyTarget = target as { fileNames?: readonly string[]; matches?: (filename: string) => boolean };
+    const matches = legacyTarget.fileNames?.includes(basename) === true
+      || legacyTarget.matches?.(basename) === true;
     if (!matches) return false;
     const relative = path.relative(path.normalize(target.path), normalized);
     return relative.length > 0 && !path.isAbsolute(relative)
@@ -155,11 +156,6 @@ function createIndexerService({
       retryDelayMs: watchRetryMs,
       hotPolling,
       pollIntervalMs: watchPollMs,
-      // The caller knows its transcripts; the package does not. Promote
-      // transcript files discovered under a tree. Exact file targets already
-      // have pinned polling, even when their name has a transcript suffix.
-      shouldPromote: (targetPath) =>
-        !exactFiles.has(path.normalize(targetPath)) && isSourceFile(targetPath),
       onInvalidate: (invalidation) => {
         // A rescan means anything under the root may have changed — full
         // inventory. Path invalidations filter to transcripts here, at the
