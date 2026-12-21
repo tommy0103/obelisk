@@ -618,7 +618,12 @@ export function createAdaptiveWatcher({
       const readyProjected: string[] = [];
       const probeProjected: string[] = [];
 
-      for (const { path: projected, rules } of rulesByProjected.values()) {
+      for (const [projKey, { path: projected, rules }] of rulesByProjected.entries()) {
+        const pinnedProjected = pinnedFiles.get(projKey);
+        if (pinnedProjected !== undefined) {
+          readyProjected.push(pinnedProjected);
+          continue;
+        }
         const matchingRules = rules.filter((rule) => rule.filter === undefined || rule.filter.test(basename));
         if (matchingRules.length > 0) {
           readyProjected.push(projected);

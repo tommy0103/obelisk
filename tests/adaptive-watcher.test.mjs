@@ -770,7 +770,7 @@ test('parent-child and symlink tree roots subsume into one native subscription a
   const childRoot = join(parentRoot, 'sessions');
   const symlinkRoot = join(base, 'sessions-link');
   fs.mkdirSync(childRoot, { recursive: true });
-  fs.symlinkSync(childRoot, symlinkRoot);
+  fs.symlinkSync(childRoot, symlinkRoot, 'dir');
 
   const timers = fakeTimers();
   const invalidations = [];
@@ -812,11 +812,11 @@ test('parent-child and symlink tree roots subsume into one native subscription a
     assert.equal(subscriptions[0].root, fs.realpathSync.native(childRoot));
 
     // Consecutive .jsonl events never flip-flop despite /g and /y flags.
+    // Native @parcel/watcher is subscribed to childSub.root (native realpath) and emits physical paths.
     const childSub = subscriptions[0];
     const s1 = join(childRoot, 'one.jsonl');
-    const s2 = join(childRoot, 'two.jsonl');
-    childSub.callback(null, [{ type: 'create', path: s1 }]);
-    childSub.callback(null, [{ type: 'create', path: s2 }]);
+    childSub.callback(null, [{ type: 'create', path: join(childSub.root, 'one.jsonl') }]);
+    childSub.callback(null, [{ type: 'create', path: join(childSub.root, 'two.jsonl') }]);
     assert.equal(invalidations.length, 2, 'g/y regex flags are stripped so consecutive matches never miss');
     assert.ok(invalidations[0].paths.includes(s1) && invalidations[0].paths.includes(join(symlinkRoot, 'one.jsonl')),
       'physical event projects to both childRoot and symlinkRoot logical targets');
@@ -834,12 +834,13 @@ test('parent-child and symlink tree roots subsume into one native subscription a
     invalidations.length = 0;
     const parentSub = subscriptions.find((s) => !s.unsubscribed);
     parentSub.callback(null, [
-      { type: 'create', path: join(parentRoot, 'notes.md') },
-      { type: 'create', path: join(childRoot, 'three.jsonl') },
+      { type: 'create', path: join(parentSub.root, 'notes.md') },
+      { type: 'create', path: join(parentSub.root, 'sessions', 'three.jsonl') },
     ]);
     assert.equal(invalidations.length, 1);
     assert.ok(invalidations[0].paths.includes(join(parentRoot, 'notes.md')));
     assert.ok(invalidations[0].paths.includes(join(childRoot, 'three.jsonl')));
+    assert.ok(invalidations[0].paths.includes(join(symlinkRoot, 'three.jsonl')));
   } finally {
     await watcher.close();
   }
@@ -1457,35 +1458,46 @@ test('path normalization runs in linear time on repeated separators and rebases 
   const posixAdversarial = `/root${'/'.repeat(45_000)}x`;
   const winAdversarial = `C:\\root${'\\'.repeat(45_000)}x`;
   const start = performance.now();
-  assert.equal(isPathWithin('/root', posixAdversarial), true);
-  assert.equal(isPathWithin('C:\\root', winAdversarial), true);
-  assert.equal(isPathWithin('C:\\\\', 'C:\\Users\\runneradmin'), true);
-  assert.equal(isPathWithin('///', '/tmp/session.jsonl'), true);
+  assert.equal(isPathWithin('/root', posixAdversarial, false), true);
+  assert.equal(isPathWithin('C:\\root', winAdversarial, true), true);
+  assert.equal(isPathWithin('C:\\\\', 'C:\\Users\\runneradmin', true), true);
+  assert.equal(isPathWithin('///', '/tmp/session.jsonl', false), true);
   const elapsedMs = performance.now() - start;
   assert.ok(elapsedMs < 25, `expected O(n) separator trimming (<25ms), got ${elapsedMs.toFixed(1)}ms`);
 
   // Windows 8.3 short path (RUNNER~1) lexical target subscribes expanded physical path (runneradmin)
-  // while rebasing emitted physical events and rescan roots back onto lexicalPath.
+  // while rebasing emitted physical events (including pinned files under filtered trees) back onto lexicalPath.
   const shortRoot = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\obelisk-short';
   const longRoot = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\obelisk-short';
   const invalidations = [];
   const { subscriptions, subscribe } = fakeSubscribeStore();
   const watcher = createAdaptiveWatcher({
-    targets: [{ kind: 'tree', path: shortRoot, filter: /\.jsonl$/, hot: false }],
+    targets: [
+      { kind: 'tree', path: shortRoot, filter: /\.db$/, hot: false },
+      { kind: 'file', path: `${shortRoot}\\history.jsonl` },
+    ],
     hotPolling: false,
     onInvalidate: (inv) => invalidations.push(inv),
     access: async () => {},
     realpath: async () => longRoot,
+    stat: async () => ({ dev: 1, ino: 1, size: 5, mtimeMs: 1, isDirectory: () => false }),
     subscribe,
+    timers: fakeTimers(),
     logger: { warn: () => {} },
   });
   try {
     assert.ok(await waitFor(() => subscriptions.length === 1));
     assert.equal(subscriptions[0].root, longRoot);
-    subscriptions[0].callback(null, [{ type: 'update', path: `${longRoot}\\sub\\turn.jsonl` }]);
+    subscriptions[0].callback(null, [
+      { type: 'update', path: `${longRoot}\\sub\\state.db` },
+      { type: 'update', path: `${longRoot}\\history.jsonl` },
+    ]);
     assert.deepEqual(invalidations, [{
       type: 'paths',
-      paths: [`${shortRoot}\\sub\\turn.jsonl`],
+      paths: [
+        `${shortRoot}\\sub\\state.db`,
+        `${shortRoot}\\history.jsonl`,
+      ],
     }]);
   } finally {
     await watcher.close();
