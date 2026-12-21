@@ -230,6 +230,7 @@ Sentinel keys include `__last_build__`, `__app_heartbeat__`,
 | --- | --- | --- |
 | `messages_fts` | `messages.text` | Usually through `search()` |
 | `memories_fts` | `memories.path`, `memories.summary` | Usually through `memories({ query })` |
+| `tool_errors_fts` | `tool_results.content` (`is_error = 1` only) | Raw `sql()` joined by `rowid` |
 
 Prefer helpers for FTS. Raw `MATCH` syntax is easy to get wrong; see
 `references/pitfalls.md` before debugging FTS behavior.
@@ -277,6 +278,24 @@ JOIN messages m ON m.uuid = tr.message_uuid
 WHERE tr.is_error = 1
   AND COALESCE(m.visibility, 'visible') = 'visible'
 ORDER BY m.timestamp DESC
+LIMIT 20;
+```
+
+Full-text search over failed tool output (`is_error = 1` only; session-scoped, visible/non-meta):
+
+```sql
+SELECT tr.tool_use_id, tc.name, s.id AS session_id, m.timestamp,
+       snippet(tool_errors_fts, 2, '', '', '…', 24) AS error_snippet
+FROM tool_errors_fts tef
+JOIN tool_results tr ON tr.rowid = tef.rowid
+LEFT JOIN tool_calls tc ON tc.id = tr.tool_use_id
+JOIN messages m ON m.uuid = tr.message_uuid
+JOIN sessions s ON s.id = tr.session_id
+WHERE tool_errors_fts MATCH ?
+  AND s.project LIKE ?
+  AND COALESCE(m.visibility, 'visible') = 'visible'
+  AND COALESCE(m.is_meta, 0) = 0
+ORDER BY tef.rank
 LIMIT 20;
 ```
 

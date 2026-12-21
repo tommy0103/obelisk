@@ -32,7 +32,7 @@ Obelisk indexes Claude Code, Codex, DeepSeek Harness, Kimi Code, OMP, and Pi alo
 | `workflow_agents` | `agent_id` (PK), `run_id`, `session_id`, `agent_type`, `description`, `phase`, `label`, `model`, `state`, `duration_ms`, `tokens`, `tool_calls` | Agents inside a workflow run. |
 | `memories` | `id` (PK), `session_id`, `project`, `message_start`, `message_end`, `path`, `anchors`, `summary`, `created_at`, `deleted_at`, `deleted_reason` | Active = `deleted_at IS NULL`. `summary` is English. |
 | `index_state` | `jsonl_path` (PK), `mtime`, `lines_processed`, `cursor` | Exact opaque provider cursor plus sentinel keys (`__last_build__`, `__app_heartbeat__`, etc.). |
-| `messages_fts`, `memories_fts` | FTS5 virtual tables over `messages.text` and `memories.(path, summary)` | Prefer `search()` and `memories({ query })` over raw `MATCH`. |
+| `messages_fts`, `memories_fts`, `tool_errors_fts` | FTS5 virtual tables over `messages.text`, `memories.(path, summary)`, and failed `tool_results.content` (`is_error=1`) | Prefer `search()` and `memories({ query })` over raw `MATCH`; join `tool_errors_fts` on `tool_results.rowid`. |
 
 ## Key Relationships
 
