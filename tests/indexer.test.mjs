@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import * as path from 'node:path';
 
 import { healWorkflowParentLinks, inferProjectPath, refreshSessionProjectPaths, shouldSkipBuild } from '../packages/core/src/indexer.ts';
 
@@ -26,6 +27,28 @@ test('inferProjectPath falls back to legacy slug decoding without cwd evidence',
     inferProjectPath('-Users-dev-Code-quiet-zero', []),
     '/Users/dev/Code/quiet/zero',
   );
+});
+
+test('inferProjectPath and projectSlugFromPath canonicalize Windows drive letters without altering normalizeObservedCwd', async t => {
+  const pathMock = t.mock.module('node:path', {
+    namedExports: { ...path.win32, default: path.win32 },
+  });
+  t.after(() => pathMock.restore());
+  const {
+    normalizeObservedCwd,
+    projectSlugFromPath,
+    inferProjectPath: inferWinProjectPath,
+  } = await import('../packages/core/src/parsing.ts?win32-drive-case');
+
+  assert.equal(normalizeObservedCwd('d:\\Myfile\\repo'), 'd:\\Myfile\\repo', 'identity callers keep raw observed cwd');
+  assert.equal(projectSlugFromPath('d:\\Myfile\\repo'), '-D:-Myfile-repo');
+  assert.equal(projectSlugFromPath('D:\\Myfile\\repo'), '-D:-Myfile-repo');
+  assert.equal(
+    inferWinProjectPath(null, ['d:\\Myfile\\repo', 'D:\\Myfile\\repo', 'd:\\Myfile\\other']),
+    'D:\\Myfile\\repo',
+    'mixed-case drive variants merge votes and emit canonical uppercase drive letter',
+  );
+  assert.equal(inferWinProjectPath(null, ['d:\\Myfile\\repo']), 'D:\\Myfile\\repo');
 });
 
 test('refreshSessionProjectPaths repairs indexed sessions from message cwd', () => {

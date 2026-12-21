@@ -4,9 +4,10 @@
 // Query and attune sandbox helpers for the Core package.
 import { statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, normalize, resolve, sep } from 'node:path';
+import { isAbsolute, normalize, resolve, sep, win32 } from 'node:path';
 import { constants as sqliteConstants } from 'node:sqlite';
 import { storedRawCursor, storedSessionCursor } from './provider-indexing.ts';
+import { canonicalizeWindowsDrivePath } from './parsing.ts';
 import { createBuiltinProviderRegistry } from './providers/builtins.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
@@ -93,6 +94,56 @@ interface RememberInput {
 interface ForgetInput {
   id: string;
   reason: string;
+}
+
+const WINDOWS_DRIVE_PREFIX_RE = /^([a-zA-Z]):(?=[\\/])/;
+
+function normalizeWindowsComparisonPath(value: string): string {
+  const canonical = canonicalizeWindowsDrivePath(value).replaceAll('/', '\\');
+  const normalized = win32.normalize(canonical);
+  return normalized.length > 3 ? normalized.replace(/\\+$/, '') : normalized;
+}
+
+function comparablePathLength(value: string): number {
+  return WINDOWS_DRIVE_PREFIX_RE.test(value)
+    ? normalizeWindowsComparisonPath(value).length
+    : value.length;
+}
+
+function windowsDriveMatchClause(column: string, value: string): { clause: string; params: string[] } | null {
+  if (!WINDOWS_DRIVE_PREFIX_RE.test(value)) return null;
+  const normalized = normalizeWindowsComparisonPath(value);
+  const driveUpper = `${normalized[0]!.toUpperCase()}:`;
+  const driveLower = `${normalized[0]!.toLowerCase()}:`;
+  const exactUpper = `${normalized[0]!.toUpperCase()}${normalized.slice(1)}`;
+  const exactLower = `${normalized[0]!.toLowerCase()}${normalized.slice(1)}`;
+  const trimmed = normalized.replace(/\\+$/, '');
+  const trimmedUpper = `${trimmed[0]!.toUpperCase()}${trimmed.slice(1)}`;
+  const trimmedLower = `${trimmed[0]!.toLowerCase()}${trimmed.slice(1)}`;
+  return {
+    clause: `(${column} IN (?, ?) OR (substr(${column}, 1, 2) IN (?, ?) AND (instr(${column}, '/') > 0 OR substr(${column}, -1) = '\\') AND substr(${column}, 3, 1) IN ('/', '\\') AND RTRIM(REPLACE(${column}, '/', '\\'), '\\') IN (?, ?)))`,
+    params: [exactUpper, exactLower, driveUpper, driveLower, trimmedUpper, trimmedLower],
+  };
+}
+
+function pathWithinProjectRoot(cwd: string, projectPath: string): boolean {
+  if (WINDOWS_DRIVE_PREFIX_RE.test(projectPath) || WINDOWS_DRIVE_PREFIX_RE.test(cwd)) {
+    if (!WINDOWS_DRIVE_PREFIX_RE.test(projectPath) || !WINDOWS_DRIVE_PREFIX_RE.test(cwd)) return false;
+    const normCwd = normalizeWindowsComparisonPath(cwd);
+    const normRoot = normalizeWindowsComparisonPath(projectPath);
+    if (normCwd === normRoot) return true;
+    const prefix = normRoot.endsWith('\\') ? normRoot : `${normRoot}\\`;
+    return normCwd.startsWith(prefix);
+  }
+  if (cwd === projectPath) return true;
+  const trimmedProj = projectPath.replace(/[\\/]+$/, '');
+  if (!trimmedProj) return false;
+  if (cwd === trimmedProj) return true;
+  return (
+    cwd.startsWith(`${trimmedProj}/`)
+    || cwd.startsWith(`${trimmedProj}\\`)
+    || cwd.startsWith(`${projectPath}${sep}`)
+  );
 }
 
 function normalizeOpts(optsOrScalar: QueryOptions | string | number | null | undefined, scalarKey = 'sessionId'): QueryOptions {
@@ -411,18 +462,6 @@ function buildSafeFtsQuery(text: unknown, separator = ' '): string {
     .join(separator);
 }
 
-function isSameOrChildPath(candidateCwd: string, projectPath: string): boolean {
-  if (candidateCwd === projectPath) return true;
-  const trimmedProj = projectPath.replace(/[\\/]+$/, '');
-  if (!trimmedProj) return false;
-  if (candidateCwd === trimmedProj) return true;
-  return (
-    candidateCwd.startsWith(`${trimmedProj}/`)
-    || candidateCwd.startsWith(`${trimmedProj}\\`)
-    || candidateCwd.startsWith(`${projectPath}${sep}`)
-  );
-}
-
 const SQL_CLAUSE_KEYWORDS = new Set([
   'on', 'where', 'left', 'right', 'inner', 'outer', 'full', 'cross', 'natural',
   'join', 'using', 'group', 'order', 'limit', 'offset', 'union', 'except',
@@ -586,7 +625,16 @@ function createQueryApi(
     const filterParams: any[] = [];
     if (sessionId) { where += ' AND mf.session_id=?'; filterParams.push(sessionId); }
     if (project)   { where += ' AND s.project LIKE ?'; filterParams.push(project); }
-    if (projectPath) { where += ' AND s.project_path=?'; filterParams.push(projectPath); }
+    if (projectPath) {
+      const winMatch = windowsDriveMatchClause('s.project_path', projectPath);
+      if (winMatch === null) {
+        where += ' AND s.project_path=?';
+        filterParams.push(projectPath);
+      } else {
+        where += ` AND ${winMatch.clause}`;
+        filterParams.push(...winMatch.params);
+      }
+    }
     if (after)     { where += ' AND m.timestamp>?';    filterParams.push(after); }
     if (before)    { where += ' AND m.timestamp<?';    filterParams.push(before); }
     if (cwd)       { where += ' AND m.cwd LIKE ?';     filterParams.push(cwd); }
@@ -1205,19 +1253,25 @@ function createQueryApi(
         GROUP BY project, project_path
       `).all();
       const byProjectPath = paths
-        .filter((r: DbRow) => typeof r.project_path === 'string' && isSameOrChildPath(cwd, r.project_path))
-        .sort((a: DbRow, b: DbRow) => b.project_path.length - a.project_path.length || String(b.last_seen || '').localeCompare(String(a.last_seen || '')))[0];
+        .filter((r: DbRow) => typeof r.project_path === 'string' && pathWithinProjectRoot(cwd, r.project_path))
+        .sort((a: DbRow, b: DbRow) =>
+          comparablePathLength(String(b.project_path)) - comparablePathLength(String(a.project_path))
+          || String(b.last_seen || '').localeCompare(String(a.last_seen || '')),
+        )[0];
       if (byProjectPath) return projectDescriptor(byProjectPath, 'cwd_project_path', 'exact');
 
+      const cwdWinMatch = windowsDriveMatchClause('m.cwd', cwd);
+      const cwdMatch = cwdWinMatch === null ? 'm.cwd = ?' : cwdWinMatch.clause;
+      const cwdParams = cwdWinMatch === null ? [cwd] : cwdWinMatch.params;
       const byMessageCwd = cwd !== '' ? db.prepare(`
         SELECT s.project, s.project_path, MAX(m.timestamp) AS last_seen
         FROM messages m
         LEFT JOIN sessions s ON s.id=m.session_id
-        WHERE m.cwd = ? AND m.cwd != '' AND s.project IS NOT NULL
+        WHERE ${cwdMatch} AND m.cwd != '' AND s.project IS NOT NULL
         GROUP BY s.project, s.project_path
         ORDER BY last_seen DESC
         LIMIT 1
-      `).get(cwd) : undefined;
+      `).get(...cwdParams) : undefined;
       if (byMessageCwd) return projectDescriptor(byMessageCwd, 'cwd_messages', 'inferred');
 
       return null;
