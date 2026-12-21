@@ -26,6 +26,8 @@ const COLUMN_MIGRATIONS = [
   ['sessions', 'repo', 'TEXT'],
 ] as const;
 
+const REQUIRED_TABLES = ['tool_errors_fts'] as const;
+
 function tableExists(db: SqliteDb, table: string): boolean {
   return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
 }
@@ -41,6 +43,9 @@ export function coreSchemaNeedsMigration(db: SqliteDb): boolean {
       columnsByTable.set(table, columns);
     }
     if (!columns.has(column)) return true;
+  }
+  for (const table of REQUIRED_TABLES) {
+    if (!tableExists(db, table)) return true;
   }
   return false;
 }

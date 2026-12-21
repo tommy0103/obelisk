@@ -88,6 +88,32 @@ CREATE INDEX IF NOT EXISTS idx_tr_session ON tool_results(session_id);
 CREATE INDEX IF NOT EXISTS idx_tr_message ON tool_results(message_uuid);
 CREATE INDEX IF NOT EXISTS idx_tr_failure_session ON tool_results(session_id)
   WHERE is_error = 1 OR content LIKE 'Exit code %';
+CREATE VIRTUAL TABLE IF NOT EXISTS tool_errors_fts USING fts5(
+  tool_use_id UNINDEXED, session_id UNINDEXED, content);
+CREATE TRIGGER IF NOT EXISTS tool_errors_fts_ai AFTER INSERT ON tool_results
+WHEN new.is_error = 1 BEGIN
+  INSERT INTO tool_errors_fts(rowid, tool_use_id, session_id, content)
+  VALUES (new.rowid, new.tool_use_id, new.session_id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_errors_fts_ad AFTER DELETE ON tool_results
+WHEN old.is_error = 1 BEGIN
+  DELETE FROM tool_errors_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS tool_errors_fts_au AFTER UPDATE ON tool_results
+WHEN (old.is_error = 1 OR new.is_error = 1)
+  AND (
+    old.is_error IS NOT new.is_error
+    OR old.content IS NOT new.content
+    OR old.tool_use_id IS NOT new.tool_use_id
+    OR old.session_id IS NOT new.session_id
+    OR old.rowid IS NOT new.rowid
+  )
+BEGIN
+  DELETE FROM tool_errors_fts WHERE rowid = old.rowid;
+  INSERT INTO tool_errors_fts(rowid, tool_use_id, session_id, content)
+  SELECT new.rowid, new.tool_use_id, new.session_id, new.content
+  WHERE new.is_error = 1;
+END;
 CREATE INDEX IF NOT EXISTS idx_sa_session ON subagents(session_id);
 CREATE INDEX IF NOT EXISTS idx_wf_session ON workflows(session_id);
 CREATE INDEX IF NOT EXISTS idx_wa_run ON workflow_agents(run_id);

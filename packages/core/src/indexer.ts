@@ -11,7 +11,9 @@ import {
   backfillSessionTitles,
   backfillUnresolvedSessionProjectPathsOnce,
   dropMessageFtsTriggers,
+  dropToolErrorsFtsTriggers,
   ensureFtsReady,
+  ensureToolErrorsFtsReady,
   refreshSessionProjectPaths,
   repairOrphanedSessionMetadata,
 } from './index-finalize.ts';
@@ -243,7 +245,18 @@ function ensureReadableSchema(): { ready: boolean; reason?: string } {
     state = inspect();
     if (state.ready || state.reason) return state;
     const db = openDb();
-    db.close();
+    try {
+      runRetryableWriteTransaction(
+        nodeSqliteTransactionAdapter(db),
+        () => ensureToolErrorsFtsReady(db),
+        { label: 'schema-upgrade-tool-errors-fts' },
+      );
+    } catch (error) {
+      if (isBeginBusyFailure(error)) return { ready: false, reason: 'database_busy' };
+      throw error;
+    } finally {
+      db.close();
+    }
     return { ready: true };
   } finally {
     lease.release();
@@ -373,6 +386,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           runRetryableWriteTransaction(txDb, () => {
             // The forced FTS rebuild below replaces per-row trigger work.
             dropMessageFtsTriggers(db);
+            dropToolErrorsFtsTriggers(db);
             snapshot.reset();
             reconcileLegacyClaudeRootIdentities(db, claudeMigration);
             const providerResult = indexProviderPlanStrict({
