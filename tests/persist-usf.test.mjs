@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -863,6 +863,293 @@ test('usf_sessions ownership fence protects remote USF sessions during increment
       );
     } finally {
       replacementDb.close();
+    }
+  } finally {
+    close();
+  }
+});
+
+test('query.raw() reads lossless messages, :think rows, tool calls/results, summaries, and collision-scoped IDs from usf_turns after source deletion, while preserving visibility gating and local fallback', () => {
+  const { dir, writeDb, openReader, close } = openTestPair('persist-usf-raw-');
+  try {
+    // 1. Create a real Claude transcript on disk (>25,000 chars), ingest via USF, then DELETE the disk file!
+    const claudeDir = join(dir, '.claude');
+    const projDir = join(claudeDir, 'projects', '-work-raw');
+    mkdirSync(projDir, { recursive: true });
+    const deletedSourcePath = join(projDir, 'gone-session.jsonl');
+    const hugeUserPrompt = 'USER_START_' + 'U'.repeat(25_000) + '_USER_END_MARKER';
+    const hugeToolInput = 'INPUT_START_' + 'I'.repeat(16_000) + '_INPUT_END_MARKER';
+    const hugeToolOutput = 'OUTPUT_START_' + 'O'.repeat(26_000) + '_OUTPUT_END_MARKER';
+    const hugeSummary = 'SUMMARY_START_' + 'M'.repeat(18_000) + '_SUMMARY_END_MARKER';
+    const hugeThinking = 'THINK_START_' + 'T'.repeat(15_000) + '_THINK_END_MARKER';
+    writeFileSync(deletedSourcePath, '{"placeholder":true}\n');
+
+    const turn0Items = [
+      {
+        type: 'user',
+        id: 'raw_u1',
+        at: '2026-05-01T10:00:00.000Z',
+        content: hugeUserPrompt,
+      },
+      {
+        type: 'assistant',
+        id: 'raw_a1',
+        at: '2026-05-01T10:00:05.000Z',
+        model: 'claude-opus-4-6',
+        content: [
+          { type: 'reasoning', text: hugeThinking },
+          { type: 'text', text: 'Running command.' },
+          {
+            type: 'tool_call',
+            id: 'raw_tc1',
+            name: 'Bash',
+            input: { cmd: hugeToolInput },
+            result: { at: '2026-05-01T10:00:06.000Z', content: hugeToolOutput },
+            runs: [
+              {
+                kind: 'agent',
+                id: 'raw_sub_1',
+                items: [
+                  {
+                    type: 'assistant',
+                    id: 'raw_sub_msg_1',
+                    at: '2026-05-01T10:00:05.500Z',
+                    content: [
+                      {
+                        type: 'tool_call',
+                        id: 'raw_sub_tc_1',
+                        name: 'Read',
+                        input: { path: '/sub/file.ts' },
+                        result: { content: 'sub file content' },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        type: 'tool_result',
+        id: 'raw_orphan_tr_1',
+        at: '2026-05-01T10:00:07.000Z',
+        error: true,
+        content: 'orphan_tool_result_payload',
+      },
+      {
+        type: 'summary',
+        id: 'raw_sum_1',
+        at: '2026-05-01T10:00:08.000Z',
+        kind: 'compaction',
+        content: hugeSummary,
+      },
+      {
+        type: 'system',
+        id: 'raw_timeless_sys',
+        kind: 'event',
+        content: 'timeless_system_notice_payload',
+      },
+      {
+        type: 'assistant',
+        id: 'raw_inactive_a',
+        at: '2026-05-01T10:00:09.000Z',
+        state: 'inactive',
+        content: [
+          {
+            type: 'tool_call',
+            id: 'raw_inactive_tc',
+            name: 'Read',
+            input: { path: '/inactive.ts' },
+            result: { content: 'inactive_tool_body' },
+          },
+        ],
+      },
+      {
+        type: 'assistant',
+        id: 'raw_hidden_a',
+        at: '2026-05-01T10:00:09.500Z',
+        state: 'hidden',
+        content: [
+          {
+            type: 'tool_call',
+            id: 'raw_hidden_tc',
+            name: 'Read',
+            input: { path: '/hidden.ts' },
+            result: { content: 'hidden_tool_body' },
+          },
+        ],
+      },
+      {
+        type: 'summary',
+        id: 'raw_inactive_sum',
+        at: '2026-05-01T10:00:10.000Z',
+        state: 'inactive',
+        kind: 'branch_summary',
+        content: 'inactive_summary_body',
+      },
+      {
+        type: 'summary',
+        id: 'raw_hidden_sum',
+        at: '2026-05-01T10:00:10.500Z',
+        state: 'hidden',
+        kind: 'compaction',
+        content: 'hidden_summary_body',
+      },
+    ];
+    const turn0 = { id: computeUsfTurnId({ items: turn0Items }, 'local'), items: turn0Items };
+    persistUsf(writeDb, {
+      origin: { machine_id: 'remote-raw-box', source_ref: deletedSourcePath },
+      workspace: { project: 'raw-proj', cwd: '/work/raw' },
+      session: {
+        usf: USF_VERSION,
+        id: 'gone-session',
+        harness: { name: 'claude' },
+        turns: [turn0],
+      },
+    });
+    // Remove the disk file completely: all raw() reads MUST come from usf_turns!
+    unlinkSync(deletedSourcePath);
+
+    // 2. Collision-scoped session & child keys
+    const dupItems = [
+      {
+        type: 'user',
+        id: 'raw_u1',
+        at: '2026-05-02T10:00:00.000Z',
+        content: 'colliding_scoped_user_text',
+      },
+      {
+        type: 'assistant',
+        id: 'raw_a_scoped',
+        at: '2026-05-02T10:00:01.000Z',
+        content: [
+          {
+            type: 'tool_call',
+            id: 'raw_tc1',
+            name: 'Bash',
+            input: { cmd: 'scoped_cmd_marker' },
+            result: { content: 'scoped_out_marker' },
+          },
+        ],
+      },
+      {
+        type: 'summary',
+        id: 'raw_sum_1',
+        at: '2026-05-02T10:00:02.000Z',
+        kind: 'compaction',
+        content: 'scoped_summary_marker',
+      },
+    ];
+    const dupTurn = { id: computeUsfTurnId({ items: dupItems }, 'local'), items: dupItems };
+    const scopedRes = persistUsf(writeDb, {
+      origin: { machine_id: 'other-box' },
+      session: {
+        usf: USF_VERSION,
+        id: 'gone-session',
+        harness: { name: 'claude' },
+        turns: [dupTurn],
+      },
+    });
+    assert.equal(scopedRes.sessionId, 'other-box:gone-session');
+
+    // 3. Local non-USF session on disk for fallback verification
+    const localJsonl = join(projDir, 'live-local.jsonl');
+    writeFileSync(
+      localJsonl,
+      JSON.stringify({
+        type: 'user',
+        uuid: 'live_loc_u1',
+        parentUuid: null,
+        sessionId: 'live-local',
+        timestamp: '2026-05-03T10:00:00.000Z',
+        cwd: '/work/raw',
+        message: { role: 'user', content: 'live_local_disk_fallback_content' },
+      }) + '\n',
+    );
+    const claude = createClaudeProvider({ rootDir: claudeDir, defaultRoot: claudeDir });
+    const registry = createProviderRegistry([claude]);
+    const localPlan = createProviderIndexPlan(writeDb, registry, { force: false });
+    indexProviderPlan({
+      db: writeDb,
+      plan: localPlan,
+      runTransaction: (label, work) => runWriteTransaction(nodeSqliteTransactionAdapter(writeDb), work, { label }),
+      onError: (err) => {
+        throw err;
+      },
+    });
+
+    const reader = openReader();
+    try {
+      const query = createQueryApi(reader, { providerRegistry: registry });
+
+      // Paginate >25,000-char user message across 3 pages and verify full lossless reconstruction
+      const p1 = query.raw('raw_u1', { offset: 0, limit: 10_000 });
+      assert.ok(p1);
+      assert.equal(p1.hasMore, true);
+      assert.equal(p1.visibility, 'visible');
+      const p2 = query.raw('raw_u1', { offset: 10_000, limit: 10_000 });
+      const p3 = query.raw('raw_u1', { offset: 20_000, limit: 10_000 });
+      const fullUserJson = p1.text + p2.text + p3.text;
+      assert.equal(fullUserJson.length, p1.totalLength);
+      assert.equal(p3.hasMore, false);
+      assert.equal(JSON.parse(fullUserJson).content, hugeUserPrompt);
+
+      // :think auxiliary row resolves full >15,000-char reasoning
+      const thinkRaw = query.raw('raw_a1:think', { offset: 0, limit: 30_000 });
+      assert.ok(thinkRaw);
+      assert.match(thinkRaw.text, /_THINK_END_MARKER/);
+
+      // tool_use_id resolves full >16,000-char input AND >26,000-char output
+      const toolRaw = query.raw('raw_tc1', { offset: 0, limit: 60_000 });
+      assert.ok(toolRaw);
+      const parsedTool = JSON.parse(toolRaw.text);
+      assert.equal(parsedTool.input.cmd, hugeToolInput);
+      assert.equal(parsedTool.result.content, hugeToolOutput);
+
+      // Nested subagent message & tool call resolve
+      assert.match(query.raw('raw_sub_msg_1').text, /raw_sub_tc_1/);
+      assert.match(query.raw('raw_sub_tc_1').text, /sub file content/);
+
+      // Orphan tool result resolves via both tool_use_id and carrier message uuid
+      assert.match(query.raw('raw_orphan_tr_1').text, /orphan_tool_result_payload/);
+      assert.match(query.raw('tr:raw_orphan_tr_1').text, /orphan_tool_result_payload/);
+
+      // Summary resolves full >18,000-char content
+      const sumRaw = query.raw('raw_sum_1', { offset: 0, limit: 30_000 });
+      assert.ok(sumRaw);
+      assert.equal(JSON.parse(sumRaw.text).content, hugeSummary);
+
+      // Timeless item (timestamp === null) resolves via session turn scan fallback
+      assert.match(query.raw('raw_timeless_sys').text, /timeless_system_notice_payload/);
+
+      // Collision-prefixed IDs resolve via algebraic prefix stripping
+      assert.match(query.raw('other-box:gone-session:raw_u1').text, /colliding_scoped_user_text/);
+      assert.match(query.raw('other-box:gone-session:raw_tc1').text, /scoped_cmd_marker/);
+      assert.match(query.raw('other-box:gone-session:raw_sum_1').text, /scoped_summary_marker/);
+
+      // Visibility gating for messages, tool calls, and summaries
+      assert.equal(query.raw('raw_inactive_a'), null);
+      assert.equal(query.raw('raw_inactive_tc'), null);
+      assert.equal(query.raw('raw_inactive_sum'), null);
+      assert.equal(query.raw('raw_inactive_a', { includeInactive: true })?.visibility, 'inactive');
+      assert.equal(query.raw('raw_inactive_tc', { includeInactive: true })?.visibility, 'inactive');
+      assert.equal(query.raw('raw_inactive_sum', { includeInactive: true })?.visibility, 'inactive');
+
+      assert.equal(query.raw('raw_hidden_a'), null);
+      assert.equal(query.raw('raw_hidden_a', { includeInactive: true }), null);
+      assert.equal(query.raw('raw_hidden_tc', { includeInactive: true }), null);
+      assert.equal(query.raw('raw_hidden_sum', { includeInactive: true }), null);
+
+      // Unknown ID returns null
+      assert.equal(query.raw('nonexistent_anything_id'), null);
+
+      // Local non-USF session falls back to providerRegistry.raw()
+      const localRaw = query.raw('live_loc_u1');
+      assert.ok(localRaw);
+      assert.match(localRaw.text, /live_local_disk_fallback_content/);
+    } finally {
+      reader.close();
     }
   } finally {
     close();

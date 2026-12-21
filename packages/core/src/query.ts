@@ -14,6 +14,8 @@ import type { SqliteDb, SqliteRow, SqliteStatement } from './sqlite-types.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
 import { PUBLIC_TABLES, QUERY_CONTRACT } from './query-contract.ts';
+import type { UsfItem, UsfRun, UsfTurn } from './usf.ts';
+import { decodeUsfTurnPayload, type UsfCompressionCodec } from './usf-codec.ts';
 
 type DbRow = SqliteRow;
 
@@ -207,6 +209,153 @@ function isQueryableMessage(
   if (row === undefined) return false;
   const visibility = normalizedVisibility(row.visibility);
   return visibility === 'visible' || (includeInactive && visibility === 'inactive');
+}
+
+type RawLookupKind = 'message' | 'tool' | 'summary';
+
+function extractUsfRawPayload(
+  turn: UsfTurn,
+  kind: RawLookupKind,
+  candidates: readonly string[],
+): string | null {
+  const candidateSet = new Set(candidates);
+  const thinkBases = new Set<string>();
+  const orphanTrBases = new Set<string>();
+  if (kind === 'message') {
+    for (const c of candidates) {
+      if (c.endsWith(':think') && c.length > ':think'.length) {
+        thinkBases.add(c.slice(0, -':think'.length));
+      }
+      if (c.startsWith('tr:') && c.length > 3) {
+        orphanTrBases.add(c.slice(3));
+      }
+    }
+  }
+
+  const searchRun = (run: UsfRun): string | null => {
+    if (run.kind === 'agent') {
+      return searchItems(run.items);
+    }
+    for (const agent of run.agents) {
+      const hit = searchItems(agent.items);
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
+
+  const searchItems = (items: readonly UsfItem[]): string | null => {
+    for (const item of items) {
+      if (kind === 'message') {
+        if ((item.type === 'user' || item.type === 'assistant' || item.type === 'system') && candidateSet.has(item.id)) {
+          return JSON.stringify(item);
+        }
+        if (item.type === 'assistant' && thinkBases.has(item.id) && Array.isArray(item.content)) {
+          const reasoning = item.content.filter((p) => p.type === 'reasoning');
+          if (reasoning.length > 0) {
+            return JSON.stringify({
+              type: 'reasoning',
+              id: `${item.id}:think`,
+              parent: item.id,
+              ...(item.at ? { at: item.at } : {}),
+              content: reasoning.map((p) => p.text).join('\n\n'),
+            });
+          }
+        }
+        if (item.type === 'tool_result' && orphanTrBases.has(item.id)) {
+          return JSON.stringify(item);
+        }
+      } else if (kind === 'tool') {
+        if (item.type === 'assistant' && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (part.type === 'tool_call' && candidateSet.has(part.id)) {
+              return JSON.stringify(part);
+            }
+          }
+        } else if (item.type === 'tool_result' && candidateSet.has(item.id)) {
+          return JSON.stringify(item);
+        }
+      } else if (kind === 'summary') {
+        if (item.type === 'summary' && candidateSet.has(item.id)) {
+          return JSON.stringify(item);
+        }
+      }
+
+      if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call' && part.runs) {
+            for (const r of part.runs) {
+              const hit = searchRun(r);
+              if (hit !== null) return hit;
+            }
+          }
+        }
+      } else if (item.type === 'run') {
+        const hit = searchRun(item.run);
+        if (hit !== null) return hit;
+      }
+    }
+    return null;
+  };
+
+  return searchItems(turn.items);
+}
+
+function resolveRawFromUsfTurns(
+  db: SqliteDb,
+  sessionId: string,
+  lookupId: string,
+  kind: RawLookupKind,
+  timestamp: string | null,
+): string | null {
+  if (!sessionId) return null;
+  const hasUsf = Boolean(
+    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'usf_sessions'").get()
+    && db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'usf_turns'").get(),
+  );
+  if (!hasUsf) return null;
+
+  const usfMeta = db.prepare('SELECT turns_stored FROM usf_sessions WHERE session_id = ?').get(sessionId);
+  if (!usfMeta || Number(usfMeta.turns_stored) !== 1) return null;
+
+  const prefix = `${sessionId}:`;
+  const candidates = lookupId.startsWith(prefix) && lookupId.length > prefix.length
+    ? [lookupId.slice(prefix.length), lookupId]
+    : [lookupId];
+
+  const checkedTurnIds = new Set<string>();
+  const tryRows = (rows: readonly DbRow[]): string | null => {
+    for (const row of rows) {
+      const turnId = String(row.turn_id);
+      if (checkedTurnIds.has(turnId)) continue;
+      checkedTurnIds.add(turnId);
+      const turn = decodeUsfTurnPayload(
+        row.payload as Uint8Array,
+        String(row.codec) as UsfCompressionCodec,
+      );
+      const hit = extractUsfRawPayload(turn, kind, candidates);
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
+
+  if (timestamp !== null) {
+    const narrowed = db.prepare(`
+      SELECT turn_id, codec, payload
+      FROM usf_turns
+      WHERE session_id = ? AND min_at <= ? AND max_at >= ?
+      ORDER BY rowid
+    `).all(sessionId, timestamp, timestamp);
+    const hit = tryRows(narrowed);
+    if (hit !== null) return hit;
+  }
+
+  const remaining = db.prepare(`
+    SELECT turn_id, codec, payload
+    FROM usf_turns
+    WHERE session_id = ?
+    ORDER BY rowid
+  `).all(sessionId);
+  return tryRows(remaining);
 }
 
 function walkParentChain(
@@ -1169,6 +1318,20 @@ function createQueryApi(
     const { offset = 0, limit = 10000, includeInactive = false } = opts;
     assertNonNegativeLimit(limit, 'raw() limit');
     assertNonNegativeLimit(offset, 'raw() offset');
+    const sliceRawResult = (fullText: string, visibility: QueryVisibility, explicitTotal?: number) => {
+      const totalLength = explicitTotal ?? fullText.length;
+      return {
+        text: fullText.slice(offset, offset + limit),
+        totalLength,
+        offset,
+        limit,
+        hasMore: offset + limit < totalLength,
+        visibility,
+      };
+    };
+    const hasTable = (name: string): boolean =>
+      Boolean(db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(name));
+
     const statement = db.prepare('SELECT * FROM messages WHERE uuid=?');
     let message: DbRow | undefined;
     try {
@@ -1176,35 +1339,89 @@ function createQueryApi(
     } catch (error) {
       return rethrowArgumentError(error, 'raw', false, messageUuid === undefined);
     }
-    if (!isQueryableMessage(message, includeInactive)) return null;
-    const session = db.prepare('SELECT * FROM sessions WHERE id=?').get(message.session_id) ?? null;
-    const subagent = message.agent_id
-      ? db.prepare('SELECT * FROM subagents WHERE agent_id=?').get(message.agent_id) ?? null
-      : null;
-    const workflowAgent = message.agent_id
-      ? db.prepare('SELECT * FROM workflow_agents WHERE agent_id=?').get(message.agent_id) ?? null
-      : null;
-    const source = message.source || session?.source || 'claude';
-    const record = providerRegistry.raw({
-      source,
-      messageUuid,
-      session,
-      agentId: message.agent_id || null,
-      cursor: storedSessionCursor(db, providerRegistry, session),
-      cursorForPath: path => storedRawCursor(db, path),
-      subagent,
-      workflowAgent,
-    });
-    if (record === null) return null;
-    const totalLength = record.totalLength ?? record.text.length;
-    return {
-      text: record.text.slice(offset, offset + limit),
-      totalLength,
-      offset,
-      limit,
-      hasMore: offset + limit < totalLength,
-      visibility: normalizedVisibility(message.visibility),
-    };
+
+    if (message !== undefined) {
+      if (!isQueryableMessage(message, includeInactive)) return null;
+      const vis = normalizedVisibility(message.visibility);
+      const usfHit = resolveRawFromUsfTurns(
+        db,
+        typeof message.session_id === 'string' ? message.session_id : '',
+        messageUuid,
+        'message',
+        typeof message.timestamp === 'string' ? message.timestamp : null,
+      );
+      if (usfHit !== null) {
+        return sliceRawResult(usfHit, vis);
+      }
+
+      const session = db.prepare('SELECT * FROM sessions WHERE id=?').get(message.session_id) ?? null;
+      const subagent = message.agent_id
+        ? db.prepare('SELECT * FROM subagents WHERE agent_id=?').get(message.agent_id) ?? null
+        : null;
+      const workflowAgent = message.agent_id
+        ? db.prepare('SELECT * FROM workflow_agents WHERE agent_id=?').get(message.agent_id) ?? null
+        : null;
+      const source = message.source || session?.source || 'claude';
+      const record = providerRegistry.raw({
+        source,
+        messageUuid,
+        session,
+        agentId: message.agent_id || null,
+        cursor: storedSessionCursor(db, providerRegistry, session),
+        cursorForPath: path => storedRawCursor(db, path),
+        subagent,
+        workflowAgent,
+      });
+      if (record === null) return null;
+      return sliceRawResult(record.text, vis, record.totalLength);
+    }
+
+    // Probe tool_calls / tool_results by tool_use_id for USF-managed sessions.
+    const tc = hasTable('tool_calls')
+      ? db.prepare('SELECT * FROM tool_calls WHERE id=?').get(messageUuid)
+      : undefined;
+    const tr = hasTable('tool_results')
+      ? db.prepare('SELECT * FROM tool_results WHERE tool_use_id=?').get(messageUuid)
+      : undefined;
+    if (tc !== undefined || tr !== undefined) {
+      const cm = tc?.message_uuid ? statement.get(tc.message_uuid) : undefined;
+      const rm = tr?.message_uuid && tr.message_uuid !== tc?.message_uuid
+        ? statement.get(tr.message_uuid)
+        : cm;
+      if (cm !== undefined && !isQueryableMessage(cm, includeInactive)) return null;
+      if (rm !== undefined && !isQueryableMessage(rm, includeInactive)) return null;
+      const toolVis: QueryVisibility =
+        normalizedVisibility(cm?.visibility) === 'inactive'
+        || normalizedVisibility(rm?.visibility) === 'inactive'
+          ? 'inactive'
+          : 'visible';
+      const sessionId = String(tc?.session_id ?? tr?.session_id ?? cm?.session_id ?? rm?.session_id ?? '');
+      const ts = (typeof cm?.timestamp === 'string' ? cm.timestamp : null)
+        ?? (typeof rm?.timestamp === 'string' ? rm.timestamp : null);
+      const usfToolHit = resolveRawFromUsfTurns(db, sessionId, messageUuid, 'tool', ts);
+      if (usfToolHit !== null) {
+        return sliceRawResult(usfToolHit, toolVis);
+      }
+      return null;
+    }
+
+    // Probe summaries by summary id for USF-managed sessions.
+    const summary = hasTable('summaries')
+      ? db.prepare('SELECT * FROM summaries WHERE id=?').get(messageUuid)
+      : undefined;
+    if (summary !== undefined) {
+      if (!isQueryableMessage(summary, includeInactive)) return null;
+      const sumVis = normalizedVisibility(summary.visibility);
+      const sessionId = typeof summary.session_id === 'string' ? summary.session_id : '';
+      const ts = typeof summary.timestamp === 'string' ? summary.timestamp : null;
+      const usfSumHit = resolveRawFromUsfTurns(db, sessionId, messageUuid, 'summary', ts);
+      if (usfSumHit !== null) {
+        return sliceRawResult(usfSumHit, sumVis);
+      }
+      return null;
+    }
+
+    return null;
     } catch (error) {
       return rethrowArgumentError(error, 'raw', opts === null, false);
     }
