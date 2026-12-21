@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs, { appendFileSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -257,10 +257,303 @@ test('antigravity-cli keeps the cursor and marker it persisted before the parser
   const db = new DatabaseSync(':memory:');
   db.exec(INDEX_SCHEMA);
   const provider = createAntigravityCliProvider({ rootDir });
-  runIndex(db, [provider]);
-  assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(transcript).cursor, legacyCursor);
-  assert.ok(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__antigravity_cli_canonical_transcript_v1__'));
+  // An existing database carrying the legacy 7-part cursor skips re-indexing on upgrade.
+  db.prepare('INSERT INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, ?, 0, ?)').run(transcript, stat.mtimeMs, legacyCursor);
+  db.prepare('INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES (?, ?, 0)').run('__antigravity_cli_canonical_transcript_v1__', Date.now());
   assert.equal(runIndex(db, [provider]).items.length, 0);
+
+  // Fresh indexing preserves the legacy 7-part prefix + marker and appends only the prefix proof suffix.
+  const freshDb = new DatabaseSync(':memory:');
+  freshDb.exec(INDEX_SCHEMA);
+  runIndex(freshDb, [provider]);
+  const storedCursor = freshDb.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(transcript).cursor;
+  assert.ok(storedCursor.startsWith(`${legacyCursor}:`), `expected legacy 7-part prefix, got ${storedCursor}`);
+  assert.ok(freshDb.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__antigravity_cli_canonical_transcript_v1__'));
+  assert.equal(runIndex(freshDb, [provider]).items.length, 0);
+
+  // Corrupt or trailing-extra 8th segments must NOT match cursorBaseMatches and must force re-indexing.
+  for (const badCursor of [`${legacyCursor}:corrupt`, `${storedCursor}:extra`, `${storedCursor}!!!`]) {
+    freshDb.prepare('UPDATE index_state SET cursor = ? WHERE jsonl_path = ?').run(badCursor, transcript);
+    assert.equal(runIndex(freshDb, [provider]).items.length, 1, `corrupt cursor suffix must trigger re-index: ${badCursor}`);
+    assert.equal(freshDb.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(transcript).cursor, storedCursor);
+  }
+  db.close();
+  freshDb.close();
+});
+
+test('Antigravity verified monotonic appends avoid retracting unchanged messages and match a fresh index (ADR-0007)', () => {
+  const rootDir = makeTempDir('obelisk-ag-diff-persist-');
+  const convId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const transcript = writeTranscript(rootDir, convId, 'First turn');
+  const provider = createAntigravityProvider({ rootDir });
+  const db = new DatabaseSync(':memory:');
+  db.exec(INDEX_SCHEMA);
+
+  runIndex(db, [provider]);
+  const initialRowids = db.prepare('SELECT uuid, rowid FROM messages ORDER BY uuid').all();
+  assert.ok(initialRowids.length >= 4);
+
+  // Append a new monotonic turn; verified prefix allows diff persistence without retractSessionIds.
+  const appendedLines = [
+    {
+      step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: '2026-12-01T10:00:05Z', content: '<USER_REQUEST>\nSecond turn\n</USER_REQUEST>',
+    },
+    {
+      step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      created_at: '2026-12-01T10:00:06Z', content: 'Second reply.',
+      tool_calls: [{ name: 'view_file', args: { AbsolutePath: '"/repo/a.ts"' } }],
+    },
+    {
+      step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE',
+      created_at: '2026-12-01T10:00:07Z', content: 'export const a = 1;',
+    },
+  ];
+  appendFileSync(transcript, appendedLines.map(line => JSON.stringify(line)).join('\n') + '\n');
+
+  const secondPlan = createProviderIndexPlan(db, createProviderRegistry([provider]), {});
+  assert.equal(secondPlan.items.length, 1);
+  assert.equal(secondPlan.items[0].unit.retractSessionIds, undefined, 'verified monotonic append skips cascade retract');
+  publishPlan(db, secondPlan);
+
+  // Prior rows keep their exact original rowids (proving zero delete+reinsert churn on unchanged messages).
+  const afterRowids = new Map(db.prepare('SELECT uuid, rowid FROM messages').all().map(r => [r.uuid, r.rowid]));
+  for (const { uuid, rowid } of initialRowids) {
+    assert.equal(afterRowids.get(uuid), rowid, `unchanged message ${uuid} must retain its rowid`);
+  }
+  db.exec("INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)");
+
+  // Compare complete database state against a fresh full index of the same final transcript.
+  const freshDb = new DatabaseSync(':memory:');
+  freshDb.exec(INDEX_SCHEMA);
+  runIndex(freshDb, [provider]);
+  for (const sql of [
+    'SELECT id, title, project, project_path, started_at, ended_at, message_count, source, started_by FROM sessions ORDER BY id',
+    'SELECT uuid, session_id, type, parent_uuid, timestamp, role, text, content_type, is_meta, visibility, input_tokens, output_tokens, cwd, source, harness_kind FROM messages ORDER BY uuid',
+    'SELECT id, message_uuid, session_id, name, presentation, input_json, file_path FROM tool_calls ORDER BY id',
+    'SELECT tool_use_id, message_uuid, session_id, content, file_path, is_error FROM tool_results ORDER BY tool_use_id',
+  ]) {
+    assert.deepEqual(db.prepare(sql).all(), freshDb.prepare(sql).all(), `diff persist diverged on: ${sql}`);
+  }
+
+  // Non-monotonic step_index append falls back safely to retractSessionIds.
+  appendFileSync(transcript, JSON.stringify({
+    step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: '2026-12-01T10:00:08Z', content: 'Out-of-order response.',
+  }) + '\n');
+  const fallbackPlan = createProviderIndexPlan(db, createProviderRegistry([provider]), {});
+  assert.deepEqual(fallbackPlan.items[0].unit.retractSessionIds, [antigravitySessionId(convId)]);
+  publishPlan(db, fallbackPlan);
+  const freshDb2 = new DatabaseSync(':memory:');
+  freshDb2.exec(INDEX_SCHEMA);
+  runIndex(freshDb2, [provider]);
+  assert.deepEqual(
+    db.prepare('SELECT uuid, parent_uuid, text FROM messages ORDER BY uuid').all(),
+    freshDb2.prepare('SELECT uuid, parent_uuid, text FROM messages ORDER BY uuid').all(),
+  );
+
+  db.close();
+  freshDb.close();
+  freshDb2.close();
+});
+
+test('Antigravity diff persist handles delayed tool output and falls back on metadata/placeholder edge cases', () => {
+  const rootDir = makeTempDir('obelisk-ag-diff-edges-');
+  const convDelayed = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const delayedTranscript = join(rootDir, 'brain', convDelayed, '.system_generated', 'logs', 'transcript_full.jsonl');
+  mkdirSync(dirname(delayedTranscript), { recursive: true });
+  // Initial snapshot: planner issues a tool call whose output has not arrived yet.
+  writeFileSync(delayedTranscript, [
+    {
+      step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: '2026-12-01T11:00:00Z', content: '<USER_REQUEST>\nDelayed tool test\n</USER_REQUEST>',
+    },
+    {
+      step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      created_at: '2026-12-01T11:00:01Z', content: 'Calling tool.',
+      tool_calls: [{ name: 'read_file', args: { Path: '"/repo/x.ts"' } }],
+    },
+  ].map(l => JSON.stringify(l)).join('\n') + '\n');
+
+  const workspaceDir = join(rootDir, 'ws-a');
+  const workspaceDirB = join(rootDir, 'ws-b');
+  mkdirSync(workspaceDir, { recursive: true });
+  mkdirSync(workspaceDirB, { recursive: true });
+  const summaryDbPath = createSummaryDb(rootDir, [
+    { id: convDelayed, title: 'Initial Title', workspaceUris: [pathToFileURL(workspaceDir).href] },
+  ]);
+  const provider = createAntigravityProvider({ rootDir });
+  const db = new DatabaseSync(':memory:');
+  db.exec(INDEX_SCHEMA);
+  runIndex(db, [provider]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM tool_results').get().n, 0);
+  const beforeRowids = db.prepare('SELECT uuid, rowid FROM messages ORDER BY uuid').all();
+
+  // 1) Delayed tool output arrives in an appended turn: diff-persist pairs it cleanly without deleting prior messages.
+  appendFileSync(delayedTranscript, JSON.stringify({
+    step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE',
+    created_at: '2026-12-01T11:00:02Z', content: 'file body',
+  }) + '\n');
+  const delayedPlan = createProviderIndexPlan(db, createProviderRegistry([provider]), {});
+  assert.equal(delayedPlan.items[0].unit.retractSessionIds, undefined, 'delayed tool output append uses diff persist');
+  publishPlan(db, delayedPlan);
+  assert.equal(db.prepare('SELECT content FROM tool_results').get()?.content, 'file body');
+  const afterRowids = new Map(db.prepare('SELECT uuid, rowid FROM messages').all().map(r => [r.uuid, r.rowid]));
+  for (const { uuid, rowid } of beforeRowids) {
+    assert.equal(afterRowids.get(uuid), rowid);
+  }
+
+  // 2) Clearing title back to empty/null alongside a growth forces retractSessionIds so stale title is not retained.
+  const sumDb = new DatabaseSync(summaryDbPath);
+  sumDb.prepare("UPDATE conversation_summaries SET title = '' WHERE conversation_id = ?").run(convDelayed);
+  sumDb.close();
+  appendFileSync(delayedTranscript, JSON.stringify({
+    step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: '2026-12-01T11:00:03Z', content: 'After title cleared.',
+  }) + '\n');
+  const titleClearedPlan = createProviderIndexPlan(db, createProviderRegistry([provider]), {});
+  assert.deepEqual(titleClearedPlan.items[0].unit.retractSessionIds, [antigravitySessionId(convDelayed)]);
+  publishPlan(db, titleClearedPlan);
+  assert.equal(
+    db.prepare('SELECT title FROM sessions WHERE id = ?').get(antigravitySessionId(convDelayed)).title,
+    'Delayed tool test',
+    'title falls back to first user message rather than retaining cleared summary title',
+  );
+
+  // 3) Changing workspace cwd or startedByAgent alongside growth falls back to retractSessionIds.
+  const sumDb2 = new DatabaseSync(summaryDbPath);
+  sumDb2.prepare('UPDATE conversation_summaries SET workspace_uris = ?, nesting_depth = 1 WHERE conversation_id = ?')
+    .run(JSON.stringify([pathToFileURL(workspaceDirB).href]), convDelayed);
+  sumDb2.close();
+  appendFileSync(delayedTranscript, JSON.stringify({
+    step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: '2026-12-01T11:00:04Z', content: 'After metadata change.',
+  }) + '\n');
+  const metaChangePlan = createProviderIndexPlan(db, createProviderRegistry([provider]), {});
+  assert.deepEqual(metaChangePlan.items[0].unit.retractSessionIds, [antigravitySessionId(convDelayed)]);
+  publishPlan(db, metaChangePlan);
+  assert.equal(db.prepare('SELECT started_by FROM sessions WHERE id = ?').get(antigravitySessionId(convDelayed)).started_by, 'agent');
+
+  // 4) A 0-message :workspace placeholder session growing to non-empty must retract the synthetic :workspace row.
+  const convEmpty = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const emptyTranscript = join(rootDir, 'brain', convEmpty, '.system_generated', 'logs', 'transcript_full.jsonl');
+  mkdirSync(dirname(emptyTranscript), { recursive: true });
+  writeFileSync(emptyTranscript, JSON.stringify({
+    step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+    created_at: '2026-12-01T12:00:00Z', content: '<ADDITIONAL_METADATA>meta only</ADDITIONAL_METADATA>',
+  }) + '\n');
+  const sumDb3 = new DatabaseSync(summaryDbPath);
+  sumDb3.prepare("INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, '', 0)")
+    .run(convEmpty, 'Placeholder', JSON.stringify([pathToFileURL(workspaceDir).href]));
+  sumDb3.close();
+  runIndex(db, [provider]);
+  assert.ok(db.prepare('SELECT uuid FROM messages WHERE uuid = ?').get(`${antigravitySessionId(convEmpty)}:workspace`));
+
+  appendFileSync(emptyTranscript, JSON.stringify({
+    step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+    created_at: '2026-12-01T12:00:01Z', content: '<USER_REQUEST>\nNow real content\n</USER_REQUEST>',
+  }) + '\n');
+  const growPlan = createProviderIndexPlan(db, createProviderRegistry([provider]), {});
+  assert.deepEqual(growPlan.items[0].unit.retractSessionIds, [antigravitySessionId(convEmpty)]);
+  publishPlan(db, growPlan);
+  assert.equal(
+    db.prepare('SELECT uuid FROM messages WHERE uuid = ?').get(`${antigravitySessionId(convEmpty)}:workspace`),
+    undefined,
+    'synthetic :workspace placeholder row is retracted once canonical messages arrive',
+  );
+
+  // 5) replay_required=1 forces retraction even on a monotonic append so stale prior-version rows cannot survive.
+  const staleUuid = `${antigravitySessionId(convDelayed)}:stale-legacy`;
+  db.prepare(`
+    INSERT INTO messages (uuid, session_id, type, role, text, content_type, is_meta, visibility, is_sidechain, source)
+    VALUES (?, ?, 'assistant', 'assistant', 'stale row', 'text', 0, 'visible', 0, 'antigravity')
+  `).run(staleUuid, antigravitySessionId(convDelayed));
+  db.prepare('UPDATE index_state SET replay_required = 1 WHERE jsonl_path = ?').run(delayedTranscript);
+  appendFileSync(delayedTranscript, JSON.stringify({
+    step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: '2026-12-01T11:00:05Z', content: 'Monotonic append during pending replay.',
+  }) + '\n');
+  const replayPlan = createProviderIndexPlan(db, createProviderRegistry([provider]), {});
+  assert.deepEqual(replayPlan.items[0].unit.retractSessionIds, [antigravitySessionId(convDelayed)]);
+  publishPlan(db, replayPlan);
+  assert.equal(db.prepare('SELECT uuid FROM messages WHERE uuid = ?').get(staleUuid), undefined, 'stale row retracted when replay_required=1');
+
+  // 6) Non-safe-integer step_index converges cleanly on re-discovery and falls back to retract on append.
+  const convFloat = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const floatTranscript = join(rootDir, 'brain', convFloat, '.system_generated', 'logs', 'transcript_full.jsonl');
+  mkdirSync(dirname(floatTranscript), { recursive: true });
+  writeFileSync(floatTranscript, [
+    {
+      step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: '2026-12-01T13:00:00Z', content: '<USER_REQUEST>\nFloat step\n</USER_REQUEST>',
+    },
+    {
+      step_index: 1.5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      created_at: '2026-12-01T13:00:01Z', content: 'Non-integer step index.',
+    },
+  ].map(l => JSON.stringify(l)).join('\n') + '\n');
+  assert.equal(runIndex(db, [provider]).items.length, 1);
+  assert.equal(runIndex(db, [provider]).items.length, 0, 'non-safe-integer step_index converges without re-index loop');
+  appendFileSync(floatTranscript, JSON.stringify({
+    step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: '2026-12-01T13:00:02Z', content: 'After float step.',
+  }) + '\n');
+  const floatAppendPlan = createProviderIndexPlan(db, createProviderRegistry([provider]), {});
+  assert.deepEqual(floatAppendPlan.items[0].unit.retractSessionIds, [antigravitySessionId(convFloat)]);
+  publishPlan(db, floatAppendPlan);
+  assert.equal(runIndex(db, [provider]).items.length, 0);
+
+  db.close();
+});
+
+test('Antigravity decodeArgs RFC-8259 fast-path matches JSON.parse across primitives, numbers, containers, and non-JSON strings', () => {
+  const rootDir = makeTempDir('obelisk-ag-decode-args-');
+  const convId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const transcript = join(rootDir, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl');
+  mkdirSync(dirname(transcript), { recursive: true });
+  const rawArgs = {
+    wsTrue: '  true\n',
+    wsFalse: '\tfalse ',
+    wsNull: ' null\r\n',
+    wsInt: ' 42 ',
+    negExp: '-3.5e2',
+    zero: '0',
+    jsonObj: ' {"a":1,"b":[true,null]} ',
+    jsonArr: '\n[1, "two"]\t',
+    jsonStr: ' "/repo/path.ts" ',
+    nbspTrue: '\u00a0true',
+    leadingZeroNum: '0123',
+    plusNum: '+42',
+    uuidLike: '0195d031-abcd-4000-8000-000000000000',
+    flag: '-rf',
+    badObj: '{not json}',
+    badArr: '[1, 2',
+    badStr: '"unterminated',
+    plain: 'export const x = 1;',
+    empty: '',
+    wsOnly: '   ',
+  };
+  writeFileSync(transcript, [
+    {
+      step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: '2026-12-01T14:00:00Z', content: '<USER_REQUEST>\nCheck args\n</USER_REQUEST>',
+    },
+    {
+      step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      created_at: '2026-12-01T14:00:01Z', content: 'Calling.',
+      tool_calls: [{ name: 'test_tool', args: rawArgs }],
+    },
+  ].map(l => JSON.stringify(l)).join('\n') + '\n');
+
+  const db = new DatabaseSync(':memory:');
+  db.exec(INDEX_SCHEMA);
+  runIndex(db, [createAntigravityProvider({ rootDir })]);
+  const stored = JSON.parse(db.prepare('SELECT input_json FROM tool_calls').get().input_json);
+  const expected = {};
+  for (const [k, v] of Object.entries(rawArgs)) {
+    try { expected[k] = JSON.parse(v); } catch { expected[k] = v; }
+  }
+  assert.deepEqual(stored, expected);
   db.close();
 });
 

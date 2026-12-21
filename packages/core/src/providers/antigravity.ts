@@ -71,18 +71,28 @@ const NO_META: ConversationMeta = { title: null, cwd: null, startedByAgent: fals
 // Probe existing columns so schema changes only omit missing fields.
 const SUMMARY_COLUMNS = ['conversation_id', 'title', 'workspace_uris', 'parent_conversation_id', 'nesting_depth'] as const;
 
+interface PrefixProof {
+  /** SHA-256 hex digest of the validated transcript bytes [0..size). */
+  readonly d: string;
+  /** Highest numeric step_index seen in [0..size), or null if none. */
+  readonly m: number | null;
+  /** Latest canonical timestamp seen in [0..size), or null if none. */
+  readonly t: string | null;
+  /** True iff the snapshot had >=1 canonical message and no unpaired/fallback tool outputs. */
+  readonly s: boolean;
+}
+
 interface TranscriptUnitMeta extends ConversationMeta {
   readonly conversationId: string;
   readonly path: string;
   readonly stat: ExactFileStats;
   readonly digest: string;
   readonly allowGrowth: boolean;
-  readonly currentCursor: string;
 }
 
 interface TranscriptSnapshot extends ConversationMeta {
   readonly path: string;
-  readonly lines: readonly string[];
+  readonly steps: readonly ParsedLine[];
 }
 
 interface MessageOptions {
@@ -232,13 +242,40 @@ function encodeMeta(meta: ConversationMeta): string {
   return Buffer.from(JSON.stringify([meta.title, meta.cwd, meta.startedByAgent ? 1 : 0])).toString('base64url');
 }
 
+const STRICT_BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+function encodePrefixProof(proof: PrefixProof): string {
+  return Buffer.from(JSON.stringify(proof)).toString('base64url');
+}
+
+function decodePrefixProof(encoded: string | undefined): PrefixProof | null {
+  if (typeof encoded !== 'string' || encoded.length === 0 || !STRICT_BASE64URL_RE.test(encoded)) return null;
+  try {
+    const decoded = Buffer.from(encoded, 'base64url');
+    if (decoded.toString('base64url') !== encoded) return null;
+    const record = object(JSON.parse(decoded.toString('utf8')));
+    if (record === null) return null;
+    if (typeof record.d !== 'string' || !/^[0-9a-f]{64}$/.test(record.d)) return null;
+    const maxStep = record.m === null ? null : numberOrNull(record.m);
+    if (record.m !== null && (maxStep === null || !Number.isSafeInteger(maxStep))) return null;
+    if (record.t !== null) {
+      if (typeof record.t !== 'string' || normalizeTranscriptTimestamp(record.t) !== record.t) return null;
+    }
+    if (typeof record.s !== 'boolean') return null;
+    return { d: record.d, m: maxStep, t: record.t, s: record.s };
+  } catch {
+    return null;
+  }
+}
+
 function decodeCheckpoint(cursor: Cursor | undefined, cursorTag: string): {
   meta: ConversationMeta;
   size: number | null;
+  proof: PrefixProof | null;
 } | null {
   if (typeof cursor !== 'string') return null;
   const parts = cursor.split(':');
-  if (parts.length < 7 || parts[2] !== cursorTag) return null;
+  if ((parts.length !== 7 && parts.length !== 8) || parts[2] !== cursorTag) return null;
   try {
     const parsed: unknown = JSON.parse(Buffer.from(parts[6], 'base64url').toString('utf8'));
     if (!Array.isArray(parsed) || parsed.length < 3) return null;
@@ -249,6 +286,7 @@ function decodeCheckpoint(cursor: Cursor | undefined, cursorTag: string): {
     return {
       meta: { title, cwd, startedByAgent },
       size: /^\d+$/.test(parts[4]!) && Number.isSafeInteger(size) ? size : null,
+      proof: parts.length === 8 ? decodePrefixProof(parts[7]) : null,
     };
   } catch {
     // Unrecognized legacy or corrupt cursor metadata cannot be reused.
@@ -291,8 +329,18 @@ function readStablePrefix(path: string, before: ExactFileStats, size = before.si
 
 // mtime + ctime + size + inode + encoded metadata so a rewrite or summary
 // update triggers re-projection, while DB locks preserve prior metadata.
-function cursorFor(stat: ExactFileStats, meta: ConversationMeta, cursorTag: string): string {
-  return `${stat.mtimeMs}:0:${cursorTag}:${stat.ctimeMs}:${stat.size}:${stat.ino}:${encodeMeta(meta)}`;
+function cursorFor(stat: ExactFileStats, meta: ConversationMeta, cursorTag: string, proof?: PrefixProof): string {
+  const base = `${stat.mtimeMs}:0:${cursorTag}:${stat.ctimeMs}:${stat.size}:${stat.ino}:${encodeMeta(meta)}`;
+  return proof === undefined ? base : `${base}:${encodePrefixProof(proof)}`;
+}
+
+function cursorBaseMatches(cursor: Cursor | undefined, stat: ExactFileStats, meta: ConversationMeta, cursorTag: string): boolean {
+  if (typeof cursor !== 'string') return false;
+  const base = cursorFor(stat, meta, cursorTag);
+  if (cursor === base) return true;
+  const parts = cursor.split(':');
+  if (parts.length !== 8 || parts.slice(0, 7).join(':') !== base) return false;
+  return decodePrefixProof(parts[7]) !== null;
 }
 
 // Node's SQLite binding truncates TEXT at embedded NULs; escape them in
@@ -302,7 +350,7 @@ function escapeNul(value: string): string {
 }
 
 type TranscriptValidation =
-  | { readonly ok: true; readonly lines: string[] }
+  | { readonly ok: true; readonly steps: readonly ParsedLine[] }
   | { readonly ok: false; readonly reason: string };
 
 // Reject empty, truncated, or malformed transcripts before replacing indexed
@@ -318,23 +366,23 @@ function validateTranscriptBuffer(buffer: Buffer): TranscriptValidation {
   }
   const body = end < 0 ? '' : buffer.subarray(0, end + 1).toString('utf8');
   const lines = body.length > 0 ? body.split('\n').slice(0, -1) : [];
-  let validSteps = 0;
-  for (const line of lines) {
+  const steps: ParsedLine[] = [];
+  for (const [lineIndex, line] of lines.entries()) {
     if (!line.trim()) continue;
     try {
       const step = object(JSON.parse(line));
       if (step === null || typeof step.type !== 'string') {
         return { ok: false, reason: 'Antigravity transcript contains a non-step JSON line' };
       }
-      validSteps++;
+      steps.push({ lineIndex, step });
     } catch {
       return { ok: false, reason: 'Antigravity transcript contains invalid JSON' };
     }
   }
-  if (validSteps === 0) {
+  if (steps.length === 0) {
     return { ok: false, reason: 'Antigravity transcript has no steps' };
   }
-  return { ok: true, lines };
+  return { ok: true, steps };
 }
 
 function readCompleteLines(path: string): string[] {
@@ -362,17 +410,42 @@ function decodeArgs(args: unknown): unknown {
   if (value === null) return args ?? {};
   const out: JsonObject = {};
   for (const [key, raw] of Object.entries(value)) {
-    if (typeof raw === 'string') {
-      try {
-        out[key] = JSON.parse(raw);
-        continue;
-      } catch {
-        // Non-JSON string argument stays as raw text.
-      }
-    }
-    out[key] = raw;
+    out[key] = typeof raw === 'string' ? decodeStringArg(raw) : raw;
   }
   return out;
+}
+
+const JSON_WS_TRIM_RE = /^[ \t\r\n]+|[ \t\r\n]+$/g;
+const JSON_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+
+function decodeStringArg(raw: string): unknown {
+  const trimmed = raw.length > 0 && (raw.charCodeAt(0) <= 0x20 || raw.charCodeAt(raw.length - 1) <= 0x20)
+    ? raw.replace(JSON_WS_TRIM_RE, '')
+    : raw;
+  const len = trimmed.length;
+  if (len === 0) return raw;
+  const first = trimmed.charCodeAt(0);
+  if (first === 0x22) { // '"'
+    if (len < 2 || trimmed.charCodeAt(len - 1) !== 0x22) return raw;
+  } else if (first === 0x7b) { // '{'
+    if (len < 2 || trimmed.charCodeAt(len - 1) !== 0x7d) return raw;
+  } else if (first === 0x5b) { // '['
+    if (len < 2 || trimmed.charCodeAt(len - 1) !== 0x5d) return raw;
+  } else if (trimmed === 'true') {
+    return true;
+  } else if (trimmed === 'false') {
+    return false;
+  } else if (trimmed === 'null') {
+    return null;
+  } else if (!((first === 0x2d || (first >= 0x30 && first <= 0x39)) && JSON_NUMBER_RE.test(trimmed))) {
+    return raw;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // Non-JSON string argument stays as raw text.
+    return raw;
+  }
 }
 
 function lineTag(lineIndex: number): string {
@@ -395,20 +468,6 @@ interface ToolOutput {
   readonly failed: boolean;
 }
 
-function parsedLines(lines: readonly string[]): ParsedLine[] {
-  const out: ParsedLine[] = [];
-  for (const [lineIndex, line] of lines.entries()) {
-    if (!line.trim()) continue;
-    try {
-      const step = object(JSON.parse(line));
-      if (step !== null) out.push({ lineIndex, step });
-    } catch {
-      // A malformed line cannot be projected; raw() still serves it by line number.
-    }
-  }
-  return out;
-}
-
 function isToolOutputStep(step: JsonObject): boolean {
   return step.type === 'GENERIC' || (step.source === 'MODEL' && step.type !== 'PLANNER_RESPONSE');
 }
@@ -419,7 +478,11 @@ const callIdOf = (toolsMessage: string, callIndex: number): string => `${toolsMe
 // Tool output k of a PLANNER_RESPONSE at step n is logged as step n + k
 // (e.g. VIEW_FILE, RUN_COMMAND, CODE_ACTION, GREP_SEARCH, LIST_DIRECTORY, GENERIC).
 // Pair by step index with the nearest response first, falling back to log order.
-function pairOutputs(steps: readonly ParsedLine[], id: string): Map<number, string> {
+function pairOutputs(steps: readonly ParsedLine[], id: string): {
+  outputs: Map<number, string>;
+  usedPendingFallback: boolean;
+  hasUnpairedOutput: boolean;
+} {
   const responsesByStep = new Map<number, { lineIndex: number; calls: string[] }[]>();
   let widest = 0;
   for (const { lineIndex, step } of steps) {
@@ -431,6 +494,8 @@ function pairOutputs(steps: readonly ParsedLine[], id: string): Map<number, stri
   }
   const answered = new Set<string>();
   const outputs = new Map<number, string>();
+  let usedPendingFallback = false;
+  let hasUnpairedOutput = false;
   let pending: string[] = [];
   for (const { lineIndex, step } of steps) {
     if (step.type === 'USER_INPUT') pending = [];
@@ -452,25 +517,60 @@ function pairOutputs(steps: readonly ParsedLine[], id: string): Map<number, stri
         distance = gap;
       }
     }
-    callId ??= pending.find((candidate) => !answered.has(candidate));
-    if (callId === undefined) continue;
+    if (callId === undefined) {
+      const fallback = pending.find((candidate) => !answered.has(candidate));
+      if (fallback !== undefined) {
+        callId = fallback;
+        usedPendingFallback = true;
+      }
+    }
+    if (callId === undefined) {
+      hasUnpairedOutput = true;
+      continue;
+    }
     answered.add(callId);
     outputs.set(lineIndex, callId);
   }
-  return outputs;
+  return { outputs, usedPendingFallback, hasUnpairedOutput };
 }
 
-function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: string): TranscriptRecord[] {
+function isMonotonicAppendTail(
+  tailBuffer: Buffer,
+  priorProof: PrefixProof,
+): boolean {
+  const tail = validateTranscriptBuffer(tailBuffer);
+  if (!tail.ok) return false;
+  let tailLastAt: string | null = null;
+  for (const { step } of tail.steps) {
+    const type = text(step.type);
+    if (type === 'PLANNER_RESPONSE') {
+      const idx = numberOrNull(step.step_index);
+      if (idx === null || !Number.isSafeInteger(idx)) return false;
+      if (priorProof.m !== null && idx <= priorProof.m) return false;
+    }
+    const at = normalizeTranscriptTimestamp(step.created_at);
+    if (at !== null) tailLastAt = at;
+  }
+  if (priorProof.t !== null && tailLastAt !== null && tailLastAt < priorProof.t) return false;
+  return true;
+}
+
+function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: string, digest: string): {
+  records: TranscriptRecord[];
+  proof: PrefixProof;
+} {
   const out: TranscriptRecord[] = [];
   const cwd = snapshot.cwd;
   let parent: string | null = null;
   let messageCount = 0;
   let firstAt: string | null = null;
   let lastAt: string | null = null;
+  let maxStepIndex: number | null = null;
+  let allPairingStepsNumeric = true;
   let firstUserText: string | null = null;
   const seenRequests = new Set<string>();
-  const steps = parsedLines(snapshot.lines);
-  const outputCall = pairOutputs(steps, id);
+  const steps = snapshot.steps;
+  const { outputs: outputCall, usedPendingFallback, hasUnpairedOutput } = pairOutputs(steps, id);
   const outputs = new Map<string, ToolOutput>();
   for (const { lineIndex, step } of steps) {
     const callId = outputCall.get(lineIndex);
@@ -504,6 +604,12 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
 
   for (const { lineIndex, step } of steps) {
     const type = text(step.type);
+    const stepIndex = numberOrNull(step.step_index);
+    if (stepIndex !== null && Number.isSafeInteger(stepIndex)) {
+      maxStepIndex = maxStepIndex === null ? stepIndex : Math.max(maxStepIndex, stepIndex);
+    } else if (type === 'PLANNER_RESPONSE' || isToolOutputStep(step)) {
+      allPairingStepsNumeric = false;
+    }
     const at = normalizeTranscriptTimestamp(step.created_at);
     if (at !== null) {
       firstAt ??= at;
@@ -603,7 +709,15 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
     message_count: messageCount, countMode: 'total', jsonl_path: snapshot.path, source,
     started_by: snapshot.startedByAgent ? 'agent' : null,
   });
-  return out;
+  return {
+    records: out,
+    proof: {
+      d: digest,
+      m: maxStepIndex,
+      t: lastAt,
+      s: messageCount > 0 && !usedPendingFallback && !hasUnpairedOutput && allPairingStepsNumeric,
+    },
+  };
 }
 
 interface ProviderOptions {
@@ -622,19 +736,11 @@ export function createAntigravityCliProvider(options: ProviderOptions = {}): Pro
 
 const ANTIGRAVITY_STEP_TYPE_RE = /^CORTEX_STEP_TYPE_[A-Z0-9_]+$|^(?:USER_INPUT|PLANNER_RESPONSE|TOOL_CALL|TOOL_RESPONSE|SYSTEM_MESSAGE|EPHEMERAL_MESSAGE|ERROR|CHECKPOINT|BROWSER_[A-Z0-9_]+|COMMAND_[A-Z0-9_]+|CODE_[A-Z0-9_]+|VIEW_[A-Z0-9_]+|SEARCH_[A-Z0-9_]+|MCP_[A-Z0-9_]+|TASK_[A-Z0-9_]+|MEMORY_[A-Z0-9_]+)$/;
 
-function isStandaloneAntigravityStepLines(lines: readonly string[]): boolean {
+function isStandaloneAntigravitySteps(steps: readonly ParsedLine[]): boolean {
   let stepCount = 0;
   let sawKnownStep = false;
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    let obj: JsonObject | null;
-    try {
-      obj = object(JSON.parse(trimmed));
-    } catch {
-      return false;
-    }
-    if (obj === null || typeof obj.type !== 'string') return false;
+  for (const { step: obj } of steps) {
+    if (typeof obj.type !== 'string') return false;
     if (!/^[A-Z][A-Z0-9_]+$/.test(obj.type)) return false;
     if (ANTIGRAVITY_STEP_TYPE_RE.test(obj.type)) sawKnownStep = true;
     stepCount++;
@@ -694,15 +800,15 @@ function createProvider(product: Product, {
       }
       const key = normalize(file);
       const priorKey = prior ? normalize(prior.jsonlPath) : null;
+      const currentLastCursor = ctx.lastCursor(key);
       const priorCursor = ctx.previousCursor?.(key)
-        ?? ctx.lastCursor(key)
+        ?? currentLastCursor
         ?? (priorKey && priorKey !== key ? (ctx.previousCursor?.(priorKey) ?? ctx.lastCursor(priorKey)) : null);
       const previous = decodeCheckpoint(priorCursor, product.cursorTag);
       const meta = summariesResult.ok
         ? (summariesResult.summaries.get(entry.name) ?? NO_META)
         : (previous?.meta ?? NO_META);
-      const cursor = cursorFor(stat, meta, product.cursorTag);
-      if (ctx.lastCursor(key) === cursor) {
+      if (cursorBaseMatches(currentLastCursor, stat, meta, product.cursorTag)) {
         live.add(id);
         continue;
       }
@@ -721,6 +827,32 @@ function createProvider(product: Product, {
         ctx.reportIncompleteInventory?.(sourceInventoryIssue(file, validation.reason));
         continue;
       }
+      // Diff persistence requires an active (non-replay-required) lastCursor on the
+      // same key; replay_required=1 clears lastCursor so stale rows are retracted.
+      const diffPrior = currentLastCursor === null ? null : decodeCheckpoint(currentLastCursor, product.cursorTag);
+      const checkPrefixDiff = prior !== undefined
+        && priorKey === key
+        && !ctx.snapshotRequired
+        && diffPrior !== null
+        && diffPrior.size !== null
+        && diffPrior.size > 0
+        && stat.size > diffPrior.size
+        && diffPrior.proof !== null
+        && diffPrior.proof.s
+        && diffPrior.meta.cwd === meta.cwd
+        && diffPrior.meta.startedByAgent === meta.startedByAgent
+        && (diffPrior.meta.title === meta.title || meta.title !== null);
+      let digest: string;
+      let canDiffPersist = false;
+      if (checkPrefixDiff) {
+        const hash = createHash('sha256').update(buffer.subarray(0, diffPrior.size!));
+        const prefixDigest = hash.copy().digest('hex');
+        digest = hash.update(buffer.subarray(diffPrior.size!)).digest('hex');
+        canDiffPersist = prefixDigest === diffPrior.proof!.d
+          && isMonotonicAppendTail(buffer.subarray(diffPrior.size!), diffPrior.proof!);
+      } else {
+        digest = transcriptDigest(buffer);
+      }
       live.add(id);
 
       units.push({
@@ -732,14 +864,13 @@ function createProvider(product: Product, {
           conversationId: entry.name,
           path: file,
           stat,
-          digest: transcriptDigest(buffer),
+          digest,
           // A short snapshot may be an in-progress rewrite of indexed history.
           allowGrowth: previous?.size == null
             ? prior === undefined && priorCursor === null
             : stat.size >= previous.size,
-          currentCursor: cursor,
         } satisfies TranscriptUnitMeta,
-        retractSessionIds: [id],
+        ...(canDiffPersist ? {} : { retractSessionIds: [id] }),
       });
     }
 
@@ -806,7 +937,7 @@ function createProvider(product: Product, {
       return null;
     }
     const validation = validateTranscriptBuffer(buffer);
-    if (!validation.ok || !isStandaloneAntigravityStepLines(validation.lines)) return null;
+    if (!validation.ok || !isStandaloneAntigravitySteps(validation.steps)) return null;
 
     const normFile = normalize(file);
     const parentBase = basename(dirname(normFile));
@@ -818,7 +949,6 @@ function createProvider(product: Product, {
       ?? (convDirName && convDirName.length > 0 ? convDirName : basename(normFile, '.jsonl'));
     const convMeta = lookupStandaloneAntigravityMeta(normFile, conversationId, summaryCache, extraRoots);
     const id = `${product.name}:${conversationId}`;
-    const cursor = cursorFor(stat, convMeta, product.cursorTag);
     const project = projectSlugFromPath(convMeta.cwd);
     return {
       key: normFile,
@@ -832,7 +962,6 @@ function createProvider(product: Product, {
         stat,
         digest: transcriptDigest(buffer),
         allowGrowth: true,
-        currentCursor: cursor,
       } satisfies TranscriptUnitMeta,
     };
   }
@@ -905,9 +1034,10 @@ function createProvider(product: Product, {
     if (!validation.ok) {
       throw new RetryableSourceReadError(meta.path, validation.reason);
     }
-    yield* projectedRecords({ ...meta, lines: validation.lines }, unit.sessionId, product.name);
+    const { records, proof } = projectedRecords({ ...meta, steps: validation.steps }, unit.sessionId, product.name, meta.digest);
+    yield* records;
     // A later append must still schedule this session on the next refresh.
-    return meta.currentCursor;
+    return cursorFor(meta.stat, meta, product.cursorTag, proof);
   }
 
   function raw(input: RawLookup): RawRecord | null {
