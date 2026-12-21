@@ -29,6 +29,7 @@ import {
 import { fileURLToPath } from 'node:url';
 
 import {
+  TRANSCRIPT_FILE_FILTER,
   normalizeObservedCwd,
   projectSlugFromPath,
   trunc,
@@ -992,7 +993,7 @@ export function createCopilotProvider({
       return [
         { kind: 'file' as const, path: dbPath },
         { kind: 'file' as const, path: `${dbPath}-wal` },
-        { kind: 'tree' as const, path: join(root, 'workspaceStorage') },
+        { kind: 'tree' as const, path: join(root, 'workspaceStorage'), filter: TRANSCRIPT_FILE_FILTER },
       ];
     }),
     discover,

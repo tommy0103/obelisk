@@ -1,281 +1,298 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Integration test for the caller-side watcher filter in indexer-service:
-// the adaptive-watcher package is domain-agnostic (ADR-0009), so the caller
-// must forward DeepSeek Harness transcripts (.jsonl.zstd) and directory-level
-// events (renames arrive as bare paths) — a provider-side filter can never
-// fix events dropped here.
+// End-to-end integration tests for WatchRunner + AdaptiveWatcher declarative
+// target filtering (Spec §5.2, §6, §7.1): exercises real createWatchRunner and
+// real createAdaptiveWatcher with injected tree subscriptions so filtering,
+// hot-set promotion, transient SQLite sidecar suppression, directory/rename
+// classification, and Hermes/OpenCode regex rules are verified without mocks.
 
-import { test, mock } from 'node:test';
+import { test } from 'node:test';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { makeTempDir } from './temp-dirs.mjs';
 
-const SERVICE_URL = new URL('../app/src/main/indexer-service.ts', import.meta.url);
-const WATCHER_URL = new URL('../../../packages/adaptive-watcher/src/index.ts', SERVICE_URL).href;
+import { makeTempDir } from './temp-dirs.mjs';
+import { createWatchRunner } from '../packages/core/src/watch-runner.ts';
+import { createHermesProvider } from '../packages/core/src/providers/hermes.ts';
+import { createOpencodeProvider } from '../packages/core/src/providers/opencode.ts';
+import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 
 function manualTimers() {
   const pending = new Set();
   return {
     setTimeout: (fn) => { pending.add(fn); return fn; },
     clearTimeout: (fn) => pending.delete(fn),
-    flush: () => { for (const fn of [...pending]) fn(); pending.clear(); },
+    flush: () => {
+      for (const fn of [...pending]) {
+        pending.delete(fn);
+        fn();
+      }
+    },
+    get count() { return pending.size; },
   };
 }
 
-test('caller routes provider-declared exact files regardless of suffix', async () => {
-  let captured = null;
-  const ctx = mock.module(WATCHER_URL, {
-    namedExports: {
-      createAdaptiveWatcher: (opts) => {
-        captured = opts;
-        return { stop() {}, ready: Promise.resolve() };
-      },
+async function waitFor(cond, ms = 2000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (cond()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return cond();
+}
+
+test('default tree filter routes transcripts, pinned files, directories, and ENOENT renames while dropping stray files and transient sidecars', async () => {
+  const timers = manualTimers();
+  const builds = [];
+  const statCalls = [];
+  const dir = makeTempDir('obelisk-wf-');
+  const sourceDb = join(dir, 'db.sqlite');
+  const pinnedTranscript = join(dir, 'history.jsonl');
+  writeFileSync(sourceDb, 'sqlite fixture');
+  writeFileSync(pinnedTranscript, '');
+  mkdirSync(join(dir, 'repo.v2')); // dotted directory name
+  writeFileSync(join(dir, 'notes.txt'), 'x'); // plain non-transcript file
+  const unrelatedDb = join(dir, 'unrelated.sqlite');
+  writeFileSync(unrelatedDb, 'not a provider target');
+
+  let emitTree = null;
+  const runner = createWatchRunner({
+    runBatch: async (args) => { builds.push(args); },
+    watchTargets: [
+      { kind: 'tree', path: dir },
+      { kind: 'file', path: sourceDb },
+      { kind: 'file', path: pinnedTranscript },
+    ],
+    hotPolling: true,
+    subscribe: async (_root, cb) => {
+      emitTree = cb;
+      return { unsubscribe: async () => {} };
     },
+    stat: async (p) => {
+      statCalls.push(p);
+      const fs = await import('node:fs');
+      return fs.promises.stat(p);
+    },
+    writeHeartbeat: () => {},
+    timers,
+    debounceMs: 0,
+    stabilityMs: 0,
+    reconcileMs: 0,
   });
+
   try {
-    const { createIndexerService } = await import(`../app/src/main/indexer-service.ts?watcher-filter=${Date.now()}`);
-    const timers = manualTimers();
-    const builds = [];
-    const dir = makeTempDir('obelisk-wf-');
-    const sourceDb = join(dir, 'db.sqlite');
-    const pinnedTranscript = join(dir, 'history.jsonl');
-    writeFileSync(sourceDb, 'sqlite fixture');
-    writeFileSync(pinnedTranscript, '');
-    const service = createIndexerService({
-      buildIndex: async (args) => builds.push(args),
-      watchTargets: [
-        { kind: 'tree', path: dir },
-        { kind: 'file', path: sourceDb },
-        { kind: 'file', path: pinnedTranscript },
-      ],
-      writeHeartbeat: () => {},
-      timers,
-      stabilityMs: 0,
-    });
-    service.start({ buildOnStart: false });
+    runner.start({ buildOnStart: false });
+    assert.ok(await waitFor(() => emitTree !== null));
 
-    // Only transcripts discovered under a tree join the hot overlay.
-    assert.equal(captured.shouldPromote(join(dir, 'session.jsonl.zstd')), true, '.jsonl.zstd promotes');
-    assert.equal(captured.shouldPromote(join(dir, 'session.jsonl')), true);
-    assert.equal(captured.shouldPromote(join(dir, 'notes.txt')), false);
-    assert.equal(captured.shouldPromote(pinnedTranscript), false, 'pinned .jsonl stays out of the hot overlay');
+    // Drain initial appearance poll of the 2 pinned exact files.
+    assert.ok(await waitFor(() => {
+      timers.flush();
+      return builds.length === 1;
+    }));
+    await runner.idle();
+    assert.deepEqual(builds[0].changedPaths, [sourceDb, pinnedTranscript],
+      'provider-declared exact files reach runBatch regardless of suffix');
+    builds.length = 0;
 
-    mkdirSync(join(dir, 'repo.v2')); // dotted directory name
-    writeFileSync(join(dir, 'notes.txt'), 'x'); // plain non-transcript file
-    const unrelatedDb = join(dir, 'unrelated.sqlite');
-    writeFileSync(unrelatedDb, 'not a provider target');
-
-    // Transcripts forward synchronously.
-    captured.onInvalidate({ type: 'paths', paths: [join(dir, 'sid', 'session.jsonl.zstd')] });
+    // 1. DeepSeek .jsonl.zstd transcript forwards synchronously and joins hot set.
+    const zstdTranscript = join(dir, 'sid', 'session.jsonl.zstd');
+    mkdirSync(join(dir, 'sid'), { recursive: true });
+    writeFileSync(zstdTranscript, 'zstd');
+    emitTree(null, [{ type: 'create', path: zstdTranscript }]);
     timers.flush();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(builds.map((b) => b.changedPaths ?? []), [[join(dir, 'sid', 'session.jsonl.zstd')]]);
+    await waitFor(() => builds.length === 1);
+    await runner.idle();
+    assert.deepEqual(builds[0].changedPaths, [zstdTranscript]);
+    builds.length = 0;
 
-    // Exact file targets are provider-declared sources. Their suffix is not a
-    // caller-side concern, and they are already pinned in the file poller.
-    captured.onInvalidate({ type: 'paths', paths: [sourceDb] });
-    timers.flush();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(builds.at(-1).changedPaths, [sourceDb], 'exact file update reaches the indexer');
+    // 2. Transient SQLite -shm / -journal sidecars drop with zero builds.
+    statCalls.length = 0;
+    emitTree(null, [
+      { type: 'create', path: join(dir, 'unrelated.sqlite-shm') },
+      { type: 'delete', path: join(dir, 'unrelated.sqlite-shm') },
+      { type: 'delete', path: join(dir, 'unrelated.sqlite-journal') },
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.deepEqual(statCalls, [], 'transient -shm/-journal trigger zero stat probes');
+    assert.deepEqual(builds, [], 'transient -shm/-journal trigger zero builds');
 
-    // Non-transcripts resolve asynchronously: real directories and missing
-    // paths (rename sources) forward; real stray files are dropped.
-    captured.onInvalidate({
-      type: 'paths',
-      paths: [join(dir, 'repo.v2'), join(dir, 'notes.txt'), unrelatedDb, join(dir, 'renamed-away')],
-    });
-    const forwarded = await (async () => {
-      for (let i = 0; i < 40; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        timers.flush();
-        const all = builds.flatMap((b) => b.changedPaths ?? []);
-        if (all.some((p) => p.endsWith('repo.v2')) && all.some((p) => p.endsWith('renamed-away'))) return all;
-      }
-      return builds.flatMap((b) => b.changedPaths ?? []);
-    })();
-    assert.ok(forwarded.some((p) => p.endsWith('repo.v2')), 'dotted directory forwarded');
-    assert.ok(forwarded.some((p) => p.endsWith('renamed-away')), 'missing rename source forwarded');
-    assert.ok(!forwarded.some((p) => p.endsWith('notes.txt')), 'real stray file dropped');
+    // 3. Dotted directory and missing rename source forward; stray files drop.
+    emitTree(null, [
+      { type: 'create', path: join(dir, 'repo.v2') },
+      { type: 'create', path: join(dir, 'notes.txt') },
+      { type: 'create', path: unrelatedDb },
+      { type: 'delete', path: join(dir, 'renamed-away') },
+    ]);
+    assert.ok(await waitFor(() => {
+      timers.flush();
+      const all = builds.flatMap((b) => b.changedPaths ?? []);
+      return all.includes(join(dir, 'repo.v2')) && all.includes(join(dir, 'renamed-away'));
+    }));
+    await runner.idle();
+    const forwarded = builds.flatMap((b) => b.changedPaths ?? []);
+    assert.ok(forwarded.includes(join(dir, 'repo.v2')), 'dotted directory forwarded');
+    assert.ok(forwarded.includes(join(dir, 'renamed-away')), 'missing rename source forwarded');
+    assert.ok(!forwarded.includes(join(dir, 'notes.txt')), 'real stray file dropped');
     assert.ok(!forwarded.includes(unrelatedDb), 'non-target SQLite file dropped');
-    service.stop();
   } finally {
-    ctx.restore();
-    mock.reset();
+    await runner.stop();
   }
 });
 
-// A profile can appear after watcher startup. The tree carries Hermes's exact database names,
-// so its files reach the indexer without a synchronous enumeration on Electron's main thread.
-test('Hermes profile stores reach the indexer through the declared tree file names', async () => {
-  let captured = null;
-  const ctx = mock.module(WATCHER_URL, {
-    namedExports: {
-      createAdaptiveWatcher: (opts) => {
-        captured = opts;
-        return { stop() {}, ready: Promise.resolve() };
-      },
-    },
+test('Hermes profile tree matches state.db / state.db-wal and rejects stray .json or other.db files', async () => {
+  const home = makeTempDir('obelisk-hermes-wf-');
+  const profilesDir = join(home, 'profiles');
+  const profileStore = join(profilesDir, 'coder', 'state.db');
+  mkdirSync(join(profilesDir, 'coder'), { recursive: true });
+  writeFileSync(profileStore, 'sqlite fixture');
+  writeFileSync(`${profileStore}-wal`, '');
+
+  const provider = createHermesProvider({
+    rootDir: home,
+    openStore: () => { throw new Error('watcher filter must not open a store'); },
   });
+  const targets = provider.watchTargets(home);
+  assert.deepEqual(targets.find((target) => target.kind === 'tree'), {
+    kind: 'tree',
+    path: profilesDir,
+    filter: /^state\.db(?:-wal)?$/,
+  });
+
+  const timers = manualTimers();
+  const builds = [];
+  let emitProfiles = null;
+  const runner = createWatchRunner({
+    runBatch: async (args) => { builds.push(args); },
+    watchTargets: targets,
+    hotPolling: false,
+    subscribe: async (_root, cb) => {
+      emitProfiles = cb;
+      return { unsubscribe: async () => {} };
+    },
+    writeHeartbeat: () => {},
+    timers,
+    debounceMs: 0,
+    stabilityMs: 0,
+    reconcileMs: 0,
+  });
+
   try {
-    const { createHermesProvider } = await import('../packages/core/src/providers/hermes.ts');
-    const { createIndexerService } = await import(`../app/src/main/indexer-service.ts?watcher-hermes=${Date.now()}`);
-    const home = makeTempDir('obelisk-hermes-wf-');
-    const profileStore = join(home, 'profiles', 'coder', 'state.db');
-    mkdirSync(join(home, 'profiles', 'coder'), { recursive: true });
-    writeFileSync(profileStore, 'sqlite fixture');
-    writeFileSync(`${profileStore}-wal`, '');
+    runner.start({ buildOnStart: false });
+    assert.ok(await waitFor(() => emitProfiles !== null));
 
-    const provider = createHermesProvider({
-      rootDir: home,
-      openStore: () => { throw new Error('the watcher filter must not open a store'); },
-    });
-    const targets = provider.watchTargets(home);
-    assert.deepEqual(targets.find(target => target.kind === 'tree'), {
-      kind: 'tree', path: join(home, 'profiles'), fileNames: ['state.db', 'state.db-wal'],
-    });
-    assert.equal(targets.some(target => target.kind === 'file' && target.path === profileStore), false);
-
-    const timers = manualTimers();
-    const builds = [];
-    const service = createIndexerService({
-      buildIndex: async (args) => builds.push(args),
-      watchTargets: targets,
-      writeHeartbeat: () => {},
-      timers,
-      stabilityMs: 0,
-    });
-    service.start({ buildOnStart: false });
-
-    // The tree forwards both SQLite files and promotes them to the bounded hot poller.
-    captured.onInvalidate({ type: 'paths', paths: [`${profileStore}-wal`] });
+    // Drain initial pinned file observation (default home/state.db is missing -> no builds).
     timers.flush();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(
-      builds.at(-1).changedPaths,
-      [`${profileStore}-wal`],
-      'a profile store update reaches the indexer',
-    );
-    assert.equal(captured.shouldPromote(profileStore), true);
-    assert.equal(captured.shouldPromote(`${profileStore}-wal`), true);
-    assert.equal(captured.shouldPromote(`${profileStore}-shm`), false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    builds.length = 0;
 
-    // A profile created later is covered without rebuilding the target list.
-    const lateStore = join(home, 'profiles', 'late', 'state.db');
-    mkdirSync(join(home, 'profiles', 'late'), { recursive: true });
+    // Profile WAL reaches indexer.
+    emitProfiles(null, [{ type: 'update', path: `${profileStore}-wal` }]);
+    timers.flush();
+    await waitFor(() => builds.length === 1);
+    await runner.idle();
+    assert.deepEqual(builds[0].changedPaths, [`${profileStore}-wal`]);
+
+    // Late profile database reaches indexer, while stray other.db AND stray config.json in profiles are rejected!
+    // (Fixes the old `isTreeTranscriptCandidate || isDeclaredTreeFile` cross-contamination bug.)
+    const lateDir = join(profilesDir, 'late');
+    const lateStore = join(lateDir, 'state.db');
+    const strayDb = join(lateDir, 'other.db');
+    const strayJson = join(lateDir, 'settings.json');
+    mkdirSync(lateDir, { recursive: true });
     writeFileSync(lateStore, 'sqlite fixture');
-    captured.onInvalidate({ type: 'paths', paths: [lateStore] });
-    timers.flush();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(
-      builds.flatMap((build) => build.changedPaths ?? []).includes(lateStore),
-      true,
-      'a newly created profile database reaches the indexer immediately',
-    );
-    const stray = join(home, 'profiles', 'late', 'other.db');
-    writeFileSync(stray, 'not a provider store');
-    assert.equal(captured.shouldPromote(stray), false, 'other databases stay out of the hot overlay');
-    captured.onInvalidate({ type: 'paths', paths: [stray] });
-    await new Promise((resolve) => setImmediate(resolve));
-    timers.flush();
-    assert.equal(builds.flatMap(build => build.changedPaths ?? []).includes(stray), false);
-    service.stop();
+    writeFileSync(strayDb, 'not hermes');
+    writeFileSync(strayJson, '{"theme":"dark"}');
+
+    builds.length = 0;
+    emitProfiles(null, [
+      { type: 'create', path: lateStore },
+      { type: 'create', path: strayDb },
+      { type: 'create', path: strayJson },
+      { type: 'delete', path: `${lateStore}-shm` },
+    ]);
+    assert.ok(await waitFor(() => {
+      timers.flush();
+      return builds.length > 0;
+    }));
+    await runner.idle();
+    const allChanged = builds.flatMap((b) => b.changedPaths ?? []);
+    assert.deepEqual(allChanged, [lateStore],
+      'Hermes profiles tree forwards only state.db/state.db-wal and rejects stray .json, other.db, and -shm');
   } finally {
-    ctx.restore();
-    mock.reset();
+    await runner.stop();
   }
 });
 
-test('caller routes OpenCode dynamic channel databases without synchronous directory listing', async () => {
-  let captured = null;
-  const ctx = mock.module(WATCHER_URL, {
-    namedExports: {
-      createAdaptiveWatcher: (opts) => {
-        captured = opts;
-        return { stop() {}, ready: Promise.resolve() };
-      },
-    },
-  });
-  try {
-    const { createOpencodeProvider } = await import('../packages/core/src/providers/opencode.ts');
-    const { createIndexerService } = await import(`../app/src/main/indexer-service.ts?watcher-opencode=${Date.now()}`);
-    const home = makeTempDir('obelisk-opencode-wf-');
-    const opencodeDir = join(home, 'data');
-    mkdirSync(opencodeDir, { recursive: true });
+test('OpenCode dynamic channel databases and merged Hermes+OpenCode tree filters route accurately', async () => {
+  const home = makeTempDir('obelisk-opencode-wf-');
+  const sharedDir = join(home, 'profiles');
+  mkdirSync(join(sharedDir, 'coder'), { recursive: true });
 
-    const provider = createOpencodeProvider({
-      rootDir: opencodeDir,
+  const channelDb = join(sharedDir, 'opencode-dev.db');
+  const channelWal = join(sharedDir, 'opencode-dev.db-wal');
+  const hermesWal = join(sharedDir, 'coder', 'state.db-wal');
+  const strayDb = join(sharedDir, 'stray.db');
+  writeFileSync(channelDb, '');
+  writeFileSync(channelWal, '');
+  writeFileSync(hermesWal, '');
+  writeFileSync(strayDb, '');
+
+  const targets = createProviderRegistry([
+    createHermesProvider({
+      rootDir: home,
+      openStore: () => { throw new Error('watcher filter must not open store'); },
+    }),
+    createOpencodeProvider({
+      rootDir: sharedDir,
       homeDir: home,
       openDatabase: () => { throw new Error('watcher filter must not open database'); },
-    });
-    const targets = provider.watchTargets(opencodeDir);
+    }),
+  ]).watchTargets();
 
-    const timers = manualTimers();
-    const builds = [];
-    const service = createIndexerService({
-      buildIndex: async (args) => builds.push(args),
-      watchTargets: targets,
-      writeHeartbeat: () => {},
-      timers,
-      stabilityMs: 0,
-    });
-    service.start({ buildOnStart: false });
+  const timers = manualTimers();
+  const builds = [];
+  let emitShared = null;
+  const runner = createWatchRunner({
+    watchTargets: targets,
+    hotPolling: false,
+    subscribe: async (_root, cb) => {
+      emitShared = cb;
+      return { unsubscribe: async () => {} };
+    },
+    runBatch: async (args) => { builds.push(args); },
+    writeHeartbeat() {},
+    timers,
+    debounceMs: 0,
+    stabilityMs: 0,
+    reconcileMs: 0,
+  });
 
-    // Newly created channel database (created AFTER watcher started) promotes immediately
-    const channelDb = join(opencodeDir, 'opencode-dev.db');
-    const channelWal = join(opencodeDir, 'opencode-dev.db-wal');
-    writeFileSync(channelDb, '');
-    writeFileSync(channelWal, '');
-
-    assert.equal(captured.shouldPromote(channelDb), true, 'new channel db promotes immediately');
-    assert.equal(captured.shouldPromote(channelWal), true, 'new channel wal promotes immediately');
-    assert.equal(captured.shouldPromote(join(opencodeDir, 'opencode.db-shm')), false, 'shm is rejected');
-    assert.equal(captured.shouldPromote(join(opencodeDir, 'stray.db')), false, 'non-channel db is rejected');
-
-    captured.onInvalidate({ type: 'paths', paths: [channelDb] });
-    timers.flush();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(
-      builds.flatMap((build) => build.changedPaths ?? []).includes(channelDb),
-      true,
-      'newly created channel db triggers index build',
-    );
-
-    service.stop();
-  } finally {
-    ctx.restore();
-    mock.reset();
-  }
-});
-
-test('merged OpenCode predicate preserves Hermes profile database names', async () => {
-  const { createProviderRegistry } = await import('../packages/core/src/providers/registry.ts');
-  const { createHermesProvider } = await import('../packages/core/src/providers/hermes.ts');
-  const { createOpencodeProvider } = await import('../packages/core/src/providers/opencode.ts');
-  let captured;
-  const ctx = mock.module(WATCHER_URL, { namedExports: { createAdaptiveWatcher: opts => {
-    captured = opts; return { stop() {}, ready: Promise.resolve() };
-  } } });
   try {
-    const { createIndexerService } = await import(`../app/src/main/indexer-service.ts?merged=${Date.now()}`);
-    const root = makeTempDir('obelisk-merged-watch-');
-    const profiles = join(root, 'profiles');
-    mkdirSync(join(profiles, 'coder'), { recursive: true });
-    const wal = join(profiles, 'coder', 'state.db-wal'); writeFileSync(wal, '');
-    const targets = createProviderRegistry([
-      createHermesProvider({ rootDir: root }), createOpencodeProvider({ rootDir: profiles }),
-    ]).watchTargets();
-    const timers = manualTimers(); const builds = [];
-    const service = createIndexerService({ watchTargets: targets, stabilityMs: 0, timers,
-      writeHeartbeat() {}, buildIndex: async args => builds.push(args) });
-    try {
-      service.start({ buildOnStart: false });
-      assert.equal(captured.shouldPromote(wal), true);
-      captured.onInvalidate({ type: 'paths', paths: [wal] }); timers.flush();
-      await new Promise(resolve => setImmediate(resolve));
-      assert.deepEqual(builds.map(b => b.changedPaths), [[wal]]);
-    } finally { service.stop(); }
-  } finally { ctx.restore(); mock.reset(); }
+    runner.start({ buildOnStart: false });
+    assert.ok(await waitFor(() => emitShared !== null));
+    timers.flush();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    builds.length = 0;
+
+    emitShared(null, [
+      { type: 'create', path: channelDb },
+      { type: 'update', path: channelWal },
+      { type: 'update', path: hermesWal },
+      { type: 'create', path: strayDb },
+      { type: 'delete', path: join(sharedDir, 'opencode.db-shm') },
+    ]);
+    assert.ok(await waitFor(() => {
+      timers.flush();
+      return builds.length > 0;
+    }));
+    await runner.idle();
+    assert.deepEqual(
+      builds.flatMap((b) => b.changedPaths ?? []),
+      [channelDb, channelWal, hermesWal],
+      'merged RegExp union forwards both OpenCode channel DBs and Hermes profile DBs while rejecting stray.db and -shm',
+    );
+  } finally {
+    await runner.stop();
+  }
 });

@@ -20,7 +20,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const { createWorkerBuildIndex } = await import('../app/src/main/indexer-worker-client.ts');
-const { createIndexerService } = await import('../app/src/main/indexer-service.ts');
+const { createWatchRunner } = await import('../packages/core/src/watch-runner.ts');
 
 const HOME = os.homedir();
 const LIVE_DB = path.join(HOME, '.obelisk', 'obelisk.sqlite');
@@ -121,11 +121,11 @@ fs.writeFileSync(liveFile, `${claudeLine(0)}\n`);
 const builds = [];
 const MAX_WAIT = Number(process.env.BENCH_MAX_WAIT_MS ?? 1500);
 console.log(`[metric 2 variant] maxWaitMs=${MAX_WAIT}`);
-const service = createIndexerService({
+const service = createWatchRunner({
   watchTargets: [{ kind: 'tree', path: benchProjects }],
   hotPolling: false,
   maxWaitMs: MAX_WAIT,
-  buildIndex: async (args) => {
+  runBatch: async (args) => {
     const start = performance.now();
     builds.push({ reason: args.reason, paths: args.changedPaths, start });
     await worker.buildIndex({ ...benchArgs, reason: args.reason, changedPaths: args.changedPaths });

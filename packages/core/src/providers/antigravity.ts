@@ -780,7 +780,7 @@ function createProvider(product: Product, {
     descriptor: { id: product.name, name: product.label, vendor: 'Google', defaultRoot: rootDir, color: product.color },
     indexVersionMarker: product.indexVersionMarker,
     watchTargets: (configuredRoot: string): WatchTarget[] => [
-      { kind: 'tree', path: join(configuredRoot, BRAIN_DIR), fileNames: [...TRANSCRIPT_FILES] },
+      { kind: 'tree', path: join(configuredRoot, BRAIN_DIR), filter: /^transcript(?:_full)?\.jsonl$/ },
       // Titles and workspaces can update in SQLite without a transcript append.
       { kind: 'file', path: join(configuredRoot, SUMMARY_DB) },
       { kind: 'file', path: join(configuredRoot, `${SUMMARY_DB}-wal`) },

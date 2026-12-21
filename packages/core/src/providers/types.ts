@@ -362,20 +362,9 @@ export interface RawRecord {
   readonly messageText?: string | null;
 }
 
-/**
- * A watchable provider source: a directory `tree` (recursive subscription)
- * or an exact `file` (metadata polling). Structurally identical to the
- * adaptive-watcher package's WatchTarget (ADR-0009); duplicated here so
- * @obelisk/core carries no watcher dependency.
- */
-export interface WatchTarget {
-  readonly kind: 'tree' | 'file';
-  readonly path: string;
-  /** Exact descendant basenames that the app should forward from this tree, beyond JSON transcripts. */
-  readonly fileNames?: readonly string[];
-  /** Optional predicate matching descendant basenames beyond exact fileNames. */
-  readonly matches?: (filename: string) => boolean;
-}
+import type { WatchTarget } from '../../../adaptive-watcher/src/types.ts';
+
+export type { WatchTarget };
 
 /** Complete adapter interface used by every indexing and presentation caller. */
 export interface ProviderAdapter extends Provider {

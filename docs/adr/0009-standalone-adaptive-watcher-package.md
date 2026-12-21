@@ -149,3 +149,37 @@ while the real workload teaches us; npm publication is a later decision, not a
 requirement for Obelisk adoption. Other applications can reuse the package when
 they can identify a bounded important working set and accept the same honest
 consistency contract.
+
+**Amendment (2026-12-20).** Real multi-provider dogfooding exposed three
+boundary leaks around the initial minimal contract: callers attached
+non-enumerable `matches` closures via `Object.defineProperty` on `WatchTarget`
+to bypass `fileNames`, Electron main had to `stat()` every unmatched path
+(including transient SQLite `-shm` / `-journal` sidecars) to distinguish
+directories and renames, and the 470-line single-flight scheduler sat inside
+`app/src/main/indexer-service.ts` even though it contained zero Electron
+dependencies. The contract is deepened as follows:
+
+- The workspace package is named `@obelisk/adaptive-watcher` (`private: true`,
+  matching the `@obelisk/*` internal library scope) and loads `@parcel/watcher`
+  lazily on first `tree` subscription so consumers without native binaries
+  degrade cleanly to file polling and periodic reconcile.
+- `WatchTarget` is owned solely by `@obelisk/adaptive-watcher` and re-exported
+  as a type by `@obelisk/core`:
+  `{ kind: 'tree'; path: string; filter?: RegExp; hot?: boolean } | { kind: 'file'; path: string }`.
+  `filter` is a stateless basename `RegExp` (`g`/`y` flags stripped on ingest),
+  eliminating `fileNames` and function closures while allowing `ProviderRegistry`
+  to merge overlapping trees via regex alternation.
+- Inside `@obelisk/adaptive-watcher`, filtered trees drop `.DS_Store`,
+  `Thumbs.db`, `*-shm`, and `*-journal` in `O(1)` with zero syscalls, classify
+  other unmatched basenames via bounded-concurrency async `stat()` (forwarding
+  directories and `ENOENT` renames without promoting them into `hotFiles`),
+  deduplicate/subsume parent-child and symlinked roots via async `realpath()`,
+  track per-root `'initial' | 'retry' | 'active'` state independently, expose
+  `updateTargets()`, accept `newest-first` lists in `promote()`, support
+  optional semilattice burst coalescing (`paths ⊔ rescan = rescan`), sleep with
+  zero timers when the observed file set is empty, and enable `hotPolling` by
+  default on both `darwin` and `win32` (8-way concurrent `stat`).
+- Single-flight batch scheduling, writer-lease deferral (`canRun` / `deferred`),
+  incomplete-inventory exponential backoff, `watchHints` promotion, and periodic
+  full reconcile live in `@obelisk/core/watch-runner`, shared by Electron
+  Desktop and CLI `obelisk watch`; `app/src/main/indexer-service.ts` is retired.

@@ -416,10 +416,10 @@ test('Stable and Insiders roots share one parsing implementation and both contri
     assert.deepEqual(provider.watchTargets(stable), [
       { kind: 'file', path: chroniclePath(stable) },
       { kind: 'file', path: `${chroniclePath(stable)}-wal` },
-      { kind: 'tree', path: join(stable, 'workspaceStorage') },
+      { kind: 'tree', path: join(stable, 'workspaceStorage'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: chroniclePath(insiders) },
       { kind: 'file', path: `${chroniclePath(insiders)}-wal` },
-      { kind: 'tree', path: join(insiders, 'workspaceStorage') },
+      { kind: 'tree', path: join(insiders, 'workspaceStorage'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
     ]);
   } finally {
     rmSync(base, { recursive: true, force: true });
@@ -434,7 +434,7 @@ test('automatic configuration watches Stable and Insiders while an explicit root
   assert.deepEqual(automaticProvider.watchTargets(automatic.roots.copilot), defaults.flatMap(root => [
     { kind: 'file', path: chroniclePath(root) },
     { kind: 'file', path: `${chroniclePath(root)}-wal` },
-    { kind: 'tree', path: join(root, 'workspaceStorage') },
+    { kind: 'tree', path: join(root, 'workspaceStorage'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
   ]));
 
   const explicitRoot = defaults[1];
@@ -447,7 +447,7 @@ test('automatic configuration watches Stable and Insiders while an explicit root
   assert.deepEqual(explicitProvider.watchTargets(explicitRoot), [
     { kind: 'file', path: chroniclePath(explicitRoot) },
     { kind: 'file', path: `${chroniclePath(explicitRoot)}-wal` },
-    { kind: 'tree', path: join(explicitRoot, 'workspaceStorage') },
+    { kind: 'tree', path: join(explicitRoot, 'workspaceStorage'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
   ]);
 });
 

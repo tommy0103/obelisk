@@ -9,7 +9,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 
-import { filePath, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson } from '../parsing.ts';
+import { TRANSCRIPT_FILE_FILTER, filePath, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson } from '../parsing.ts';
 import { classifyKimiCursor, snapshotKimiSession } from './kimi-manifest.ts';
 import type { KimiSessionSnapshot } from './kimi-manifest.ts';
 import type {
@@ -699,7 +699,7 @@ export function createKimiProvider({ rootDir = defaultKimiRoot() }: { rootDir?: 
     indexVersionMarker: KIMI_CANONICAL_TRANSCRIPT_MARKER,
     sessionUnitKey: ({ jsonlPath }) => sessionDirectoryFromWirePath(jsonlPath),
     watchTargets: (configuredRoot) => [
-      { kind: 'tree', path: join(configuredRoot, 'sessions') },
+      { kind: 'tree', path: join(configuredRoot, 'sessions'), filter: TRANSCRIPT_FILE_FILTER },
       { kind: 'file', path: join(configuredRoot, 'session_index.jsonl') },
     ],
     discover(ctx: DiscoverContext): IndexUnit[] {

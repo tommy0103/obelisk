@@ -97,18 +97,7 @@ export function isValidChannelDbName(filename: string): boolean {
   return /^opencode-[a-zA-Z0-9._-]+\.db$/.test(filename);
 }
 
-function isValidChannelWalName(filename: string): boolean {
-  return /^opencode-[a-zA-Z0-9._-]+\.db-wal$/.test(filename);
-}
-
-function isOpencodeStoreOrWalFile(filename: string): boolean {
-  return (
-    filename === 'opencode.db'
-    || filename === 'opencode.db-wal'
-    || isValidChannelDbName(filename)
-    || isValidChannelWalName(filename)
-  );
-}
+const OPENCODE_STORE_FILE_FILTER = /^opencode(?:-[a-zA-Z0-9._-]+)?\.db(?:-wal)?$/;
 
 function collectPriorStoresInDir(dir: string, ctx: DiscoverContext): string[] {
   const normDir = normalize(dir);
@@ -919,21 +908,10 @@ export function createOpencodeProvider({
         }
       }
       const root = !isDefault ? normalize(configuredRoot) : defaultDir;
-      const treeTarget: WatchTarget = {
-        kind: 'tree',
-        path: root,
-        fileNames: ['opencode-next.db', 'opencode-next.db-wal', 'opencode.db', 'opencode.db-wal'],
-      };
-      Object.defineProperty(treeTarget, 'matches', {
-        value: isOpencodeStoreOrWalFile,
-        enumerable: false,
-        writable: true,
-        configurable: true,
-      });
       return [
         { kind: 'file', path: join(root, 'opencode.db') },
         { kind: 'file', path: join(root, 'opencode.db-wal') },
-        treeTarget,
+        { kind: 'tree', path: root, filter: OPENCODE_STORE_FILE_FILTER },
       ];
     },
     raw: (input) => raw(input, opener),

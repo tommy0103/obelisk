@@ -17,7 +17,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, posix, relative, resolve, win32 } from 'node:path';
 
 import {
-  trunc, truncJson, readLines, readLinesIter, tryRealpath, extractHarnessKind,
+  TRANSCRIPT_FILE_FILTER, trunc, truncJson, readLines, readLinesIter, tryRealpath, extractHarnessKind,
   discoverCodexJsonlFiles, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue,
   codexRawId, codexDbId, codexCallId, codexLineUuid, codexParentThreadId,
   codexIsGuardianThread, codexAgentNickname, codexAgentRole, codexUsage,
@@ -3882,7 +3882,7 @@ export function createCodexProvider({
     watchTargets: (configuredRoot) => (
       usesRootSet && sameCodexRootPath(configuredRoot, descriptorRoot) ? sourceRoots : [configuredRoot]
     ).flatMap((root) => [
-      ...codexTranscriptDirs(root).map((dir) => ({ kind: 'tree' as const, path: dir })),
+      ...codexTranscriptDirs(root).map((dir) => ({ kind: 'tree' as const, path: dir, filter: TRANSCRIPT_FILE_FILTER })),
       { kind: 'file' as const, path: join(root, 'session_index.jsonl') },
     ]),
     discover: (ctx) => {

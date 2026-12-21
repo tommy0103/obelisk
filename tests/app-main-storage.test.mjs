@@ -31,7 +31,7 @@ const ELECTRON_URL = esmResolve('electron');
 const DATABASE_URL = esmResolve('better-sqlite3');
 const ADAPTIVE_WATCHER_URL = new URL('../packages/adaptive-watcher/src/index.ts', import.meta.url).href;
 const INDEXER_URL = new URL('./indexer.ts', mainUrl).href;
-const INDEXER_SERVICE_URL = new URL('./indexer-service.ts', mainUrl).href;
+const INDEXER_SERVICE_URL = new URL('../../../packages/core/src/watch-runner.ts', mainUrl).href;
 const INDEXER_WORKER_URL = new URL('./indexer-worker-client.ts', mainUrl).href;
 
 let importCounter = 0;
@@ -160,7 +160,7 @@ test(`Electron main reads and saves settings through shared ${layout} config and
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
     [INDEXER_SERVICE_URL, {
       namedExports: {
-        createIndexerService: () => ({
+        createWatchRunner: () => ({
           start() {},
           stop() {},
           idle: async () => {},

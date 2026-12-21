@@ -280,11 +280,11 @@ test('providerRoots.codex accepts validated non-empty root arrays and rejects in
   const codex = runtime.registry.get('codex');
   assert.equal(codex.descriptor.requiresExplicitRoot, undefined);
   assert.deepEqual(codex.watchTargets(runtime.roots.codex), [
-    { kind: 'tree', path: join(normalize(join(probeHomeDir, '.codex')), 'sessions') },
-    { kind: 'tree', path: join(normalize(join(probeHomeDir, '.codex')), 'archived_sessions') },
+    { kind: 'tree', path: join(normalize(join(probeHomeDir, '.codex')), 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
+    { kind: 'tree', path: join(normalize(join(probeHomeDir, '.codex')), 'archived_sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
     { kind: 'file', path: join(normalize(join(probeHomeDir, '.codex')), 'session_index.jsonl') },
-    { kind: 'tree', path: join(normalize(join(probeHomeDir, 'profiles', 'codex-work')), 'sessions') },
-    { kind: 'tree', path: join(normalize(join(probeHomeDir, 'profiles', 'codex-work')), 'archived_sessions') },
+    { kind: 'tree', path: join(normalize(join(probeHomeDir, 'profiles', 'codex-work')), 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
+    { kind: 'tree', path: join(normalize(join(probeHomeDir, 'profiles', 'codex-work')), 'archived_sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
     { kind: 'file', path: join(normalize(join(probeHomeDir, 'profiles', 'codex-work')), 'session_index.jsonl') },
   ]);
 

@@ -3,17 +3,13 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTempDir } from './temp-dirs.mjs';
 
-import { createIndexerService } from '../app/src/main/indexer-service.ts';
+import { createWatchRunner } from '../packages/core/src/watch-runner.ts';
 
 function manualTimers() {
-  // A mock clock: setTimeout records the fn with its due time; tick(ms)
-  // advances the clock and fires due timers in due order. flush() fires
-  // everything pending — fine for tests that do not care about ordering, but
-  // meaningless for proving a ceiling, since it ignores delays entirely.
   let now = 0;
   const timers = new Map();
   const delays = [];
@@ -43,9 +39,6 @@ function manualTimers() {
   };
 }
 
-// Polls with real timers — subscribing a root is async (the adapter probes
-// existence via fs.promises before subscribing), so tests cannot assert
-// subscription state synchronously after start().
 async function until(cond, ms = 2000) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
@@ -55,89 +48,103 @@ async function until(cond, ms = 2000) {
   return cond();
 }
 
-test('indexer service debounces repeated build requests', async () => {
+test('watch runner debounces repeated build requests', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async ({ reason }) => calls.push(reason),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: async ({ reason }) => { calls.push(reason); },
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
   });
 
-  service.scheduleBuild('first');
-  service.scheduleBuild('second');
-  service.scheduleBuild('third');
+  runner.scheduleBuild('first');
+  runner.scheduleBuild('second');
+  runner.scheduleBuild('third');
   timers.flush();
-  await service.idle();
+  await runner.idle();
 
   assert.deepEqual(calls, ['third']);
 });
 
-test('indexer service runs one pending build after an in-flight build finishes', async () => {
+test('watch runner runs one pending build after an in-flight build finishes', async () => {
   const timers = manualTimers();
   const calls = [];
   let finishFirst;
-  const service = createIndexerService({
-    buildIndex: async ({ reason }) => {
+  const runner = createWatchRunner({
+    runBatch: async ({ reason }) => {
       calls.push(reason);
-      if (reason === 'first') await new Promise(resolve => { finishFirst = resolve; });
+      if (reason === 'first') await new Promise((resolve) => { finishFirst = resolve; });
     },
-    watchProjects: () => null,
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
   });
 
-  const first = service.runBuildNow('first');
-  service.scheduleBuild('second');
+  const first = runner.runBuildNow('first');
+  runner.scheduleBuild('second');
   timers.flush();
 
   assert.deepEqual(calls, ['first']);
   finishFirst();
   await first;
-  await service.idle();
+  await runner.idle();
 
   assert.deepEqual(calls, ['first', 'pending']);
 });
 
-test('indexer service carries committed sessions across a deferred retry', async () => {
+test('watch runner carries committed sessions across a deferred retry and supports canRun gate', async () => {
   const timers = manualTimers();
   const calls = [];
   let heartbeats = 0;
-  const service = createIndexerService({
-    buildIndex: async (args) => {
+  let allowed = false;
+  const runner = createWatchRunner({
+    canRun: () => allowed,
+    runBatch: async (args) => {
       calls.push(args);
       return calls.length === 1
-        ? { deferred: true, reason: 'database_busy', affectedSessionIds: ['session-a'] }
+        ? { deferred: true, affectedSessionIds: ['session-a'] }
         : { deferred: false };
     },
-    watchProjects: () => null,
     writeHeartbeat: () => { heartbeats += 1; },
     timers,
     stabilityMs: 0,
   });
 
-  await service.runBuildNow('watch', ['project/session.jsonl']);
+  // First attempt blocked by canRun() === false: defers without invoking runBatch or writeHeartbeat.
+  await runner.runBuildNow('watch', ['project/session.jsonl']);
+  assert.equal(calls.length, 0);
   assert.equal(heartbeats, 0);
-  assert.equal(calls.length, 1);
 
+  // Now allow canRun; first runBatch returns deferred: true with affectedSessionIds.
+  allowed = true;
   timers.flush();
-  await service.idle();
+  await runner.idle();
+  assert.equal(calls.length, 1);
+  assert.equal(heartbeats, 0);
+
+  // Second retry succeeds and carries retrySessionIds.
+  timers.flush();
+  await runner.idle();
   assert.deepEqual(calls, [
-    { reason: 'watch', changedPaths: ['project/session.jsonl'] },
     {
       reason: 'writer-lease',
+      batch: { kind: 'paths', paths: ['project/session.jsonl'] },
+      changedPaths: ['project/session.jsonl'],
+    },
+    {
+      reason: 'writer-lease',
+      batch: { kind: 'paths', paths: ['project/session.jsonl'] },
       changedPaths: ['project/session.jsonl'],
       retrySessionIds: ['session-a'],
     },
   ]);
   assert.equal(heartbeats, 1);
 
-  await service.runBuildNow('manual', ['project/next.jsonl']);
+  await runner.runBuildNow('manual', ['project/next.jsonl']);
   assert.deepEqual(calls.at(-1), {
     reason: 'manual',
+    batch: { kind: 'paths', paths: ['project/next.jsonl'] },
     changedPaths: ['project/next.jsonl'],
   });
 });
@@ -145,65 +152,62 @@ test('indexer service carries committed sessions across a deferred retry', async
 test('a deferred full-inventory build stays full when retried', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async (args) => {
+  const runner = createWatchRunner({
+    runBatch: async (args) => {
       calls.push(args);
       return calls.length === 1 ? { deferred: true } : { deferred: false };
     },
-    watchProjects: () => null,
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
   });
 
-  service.scheduleBuild('root-appeared');
+  runner.scheduleBuild('root-appeared');
   timers.flush();
-  await service.idle();
-  service.scheduleBuild('ordinary-change', '/tmp/later.jsonl');
+  await runner.idle();
+  runner.scheduleBuild('ordinary-change', '/tmp/later.jsonl');
   timers.flush();
-  await service.idle();
+  await runner.idle();
 
   assert.deepEqual(calls, [
-    { reason: 'root-appeared', changedPaths: undefined },
-    { reason: 'ordinary-change', changedPaths: undefined },
+    { reason: 'root-appeared', batch: { kind: 'full' }, changedPaths: undefined },
+    { reason: 'ordinary-change', batch: { kind: 'full' }, changedPaths: undefined },
   ]);
 });
 
-test('indexer service does not log a build cancelled by a service stop', async () => {
+test('watch runner does not log a build cancelled by stop()', async () => {
   const timers = manualTimers();
   const warnings = [];
   let rejectBuild;
-  const service = createIndexerService({
-    buildIndex: () => new Promise((_resolve, reject) => { rejectBuild = reject; }),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: () => new Promise((_resolve, reject) => { rejectBuild = reject; }),
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
     logger: { warn: (msg) => warnings.push(msg) },
   });
 
-  const build = service.runBuildNow('startup');
-  service.stop(); // manual rebuild path tears the worker down mid-build
+  const build = runner.runBuildNow('startup');
+  await runner.stop();
   rejectBuild(new Error('Indexer worker stopped'));
   await build;
 
   assert.deepEqual(warnings, []);
 });
 
-test('indexer service logs a build that fails while running', async () => {
+test('watch runner logs a build that fails while running', async () => {
   const timers = manualTimers();
   const warnings = [];
   let rejectBuild;
-  const service = createIndexerService({
-    buildIndex: () => new Promise((_resolve, reject) => { rejectBuild = reject; }),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: () => new Promise((_resolve, reject) => { rejectBuild = reject; }),
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
     logger: { warn: (msg) => warnings.push(msg) },
   });
 
-  const build = service.runBuildNow('watch');
+  const build = runner.runBuildNow('watch');
   rejectBuild(new Error('disk on fire'));
   await build;
 
@@ -211,11 +215,11 @@ test('indexer service logs a build that fails while running', async () => {
   assert.match(warnings[0], /Obelisk index build failed: disk on fire/);
 });
 
-test('indexer service reports partial inventory paths on ordinary builds', async () => {
+test('watch runner reports partial inventory paths on ordinary builds', async () => {
   const timers = manualTimers();
   const warnings = [];
-  const service = createIndexerService({
-    buildIndex: async () => ({
+  const runner = createWatchRunner({
+    runBatch: async () => ({
       deferred: false,
       complete: false,
       inventoryIssues: [{
@@ -224,15 +228,14 @@ test('indexer service reports partial inventory paths on ordinary builds', async
         error: 'EACCES: permission denied',
       }],
     }),
-    watchProjects: () => null,
     writeHeartbeat: () => {},
     logger: { warn: (msg) => warnings.push(msg) },
     timers,
     stabilityMs: 0,
   });
 
-  await service.runBuildNow('startup');
-  service.stop();
+  await runner.runBuildNow('startup');
+  await runner.stop();
 
   assert.deepEqual(warnings, [
     'Obelisk indexed a partial pi inventory at /tmp/pi/locked: EACCES: permission denied',
@@ -242,8 +245,8 @@ test('indexer service reports partial inventory paths on ordinary builds', async
 test('an incomplete inventory schedules a full retry', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async (args) => {
+  const runner = createWatchRunner({
+    runBatch: async (args) => {
       calls.push(args);
       return calls.length === 1
         ? {
@@ -256,28 +259,27 @@ test('an incomplete inventory schedules a full retry', async () => {
           }
         : { complete: true };
     },
-    watchProjects: () => null,
     writeHeartbeat: () => {},
     logger: { warn() {} },
     timers,
     stabilityMs: 0,
   });
 
-  await service.runBuildNow('watch', ['/tmp/pi/session.jsonl']);
+  await runner.runBuildNow('watch', ['/tmp/pi/session.jsonl']);
   timers.flush();
-  await service.idle();
+  await runner.idle();
 
   assert.deepEqual(calls, [
-    { reason: 'watch', changedPaths: ['/tmp/pi/session.jsonl'] },
-    { reason: 'incomplete-inventory', changedPaths: undefined },
+    { reason: 'watch', batch: { kind: 'paths', paths: ['/tmp/pi/session.jsonl'] }, changedPaths: ['/tmp/pi/session.jsonl'] },
+    { reason: 'incomplete-inventory', batch: { kind: 'full' }, changedPaths: undefined },
   ]);
 });
 
 test('incomplete inventory retries back off to ten minutes and reset after recovery', async () => {
   const timers = manualTimers();
   let incomplete = true;
-  const service = createIndexerService({
-    buildIndex: async () => incomplete
+  const runner = createWatchRunner({
+    runBatch: async () => incomplete
       ? {
           complete: false,
           inventoryIssues: [{
@@ -287,7 +289,6 @@ test('incomplete inventory retries back off to ten minutes and reset after recov
           }],
         }
       : { complete: true, inventoryIssues: [] },
-    watchProjects: () => null,
     writeHeartbeat: () => {},
     logger: { warn() {} },
     timers,
@@ -295,51 +296,51 @@ test('incomplete inventory retries back off to ten minutes and reset after recov
     stabilityMs: 0,
   });
 
-  await service.runBuildNow('startup');
+  await runner.runBuildNow('startup');
   for (let attempt = 0; attempt < 4; attempt++) {
     timers.flush();
-    await service.idle();
+    await runner.idle();
   }
   assert.deepEqual(timers.delays, [120_000, 240_000, 480_000, 600_000, 600_000]);
 
   incomplete = false;
   timers.flush();
-  await service.idle();
+  await runner.idle();
   incomplete = true;
-  await service.runBuildNow('manual');
+  await runner.runBuildNow('manual');
   assert.equal(timers.delays.at(-1), 120_000);
-  service.stop();
+  await runner.stop();
 });
 
 test('a failed unit does not promote its changed-path build to a full retry', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async (args) => {
+  const runner = createWatchRunner({
+    runBatch: async (args) => {
       calls.push(args);
       return { complete: false, inventoryIssues: [] };
     },
-    watchProjects: () => null,
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
   });
 
-  await service.runBuildNow('watch', ['/tmp/pi/bad-session.jsonl']);
+  await runner.runBuildNow('watch', ['/tmp/pi/bad-session.jsonl']);
   timers.flush();
-  await service.idle();
+  await runner.idle();
 
   assert.deepEqual(calls, [{
     reason: 'watch',
+    batch: { kind: 'paths', paths: ['/tmp/pi/bad-session.jsonl'] },
     changedPaths: ['/tmp/pi/bad-session.jsonl'],
   }]);
 });
 
-test('indexer service reports partial inventory paths before a deferred retry', async () => {
+test('watch runner reports partial inventory paths before a deferred retry', async () => {
   const timers = manualTimers();
   const warnings = [];
-  const service = createIndexerService({
-    buildIndex: async () => ({
+  const runner = createWatchRunner({
+    runBatch: async () => ({
       deferred: true,
       complete: false,
       inventoryIssues: [{
@@ -348,86 +349,106 @@ test('indexer service reports partial inventory paths before a deferred retry', 
         error: 'EACCES: permission denied',
       }],
     }),
-    watchProjects: () => null,
     writeHeartbeat: () => {},
     logger: { warn: (msg) => warnings.push(msg) },
     timers,
     stabilityMs: 0,
   });
 
-  await service.runBuildNow('startup');
-  service.stop();
+  await runner.runBuildNow('startup');
+  await runner.stop();
 
   assert.deepEqual(warnings, [
     'Obelisk indexed a partial pi inventory at /tmp/pi/locked: EACCES: permission denied',
   ]);
 });
 
-test('indexer service waits for a stability window before building', async () => {
+test('watch runner waits for a stability window before building', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async ({ reason }) => calls.push(reason),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: async ({ reason }) => { calls.push(reason); },
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 500,
-    // This test pins the trailing two-stage path; the manual timers flush
-    // every delay together, which would fire the max-wait timer early.
     maxWaitMs: 0,
   });
 
-  service.scheduleBuild('jsonl-change');
+  runner.scheduleBuild('jsonl-change');
   timers.flush();
-  await service.idle();
+  await runner.idle();
   assert.deepEqual(calls, []);
 
   timers.flush();
-  await service.idle();
+  await runner.idle();
   assert.deepEqual(calls, ['jsonl-change']);
 });
 
-test('indexer service retries watcher setup when the projects directory is missing', () => {
+test('watch runner updateTargets dynamically swaps watched roots without losing single-flight state', async () => {
+  const rootA = makeTempDir('obelisk-runner-root-a-');
+  const rootB = makeTempDir('obelisk-runner-root-b-');
   const timers = manualTimers();
-  let attempts = 0;
-  const service = createIndexerService({
-    buildIndex: async () => {},
-    watchProjects: () => {
-      attempts++;
-      return attempts === 1 ? null : { close() {} };
-    },
+  const calls = [];
+  const watched = [];
+  const subscribe = (root, callback) => {
+    const sub = {
+      root,
+      callback,
+      unsubscribed: false,
+      unsubscribe() {
+        sub.unsubscribed = true;
+        return Promise.resolve();
+      },
+    };
+    watched.push(sub);
+    return Promise.resolve(sub);
+  };
+
+  const runner = createWatchRunner({
+    watchTargets: [{ kind: 'tree', path: rootA }],
+    runBatch: async (args) => { calls.push(args); },
+    subscribe,
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
+    debounceMs: 0,
+    hotPolling: false,
   });
 
-  service.start({ buildOnStart: false });
-  assert.equal(attempts, 1);
-
-  timers.flush();
-  assert.equal(attempts, 2);
-
-  timers.flush();
-  assert.equal(attempts, 2);
+  try {
+    runner.start({ buildOnStart: false });
+    assert.ok(await until(() => watched.length === 1));
+    runner.updateTargets([{ kind: 'tree', path: rootB }]);
+    assert.equal(watched[0].unsubscribed, true, 'old rootA unsubscribed on updateTargets');
+    assert.ok(await until(() => watched.length === 2));
+    timers.flush();
+    await runner.idle();
+    assert.deepEqual(calls, [{
+      reason: 'watch',
+      batch: { kind: 'full' },
+      changedPaths: undefined,
+    }], 'newly added rootB triggers full rescan batch');
+  } finally {
+    await runner.stop();
+  }
 });
 
-test('indexer service publishes daemon ownership as soon as it starts', () => {
+test('watch runner publishes daemon ownership as soon as it starts', async () => {
   const timers = manualTimers();
   let heartbeats = 0;
-  const service = createIndexerService({
-    buildIndex: async () => ({ deferred: false }),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: async () => ({ deferred: false }),
     writeHeartbeat: () => { heartbeats += 1; },
     timers,
     stabilityMs: 0,
   });
 
-  service.start({ buildOnStart: false });
+  runner.start({ buildOnStart: false });
   assert.equal(heartbeats, 1);
-  service.stop();
+  await runner.stop();
 });
 
-test('indexer service watches Claude JSON files through a recursive @parcel/watcher subscription', async () => {
+test('watch runner watches transcript files through a recursive @parcel/watcher subscription', async () => {
   const projectsDir = makeTempDir('obelisk-parcel-projects-');
   const timers = manualTimers();
   const calls = [];
@@ -446,33 +467,34 @@ test('indexer service watches Claude JSON files through a recursive @parcel/watc
     return Promise.resolve(subscription);
   };
 
-  const service = createIndexerService({
-    projectsDir,
-    buildIndex: async ({ reason }) => calls.push(reason),
+  const runner = createWatchRunner({
+    watchTargets: [{ kind: 'tree', path: projectsDir }],
+    runBatch: async ({ reason }) => { calls.push(reason); },
     subscribe,
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
     debounceMs: 0,
+    hotPolling: false,
   });
 
   try {
-    service.start({ buildOnStart: false });
+    runner.start({ buildOnStart: false });
     assert.ok(await until(() => watchArgs !== null), 'the root is subscribed');
-    assert.equal(watchArgs, projectsDir);
+    assert.equal(watchArgs, realpathSync.native(projectsDir));
 
     emit(null, [{ type: 'update', path: join(projectsDir, 'session.jsonl') }]);
     timers.flush();
-    await service.idle();
+    await runner.idle();
     assert.deepEqual(calls, ['watch']);
   } finally {
-    service.stop();
+    await runner.stop();
   }
 
   assert.ok(await until(() => subscription.unsubscribeCalled), 'the subscription is released on stop');
 });
 
-test('indexer service passes changed JSONL paths to the build worker', async () => {
+test('watch runner passes changed JSONL paths to runBatch', async () => {
   const projectsDir = makeTempDir('obelisk-changed-paths-');
   const timers = manualTimers();
   const calls = [];
@@ -482,75 +504,84 @@ test('indexer service passes changed JSONL paths to the build worker', async () 
     return Promise.resolve({ unsubscribe: () => Promise.resolve() });
   };
 
-  const service = createIndexerService({
-    projectsDir,
-    buildIndex: async (args) => calls.push(args),
+  const runner = createWatchRunner({
+    watchTargets: [{ kind: 'tree', path: projectsDir }],
+    runBatch: async (args) => { calls.push(args); },
     subscribe,
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
     debounceMs: 0,
+    hotPolling: false,
   });
 
-  service.start({ buildOnStart: false });
-  assert.ok(await until(() => emit !== null), 'the root is subscribed');
-  emit(null, [{ type: 'update', path: join(projectsDir, 'project-a/session-1.jsonl') }]);
-  emit(null, [{ type: 'create', path: join(projectsDir, 'project-a/session-2.json') }]);
-  timers.flush();
-  await service.idle();
+  try {
+    runner.start({ buildOnStart: false });
+    assert.ok(await until(() => emit !== null), 'the root is subscribed');
+    emit(null, [{ type: 'update', path: join(projectsDir, 'project-a/session-1.jsonl') }]);
+    emit(null, [{ type: 'create', path: join(projectsDir, 'project-a/session-2.json') }]);
+    timers.flush();
+    await runner.idle();
 
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].reason, 'watch');
-  assert.deepEqual(calls[0].changedPaths, [
-    join(projectsDir, 'project-a/session-1.jsonl'),
-    join(projectsDir, 'project-a/session-2.json'),
-  ]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].reason, 'watch');
+    assert.deepEqual(calls[0].changedPaths, [
+      join(projectsDir, 'project-a/session-1.jsonl'),
+      join(projectsDir, 'project-a/session-2.json'),
+    ]);
+  } finally {
+    await runner.stop();
+  }
 });
 
-test('indexer service watches Claude projects and Codex sessions for app-side indexing', async () => {
+test('watch runner watches Claude projects and Codex sessions together', async () => {
   const claudeProjectsDir = makeTempDir('obelisk-watch-claude-');
   const codexSessionsDir = makeTempDir('obelisk-watch-codex-sessions-');
   const timers = manualTimers();
   const calls = [];
-  const emitters = [];
+  const emitters = new Map();
   const watchArgs = [];
   const subscribe = (root, callback) => {
     watchArgs.push(root);
-    emitters.push(callback);
+    emitters.set(root, callback);
     return Promise.resolve({ unsubscribe: () => Promise.resolve() });
   };
 
-  const service = createIndexerService({
-    projectsDir: claudeProjectsDir,
+  const runner = createWatchRunner({
     watchTargets: [{ kind: 'tree', path: claudeProjectsDir }, { kind: 'tree', path: codexSessionsDir }],
-    buildIndex: async (args) => calls.push(args),
+    runBatch: async (args) => { calls.push(args); },
     subscribe,
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
     debounceMs: 0,
+    hotPolling: false,
   });
 
-  service.start({ buildOnStart: false });
-  assert.ok(await until(() => watchArgs.length === 2), 'both roots are subscribed');
-  // Subscription order is nondeterministic — the async existence probes
-  // complete in threadpool order. The requirement is coverage, not order.
-  assert.deepEqual([...watchArgs].sort(), [claudeProjectsDir, codexSessionsDir].sort());
+  try {
+    runner.start({ buildOnStart: false });
+    assert.ok(await until(() => watchArgs.length === 2), 'both roots are subscribed');
+    const nativeClaudeDir = realpathSync.native(claudeProjectsDir);
+    const nativeCodexDir = realpathSync.native(codexSessionsDir);
+    assert.deepEqual([...watchArgs].sort(), [nativeClaudeDir, nativeCodexDir].sort());
 
-  emitters[1](null, [{
-    type: 'update',
-    path: join(codexSessionsDir, '2026/06/15/rollout-2026-06-15T00-00-00-codex.jsonl'),
-  }]);
-  timers.flush();
-  await service.idle();
+    emitters.get(nativeCodexDir)(null, [{
+      type: 'update',
+      path: join(codexSessionsDir, '2026/06/15/rollout-2026-06-15T00-00-00-codex.jsonl'),
+    }]);
+    timers.flush();
+    await runner.idle();
 
-  assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].changedPaths, [
-    join(codexSessionsDir, '2026/06/15/rollout-2026-06-15T00-00-00-codex.jsonl'),
-  ]);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].changedPaths, [
+      join(codexSessionsDir, '2026/06/15/rollout-2026-06-15T00-00-00-codex.jsonl'),
+    ]);
+  } finally {
+    await runner.stop();
+  }
 });
 
-test('indexer service starts watching a configured root that appears after startup', async () => {
+test('watch runner starts watching a configured root that appears after startup', async () => {
   const existingRoot = makeTempDir('obelisk-watch-existing-');
   const parent = makeTempDir('obelisk-watch-late-parent-');
   const lateRoot = join(parent, 'nested', 'sessions');
@@ -561,83 +592,78 @@ test('indexer service starts watching a configured root that appears after start
     watchArgs.push(root);
     return Promise.resolve({ unsubscribe: () => Promise.resolve() });
   };
-  const service = createIndexerService({
+  const runner = createWatchRunner({
     watchTargets: [{ kind: 'tree', path: existingRoot }, { kind: 'tree', path: lateRoot }],
-    buildIndex: async (args) => calls.push(args),
+    runBatch: async (args) => { calls.push(args); },
     subscribe,
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
     debounceMs: 0,
     watchRetryMs: 0,
+    hotPolling: false,
   });
 
   try {
-    service.start({ buildOnStart: false });
+    runner.start({ buildOnStart: false });
     assert.ok(await until(() => watchArgs.length === 1), 'the existing root is subscribed');
-    assert.deepEqual(watchArgs, [existingRoot]);
+    const nativeExistingRoot = realpathSync.native(existingRoot);
+    assert.deepEqual(watchArgs, [nativeExistingRoot]);
 
     mkdirSync(lateRoot, { recursive: true });
     writeFileSync(join(lateRoot, 'pre-existing.jsonl'), '{}\n');
     timers.flush();
     assert.ok(await until(() => watchArgs.length === 2), 'the late root is picked up by the retry');
-    assert.deepEqual(watchArgs, [existingRoot, lateRoot]);
+    assert.deepEqual(watchArgs, [nativeExistingRoot, realpathSync.native(lateRoot)]);
 
     timers.flush();
-    await service.idle();
+    await runner.idle();
     assert.deepEqual(calls, [{
       reason: 'watch',
+      batch: { kind: 'full' },
       changedPaths: undefined,
     }]);
   } finally {
-    service.stop();
+    await runner.stop();
   }
 });
-
 
 // ---- bounded scheduling (#86) ----
 
 test('sustained events cannot postpone a build past the max-wait ceiling', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async (args) => calls.push(args),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: async (args) => { calls.push(args); },
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
-    // Trailing is set far beyond the ceiling so the ceiling is the only
-    // timer that can fire inside the test window.
     debounceMs: 5000,
     maxWaitMs: 1500,
   });
 
-  // t=0: first event arms trailing (250 ms) and the ceiling (1500 ms).
-  service.scheduleBuild('watch', 'a.jsonl');
+  runner.scheduleBuild('watch', 'a.jsonl');
   timers.tick(1499);
   assert.deepEqual(calls, [], 'neither timer is due yet');
 
-  // t=1499: another event resets ONLY the trailing timer. If the ceiling
-  // were (incorrectly) reset too, it would not be due for another 1500 ms.
-  service.scheduleBuild('watch', 'b.jsonl');
+  runner.scheduleBuild('watch', 'b.jsonl');
   timers.tick(1);
-  await service.idle();
+  await runner.idle();
 
   assert.equal(calls.length, 1, 'the ceiling fires at t=1500 despite the fresh event');
   assert.deepEqual(calls[0].changedPaths, ['a.jsonl', 'b.jsonl']);
   assert.equal(calls[0].reason, 'watch');
 
   timers.flush();
-  await service.idle();
+  await runner.idle();
   assert.equal(calls.length, 1, 'no second build fires from a cleared or stale timer');
 });
 
 test('the final write is indexed by the trailing build after the source goes quiet', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async (args) => calls.push(args),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: async (args) => { calls.push(args); },
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 500,
@@ -645,23 +671,22 @@ test('the final write is indexed by the trailing build after the source goes qui
     maxWaitMs: 1500,
   });
 
-  service.scheduleBuild('watch', 'a.jsonl');
-  service.scheduleBuild('watch', 'b.jsonl');
+  runner.scheduleBuild('watch', 'a.jsonl');
+  runner.scheduleBuild('watch', 'b.jsonl');
   timers.tick(1500);
-  await service.idle();
+  await runner.idle();
   assert.equal(calls.length, 1, 'the burst builds once');
 
-  // The last write: only the trailing path may release this build.
-  service.scheduleBuild('watch', 'c.jsonl');
+  runner.scheduleBuild('watch', 'c.jsonl');
   timers.tick(249);
-  await service.idle();
+  await runner.idle();
   assert.equal(calls.length, 1, 'still inside the trailing debounce');
-  timers.tick(1); // t=250: debounce elapses, stability starts
+  timers.tick(1);
   timers.tick(499);
-  await service.idle();
+  await runner.idle();
   assert.equal(calls.length, 1, 'still inside the stability window');
-  timers.tick(1); // t=500: stability elapses
-  await service.idle();
+  timers.tick(1);
+  await runner.idle();
   assert.equal(calls.length, 2, 'the trailing build runs after the source goes quiet');
   assert.deepEqual(calls[1].changedPaths, ['c.jsonl'], 'the final write is indexed');
 });
@@ -670,44 +695,42 @@ test('events during a build produce exactly one follow-up and no ghost build', a
   const timers = manualTimers();
   const calls = [];
   let finishFirst;
-  const service = createIndexerService({
-    buildIndex: async (args) => {
+  const runner = createWatchRunner({
+    runBatch: async (args) => {
       calls.push(args);
       if (args.reason === 'first') await new Promise((resolve) => { finishFirst = resolve; });
     },
-    watchProjects: () => null,
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
     debounceMs: 0,
   });
 
-  const first = service.runBuildNow('first');
-  service.scheduleBuild('watch', 'a.jsonl');
-  service.scheduleBuild('watch', 'b.jsonl');
+  const first = runner.runBuildNow('first');
+  runner.scheduleBuild('watch', 'a.jsonl');
+  runner.scheduleBuild('watch', 'b.jsonl');
   timers.flush();
   assert.deepEqual(calls.map((c) => c.reason), ['first'],
     'burst timers are not armed while a build is running');
 
   finishFirst();
   await first;
-  await service.idle();
+  await runner.idle();
   assert.deepEqual(calls.map((c) => c.reason), ['first', 'pending'],
     'exactly one follow-up build runs');
   assert.deepEqual(calls[1].changedPaths, ['a.jsonl', 'b.jsonl'],
     'the follow-up carries the accumulated batch — not an accidental full inventory');
 
   timers.flush();
-  await service.idle();
+  await runner.idle();
   assert.equal(calls.length, 2, 'no ghost build fires afterwards');
 });
 
 test('each burst re-arms the max-wait ceiling after the previous build', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async (args) => calls.push(args),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: async (args) => { calls.push(args); },
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
@@ -715,19 +738,19 @@ test('each burst re-arms the max-wait ceiling after the previous build', async (
     maxWaitMs: 1500,
   });
 
-  service.scheduleBuild('watch', 'a.jsonl');
+  runner.scheduleBuild('watch', 'a.jsonl');
   timers.tick(1499);
   assert.deepEqual(calls, []);
   timers.tick(1);
-  await service.idle();
+  await runner.idle();
   assert.equal(calls.length, 1, 'the first burst builds at its ceiling');
 
-  service.scheduleBuild('watch', 'b.jsonl');
+  runner.scheduleBuild('watch', 'b.jsonl');
   timers.tick(1499);
-  await service.idle();
+  await runner.idle();
   assert.equal(calls.length, 1, 'the second burst is still inside its own ceiling');
   timers.tick(1);
-  await service.idle();
+  await runner.idle();
   assert.equal(calls.length, 2, 'the second burst builds at its own ceiling');
   assert.deepEqual(calls[1].changedPaths, ['b.jsonl']);
 });
@@ -735,9 +758,8 @@ test('each burst re-arms the max-wait ceiling after the previous build', async (
 test('sustained activity converges to periodic builds instead of postponing forever', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async (args) => calls.push(args),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: async (args) => { calls.push(args); },
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
@@ -745,16 +767,13 @@ test('sustained activity converges to periodic builds instead of postponing fore
     maxWaitMs: 1500,
   });
 
-  // One event every 300 ms for 4.5 s — far beyond the legacy 2 s trailing
-  // window, which would never fire at all. The ceiling must release builds
-  // periodically and cover every event.
   for (let t = 0; t < 15; t++) {
-    service.scheduleBuild('watch', `session-${t}.jsonl`);
+    runner.scheduleBuild('watch', `session-${t}.jsonl`);
     timers.tick(300);
-    await service.idle();
+    await runner.idle();
   }
   timers.tick(600);
-  await service.idle();
+  await runner.idle();
 
   assert.equal(calls.length, 3, 'periodic builds at the 1.5 s ceiling');
   const covered = [...new Set(calls.flatMap((c) => c.changedPaths ?? []))];
@@ -768,9 +787,8 @@ test('sustained activity converges to periodic builds instead of postponing fore
 test('maxWaitMs 0 keeps the legacy unbounded trailing debounce', async () => {
   const timers = manualTimers();
   const calls = [];
-  const service = createIndexerService({
-    buildIndex: async (args) => calls.push(args),
-    watchProjects: () => null,
+  const runner = createWatchRunner({
+    runBatch: async (args) => { calls.push(args); },
     writeHeartbeat: () => {},
     timers,
     stabilityMs: 0,
@@ -778,19 +796,15 @@ test('maxWaitMs 0 keeps the legacy unbounded trailing debounce', async () => {
     maxWaitMs: 0,
   });
 
-  // Events every 100 ms for 1.8 s — faster than the 250 ms trailing
-  // debounce, and past the would-be 1500 ms ceiling. With the cap disabled
-  // there must be NO build while events keep coming...
   for (let t = 0; t < 18; t++) {
-    service.scheduleBuild('watch', `session-${t}.jsonl`);
+    runner.scheduleBuild('watch', `session-${t}.jsonl`);
     timers.tick(100);
-    await service.idle();
+    await runner.idle();
   }
   assert.deepEqual(calls, [], 'no ceiling fires while disabled, even past 1500 ms');
 
-  // ...and once the source goes quiet, the trailing path coalesces them all.
   timers.tick(250);
-  await service.idle();
+  await runner.idle();
   assert.equal(calls.length, 1, 'the trailing path alone coalesces the burst');
   assert.deepEqual(
     [...new Set(calls[0].changedPaths)],
@@ -798,3 +812,140 @@ test('maxWaitMs 0 keeps the legacy unbounded trailing debounce', async () => {
   );
 });
 
+test('runBuildNow() without paths never drops or downgrades a full build while running, and idle() awaits follow-up drain (Critical #2)', async () => {
+  const timers = manualTimers();
+  const calls = [];
+  let finishFirst = null;
+  let finishSecond = null;
+
+  const runner = createWatchRunner({
+    runBatch: async (args) => {
+      calls.push(args);
+      if (calls.length === 1) {
+        await new Promise((resolve) => { finishFirst = resolve; });
+      } else if (calls.length === 2) {
+        await new Promise((resolve) => { finishSecond = resolve; });
+      }
+    },
+    writeHeartbeat: () => {},
+    timers,
+    stabilityMs: 0,
+  });
+
+  // Start partial build #1.
+  const p1 = runner.runBuildNow('watch', ['a.jsonl']);
+  assert.ok(await until(() => finishFirst !== null));
+
+  // Queue a partial path event AND an explicit full runBuildNow('manual') while build #1 is running.
+  runner.scheduleBuild('watch', 'b.jsonl');
+  let p2Resolved = false;
+  const p2 = runner.runBuildNow('manual').then(() => { p2Resolved = true; });
+
+  // Finish build #1 -> follow-up build #2 must launch as FULL (never downgraded to ['b.jsonl'])
+  // and p2 / runner.idle() must stay pending until build #2 finishes!
+  finishFirst();
+  assert.ok(await until(() => finishSecond !== null), 'follow-up build #2 started');
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(p2Resolved, false, 'runBuildNow() promise must not resolve before follow-up build #2 finishes');
+  assert.deepEqual(calls[1], {
+    reason: 'manual',
+    batch: { kind: 'full' },
+    changedPaths: undefined,
+  }, 'explicit full runBuildNow() is never dropped or downgraded to partial paths');
+
+  finishSecond();
+  await Promise.all([p1, p2, runner.idle()]);
+  assert.equal(p2Resolved, true);
+});
+
+test('stop() mid-canRun or mid-runBatch suppresses post-stop runBatch, warnings, and writeHeartbeat (Important #1)', async () => {
+  const timers = manualTimers();
+  const warnings = [];
+  let heartbeats = 0;
+  let resolveRun = null;
+
+  const runner = createWatchRunner({
+    runBatch: () => new Promise((resolve) => { resolveRun = resolve; }),
+    writeHeartbeat: () => { heartbeats += 1; },
+    logger: { warn: (msg) => warnings.push(msg) },
+    timers,
+    stabilityMs: 0,
+  });
+
+  const build = runner.runBuildNow('watch', ['x.jsonl']);
+  assert.ok(await until(() => resolveRun !== null));
+  await runner.stop();
+  resolveRun({
+    complete: false,
+    inventoryIssues: [{ provider: 'pi', path: '/tmp/locked', error: 'EACCES' }],
+  });
+  await build;
+  assert.equal(heartbeats, 0, 'stopped runner must never write a fresh daemon heartbeat after stop()');
+  assert.deepEqual(warnings, [], 'stopped runner must not log post-stop inventory warnings');
+
+  // Also test stop() while async canRun() is in flight.
+  let resolveCanRun = null;
+  let runBatchCalled = false;
+  const gatedRunner = createWatchRunner({
+    canRun: () => new Promise((resolve) => { resolveCanRun = resolve; }),
+    runBatch: () => { runBatchCalled = true; },
+    writeHeartbeat: () => { heartbeats += 1; },
+    timers,
+    stabilityMs: 0,
+  });
+  const gatedBuild = gatedRunner.runBuildNow('startup');
+  assert.ok(await until(() => resolveCanRun !== null));
+  await gatedRunner.stop();
+  resolveCanRun(true);
+  await gatedBuild;
+  assert.equal(runBatchCalled, false, 'runBatch must not start when runner stopped while awaiting canRun()');
+});
+
+test('updateTargets() from initial empty watchTargets emits rescan full build, and duplicate start() does not leak intervals (Important #6)', async () => {
+  const root = makeTempDir('obelisk-runner-empty-init-');
+  const intervals = [];
+  const baseTimers = manualTimers();
+  const timers = {
+    ...baseTimers,
+    setInterval(fn, ms) {
+      const h = { fn, ms, cleared: false };
+      intervals.push(h);
+      return h;
+    },
+    clearInterval(h) {
+      if (h) h.cleared = true;
+    },
+  };
+
+  const calls = [];
+  const runner = createWatchRunner({
+    watchTargets: [],
+    runBatch: async (args) => { calls.push(args); },
+    subscribe: async () => ({ unsubscribe: async () => {} }),
+    writeHeartbeat: () => {},
+    timers,
+    debounceMs: 0,
+    stabilityMs: 0,
+    hotPolling: false,
+  });
+
+  try {
+    runner.start({ buildOnStart: false });
+    runner.start({ buildOnStart: false });
+    assert.equal(intervals.filter((i) => !i.cleared).length, 2,
+      'idempotent start() registers only one heartbeat + one reconcile interval');
+
+    runner.updateTargets([{ kind: 'tree', path: root }]);
+    assert.ok(await until(() => {
+      timers.flush();
+      return calls.length === 1;
+    }), 'enabling first root after empty start triggers full rescan build');
+    assert.deepEqual(calls[0], {
+      reason: 'watch',
+      batch: { kind: 'full' },
+      changedPaths: undefined,
+    });
+  } finally {
+    await runner.stop();
+  }
+});

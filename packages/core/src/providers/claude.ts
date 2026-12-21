@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, posix, relative, resolve, win32 } from 'node:path';
 
 import {
-  TEXT_LIMIT, extractText, extractContentType, extractHarnessKind,
+  TEXT_LIMIT, TRANSCRIPT_FILE_FILTER, extractText, extractContentType, extractHarnessKind,
   filePath, trunc, truncJson, readLines, discoverJsonlFiles, isDir, sourceInventoryIssue,
   normalizeTranscriptTimestamp,
 } from '../parsing.ts';
@@ -1431,7 +1431,7 @@ export function createClaudeProvider({
           || configuredRoots.some((r) => sameNormalizedPath(r, configuredRoot)))
       ) ? configuredRoots : [configuredRoot];
       return targets.flatMap((root) => [
-        { kind: 'tree' as const, path: join(root, 'projects') },
+        { kind: 'tree' as const, path: join(root, 'projects'), filter: TRANSCRIPT_FILE_FILTER },
         { kind: 'file' as const, path: join(root, 'history.jsonl') },
       ]);
     },

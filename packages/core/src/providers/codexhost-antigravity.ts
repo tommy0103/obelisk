@@ -10,7 +10,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 
-import { normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson } from '../parsing.ts';
+import { TRANSCRIPT_FILE_FILTER, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson } from '../parsing.ts';
 import type {
   Cursor,
   DiscoverContext,
@@ -319,8 +319,8 @@ export function createCodexHostAntigravityProvider({
     descriptor: { id: name, name: 'CodexHost Antigravity', vendor: 'CodexHost', defaultRoot: rootDir, color: '#6784ff' },
     indexVersionMarker: CODEXHOST_ANTIGRAVITY_CANONICAL_TRANSCRIPT_MARKER,
     watchTargets: (configuredRoot) => [
-      { kind: 'tree', path: join(configuredRoot, HISTORY_DIR) },
-      { kind: 'tree', path: join(configuredRoot, MAPPING_DIR) },
+      { kind: 'tree', path: join(configuredRoot, HISTORY_DIR), filter: TRANSCRIPT_FILE_FILTER },
+      { kind: 'tree', path: join(configuredRoot, MAPPING_DIR), filter: TRANSCRIPT_FILE_FILTER },
     ],
     discover(ctx: DiscoverContext): IndexUnit[] {
       const indexed = ctx.indexedSessions?.() ?? [];

@@ -809,8 +809,10 @@ function codexToolOutput(payload: JsonRecord): string | null {
   return null;
 }
 
+const TRANSCRIPT_FILE_FILTER = /\.(?:jsonl(?:\.zstd?)?|json)$/;
+
 export {
-  CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, getTextLimit, setTextLimit,
+  CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, TRANSCRIPT_FILE_FILTER, getTextLimit, setTextLimit,
   trunc, truncJson, extractText, extractContentType, extractHarnessKind, extractMessageIsMeta, isSkillInstructions, filePath, isDir, readLines, readLinesIter, tryRealpath,
   isCodexCompressedPath, isCodexTranscriptPath, readZstdLines, readCodexBufferLines, readCodexLines,
   normalizeObservedCwd, projectSlugFromPath, inferProjectPath,

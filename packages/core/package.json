@@ -32,6 +32,7 @@
     "./sqlite-types": "./dist/sqlite-types.js",
     "./tx": "./dist/tx.js",
     "./usf": "./dist/usf.js",
+    "./watch-runner": "./dist/watch-runner.js",
     "./write-coordinator": "./dist/write-coordinator.js",
     "./writer-lease": "./dist/writer-lease.js"
   },
@@ -40,7 +41,7 @@
     "src/schema.sql"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/schema.sql dist/schema.sql",
+    "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   }
 }

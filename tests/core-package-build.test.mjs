@@ -4,15 +4,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const coreDist = join(repoRoot, 'packages', 'core', 'dist');
+const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
 test('build:core emits an importable package with its schema resource', async () => {
-  execFileSync('npm', ['run', 'build:core'], { cwd: repoRoot, encoding: 'utf8', stdio: 'pipe' });
+  execFileSync(npmCommand, ['run', 'build:core'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+    stdio: 'pipe',
+  });
 
   assert.ok(existsSync(join(coreDist, 'schema.sql')), 'compiled Core is missing schema.sql');
   const core = await import(`${pathToFileURL(join(coreDist, 'core.js')).href}?test=${Date.now()}`);
@@ -49,4 +55,17 @@ test('build:core emits an importable package with its schema resource', async ()
   assert.equal(assembled.sessions[0].session.turns[0].steps[0].content, 'hello');
   assert.deepEqual(usf.validateUsf(assembled.sessions[0].session), []);
   assert.deepEqual(usf.validateUsf(usf.publishedUsf(assembled.sessions[0].session), { profile: 'published' }), []);
+
+  // Self-contained flat dist layout vendors _adaptive-watcher and rewrites relative declaration specifiers.
+  assert.ok(existsSync(join(coreDist, '_adaptive-watcher', 'index.js')), 'compiled Core is missing vendored _adaptive-watcher/index.js');
+  assert.ok(existsSync(join(coreDist, '_adaptive-watcher', 'index.d.ts')), 'compiled Core is missing vendored _adaptive-watcher/index.d.ts');
+  const typesDts = readFileSync(join(coreDist, 'providers', 'types.d.ts'), 'utf8');
+  assert.equal(typesDts.includes('adaptive-watcher/src/'), false, 'compiled types.d.ts must not leak source-tree adaptive-watcher paths');
+  assert.ok(typesDts.includes('../_adaptive-watcher/types.js'), 'compiled types.d.ts must reference vendored _adaptive-watcher');
+
+  const watchRunner = await import('@obelisk/core/watch-runner');
+  assert.equal(typeof watchRunner.createWatchRunner, 'function');
+  const watchRunnerJs = readFileSync(join(coreDist, 'watch-runner.js'), 'utf8');
+  assert.equal(watchRunnerJs.includes('adaptive-watcher/src/'), false, 'compiled watch-runner.js must not leak source-tree adaptive-watcher paths');
+  assert.ok(watchRunnerJs.includes('./_adaptive-watcher/index.js'), 'compiled watch-runner.js must import vendored _adaptive-watcher');
 });

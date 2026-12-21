@@ -80,7 +80,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 
-import { filePath, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson } from '../parsing.ts';
+import { TRANSCRIPT_FILE_FILTER, filePath, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson } from '../parsing.ts';
 import { createZstdFrameDecoder, scanZstdFrames } from '../vendor/dsh-zstd.ts';
 import {
   canonicalDeepseekAssistantMessageUuid,
@@ -1837,7 +1837,7 @@ export function createDshProvider({
       color: config.color,
     },
     indexVersionMarker: config.indexVersionMarker,
-    watchTargets: (configuredRoot) => [{ kind: 'tree', path: configuredRoot }],
+    watchTargets: (configuredRoot) => [{ kind: 'tree', path: configuredRoot, filter: TRANSCRIPT_FILE_FILTER }],
     discover: (ctx) => discoverAt(rootDir, ctx, config.source),
     parse: (unit, cursor) => parse(unit, cursor, config.source),
     raw: (input) => rawDeepseek(rootDir, input, config.source),

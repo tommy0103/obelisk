@@ -1017,7 +1017,7 @@ test('watchTargets() names the default store and declares profile database files
     assert.deepEqual(provider.watchTargets(layout.base), [
       { kind: 'file', path: join(layout.base, 'state.db') },
       { kind: 'file', path: join(layout.base, 'state.db-wal') },
-      { kind: 'tree', path: profilesDir, fileNames: ['state.db', 'state.db-wal'] },
+      { kind: 'tree', path: profilesDir, filter: /^state\.db(?:-wal)?$/ },
     ]);
     assert.deepEqual(provider.watchTargets('').map(target => target.path), [
       join(layout.base, 'state.db'),
@@ -1038,7 +1038,7 @@ test('watchTargets() stays stable as profiles appear and never names the shared-
     assert.deepEqual(provider.watchTargets(home), [
       { kind: 'file', path: join(home, 'state.db') },
       { kind: 'file', path: join(home, 'state.db-wal') },
-      { kind: 'tree', path: profilesDir, fileNames: ['state.db', 'state.db-wal'] },
+      { kind: 'tree', path: profilesDir, filter: /^state\.db(?:-wal)?$/ },
     ], 'a home without a profiles directory still reports the default store and the tree');
 
     // Discovery enumerates profiles off the main thread; watch targets stay stable.
@@ -1046,7 +1046,7 @@ test('watchTargets() stays stable as profiles appear and never names the shared-
     assert.deepEqual(provider.watchTargets(home), [
       { kind: 'file', path: join(home, 'state.db') },
       { kind: 'file', path: join(home, 'state.db-wal') },
-      { kind: 'tree', path: profilesDir, fileNames: ['state.db', 'state.db-wal'] },
+      { kind: 'tree', path: profilesDir, filter: /^state\.db(?:-wal)?$/ },
     ]);
 
     // SQLite rewrites the shared-memory sidecar on every read, so it would only ever report
@@ -1074,7 +1074,7 @@ test('watchTargets() does not need to read an inaccessible profiles directory', 
     assert.deepEqual(provider.watchTargets(layout.base), [
       { kind: 'file', path: join(layout.base, 'state.db') },
       { kind: 'file', path: join(layout.base, 'state.db-wal') },
-      { kind: 'tree', path: profilesDir, fileNames: ['state.db', 'state.db-wal'] },
+      { kind: 'tree', path: profilesDir, filter: /^state\.db(?:-wal)?$/ },
     ], 'an unreadable profiles directory still has the same watch target');
   } finally {
     chmodSync(profilesDir, 0o700);

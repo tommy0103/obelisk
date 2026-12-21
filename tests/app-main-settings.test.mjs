@@ -65,7 +65,7 @@ const ELECTRON_URL = esmResolve('electron');
 const DATABASE_URL = esmResolve('better-sqlite3');
 const WATCHER_URL = new URL('../../../packages/adaptive-watcher/src/index.ts', mainUrl).href;
 const INDEXER_URL = new URL('./indexer.ts', mainUrl).href;
-const INDEXER_SERVICE_URL = new URL('./indexer-service.ts', mainUrl).href;
+const INDEXER_SERVICE_URL = new URL('../../../packages/core/src/watch-runner.ts', mainUrl).href;
 const INDEXER_WORKER_URL = new URL('./indexer-worker-client.ts', mainUrl).href;
 
 let importCounter = 0;
@@ -134,7 +134,7 @@ function noopWatcher() {
 
 function defaultIndexerService() {
   return {
-    createIndexerService: () => ({
+    createWatchRunner: () => ({
       start() {},
       stop() {},
       idle: async () => {},
@@ -323,7 +323,7 @@ test('main process watches every root declared by the built-in provider registry
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
     [INDEXER_SERVICE_URL, {
       namedExports: {
-        createIndexerService: (options) => {
+        createWatchRunner: (options) => {
           serviceOptions.push(options);
           return {
             start() {},
@@ -352,54 +352,54 @@ test('main process watches every root declared by the built-in provider registry
 
     assert.equal(serviceOptions.length, 1);
     assert.deepEqual(serviceOptions[0].watchTargets, [
-      { kind: 'tree', path: join(home, '.gemini', 'antigravity', 'brain'), fileNames: ['transcript_full.jsonl', 'transcript.jsonl'] },
+      { kind: 'tree', path: join(home, '.gemini', 'antigravity', 'brain'), filter: /^transcript(?:_full)?\.jsonl$/ },
       { kind: 'file', path: join(home, '.gemini', 'antigravity', 'conversation_summaries.db') },
       { kind: 'file', path: join(home, '.gemini', 'antigravity', 'conversation_summaries.db-wal') },
-      { kind: 'tree', path: join(home, '.gemini', 'antigravity-cli', 'brain'), fileNames: ['transcript_full.jsonl', 'transcript.jsonl'] },
+      { kind: 'tree', path: join(home, '.gemini', 'antigravity-cli', 'brain'), filter: /^transcript(?:_full)?\.jsonl$/ },
       { kind: 'file', path: join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db') },
       { kind: 'file', path: join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db-wal') },
-      { kind: 'tree', path: join(claudeDir, 'projects') },
+      { kind: 'tree', path: join(claudeDir, 'projects'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: join(claudeDir, 'history.jsonl') },
-      { kind: 'tree', path: join(codexDir, 'sessions') },
-      { kind: 'tree', path: join(codexDir, 'archived_sessions') },
+      { kind: 'tree', path: join(codexDir, 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
+      { kind: 'tree', path: join(codexDir, 'archived_sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: join(codexDir, 'session_index.jsonl') },
-      { kind: 'tree', path: join(home, '.codexhost', 'antigravity-history') },
-      { kind: 'tree', path: join(home, '.codexhost', 'mapping-store', 'threads') },
+      { kind: 'tree', path: join(home, '.codexhost', 'antigravity-history'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
+      { kind: 'tree', path: join(home, '.codexhost', 'mapping-store', 'threads'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: join(stableCopilotRoot, 'globalStorage', 'github.copilot-chat', 'session-store.db') },
       { kind: 'file', path: join(stableCopilotRoot, 'globalStorage', 'github.copilot-chat', 'session-store.db-wal') },
-      { kind: 'tree', path: join(stableCopilotRoot, 'workspaceStorage') },
+      { kind: 'tree', path: join(stableCopilotRoot, 'workspaceStorage'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: join(insidersCopilotRoot, 'globalStorage', 'github.copilot-chat', 'session-store.db') },
       { kind: 'file', path: join(insidersCopilotRoot, 'globalStorage', 'github.copilot-chat', 'session-store.db-wal') },
-      { kind: 'tree', path: join(insidersCopilotRoot, 'workspaceStorage') },
-      { kind: 'tree', path: join(home, '.dsh', 'sessions') },
+      { kind: 'tree', path: join(insidersCopilotRoot, 'workspaceStorage'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
+      { kind: 'tree', path: join(home, '.dsh', 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: join(defaultDevinRoot({ homeDir: home }), 'sessions.db') },
       { kind: 'file', path: join(defaultDevinRoot({ homeDir: home }), 'sessions.db-wal') },
-      { kind: 'tree', path: join(home, '.ds-bot', 'sessions') },
+      { kind: 'tree', path: join(home, '.ds-bot', 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: join(home, '.hermes', 'state.db') },
       { kind: 'file', path: join(home, '.hermes', 'state.db-wal') },
-      { kind: 'tree', path: join(home, '.hermes', 'profiles'), fileNames: ['state.db', 'state.db-wal'] },
-      { kind: 'tree', path: join(home, '.kimi-code', 'sessions') },
+      { kind: 'tree', path: join(home, '.hermes', 'profiles'), filter: /^state\.db(?:-wal)?$/ },
+      { kind: 'tree', path: join(home, '.kimi-code', 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: join(home, '.kimi-code', 'session_index.jsonl') },
-      { kind: 'tree', path: join(home, '.kiro', 'sessions') },
+      { kind: 'tree', path: join(home, '.kiro', 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: defaultKiroDatabasePath({ homeDir: home }) },
       { kind: 'file', path: `${defaultKiroDatabasePath({ homeDir: home })}-wal` },
-      { kind: 'tree', path: join(home, '.minimax', 'v2', 'sessions'), fileNames: ['manifest.json', 'messages.jsonl'] },
+      { kind: 'tree', path: join(home, '.minimax', 'v2', 'sessions'), filter: /^(?:manifest\.json|messages\.jsonl)$/ },
       { kind: 'file', path: join(home, '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite') },
       { kind: 'file', path: join(home, '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite-wal') },
-      { kind: 'tree', path: join(home, '.omp', 'agent', 'sessions') },
+      { kind: 'tree', path: join(home, '.omp', 'agent', 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: join(home, '.local', 'share', 'opencode', 'opencode.db') },
       { kind: 'file', path: join(home, '.local', 'share', 'opencode', 'opencode.db-wal') },
       {
         kind: 'tree',
         path: join(home, '.local', 'share', 'opencode'),
-        fileNames: ['opencode-next.db', 'opencode-next.db-wal', 'opencode.db', 'opencode.db-wal'],
+        filter: /^opencode(?:-[a-zA-Z0-9._-]+)?\.db(?:-wal)?$/,
       },
-      { kind: 'tree', path: join(home, '.pi', 'agent', 'sessions') },
+      { kind: 'tree', path: join(home, '.pi', 'agent', 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
       { kind: 'file', path: join(home, '.zcode', 'cli', 'db', 'db.sqlite') },
       { kind: 'file', path: join(home, '.zcode', 'cli', 'db', 'db.sqlite-wal') },
     ]);
     assert.equal(serviceOptions[0].watchTargets.some((t) => t.path === codexDir), false);
-    await serviceOptions[0].buildIndex({ reason: 'settings-transfer' });
+    await serviceOptions[0].runBatch({ reason: 'settings-transfer', batch: { kind: 'full' } });
     assert.deepEqual(workerCalls[0].providerSettings, {});
     mkdirSync(insidersCopilotRoot, { recursive: true });
     const defaultSettings = await ipcHandlers.get('settings:get')();
@@ -414,7 +414,7 @@ test('main process watches every root declared by the built-in provider registry
     assert.equal(serviceOptions.length, 2);
     assert.equal(serviceOptions[1].watchTargets.some((target) => target.path.startsWith(stableCopilotRoot)), false);
     assert.equal(serviceOptions[1].watchTargets.some((target) => target.path.startsWith(insidersCopilotRoot)), true);
-    await serviceOptions[1].buildIndex({ reason: 'settings-transfer' });
+    await serviceOptions[1].runBatch({ reason: 'settings-transfer', batch: { kind: 'full' } });
     assert.deepEqual(workerCalls[1].providerSettings.copilotEditions, { stable: false });
   } finally {
     restore();
@@ -484,7 +484,7 @@ test('main process forwards committed IDs without reopening after a deferred bui
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
     [INDEXER_SERVICE_URL, {
       namedExports: {
-        createIndexerService: (options) => {
+        createWatchRunner: (options) => {
           serviceOptions = options;
           return { start() {}, stop() {}, idle: async () => {}, runBuildNow() { return Promise.resolve(); } };
         },
@@ -516,14 +516,14 @@ test('main process forwards committed IDs without reopening after a deferred bui
     await importMain();
     const opensBeforeBuild = databaseOpens;
     const notificationsBeforeBuild = notifications;
-    const result = await serviceOptions.buildIndex({ reason: 'writer-lease' });
+    const result = await serviceOptions.runBatch({ reason: 'writer-lease', batch: { kind: 'full' } });
 
     assert.equal(result.deferred, true);
     assert.equal(databaseOpens, opensBeforeBuild);
     assert.equal(notifications, notificationsBeforeBuild + 2);
 
     const beforeInventoryNotification = notifications;
-    await serviceOptions.buildIndex({ reason: 'inventory' });
+    await serviceOptions.runBatch({ reason: 'inventory', batch: { kind: 'full' } });
     assert.equal(databaseOpens, opensBeforeBuild);
     assert.equal(notifications, beforeInventoryNotification + 1);
     assert.deepEqual(sent.at(-1), {
@@ -1321,7 +1321,7 @@ test('closing the last macOS window releases background resources until activati
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
     [INDEXER_SERVICE_URL, {
       namedExports: {
-        createIndexerService: () => ({
+        createWatchRunner: () => ({
           start() { serviceEvents.push('service-start'); },
           stop() { serviceEvents.push('service-stop'); },
           idle: async () => { serviceEvents.push('service-idle'); },
@@ -1453,7 +1453,7 @@ test('settings rebuild reopens the database from the configured Claude path', as
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
     [INDEXER_SERVICE_URL, {
       namedExports: {
-        createIndexerService: () => ({
+        createWatchRunner: () => ({
           start() { serviceEvents.push('start'); },
           stop() { serviceEvents.push('stop'); },
           idle: async () => { serviceEvents.push('idle'); },
@@ -1634,7 +1634,7 @@ test('settings rebuild keeps the existing database after a worker failure', asyn
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
     [INDEXER_SERVICE_URL, {
       namedExports: {
-        createIndexerService: () => ({
+        createWatchRunner: () => ({
           start() { serviceEvents.push('start'); },
           stop() { serviceEvents.push('stop'); },
           idle: async () => { serviceEvents.push('idle'); },
@@ -1744,7 +1744,7 @@ test('settings rebuild cancels an in-flight background build instead of waiting 
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
     [INDEXER_SERVICE_URL, {
       namedExports: {
-        createIndexerService: () => ({
+        createWatchRunner: () => ({
           start() { serviceEvents.push('start'); },
           stop() { serviceEvents.push('stop'); },
           idle: async () => new Promise(() => {}),
@@ -1844,7 +1844,7 @@ test('settings changes during rebuild keep one watcher and re-enable with a catc
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
     [INDEXER_SERVICE_URL, {
       namedExports: {
-        createIndexerService: () => {
+        createWatchRunner: () => {
           const service = {
             starts: [],
             stops: 0,
@@ -1943,6 +1943,11 @@ test('main process watches OBELISK_DIR as a tree target and debounces recap noti
     static fromWebContents() { return null; }
   }
 
+  const { createAdaptiveWatcher: realCreateAdaptiveWatcher } = await import('../packages/adaptive-watcher/src/index.ts');
+  let liveWatcher = null;
+  let emitObeliskEvent = null;
+  writeFileSync(join(home, '.obelisk', 'notes.txt'), 'stray');
+
   mock.timers.enable({ apis: ['setTimeout'] });
   const restore = registerMocks([
     [ELECTRON_URL, { namedExports: electronNamespace({ BrowserWindow: FakeBrowserWindow }) }],
@@ -1951,7 +1956,14 @@ test('main process watches OBELISK_DIR as a tree target and debounces recap noti
       namedExports: {
         createAdaptiveWatcher: (options) => {
           watcherOptions = options;
-          return { close() { return Promise.resolve(); } };
+          liveWatcher = realCreateAdaptiveWatcher({
+            ...options,
+            subscribe: async (_root, cb) => {
+              emitObeliskEvent = cb;
+              return { unsubscribe: async () => {} };
+            },
+          });
+          return liveWatcher;
         },
       },
     }],
@@ -1963,16 +1975,25 @@ test('main process watches OBELISK_DIR as a tree target and debounces recap noti
   try {
     await importMain();
     assert.ok(watcherOptions, 'the OBELISK_DIR watcher was created');
-    // Retry/recovery lives inside the package now; the app only declares the
-    // target. The package's own tests prove the retry loop repeats.
-    assert.deepEqual(watcherOptions.targets, [{ kind: 'tree', path: join(home, '.obelisk') }]);
+    assert.deepEqual(watcherOptions.targets, [{
+      kind: 'tree',
+      path: join(home, '.obelisk'),
+      filter: /\.(?:md|json)$/,
+      hot: false,
+    }]);
+    assert.deepEqual(watcherOptions.coalesce, { debounceMs: 300 });
+    const establishDeadline = Date.now() + 2000;
+    while (emitObeliskEvent === null && Date.now() < establishDeadline) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.ok(emitObeliskEvent !== null, 'OBELISK_DIR tree subscription established');
 
     // A recap markdown invalidation notifies windows after the writes settle:
     // true trailing debounce — the timer resets on every event.
     const recapFile = join(home, '.obelisk', 'recap', 'week.md');
-    watcherOptions.onInvalidate({ type: 'paths', paths: [recapFile] });
+    emitObeliskEvent(null, [{ type: 'update', path: recapFile }]);
     mock.timers.tick(200);
-    watcherOptions.onInvalidate({ type: 'paths', paths: [recapFile] });
+    emitObeliskEvent(null, [{ type: 'update', path: recapFile }]);
     mock.timers.tick(299);
     assert.equal(sent.length, 0, 'a continuous write burst has not notified yet');
     mock.timers.tick(1);
@@ -1981,10 +2002,13 @@ test('main process watches OBELISK_DIR as a tree target and debounces recap noti
     assert.equal(sent[0].payload, recapFile);
 
     // Non-recap extensions never notify.
-    watcherOptions.onInvalidate({ type: 'paths', paths: [join(home, '.obelisk', 'notes.txt')] });
+    emitObeliskEvent(null, [{ type: 'create', path: join(home, '.obelisk', 'notes.txt') }]);
+    const statDeadline = Date.now() + 30;
+    while (Date.now() < statDeadline) await new Promise((resolve) => setImmediate(resolve));
     mock.timers.tick(1000);
     assert.equal(sent.length, 1, 'a .txt change does not notify');
   } finally {
+    await liveWatcher?.close();
     restore();
     mock.timers.reset();
     restoreEnvVar('HOME', originalHome);
@@ -2703,7 +2727,7 @@ test('main process watches all configured providerRoots.codex roots, honors CODE
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
     [INDEXER_SERVICE_URL, {
       namedExports: {
-        createIndexerService: (options) => {
+        createWatchRunner: (options) => {
           serviceOptions.push(options);
           return { start() {}, stop() {}, idle: async () => {}, runBuildNow: () => Promise.resolve() };
         },
@@ -2797,11 +2821,7 @@ test('settings:set rejects invalid or sparse retiredProviders before touching or
     [DATABASE_URL, { defaultExport: FakeDatabase }],
     [WATCHER_URL, { namedExports: noopWatcher() }],
     [INDEXER_URL, { namedExports: { writeHeartbeat() {} } }],
-    [INDEXER_SERVICE_URL, {
-      namedExports: {
-        createIndexerService: () => ({ start() {}, stop() {}, idle: async () => {}, runBuildNow: () => Promise.resolve() }),
-      },
-    }],
+    [INDEXER_SERVICE_URL, { namedExports: defaultIndexerService() }],
     [INDEXER_WORKER_URL, { namedExports: defaultIndexerWorkerClient() }],
   ]);
 

@@ -16,7 +16,7 @@ import {
   rootTagFor,
 } from '../packages/core/src/providers/claude.ts';
 import { buildIndex } from '../app/src/main/indexer.ts';
-import { createIndexerService } from '../app/src/main/indexer-service.ts';
+import { createWatchRunner } from '../packages/core/src/watch-runner.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const require = createRequire(import.meta.url);
@@ -364,7 +364,7 @@ test('desktop multi-root: watcher detects writes in every selected root via watc
   const dbPath = join(fakeHome, '.obelisk', 'obelisk.sqlite');
 
   const builds = [];
-  const service = createIndexerService({
+  const service = createWatchRunner({
     watchTargets,
     hotPolling: true,
     watchPollMs: 20,
@@ -372,7 +372,7 @@ test('desktop multi-root: watcher detects writes in every selected root via watc
     stabilityMs: 0,
     reconcileMs: 60000,
     subscribe: async () => ({ unsubscribe: async () => {} }),
-    buildIndex: async (args) => {
+    runBatch: async (args) => {
       const result = buildIndex({
         ...args,
         providerRoots: runtime.roots,
