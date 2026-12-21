@@ -166,6 +166,8 @@ export interface MessageRecord {
   cwd: string | null;
   skill: string | null;
   source: string;
+  /** Optional provider API generation/call id grouping split message records from one model call. */
+  call_id?: string | null;
 }
 
 export interface ToolCallRecord {

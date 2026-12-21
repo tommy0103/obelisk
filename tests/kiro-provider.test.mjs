@@ -554,14 +554,14 @@ test('Kiro says when a sub-agent created a session, so that its prompts are task
   const [{ session: usf }] = assembleUsf(byAgent).sessions;
   assert.equal(usf.started_by, 'agent');
   // (The header's turn metadata also gives a text-less model call, left out here.)
-  const notTheModel = (session) => session.turns.flatMap(turn => turn.steps).filter(step => step.by !== 'agent');
-  assert.deepEqual(notTheModel(usf).map(step => [step.by, step.kind, step.content]),
-    [['harness', 'other', 'Session created by a Kiro subagent'], ['harness', 'task', 'look into it']]);
+  const notTheModel = (session) => session.turns.flatMap(turn => turn.items).filter(item => item.type !== 'assistant');
+  assert.deepEqual(notTheModel(usf).map(item => [item.type, item.kind, item.content]),
+    [['system', 'event', 'Session created by a Kiro subagent'], ['system', 'task', 'look into it']]);
   assert.equal(byAgent.find(row => row.kind === 'message' && row.text === 'look into it').is_meta, 0, 'the session stays searchable');
 
   const byPerson = parsed({ ...json('cli.json'), session_created_reason: 'user' });
   assert.equal(byPerson.find(row => row.kind === 'session').started_by, null);
-  assert.deepEqual(notTheModel(assembleUsf(byPerson).sessions[0].session).map(step => step.by), ['human']);
+  assert.deepEqual(notTheModel(assembleUsf(byPerson).sessions[0].session).map(item => item.type), ['user']);
 });
 
 test('Kiro names the task it hands to a sub-agent', () => {

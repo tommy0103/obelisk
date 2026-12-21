@@ -75,8 +75,8 @@ test('a message the harness wrote must say what it is', () => {
     'message system (role system, "a notice"): neither the person\'s nor the model\'s, and no harness_kind',
     'message odd (role user, "text"): harness_kind "banner" is not a known kind',
     // The format does not take it either.
-    `session ${SESSION}, local form: turns[0].steps[2]: unknown kind "banner"`,
-    `session ${SESSION}, published form: turns[0].steps[2]: unknown kind "banner"`,
+    `session ${SESSION}, local form: turns[0].items[2]: unknown system kind "banner"`,
+    `session ${SESSION}, published form: turns[0].items[2]: unknown system kind "banner"`,
   ]);
 });
 
@@ -90,7 +90,7 @@ test('who started a session is an agent or not stated, and the records must asse
     { kind: 'summary', id: 'ask', session_id: SESSION, timestamp: null, source: 'compaction', content: 'earlier work' },
   ]);
   assert.deepEqual(twice, [
-    `session ${SESSION}, local form: turns[0].steps[1]: id "ask" is used twice`,
-    `session ${SESSION}, published form: turns[0].steps[1]: id "ask" is used twice`,
+    `session ${SESSION}, local form: turns[0].items[1]: id "ask" is used twice`,
+    `session ${SESSION}, published form: turns[0].items[1]: id "ask" is used twice`,
   ]);
 });

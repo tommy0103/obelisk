@@ -376,9 +376,12 @@ test('kimi provider maps protocol-1.0 embedded tool calls and results', () => {
     [['assistant', 'unknown'], ['tool', 'tool_result']],
     'the message that only brings a result back says so',
   );
-  const steps = assembleUsf(values).sessions[0].session.turns.flatMap(turn => turn.steps);
-  assert.deepEqual(steps.map(step => [step.kind, step.result?.content ?? null]), [['tool', 'legacy result']],
-    'the result is on its call and not a step of its own as well');
+  const items = assembleUsf(values).sessions[0].session.turns.flatMap(turn => turn.items);
+  assert.deepEqual(
+    items.map(item => [item.type, Array.isArray(item.content) ? item.content[0].result?.content ?? null : null]),
+    [['assistant', 'legacy result']],
+    'the result is on its call and not a separate item of its own',
+  );
 });
 
 test('kimi provider gives a compaction summary where it stands among the messages', () => {
@@ -409,9 +412,9 @@ test('kimi provider gives a compaction summary where it stands among the message
     ['first', 'first answer', 'what happened so far', 'second', 'second answer', 'what happened after that'],
   );
   const { turns } = assembleUsf(values).sessions[0].session;
-  assert.deepEqual(turns.map(turn => turn.steps.map(step => step.kind ?? step.by)), [
-    ['human', 'text', 'compaction'],
-    ['human', 'text', 'compaction'],
+  assert.deepEqual(turns.map(turn => turn.items.map(item => item.type === 'summary' ? item.kind : item.type)), [
+    ['user', 'assistant', 'compaction'],
+    ['user', 'assistant', 'compaction'],
   ], 'each compaction is in the turn it happened in');
 });
 
@@ -449,8 +452,8 @@ test('kimi provider says what each message Kimi wrote itself is', () => {
       ['child prompt', 1, 'task'],
     ],
   );
-  const run = assembleUsf(values).sessions[0].session.turns.flatMap(turn => turn.steps).find(step => step.kind === 'run');
-  assert.deepEqual(run.run.steps.map(step => [step.by, step.kind]), [['harness', 'task']],
+  const runItem = assembleUsf(values).sessions[0].session.turns.flatMap(turn => turn.items).find(item => item.type === 'run');
+  assert.deepEqual(runItem.run.items.map(item => [item.type, item.kind]), [['system', 'task']],
     'the prompt a sub-agent starts from is its task');
 });
 

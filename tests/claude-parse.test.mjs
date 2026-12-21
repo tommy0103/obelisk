@@ -860,7 +860,7 @@ test('claude parse() does not present what the harness wrote under the user role
 
   const [{ session }] = assembleUsf(values).sessions;
   assert.deepEqual(
-    session.turns.map(turn => turn.steps.filter(step => step.by === 'human').map(step => step.id)),
+    session.turns.map(turn => turn.items.filter(item => item.type === 'user').map(item => item.id)),
     [['typed-1'], ['typed-2'], ['typed-3']],
     'a turn starts only where the person submitted something',
   );
@@ -898,6 +898,8 @@ test('claude parse() says what each message the harness wrote is', () => {
     'what stays in default retrieval does not change');
 
   const [{ session }] = assembleUsf(values).sessions;
-  assert.deepEqual(session.turns.flatMap(turn => turn.steps).map(step => step.by === 'harness' ? step.kind : step.by),
-    ['compaction', 'human', 'command', 'command', 'reminder', 'notification', 'skill', 'other', 'interruption', 'agent']);
+  assert.deepEqual(
+    session.turns.flatMap(turn => turn.items).map(item => item.type === 'system' ? item.kind : item.type),
+    ['context', 'user', 'command', 'command', 'context', 'event', 'context', 'event', 'event', 'assistant'],
+  );
 });

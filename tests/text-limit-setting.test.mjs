@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import { TEXT_LIMIT, extractMessageIsMeta, getTextLimit, setTextLimit, trunc, truncJson } from '../packages/core/src/parsing.ts';
+import { TEXT_LIMIT, extractMessageIsMeta, getTextLimit, setTextLimit, trunc, truncJson, withTextLimit } from '../packages/core/src/parsing.ts';
 import { createClaudeProvider } from '../packages/core/src/providers/claude.ts';
 import { createPiProvider } from '../packages/core/src/providers/pi.ts';
 import { createOmpProvider } from '../packages/core/src/providers/omp.ts';
@@ -201,4 +201,49 @@ test('the compiled parsing export configures compiled providers', async t => {
   for (const provider of [pi, omp]) assert.ok(piBashText({}, provider).includes(OUTPUT));
   parsing.setTextLimit(TEXT_LIMIT);
   assert.equal(claudeRecords(claude).text.length, TEXT_LIMIT);
+});
+
+test('withTextLimit scopes the limit via AsyncLocalStorage without leaking across concurrent tasks', async () => {
+  assert.equal(getTextLimit(), TEXT_LIMIT);
+
+  for (const invalid of [0, -1, 1.5, NaN, -Infinity, '10000', null, undefined]) {
+    assert.throws(() => withTextLimit(invalid, () => 'never'), RangeError);
+  }
+
+  let barrierResolve;
+  const barrier = new Promise(resolve => { barrierResolve = resolve; });
+
+  const losslessTask = withTextLimit(Infinity, async () => {
+    assert.equal(getTextLimit(), Infinity);
+    await barrier;
+    assert.equal(getTextLimit(), Infinity);
+    const claude = claudeRecords();
+    const bash = piBashText();
+    return { claude, bash };
+  });
+
+  // While losslessTask is suspended at `await barrier`, default callers on the
+  // outer async context still observe TEXT_LIMIT.
+  assert.equal(getTextLimit(), TEXT_LIMIT);
+  const boundedClaude = claudeRecords();
+  const boundedBash = piBashText();
+  assert.equal(boundedClaude.text.length, TEXT_LIMIT);
+  assert.equal(boundedClaude.command, `${COMMAND.slice(0, TEXT_LIMIT)}...[truncated]`);
+  assert.equal(boundedClaude.result.length, TEXT_LIMIT);
+  assert.equal(boundedBash.length, TEXT_LIMIT);
+
+  const nested50 = withTextLimit(50, () => ({
+    limit: getTextLimit(),
+    text: claudeRecords().text,
+  }));
+  assert.equal(nested50.limit, 50);
+  assert.equal(nested50.text.length, 50);
+
+  barrierResolve();
+  const lossless = await losslessTask;
+  assert.equal(lossless.claude.text, PROSE);
+  assert.equal(lossless.claude.command, COMMAND);
+  assert.equal(lossless.claude.result, OUTPUT);
+  assert.ok(lossless.bash.includes(OUTPUT));
+  assert.equal(getTextLimit(), TEXT_LIMIT);
 });
