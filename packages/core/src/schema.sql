@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, title TEXT, project TEXT, project_path TEXT,
   started_at TEXT, ended_at TEXT, git_branch TEXT, version TEXT,
   message_count INTEGER DEFAULT 0, jsonl_path TEXT, source TEXT DEFAULT 'claude',
-  started_by TEXT);
+  started_by TEXT, machine_id TEXT, machine_name TEXT, repo TEXT);
 CREATE TABLE IF NOT EXISTS messages (
   uuid TEXT PRIMARY KEY, session_id TEXT, type TEXT, parent_uuid TEXT,
   timestamp TEXT, role TEXT, text TEXT, content_type TEXT,
@@ -39,6 +39,13 @@ CREATE TABLE IF NOT EXISTS summaries (
   id TEXT PRIMARY KEY, session_id TEXT, timestamp TEXT,
   source TEXT, content TEXT, visibility TEXT DEFAULT 'visible',
   input_tokens INTEGER, output_tokens INTEGER);
+CREATE TABLE IF NOT EXISTS usf_sessions (
+  session_id TEXT PRIMARY KEY, turns_stored INTEGER NOT NULL DEFAULT 1,
+  turn_ids_json TEXT NOT NULL, tail_msg_uuid TEXT, tail_cwd TEXT);
+CREATE TABLE IF NOT EXISTS usf_turns (
+  session_id TEXT NOT NULL, turn_id TEXT NOT NULL, codec TEXT NOT NULL,
+  min_at TEXT, max_at TEXT, payload BLOB NOT NULL,
+  PRIMARY KEY (session_id, turn_id));
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   uuid UNINDEXED, session_id UNINDEXED, text, content=messages, content_rowid=rowid);
 CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
@@ -66,6 +73,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_catalogue_order
   ON sessions(COALESCE(ended_at, started_at) DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_project_start ON sessions(project, started_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_repo ON sessions(repo) WHERE repo IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_source ON messages(source);
 CREATE INDEX IF NOT EXISTS idx_messages_usage_day
   ON messages(timestamp, COALESCE(source, 'claude'), input_tokens, output_tokens)

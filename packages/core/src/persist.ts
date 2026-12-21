@@ -230,7 +230,7 @@ function statements(db: SqliteDb) {
 }
 
 // Cascade-delete every row belonging to a session/thread (guardian retraction).
-function deleteSession(db: SqliteDb, sessionId: string) {
+export function deleteSession(db: SqliteDb, sessionId: string): void {
   db.prepare('DELETE FROM tool_results WHERE session_id=? OR message_uuid IN (SELECT uuid FROM messages WHERE session_id=? OR agent_id=?)').run(sessionId, sessionId, sessionId);
   db.prepare('DELETE FROM tool_calls WHERE session_id=? OR message_uuid IN (SELECT uuid FROM messages WHERE session_id=? OR agent_id=?)').run(sessionId, sessionId, sessionId);
   db.prepare('DELETE FROM messages WHERE session_id=? OR agent_id=?').run(sessionId, sessionId);
@@ -238,6 +238,12 @@ function deleteSession(db: SqliteDb, sessionId: string) {
   db.prepare('DELETE FROM workflow_agents WHERE session_id=?').run(sessionId);
   db.prepare('DELETE FROM workflows WHERE session_id=?').run(sessionId);
   db.prepare('DELETE FROM summaries WHERE session_id=?').run(sessionId);
+  if (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usf_turns'").get()) {
+    db.prepare('DELETE FROM usf_turns WHERE session_id=?').run(sessionId);
+  }
+  if (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usf_sessions'").get()) {
+    db.prepare('DELETE FROM usf_sessions WHERE session_id=?').run(sessionId);
+  }
   db.prepare('DELETE FROM sessions WHERE id=?').run(sessionId);
 }
 

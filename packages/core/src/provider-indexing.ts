@@ -319,6 +319,37 @@ export function storedSessionCursor(
     : storedProviderCursor(db, unitKey);
 }
 
+export function readUsfRetainedSessions(
+  db: SqliteDb,
+  schema: 'main' | 'previous_obelisk' = 'main',
+): RetainedSession[] {
+  const hasUsfSessions = Boolean(
+    db.prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type='table' AND name='usf_sessions'`).get(),
+  );
+  if (!hasUsfSessions) return [];
+  const hasSessions = Boolean(
+    db.prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type='table' AND name='sessions'`).get(),
+  );
+  if (!hasSessions) {
+    return db.prepare(`SELECT session_id FROM ${schema}.usf_sessions`).all().map((row) => ({
+      source: 'usf',
+      sessionId: String(row.session_id),
+      unitKey: `__usf__:${String(row.session_id)}`,
+    }));
+  }
+  const hasSource = db.prepare(`PRAGMA ${schema}.table_info(sessions)`).all().some(column => column.name === 'source');
+  return db.prepare(`
+    SELECT u.session_id AS session_id,
+           ${hasSource ? "COALESCE(s.source, 'claude')" : "'claude'"} AS source
+    FROM ${schema}.usf_sessions u
+    LEFT JOIN ${schema}.sessions s ON s.id = u.session_id
+  `).all().map((row) => ({
+    source: String(row.source),
+    sessionId: String(row.session_id),
+    unitKey: `__usf__:${String(row.session_id)}`,
+  }));
+}
+
 export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'previous_obelisk' = 'main'): ProviderSessionProvenance[] {
   const members = new Map<string, string[]>();
   if (db.prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type='table' AND name='subagents'`).get()) {
@@ -330,11 +361,18 @@ export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'pr
     }
   }
   const hasSource = db.prepare(`PRAGMA ${schema}.table_info(sessions)`).all().some(column => column.name === 'source');
+  const hasUsfSessions = Boolean(
+    db.prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type='table' AND name='usf_sessions'`).get(),
+  );
+  const usfFilter = hasUsfSessions
+    ? `AND id NOT IN (SELECT session_id FROM ${schema}.usf_sessions)`
+    : '';
   return db.prepare(`
     SELECT id, jsonl_path, ${hasSource ? "COALESCE(source, 'claude')" : "'claude'"} AS source
     FROM ${schema}.sessions
     WHERE jsonl_path IS NOT NULL
       AND jsonl_path != ''
+      ${usfFilter}
   `).all().map((row) => ({
     source: String(row.source),
     sessionId: String(row.id),
@@ -350,12 +388,14 @@ export function createProviderIndexPlan(
     force = false,
     changedPaths,
     priorSessions,
+    priorUsfSessions,
     priorIndexState,
     readMode = 'normal',
   }: {
     force?: boolean;
     changedPaths?: string[];
     priorSessions?: readonly ProviderSessionProvenance[];
+    priorUsfSessions?: readonly RetainedSession[];
     priorIndexState?: ReadonlyMap<string, StoredProviderState>;
     readMode?: ProviderReadMode;
   } = {},
@@ -367,7 +407,13 @@ export function createProviderIndexPlan(
   const incompleteProviders = new Set<string>();
   const inventoryIssues: ProviderInventoryIssue[] = [];
   const skippedArtifacts: ProviderInventoryIssue[] = [];
-  const provenance = priorSessions ?? readProviderSessionProvenance(db);
+  const usfSessions = priorUsfSessions ?? readUsfRetainedSessions(db);
+  const usfManagedIds = new Set(usfSessions.map((session) => session.sessionId));
+  if (force) {
+    retainedSessions.push(...usfSessions);
+  }
+  const provenance = (priorSessions ?? readProviderSessionProvenance(db))
+    .filter((session) => !usfManagedIds.has(session.sessionId));
   for (const provider of registry.list()) {
     const indexedSessions = provenance
       .filter((session) => session.source === provider.name)
@@ -447,9 +493,13 @@ export function createProviderIndexPlan(
       pendingMarkers.set(provider.name, marker);
     }
     for (const unit of units) {
-      // A retain decision protects the complete canonical session, including
-      // against a provider accidentally emitting a replacement or tombstone.
-      if (retainedIds.has(unit.sessionId) || unit.retractSessionIds?.some(id => retainedIds.has(id))) continue;
+      // A retain decision or USF ownership fence protects the complete canonical
+      // session against a local provider emitting a replacement or tombstone.
+      if (
+        retainedIds.has(unit.sessionId)
+        || usfManagedIds.has(unit.sessionId)
+        || unit.retractSessionIds?.some(id => retainedIds.has(id) || usfManagedIds.has(id))
+      ) continue;
       items.push({
         provider,
         unit: readMode === 'normal'

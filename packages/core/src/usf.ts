@@ -36,6 +36,14 @@ export {
   encodeUsfTurnPayload,
   type UsfCompressionCodec,
 };
+export {
+  persistUsf,
+  projectUsfRecords,
+  retractUsfSession,
+  type PersistUsfOptions,
+  type PersistUsfResult,
+  type ProjectUsfOptions,
+} from './persist-usf.ts';
 
 export const USF_VERSION = 1;
 

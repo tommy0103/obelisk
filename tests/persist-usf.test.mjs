@@ -1,0 +1,870 @@
+// Copyright (C) 2026 tommy0103 and contributors.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import * as zlib from 'node:zlib';
+
+import { installSchema } from '../packages/core/src/db.ts';
+import {
+  backfillSessionTitles,
+  refreshSessionProjectPaths,
+  repairOrphanedSessionMetadata,
+} from '../packages/core/src/index-finalize.ts';
+import { TEXT_LIMIT, withTextLimit } from '../packages/core/src/parsing.ts';
+import { deleteSession } from '../packages/core/src/persist.ts';
+import {
+  persistUsf,
+  projectUsfRecords,
+  retractUsfSession,
+} from '../packages/core/src/persist-usf.ts';
+import {
+  createProviderIndexPlan,
+  indexProviderPlan,
+  indexProviderPlanStrict,
+  readProviderSessionProvenance,
+  readUsfRetainedSessions,
+} from '../packages/core/src/provider-indexing.ts';
+import { createClaudeProvider } from '../packages/core/src/providers/claude.ts';
+import { createCodexProvider } from '../packages/core/src/providers/codex.ts';
+import { createPiProvider } from '../packages/core/src/providers/pi.ts';
+import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
+import { createQueryApi } from '../packages/core/src/query.ts';
+import { coreSchemaNeedsMigration, migrateCoreSchemaColumns } from '../packages/core/src/schema-migrations.ts';
+import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
+import { prepareRetainedSnapshot } from '../packages/core/src/snapshot.ts';
+import { configureConnection, nodeSqliteTransactionAdapter, runWriteTransaction } from '../packages/core/src/tx.ts';
+import { USF_VERSION, assembleUsf } from '../packages/core/src/usf.ts';
+import { computeUsfTurnId, decodeUsfTurnPayload } from '../packages/core/src/usf-codec.ts';
+import { upstreamMessage, upstreamSession, upstreamStore } from './opencode-test-helpers.mjs';
+import { makeTempDir } from './temp-dirs.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const FIXTURES = resolve(HERE, 'fixtures');
+const SCHEMA = readFileSync(resolve(HERE, '../packages/core/src/schema.sql'), 'utf8');
+
+function openTestPair(prefix = 'persist-usf-') {
+  const dir = makeTempDir(prefix);
+  const dbPath = join(dir, 'obelisk.sqlite');
+  const writeDb = new DatabaseSync(dbPath);
+  configureConnection(writeDb, { busyTimeoutMs: 250 });
+  installSchema(writeDb);
+  const openReader = () => {
+    const readDb = new DatabaseSync(dbPath, { readOnly: true });
+    readDb.exec('PRAGMA busy_timeout=250');
+    return readDb;
+  };
+  return {
+    dir,
+    dbPath,
+    writeDb,
+    openReader,
+    close() {
+      writeDb.close();
+    },
+  };
+}
+
+function readDetailRows(db, sessionId) {
+  const session = db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId) ?? null;
+  const messages = db.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY timestamp, rowid').all(sessionId);
+  const toolCalls = db.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(sessionId);
+  const toolResults = db.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(sessionId);
+  const subagents = db.prepare('SELECT * FROM subagents WHERE session_id = ? ORDER BY rowid').all(sessionId);
+  const workflows = db.prepare('SELECT * FROM workflows WHERE session_id = ? ORDER BY rowid').all(sessionId).map((wf) => ({
+    ...wf,
+    agents: db.prepare('SELECT * FROM workflow_agents WHERE run_id = ? ORDER BY rowid').all(wf.run_id),
+  }));
+  const summaries = db.prepare('SELECT * FROM summaries WHERE session_id = ? ORDER BY rowid').all(sessionId);
+  return { session, messages, toolCalls, toolResults, subagents, workflows, summaries };
+}
+
+function makeSimpleTurn(index, { text = `user prompt ${index}`, reply = `assistant reply ${index}`, cwd, atBaseMs = 1_700_000_000_000 } = {}) {
+  const uAt = new Date(atBaseMs + index * 2000).toISOString();
+  const aAt = new Date(atBaseMs + index * 2000 + 1000).toISOString();
+  const items = [
+    {
+      type: 'user',
+      id: `u_${index}`,
+      at: uAt,
+      ...(cwd ? { cwd } : {}),
+      content: text,
+    },
+    {
+      type: 'assistant',
+      id: `a_${index}`,
+      at: aAt,
+      model: 'claude-opus-4-6',
+      usage: { input: 100 + index, output: 50 + index },
+      content: reply,
+    },
+  ];
+  return {
+    id: computeUsfTurnId({ items }, 'local'),
+    items,
+  };
+}
+
+test('schema migration upgrades legacy DBs and keeps usf_sessions/usf_turns out of PUBLIC_TABLES', () => {
+  const dir = makeTempDir('persist-usf-schema-');
+  const dbPath = join(dir, 'legacy.sqlite');
+  const db = new DatabaseSync(dbPath);
+  // Pre-PR-2a sessions table without machine_id/machine_name/repo and without usf_sessions/usf_turns.
+  const legacySql = SCHEMA
+    .replace(/,\s*machine_id TEXT,\s*machine_name TEXT,\s*repo TEXT/, '')
+    .replace(/CREATE TABLE IF NOT EXISTS usf_sessions[\s\S]*?;\s*/, '')
+    .replace(/CREATE TABLE IF NOT EXISTS usf_turns[\s\S]*?;\s*/, '')
+    .replace(/CREATE INDEX IF NOT EXISTS idx_sessions_repo[^;]*;\s*/, '');
+  db.exec(legacySql);
+
+  assert.equal(coreSchemaNeedsMigration(db), true);
+  migrateCoreSchemaColumns(db);
+  assert.equal(coreSchemaNeedsMigration(db), true, 'missing usf_sessions/usf_turns still flags migration');
+  installSchema(db);
+  assert.equal(coreSchemaNeedsMigration(db), false);
+
+  const sessionCols = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((r) => String(r.name)));
+  assert.ok(sessionCols.has('machine_id'));
+  assert.ok(sessionCols.has('machine_name'));
+  assert.ok(sessionCols.has('repo'));
+
+  const reader = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const query = createQueryApi(reader);
+    const publicTables = query.help('tables');
+    assert.equal(publicTables.includes('usf_sessions'), false);
+    assert.equal(publicTables.includes('usf_turns'), false);
+    assert.throws(() => query.help('table:usf_turns'), /Unknown or unavailable public table/);
+    assert.throws(() => query.help('table:usf_sessions'), /Unknown or unavailable public table/);
+  } finally {
+    reader.close();
+    db.close();
+  }
+});
+
+test('multi-provider lossless USF ingest preserves waist detail parity, hot-table 10k bounds, and all query helpers', () => {
+  const { writeDb, openReader, close } = openTestPair('persist-usf-providers-');
+  try {
+    // 1. Codex fixture
+    const codexRoot = makeTempDir('persist-usf-codex-');
+    const codexDay = join(codexRoot, 'sessions', '2026', '03', '09');
+    mkdirSync(codexDay, { recursive: true });
+    writeFileSync(
+      join(codexDay, 'rollout-2026-03-09T10-00-00-11111111-1111-1111-1111-111111111111.jsonl'),
+      readFileSync(join(FIXTURES, 'codex', 'real-rollout-structural-sanitized.jsonl')),
+    );
+    const codex = createCodexProvider({ rootDir: codexRoot });
+    const [codexUnit] = codex.discover({ lastCursor: () => null });
+    const codexRecords = withTextLimit(Infinity, () => [...codex.parse(codexUnit, null)]);
+    const [codexAssembled] = assembleUsf(codexRecords).sessions;
+    const codexEnvelope = {
+      origin: { machine_id: 'macbook-pro', machine_name: 'Tommy MBP', source_ref: codexAssembled.source_ref },
+      workspace: { ...codexAssembled.workspace, repo: 'github.com/tommy0103/obelisk' },
+      session: codexAssembled.session,
+    };
+    const codexRes = persistUsf(writeDb, codexEnvelope);
+    assert.equal(codexRes.ok, true);
+    assert.deepEqual(
+      assembleSessionDetail(projectUsfRecords(codexEnvelope)),
+      assembleSessionDetail(readDetailRows(writeDb, codexRes.sessionId)),
+    );
+
+    // 2. Pi branched + summary session
+    const piRoot = makeTempDir('persist-usf-pi-');
+    const piProj = join(piRoot, '--work-proj--');
+    mkdirSync(piProj, { recursive: true });
+    const piSessionId = '33333333-3333-3333-3333-333333333333';
+    writeFileSync(
+      join(piProj, `2026-03-01T10-00-00-000Z_${piSessionId}.jsonl`),
+      [
+        JSON.stringify({ type: 'session', version: 3, id: piSessionId, timestamp: '2026-03-01T10:00:00.000Z', cwd: '/work/proj' }),
+        JSON.stringify({ type: 'message', id: 'p_u1', parentId: null, timestamp: '2026-03-01T10:00:01.000Z', message: { role: 'user', content: 'start branch work' } }),
+        JSON.stringify({ type: 'message', id: 'p_a1_dead', parentId: 'p_u1', timestamp: '2026-03-01T10:00:02.000Z', message: { role: 'assistant', model: 'pi-m', content: [{ type: 'text', text: 'abandoned branch answer' }] } }),
+        JSON.stringify({ type: 'message', id: 'p_a1_live', parentId: 'p_u1', timestamp: '2026-03-01T10:00:03.000Z', message: { role: 'assistant', model: 'pi-m', content: [{ type: 'text', text: 'active branch answer' }] } }),
+        JSON.stringify({ type: 'compaction', id: 'p_sum1', parentId: 'p_a1_live', timestamp: '2026-03-01T10:00:04.000Z', summary: 'Compacted summary: ' + 'S'.repeat(15_000), firstKeptEntryId: 'p_u1', tokensBefore: 1200 }),
+      ].join('\n') + '\n',
+    );
+    const pi = createPiProvider({ rootDir: piRoot });
+    const [piUnit] = pi.discover({ lastCursor: () => null });
+    const piRecords = withTextLimit(Infinity, () => [...pi.parse(piUnit, null)]);
+    const [piAssembled] = assembleUsf(piRecords).sessions;
+    const piEnvelope = {
+      origin: { machine_id: 'linux-dev', source_ref: piAssembled.source_ref },
+      workspace: piAssembled.workspace,
+      session: piAssembled.session,
+    };
+    const piRes = persistUsf(writeDb, piEnvelope);
+    assert.equal(piRes.ok, true);
+    assert.deepEqual(
+      assembleSessionDetail(projectUsfRecords(piEnvelope)),
+      assembleSessionDetail(readDetailRows(writeDb, piRes.sessionId)),
+    );
+
+    // 3. Rich Claude-like USF session with >25,000-char text/tool/summary, reasoning, skillMd, subagent, workflow, turn.duration_ms, and mid-session cwd change
+    const longPrompt = 'PROMPT_HEAD ' + 'P'.repeat(25_000) + ' PROMPT_TAIL_TOKEN';
+    const longReasoning = 'THINKING_NEEDLE ' + 'R'.repeat(14_000);
+    const longToolArg = 'ARG_HEAD ' + 'A'.repeat(16_000);
+    const longToolOut = 'Exit code 1\nSTDERR_HEAD ' + 'E'.repeat(26_000);
+    const turn0Items = [
+      {
+        type: 'user',
+        id: 'cl_u1',
+        at: '2026-04-01T10:00:00.000Z',
+        content: longPrompt,
+      },
+      {
+        type: 'assistant',
+        id: 'cl_a1',
+        at: '2026-04-01T10:00:05.000Z',
+        cwd: '/Users/tomiya/Code/quiet-zero/packages/core',
+        model: 'claude-opus-4-6',
+        usage: { input: 2000, cached: 500, output: 800 },
+        content: [
+          { type: 'reasoning', text: longReasoning },
+          { type: 'text', text: 'Inspecting core module and running skill + workflow.' },
+          {
+            type: 'tool_call',
+            id: 'tc_skill_1',
+            name: 'Skill',
+            skill: true,
+            input: { skill: 'executing-specs' },
+            result: { at: '2026-04-01T10:00:06.000Z', content: 'Loaded skill' },
+          },
+        ],
+      },
+      {
+        type: 'system',
+        id: 'cl_skill_md',
+        at: '2026-04-01T10:00:06.500Z',
+        kind: 'context',
+        skill: 'executing-specs',
+        meta: true,
+        content: '# Executing Specs Skill Instructions',
+      },
+      {
+        type: 'assistant',
+        id: 'cl_a2',
+        at: '2026-04-01T10:00:10.000Z',
+        model: 'claude-opus-4-6',
+        usage: { input: 2500, output: 900 },
+        content: [
+          {
+            type: 'tool_call',
+            id: 'tc_edit_fail',
+            name: 'Bash',
+            file: '/Users/tomiya/Code/quiet-zero/packages/core/src/usf.ts',
+            input: { command: longToolArg },
+            result: { at: '2026-04-01T10:00:11.000Z', error: true, content: longToolOut },
+            runs: [
+              {
+                kind: 'agent',
+                id: 'sub_reviewer_1',
+                name: 'code-reviewer',
+                description: 'Review USF changes',
+                duration_ms: 1200,
+                tokens: 450,
+                items: [
+                  {
+                    type: 'system',
+                    id: 'sub_task_1',
+                    at: '2026-04-01T10:00:10.100Z',
+                    kind: 'task',
+                    content: 'Review the USF module',
+                  },
+                  {
+                    type: 'assistant',
+                    id: 'sub_ans_1',
+                    at: '2026-04-01T10:00:10.900Z',
+                    model: 'claude-sonnet-4-6',
+                    usage: { input: 300, output: 150 },
+                    content: 'Subagent found zero blockers.',
+                  },
+                ],
+              },
+              {
+                kind: 'workflow',
+                id: 'wf_verify_1',
+                at: '2026-04-01T10:00:11.200Z',
+                name: 'parallel-verify',
+                task_id: 'task-99',
+                script: 'parallel([agent("lint"), agent("test")])',
+                result: { passed: true, checks: 2 },
+                status: 'completed',
+                duration_ms: 3400,
+                tokens: 900,
+                agents: [
+                  {
+                    kind: 'agent',
+                    id: 'wf_agent_lint',
+                    name: 'verifier',
+                    label: 'Lint Check',
+                    phase: 'verify',
+                    model: 'claude-haiku-4-5',
+                    status: 'completed',
+                    duration_ms: 1500,
+                    tokens: 400,
+                    tool_calls: 1,
+                    items: [
+                      {
+                        type: 'assistant',
+                        id: 'wf_agent_msg_1',
+                        at: '2026-04-01T10:00:11.500Z',
+                        content: 'Lint clean.',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const richTurn = {
+      id: computeUsfTurnId({ items: turn0Items, duration_ms: 12_345 }, 'local'),
+      duration_ms: 12_345,
+      items: turn0Items,
+    };
+    const richEnvelope = {
+      origin: {
+        machine_id: 'studio-m2',
+        machine_name: 'Mac Studio',
+        source_ref: '/Users/remote/.claude/projects/quiet-zero/cl_session_1.jsonl',
+      },
+      workspace: {
+        project: 'quiet-zero',
+        repo: 'github.com/tommy0103/obelisk',
+        cwd: '/Users/tomiya/Code/quiet-zero',
+        branch: 'feat/usf-v1',
+      },
+      session: {
+        usf: USF_VERSION,
+        id: 'cl_session_1',
+        harness: { name: 'claude', version: '2.1.0' },
+        title: 'USF Rich Session',
+        turns: [richTurn],
+      },
+    };
+    const codec = typeof zlib.zstdCompressSync === 'function' ? 'zstd' : 'deflate';
+    const richRes = persistUsf(writeDb, richEnvelope, { codec });
+    assert.deepEqual(richRes, {
+      ok: true,
+      sessionId: 'cl_session_1',
+      turnsTotal: 1,
+      turnsWritten: 1,
+      turnsReused: 0,
+      turnsDeleted: 0,
+    });
+
+    // Verify lossless compressed turn in usf_turns vs 10,000-char truncated hot tables.
+    const storedTurnRow = writeDb.prepare('SELECT codec, min_at, max_at, payload FROM usf_turns WHERE session_id = ?').get('cl_session_1');
+    assert.equal(storedTurnRow.codec, codec);
+    assert.equal(storedTurnRow.min_at, '2026-04-01T10:00:00.000Z');
+    assert.equal(storedTurnRow.max_at, '2026-04-01T10:00:11.500Z');
+    const decodedTurn = decodeUsfTurnPayload(storedTurnRow.payload, storedTurnRow.codec);
+    assert.deepEqual(decodedTurn, richTurn);
+    assert.equal(decodedTurn.items[0].content.length, longPrompt.length);
+
+    const hotPrompt = writeDb.prepare('SELECT text, cwd FROM messages WHERE uuid = ?').get('cl_u1');
+    assert.equal(hotPrompt.text.length, TEXT_LIMIT);
+    assert.equal(hotPrompt.cwd, '/Users/tomiya/Code/quiet-zero');
+    const hotMovedCwd = writeDb.prepare('SELECT cwd FROM messages WHERE uuid = ?').get('cl_a1');
+    assert.equal(hotMovedCwd.cwd, '/Users/tomiya/Code/quiet-zero/packages/core');
+    const hotToolResult = writeDb.prepare('SELECT content FROM tool_results WHERE tool_use_id = ?').get('tc_edit_fail');
+    assert.equal(hotToolResult.content.length, TEXT_LIMIT);
+
+    // Waist round-trip detail parity (including _thinking, _skillMd, turn_duration_ms, subagents, workflows).
+    const directDetail = assembleSessionDetail(projectUsfRecords(richEnvelope));
+    const sqliteDetail = assembleSessionDetail(readDetailRows(writeDb, 'cl_session_1'));
+    assert.deepEqual(directDetail, sqliteDetail);
+    assert.ok(sqliteDetail.messages.some((m) => typeof m._thinking === 'string' && m._thinking.startsWith('THINKING_NEEDLE')));
+    assert.ok(sqliteDetail.messages.some((m) => m._skillMd === '# Executing Specs Skill Instructions'));
+    assert.equal(sqliteDetail.messages.at(-1).turn_duration_ms, 12_345);
+
+    // 4. OpenCode session round-trip
+    const oc = upstreamStore('v2.0.32');
+    try {
+      upstreamSession(oc.db, 'oc_ses', 'session_v2');
+      upstreamMessage(oc.db, 'oc_ses', 'oc_u1', 'user', 1, { text: 'opencode hello' });
+      upstreamMessage(oc.db, 'oc_ses', 'oc_a1', 'assistant', 2, {
+        content: [{ type: 'text', text: 'opencode reply' }],
+        tokens: { input: 12, output: 6, reasoning: 0, cache: { read: 0, write: 0 } },
+      });
+      const ocUnit = oc.provider.discover({ lastCursor: () => null }).find((u) => u.sessionId !== '');
+      const ocRecords = withTextLimit(Infinity, () => [...oc.provider.parse(ocUnit, null)]);
+      const [ocAssembled] = assembleUsf(ocRecords).sessions;
+      const ocEnvelope = {
+        origin: { machine_id: 'oc-box', source_ref: ocAssembled.source_ref },
+        workspace: ocAssembled.workspace,
+        session: ocAssembled.session,
+      };
+      const ocRes = persistUsf(writeDb, ocEnvelope);
+      assert.equal(ocRes.ok, true);
+      assert.deepEqual(
+        assembleSessionDetail(projectUsfRecords(ocEnvelope)),
+        assembleSessionDetail(readDetailRows(writeDb, ocRes.sessionId)),
+      );
+    } finally {
+      oc.db.close();
+    }
+
+    // Verify all query helpers against read-only connection
+    const reader = openReader();
+    try {
+      const query = createQueryApi(reader);
+      assert.equal(query.search('THINKING_NEEDLE', { sessionId: 'cl_session_1' }).length, 1);
+      assert.equal(query.search('Inspecting core module', { cwd: '%/packages/core' }).length, 1);
+      assert.equal(query.search('PROMPT_TAIL_TOKEN', { sessionId: 'cl_session_1' }).length, 0, 'truncated tail is out of hot FTS');
+
+      const timeline = query.messages({ sessionId: 'cl_session_1' });
+      assert.ok(timeline.messages.length >= 2);
+      const parents = query.messages({ around: 'cl_a2', relation: 'parents' });
+      assert.deepEqual(parents.messages.map((m) => m.uuid), ['cl_u1', 'cl_a1', 'cl_a2']);
+
+      assert.ok(query.context('cl_a2')?.session?.id === 'cl_session_1');
+      assert.equal(query.trace('cl_a2').length, 4);
+      assert.equal(query.failures('cl_session_1').length, 1);
+      assert.equal(query.fileHistory('/Users/tomiya/Code/quiet-zero/packages/core/src/usf.ts').length, 1);
+      assert.equal(query.subagents('cl_session_1').length, 1);
+      assert.equal(query.workflows('cl_session_1').length, 1);
+      assert.equal(query.workflowTree('wf_verify_1')?.agents.length, 1);
+
+      // Pi inactive branch gating + summaries
+      const piVisible = query.messages({ sessionId: piRes.sessionId });
+      assert.equal(piVisible.messages.some((m) => m.text === 'active branch answer'), true);
+      assert.equal(piVisible.messages.some((m) => m.text === 'abandoned branch answer'), false);
+      const piAll = query.messages({ sessionId: piRes.sessionId, includeInactive: true });
+      assert.equal(piAll.messages.some((m) => m.text === 'abandoned branch answer'), true);
+      const piSummaries = query.summaries(piRes.sessionId);
+      assert.equal(piSummaries.length, 1);
+      assert.equal(piSummaries[0].content.length, TEXT_LIMIT);
+
+      const clSessionRow = query.sessions('cl_session_1')[0];
+      assert.equal(clSessionRow.machine_id, 'studio-m2');
+      assert.equal(clSessionRow.machine_name, 'Mac Studio');
+      assert.equal(clSessionRow.repo, 'github.com/tommy0103/obelisk');
+    } finally {
+      reader.close();
+    }
+  } finally {
+    close();
+  }
+});
+
+test('50-turn O(1) tail append, missing_turn_refs rejection, mid-session replace diff GC + FTS cleanup, and storeTurns=false', () => {
+  const { writeDb, openReader, close } = openTestPair('persist-usf-delta-');
+  try {
+    const turns = Array.from({ length: 49 }, (_, i) =>
+      makeSimpleTurn(i, {
+        text: i >= 47 ? `turn ${i} ephemeral_rewound_token_xyz` : `turn ${i} prompt`,
+        cwd: i === 20 ? '/work/repo/subdir' : undefined,
+      }),
+    );
+
+    const baseEnvelope = {
+      origin: { machine_id: 'dev-1', source_ref: '/remote/s50.jsonl' },
+      workspace: { project: 'repo', cwd: '/work/repo', branch: 'main' },
+      session: {
+        usf: USF_VERSION,
+        id: 'ses_50',
+        harness: { name: 'codex' },
+        title: '50 Turn Delta Test',
+        turns,
+      },
+    };
+    const r1 = persistUsf(writeDb, baseEnvelope);
+    assert.deepEqual(r1, {
+      ok: true,
+      sessionId: 'ses_50',
+      turnsTotal: 49,
+      turnsWritten: 49,
+      turnsReused: 0,
+      turnsDeleted: 0,
+    });
+
+    // Missing turn ref -> zero side effects
+    const missingRef = 'lt1_' + 'f'.repeat(64);
+    const badRes = persistUsf(writeDb, {
+      ...baseEnvelope,
+      session: {
+        ...baseEnvelope.session,
+        turns: [...turns.map((t) => ({ ref: t.id })), { ref: missingRef }],
+      },
+    });
+    assert.deepEqual(badRes, {
+      ok: false,
+      reason: 'missing_turn_refs',
+      sessionId: 'ses_50',
+      missingTurnRefs: [missingRef],
+    });
+    assert.equal(writeDb.prepare('SELECT COUNT(*) AS n FROM usf_turns WHERE session_id = ?').get('ses_50').n, 49);
+
+    // 50th turn fast append via 49 { ref }s + 1 full turn
+    const turn49 = makeSimpleTurn(49, { text: 'turn 49 appended prompt' });
+    const r2 = persistUsf(writeDb, {
+      ...baseEnvelope,
+      session: {
+        ...baseEnvelope.session,
+        turns: [...turns.map((t) => ({ ref: t.id })), turn49],
+      },
+    });
+    assert.deepEqual(r2, {
+      ok: true,
+      sessionId: 'ses_50',
+      turnsTotal: 50,
+      turnsWritten: 1,
+      turnsReused: 49,
+      turnsDeleted: 0,
+    });
+    // Verify tail_msg_uuid and tail_cwd carried seamlessly from turn 20..48 into turn 49!
+    const u49 = writeDb.prepare('SELECT parent_uuid, cwd FROM messages WHERE uuid = ?').get('u_49');
+    assert.equal(u49.parent_uuid, 'a_48');
+    assert.equal(u49.cwd, '/work/repo/subdir');
+
+    // Mid-session compaction/rewind: drop turns 47, 48, 49 and replace with a compacted turn 47_new
+    const compactedItems = [
+      {
+        type: 'user',
+        id: 'u_47_new',
+        at: new Date(1_700_000_000_000 + 47 * 2000).toISOString(),
+        content: 'fresh post-compaction question',
+      },
+      {
+        type: 'summary',
+        id: 'sum_47',
+        at: new Date(1_700_000_000_000 + 47 * 2000 + 500).toISOString(),
+        kind: 'compaction',
+        content: 'Compacted turns 47-49',
+      },
+      {
+        type: 'assistant',
+        id: 'a_47_new',
+        at: new Date(1_700_000_000_000 + 47 * 2000 + 900).toISOString(),
+        content: 'fresh post-compaction answer',
+      },
+    ];
+    const compactedTurn = {
+      id: computeUsfTurnId({ items: compactedItems }, 'local'),
+      items: compactedItems,
+    };
+    const r3 = persistUsf(writeDb, {
+      ...baseEnvelope,
+      session: {
+        ...baseEnvelope.session,
+        turns: [...turns.slice(0, 47).map((t) => ({ ref: t.id })), compactedTurn],
+      },
+    });
+    assert.deepEqual(r3, {
+      ok: true,
+      sessionId: 'ses_50',
+      turnsTotal: 48,
+      turnsWritten: 1,
+      turnsReused: 47,
+      turnsDeleted: 3,
+    });
+    assert.equal(writeDb.prepare('SELECT COUNT(*) AS n FROM usf_turns WHERE session_id = ?').get('ses_50').n, 48);
+    assert.equal(writeDb.prepare('SELECT uuid FROM messages WHERE uuid = ?').get('u_48'), undefined);
+    const u47New = writeDb.prepare('SELECT parent_uuid, cwd FROM messages WHERE uuid = ?').get('u_47_new');
+    assert.equal(u47New.parent_uuid, 'a_46');
+    assert.equal(u47New.cwd, '/work/repo/subdir');
+
+    // storeTurns: false space-saving mode
+    const localTurn0 = makeSimpleTurn(0, { text: 'local no-blob turn 0' });
+    const localTurn1 = makeSimpleTurn(1, { text: 'local no-blob turn 1' });
+    const localEnv = {
+      workspace: { project: 'local-proj', cwd: '/local/proj' },
+      session: {
+        usf: USF_VERSION,
+        id: 'ses_no_blobs',
+        harness: { name: 'claude' },
+        turns: [localTurn0],
+      },
+    };
+    const nb1 = persistUsf(writeDb, localEnv, { storeTurns: false });
+    assert.equal(nb1.ok, true);
+    assert.equal(writeDb.prepare('SELECT turns_stored FROM usf_sessions WHERE session_id = ?').get('ses_no_blobs').turns_stored, 0);
+    assert.equal(writeDb.prepare('SELECT COUNT(*) AS n FROM usf_turns WHERE session_id = ?').get('ses_no_blobs').n, 0);
+
+    const nb2 = persistUsf(
+      writeDb,
+      { ...localEnv, session: { ...localEnv.session, turns: [{ ref: localTurn0.id }, localTurn1] } },
+      { storeTurns: false },
+    );
+    assert.equal(nb2.ok, true);
+    assert.equal(nb2.turnsReused, 1);
+    assert.equal(nb2.turnsWritten, 1);
+
+    const reader = openReader();
+    try {
+      const query = createQueryApi(reader);
+      assert.equal(query.search('ephemeral_rewound_token_xyz').length, 0, 'FTS5 cleaned up rewound messages');
+      assert.equal(query.search('post-compaction').length, 2);
+      assert.equal(query.search('no-blob turn 1').length, 1);
+    } finally {
+      reader.close();
+    }
+  } finally {
+    close();
+  }
+});
+
+test('preserve-with-collision-scope, child key collision isolation, local session takeover, and retractUsfSession', () => {
+  const { writeDb, close } = openTestPair('persist-usf-collision-');
+  try {
+    const sharedTurn0 = makeSimpleTurn(0, { text: 'migrated root turn' });
+    const turn1 = makeSimpleTurn(1, { text: 'continued on second machine' });
+
+    // 1. Cross-machine migration of the SAME session (identical first turn hash) -> merges under raw ID
+    const m1 = persistUsf(writeDb, {
+      origin: { machine_id: 'mac-a', source_ref: '/a/s.jsonl' },
+      session: { usf: USF_VERSION, id: 'migrated_ses', harness: { name: 'codex' }, turns: [sharedTurn0] },
+    });
+    const m2 = persistUsf(writeDb, {
+      origin: { machine_id: 'mac-b', source_ref: '/b/s.jsonl' },
+      session: { usf: USF_VERSION, id: 'migrated_ses', harness: { name: 'codex' }, turns: [sharedTurn0, turn1] },
+    });
+    assert.equal(m1.sessionId, 'migrated_ses');
+    assert.equal(m2.sessionId, 'migrated_ses');
+    assert.equal(m2.turnsReused, 1);
+
+    // 2. Cross-machine DIFFERENT sessions sharing the same raw session ID and child IDs -> isolated as mac-b:dup_ses
+    const turnA = makeSimpleTurn(10, { text: 'machine A distinct session' });
+    const turnB = makeSimpleTurn(10, { text: 'machine B distinct session with colliding u_10/a_10' });
+    const cA = persistUsf(writeDb, {
+      origin: { machine_id: 'mac-a' },
+      session: { usf: USF_VERSION, id: 'dup_ses', harness: { name: 'codex' }, turns: [turnA] },
+    });
+    const cB = persistUsf(writeDb, {
+      origin: { machine_id: 'mac-b' },
+      session: { usf: USF_VERSION, id: 'dup_ses', harness: { name: 'codex' }, turns: [turnB] },
+    });
+    assert.equal(cA.sessionId, 'dup_ses');
+    assert.equal(cB.sessionId, 'mac-b:dup_ses');
+    assert.equal(writeDb.prepare('SELECT text FROM messages WHERE uuid = ?').get('u_10').text, 'machine A distinct session');
+    assert.equal(
+      writeDb.prepare('SELECT text FROM messages WHERE uuid = ?').get('mac-b:dup_ses:u_10').text,
+      'machine B distinct session with colliding u_10/a_10',
+    );
+
+    // 3. Unrelated session child-key collision when storedSessionId === rawSessionId, plus safe rewind GC
+    const collidingChildTurn = makeSimpleTurn(10, { text: 'unrelated session reusing u_10' });
+    const otherTurn = makeSimpleTurn(11, { text: 'replacement turn 11' });
+    const uSes = persistUsf(writeDb, {
+      origin: { machine_id: 'mac-c' },
+      session: { usf: USF_VERSION, id: 'unique_ses', harness: { name: 'codex' }, turns: [collidingChildTurn] },
+    });
+    assert.equal(uSes.sessionId, 'unique_ses');
+    assert.equal(
+      writeDb.prepare('SELECT text FROM messages WHERE uuid = ?').get('unique_ses:u_10').text,
+      'unrelated session reusing u_10',
+    );
+    // Rewinding unique_ses must delete unique_ses:u_10 and leave dup_ses's u_10 intact!
+    persistUsf(writeDb, {
+      origin: { machine_id: 'mac-c' },
+      session: { usf: USF_VERSION, id: 'unique_ses', harness: { name: 'codex' }, turns: [otherTurn] },
+    });
+    assert.equal(writeDb.prepare('SELECT uuid FROM messages WHERE uuid = ?').get('unique_ses:u_10'), undefined);
+    assert.equal(writeDb.prepare('SELECT text FROM messages WHERE uuid = ?').get('u_10').text, 'machine A distinct session');
+
+    // 4. Local non-USF persist() session protection vs same-machine takeover preserving memories
+    writeDb.prepare(
+      'INSERT INTO sessions (id, title, jsonl_path, source, message_count) VALUES (?, ?, ?, ?, ?)',
+    ).run('local_ses', 'Local Direct', '/local/claude/local_ses.jsonl', 'claude', 1);
+    writeDb.prepare(
+      'INSERT INTO messages (uuid, session_id, type, role, text, content_type, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run('legacy_carrier_row', 'local_ses', 'user', 'user', 'old direct row', 'text', 'claude');
+    writeDb.prepare(
+      'INSERT INTO memories (id, session_id, project, path, summary, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('mem_keep', 'local_ses', 'quiet-zero', '/notes.md', 'durable memory', '2026-04-01T00:00:00.000Z');
+
+    // Remote machine with same ID must NOT overwrite local_ses or be deleted by retractUsfSession
+    const remoteCollide = persistUsf(writeDb, {
+      origin: { machine_id: 'remote-vm', source_ref: '/remote/claude/local_ses.jsonl' },
+      session: { usf: USF_VERSION, id: 'local_ses', harness: { name: 'claude' }, turns: [makeSimpleTurn(20)] },
+    });
+    assert.equal(remoteCollide.sessionId, 'remote-vm:local_ses');
+    assert.equal(retractUsfSession(writeDb, { sessionId: 'local_ses' }), false, 'must not retract non-USF local session');
+    assert.equal(retractUsfSession(writeDb, { sessionId: 'local_ses', machineId: 'remote-vm' }), true);
+    assert.equal(writeDb.prepare('SELECT id FROM sessions WHERE id = ?').get('remote-vm:local_ses'), undefined);
+    assert.equal(writeDb.prepare('SELECT uuid FROM messages WHERE uuid = ?').get('legacy_carrier_row').uuid, 'legacy_carrier_row');
+
+    // Same-machine takeover (matching source_ref) replaces legacy transcript rows while preserving memories
+    const takeover = persistUsf(writeDb, {
+      origin: { machine_id: 'this-mac', source_ref: '/local/claude/local_ses.jsonl' },
+      session: { usf: USF_VERSION, id: 'local_ses', harness: { name: 'claude' }, turns: [makeSimpleTurn(21)] },
+    });
+    assert.equal(takeover.sessionId, 'local_ses');
+    assert.equal(writeDb.prepare('SELECT uuid FROM messages WHERE uuid = ?').get('legacy_carrier_row'), undefined);
+    assert.equal(writeDb.prepare('SELECT id FROM memories WHERE id = ?').get('mem_keep').id, 'mem_keep');
+
+    // Cascade deleteSession also cleans usf_sessions and usf_turns
+    deleteSession(writeDb, 'local_ses');
+    assert.equal(writeDb.prepare('SELECT session_id FROM usf_sessions WHERE session_id = ?').get('local_ses'), undefined);
+    assert.equal(writeDb.prepare('SELECT turn_id FROM usf_turns WHERE session_id = ?').get('local_ses'), undefined);
+  } finally {
+    close();
+  }
+});
+
+test('usf_sessions ownership fence protects remote USF sessions during incremental and force buildIndex (in-place and Desktop cross-DB)', () => {
+  const { dir, writeDb, close } = openTestPair('persist-usf-fence-');
+  try {
+    // Set up a real local Claude root with 1 local session
+    const claudeDir = join(dir, '.claude');
+    const projDir = join(claudeDir, 'projects', '-work-local');
+    mkdirSync(projDir, { recursive: true });
+    const localJsonl = join(projDir, 'local-claude-1.jsonl');
+    writeFileSync(
+      localJsonl,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'loc_u1',
+          parentUuid: null,
+          sessionId: 'local-claude-1',
+          timestamp: '2026-04-01T08:00:00.000Z',
+          cwd: '/work/local',
+          message: { role: 'user', content: 'hello local claude' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'loc_a1',
+          parentUuid: 'loc_u1',
+          sessionId: 'local-claude-1',
+          timestamp: '2026-04-01T08:00:01.000Z',
+          cwd: '/work/local',
+          message: { role: 'assistant', model: 'claude-sonnet-4-6', content: [{ type: 'text', text: 'local reply' }] },
+        }),
+      ].join('\n') + '\n',
+    );
+    const claude = createClaudeProvider({ rootDir: claudeDir, defaultRoot: claudeDir });
+    const registry = createProviderRegistry([claude]);
+
+    // Index local session via persist()
+    const txDb = nodeSqliteTransactionAdapter(writeDb);
+    const plan0 = createProviderIndexPlan(writeDb, registry, { force: false });
+    indexProviderPlan({
+      db: writeDb,
+      plan: plan0,
+      runTransaction: (label, work) => runWriteTransaction(txDb, work, { label }),
+      onError: (err) => {
+        throw err;
+      },
+    });
+
+    // Now persist a remote Claude USF session whose source_ref does NOT exist on local disk,
+    // including a subagent message (which would trigger repairOrphanedSessionMetadata if unfenced!).
+    const remoteItems = [
+      { type: 'user', id: 'rem_u1', at: '2026-04-02T09:00:00.000Z', content: 'remote question' },
+      {
+        type: 'assistant',
+        id: 'rem_a1',
+        at: '2026-04-02T09:00:02.000Z',
+        content: [
+          {
+            type: 'tool_call',
+            id: 'rem_tc1',
+            name: 'Task',
+            input: { prompt: 'delegate' },
+            runs: [
+              {
+                kind: 'agent',
+                id: 'rem_sub1',
+                items: [{ type: 'assistant', id: 'rem_sub_m1', at: '2026-04-02T09:00:01.000Z', content: 'sub reply' }],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const remoteTurn = { id: computeUsfTurnId({ items: remoteItems }, 'local'), items: remoteItems };
+    persistUsf(writeDb, {
+      origin: {
+        machine_id: 'remote-server',
+        source_ref: '/nonexistent/remote/.claude/projects/foo/remote-claude-99.jsonl',
+      },
+      workspace: { project: 'remote-proj', cwd: '/nonexistent/remote/foo' },
+      session: {
+        usf: USF_VERSION,
+        id: 'remote-claude-99',
+        harness: { name: 'claude' },
+        title: 'Remote Protected Session',
+        turns: [remoteTurn],
+      },
+    });
+
+    // 1. readProviderSessionProvenance must NOT expose USF-managed sessions
+    const provenance = readProviderSessionProvenance(writeDb);
+    assert.deepEqual(provenance.map((p) => p.sessionId), ['local-claude-1']);
+
+    // 2. Incremental strict refresh + finalize helpers must NOT tombstone or mutate remote-claude-99
+    const incPlan = createProviderIndexPlan(writeDb, registry, { force: false, readMode: 'strict' });
+    indexProviderPlan({
+      db: writeDb,
+      plan: incPlan,
+      runTransaction: (label, work) => runWriteTransaction(txDb, work, { label }),
+      onError: (err) => {
+        throw err;
+      },
+    });
+    repairOrphanedSessionMetadata(writeDb, ['remote-claude-99']);
+    refreshSessionProjectPaths(writeDb, null);
+    backfillSessionTitles(writeDb);
+
+    const afterInc = writeDb.prepare('SELECT id, message_count, project_path FROM sessions WHERE id = ?').get('remote-claude-99');
+    assert.equal(afterInc.message_count, 2, 'repairOrphanedSessionMetadata must not overwrite message_count to 3');
+    assert.equal(afterInc.project_path, '/nonexistent/remote/foo');
+
+    // 3. In-place force: true rebuild retains remote-claude-99 across snapshot.reset()
+    const forcePlan = createProviderIndexPlan(writeDb, registry, { force: true });
+    assert.ok(forcePlan.retainedSessions.some((s) => s.sessionId === 'remote-claude-99'));
+    const snapshot = prepareRetainedSnapshot(writeDb, forcePlan.retainedSessions);
+    runWriteTransaction(txDb, () => {
+      snapshot.reset();
+      indexProviderPlanStrict({ db: writeDb, plan: forcePlan });
+    });
+    snapshot.close();
+
+    assert.equal(writeDb.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, 2);
+    assert.equal(writeDb.prepare('SELECT COUNT(*) AS n FROM usf_turns WHERE session_id = ?').get('remote-claude-99').n, 1);
+    assert.equal(writeDb.prepare('SELECT COUNT(*) AS n FROM subagents WHERE session_id = ?').get('remote-claude-99').n, 1);
+
+    // 4. Cross-DB replacement rebuild (simulating Electron Desktop preserveDbPath -> fresh temp DB)
+    const replacementPath = join(dir, 'replacement.sqlite');
+    const replacementDb = new DatabaseSync(replacementPath);
+    configureConnection(replacementDb, { busyTimeoutMs: 250 });
+    installSchema(replacementDb);
+    try {
+      const priorUsf = readUsfRetainedSessions(writeDb);
+      const desktopPlan = createProviderIndexPlan(replacementDb, registry, {
+        force: true,
+        priorSessions: provenance,
+        priorUsfSessions: priorUsf,
+      });
+      const crossSnapshot = prepareRetainedSnapshot(replacementDb, desktopPlan.retainedSessions, writeDb);
+      runWriteTransaction(nodeSqliteTransactionAdapter(replacementDb), () => {
+        crossSnapshot.reset();
+        indexProviderPlanStrict({ db: replacementDb, plan: desktopPlan });
+      });
+      crossSnapshot.close();
+
+      assert.equal(replacementDb.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, 2);
+      assert.equal(
+        replacementDb.prepare('SELECT COUNT(*) AS n FROM usf_turns WHERE session_id = ?').get('remote-claude-99').n,
+        1,
+      );
+      assert.equal(
+        replacementDb.prepare('SELECT session_id FROM usf_sessions WHERE session_id = ?').get('remote-claude-99').session_id,
+        'remote-claude-99',
+      );
+    } finally {
+      replacementDb.close();
+    }
+  } finally {
+    close();
+  }
+});

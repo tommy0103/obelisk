@@ -30,8 +30,25 @@ import { nodeSqliteTransactionAdapter } from './tx.ts';
 import { runRetryableWriteTransaction } from './write-coordinator.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import {
+  persistUsf,
+  projectUsfRecords,
+  retractUsfSession,
+  type PersistUsfOptions,
+  type PersistUsfResult,
+  type ProjectUsfOptions,
+} from './persist-usf.ts';
 
-export { buildIndex, DB_PATH };
+export {
+  buildIndex,
+  DB_PATH,
+  persistUsf,
+  projectUsfRecords,
+  retractUsfSession,
+  type PersistUsfOptions,
+  type PersistUsfResult,
+  type ProjectUsfOptions,
+};
 
 type SandboxApi = Record<string, unknown>;
 

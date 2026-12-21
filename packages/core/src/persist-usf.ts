@@ -1,0 +1,1809 @@
+// Copyright (C) 2026 tommy0103 and contributors.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import {
+  TEXT_LIMIT,
+  inferProjectPath,
+  normalizeTranscriptTimestamp,
+  sliceText,
+  truncJson,
+} from './parsing.ts';
+import { deleteSession } from './persist.ts';
+import type {
+  HarnessKind,
+  MessageRecord,
+  MessageVisibility,
+  SessionRecord,
+  SubagentRecord,
+  SummaryRecord,
+  ToolCallRecord,
+  ToolResultRecord,
+  TranscriptRecord,
+  WorkflowAgentRecord,
+  WorkflowRecord,
+} from './providers/types.ts';
+import type { SqliteDb, SqliteRow, SqliteStatement } from './sqlite-types.ts';
+import { runWriteTransaction, type WriteTxDb } from './tx.ts';
+import {
+  USF_VERSION,
+  isUsfTime,
+  validateUsf,
+  type UsfAgentRun,
+  type UsfContent,
+  type UsfEnvelope,
+  type UsfItem,
+  type UsfRun,
+  type UsfSession,
+  type UsfState,
+  type UsfTurn,
+  type UsfTurnInput,
+  type UsfUsage,
+  type UsfWorkflowRun,
+} from './usf.ts';
+import {
+  decodeUsfTurnPayload,
+  encodeUsfTurnPayload,
+  type UsfCompressionCodec,
+} from './usf-codec.ts';
+
+export type { UsfCompressionCodec };
+
+export interface PersistUsfOptions {
+  readonly textLimit?: number;
+  readonly codec?: UsfCompressionCodec;
+  readonly storeTurns?: boolean;
+}
+
+export interface ProjectUsfOptions {
+  readonly textLimit?: number;
+  readonly sessionId?: string;
+}
+
+export type PersistUsfResult =
+  | {
+      readonly ok: true;
+      readonly sessionId: string;
+      readonly turnsTotal: number;
+      readonly turnsWritten: number;
+      readonly turnsReused: number;
+      readonly turnsDeleted: number;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'missing_turn_refs';
+      readonly sessionId: string;
+      readonly missingTurnRefs: string[];
+    };
+
+interface PreparedStatements {
+  readonly getSession: SqliteStatement;
+  readonly getUsfSession: SqliteStatement;
+  readonly getUsfTurn: SqliteStatement;
+  readonly hasUsfTurn: SqliteStatement;
+  readonly insertUsfTurn: SqliteStatement;
+  readonly deleteUsfTurn: SqliteStatement;
+  readonly deleteAllUsfTurns: SqliteStatement;
+  readonly upsertUsfSession: SqliteStatement;
+  readonly upsertSession: SqliteStatement;
+  readonly msgOwner: SqliteStatement;
+  readonly tcOwner: SqliteStatement;
+  readonly trOwner: SqliteStatement;
+  readonly subOwner: SqliteStatement;
+  readonly wfOwner: SqliteStatement;
+  readonly waOwner: SqliteStatement;
+  readonly sumOwner: SqliteStatement;
+  readonly findSessionMsg: SqliteStatement;
+  readonly upsertMsg: SqliteStatement;
+  readonly upsertTc: SqliteStatement;
+  readonly upsertTr: SqliteStatement;
+  readonly upsertSub: SqliteStatement;
+  readonly upsertWf: SqliteStatement;
+  readonly upsertWa: SqliteStatement;
+  readonly upsertSum: SqliteStatement;
+  readonly delMsg: SqliteStatement;
+  readonly delTc: SqliteStatement;
+  readonly delTr: SqliteStatement;
+  readonly delSub: SqliteStatement;
+  readonly delWf: SqliteStatement;
+  readonly delWa: SqliteStatement;
+  readonly delSum: SqliteStatement;
+  readonly clearTr: SqliteStatement;
+  readonly clearTc: SqliteStatement;
+  readonly clearMsg: SqliteStatement;
+  readonly clearSub: SqliteStatement;
+  readonly clearWa: SqliteStatement;
+  readonly clearWf: SqliteStatement;
+  readonly clearSum: SqliteStatement;
+  readonly countMainVisible: SqliteStatement;
+  readonly msgTimeBounds: SqliteStatement;
+  readonly sumTimeBounds: SqliteStatement;
+  readonly wfTimeBounds: SqliteStatement;
+  readonly sessionCwds: SqliteStatement;
+}
+
+const STATEMENT_CACHE = new WeakMap<SqliteDb, PreparedStatements>();
+
+function getStatements(db: SqliteDb): PreparedStatements {
+  let cached = STATEMENT_CACHE.get(db);
+  if (cached) return cached;
+  cached = {
+    getSession: db.prepare('SELECT * FROM sessions WHERE id = ?'),
+    getUsfSession: db.prepare(
+      'SELECT session_id, turns_stored, turn_ids_json, tail_msg_uuid, tail_cwd FROM usf_sessions WHERE session_id = ?',
+    ),
+    getUsfTurn: db.prepare(
+      'SELECT codec, min_at, max_at, payload FROM usf_turns WHERE session_id = ? AND turn_id = ?',
+    ),
+    hasUsfTurn: db.prepare('SELECT 1 FROM usf_turns WHERE session_id = ? AND turn_id = ?'),
+    insertUsfTurn: db.prepare(
+      'INSERT OR IGNORE INTO usf_turns (session_id, turn_id, codec, min_at, max_at, payload) VALUES (?, ?, ?, ?, ?, ?)',
+    ),
+    deleteUsfTurn: db.prepare('DELETE FROM usf_turns WHERE session_id = ? AND turn_id = ?'),
+    deleteAllUsfTurns: db.prepare('DELETE FROM usf_turns WHERE session_id = ?'),
+    upsertUsfSession: db.prepare(`
+      INSERT INTO usf_sessions (session_id, turns_stored, turn_ids_json, tail_msg_uuid, tail_cwd)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET
+        turns_stored = excluded.turns_stored,
+        turn_ids_json = excluded.turn_ids_json,
+        tail_msg_uuid = excluded.tail_msg_uuid,
+        tail_cwd = excluded.tail_cwd
+    `),
+    upsertSession: db.prepare(`
+      INSERT INTO sessions (
+        id, title, project, project_path, started_at, ended_at,
+        git_branch, version, message_count, jsonl_path, source,
+        started_by, machine_id, machine_name, repo
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        project = excluded.project,
+        project_path = excluded.project_path,
+        started_at = excluded.started_at,
+        ended_at = excluded.ended_at,
+        git_branch = excluded.git_branch,
+        version = excluded.version,
+        message_count = excluded.message_count,
+        jsonl_path = excluded.jsonl_path,
+        source = excluded.source,
+        started_by = excluded.started_by,
+        machine_id = excluded.machine_id,
+        machine_name = excluded.machine_name,
+        repo = excluded.repo
+    `),
+    msgOwner: db.prepare('SELECT session_id FROM messages WHERE uuid = ?'),
+    tcOwner: db.prepare('SELECT session_id FROM tool_calls WHERE id = ?'),
+    trOwner: db.prepare('SELECT session_id FROM tool_results WHERE tool_use_id = ?'),
+    subOwner: db.prepare('SELECT session_id FROM subagents WHERE agent_id = ?'),
+    wfOwner: db.prepare('SELECT session_id FROM workflows WHERE run_id = ?'),
+    waOwner: db.prepare('SELECT session_id FROM workflow_agents WHERE agent_id = ?'),
+    sumOwner: db.prepare('SELECT session_id FROM summaries WHERE id = ?'),
+    findSessionMsg: db.prepare(
+      'SELECT uuid, cwd FROM messages WHERE session_id = ? AND (uuid = ? OR uuid = ?) LIMIT 1',
+    ),
+    upsertMsg: db.prepare(`
+      INSERT INTO messages (
+        uuid, session_id, type, parent_uuid, timestamp, role, text,
+        content_type, is_meta, visibility, model, is_sidechain, agent_id,
+        input_tokens, output_tokens, cwd, skill, turn_duration_ms, source, harness_kind
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(uuid) DO UPDATE SET
+        session_id = excluded.session_id,
+        type = excluded.type,
+        parent_uuid = excluded.parent_uuid,
+        timestamp = excluded.timestamp,
+        role = excluded.role,
+        text = excluded.text,
+        content_type = excluded.content_type,
+        is_meta = excluded.is_meta,
+        visibility = excluded.visibility,
+        model = excluded.model,
+        is_sidechain = excluded.is_sidechain,
+        agent_id = excluded.agent_id,
+        input_tokens = excluded.input_tokens,
+        output_tokens = excluded.output_tokens,
+        cwd = excluded.cwd,
+        skill = excluded.skill,
+        turn_duration_ms = excluded.turn_duration_ms,
+        source = excluded.source,
+        harness_kind = excluded.harness_kind
+      WHERE messages.session_id IS NOT excluded.session_id
+        OR messages.type IS NOT excluded.type
+        OR messages.parent_uuid IS NOT excluded.parent_uuid
+        OR messages.timestamp IS NOT excluded.timestamp
+        OR messages.role IS NOT excluded.role
+        OR messages.text IS NOT excluded.text
+        OR messages.content_type IS NOT excluded.content_type
+        OR messages.is_meta IS NOT excluded.is_meta
+        OR messages.visibility IS NOT excluded.visibility
+        OR messages.model IS NOT excluded.model
+        OR messages.is_sidechain IS NOT excluded.is_sidechain
+        OR messages.agent_id IS NOT excluded.agent_id
+        OR messages.input_tokens IS NOT excluded.input_tokens
+        OR messages.output_tokens IS NOT excluded.output_tokens
+        OR messages.cwd IS NOT excluded.cwd
+        OR messages.skill IS NOT excluded.skill
+        OR messages.turn_duration_ms IS NOT excluded.turn_duration_ms
+        OR messages.source IS NOT excluded.source
+        OR messages.harness_kind IS NOT excluded.harness_kind
+    `),
+    upsertTc: db.prepare(`
+      INSERT INTO tool_calls (id, message_uuid, session_id, name, presentation, input_json, file_path)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        message_uuid = excluded.message_uuid,
+        session_id = excluded.session_id,
+        name = excluded.name,
+        presentation = excluded.presentation,
+        input_json = excluded.input_json,
+        file_path = excluded.file_path
+      WHERE tool_calls.message_uuid IS NOT excluded.message_uuid
+        OR tool_calls.session_id IS NOT excluded.session_id
+        OR tool_calls.name IS NOT excluded.name
+        OR tool_calls.presentation IS NOT excluded.presentation
+        OR tool_calls.input_json IS NOT excluded.input_json
+        OR tool_calls.file_path IS NOT excluded.file_path
+    `),
+    upsertTr: db.prepare(`
+      INSERT INTO tool_results (tool_use_id, message_uuid, session_id, content, file_path, is_error)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tool_use_id) DO UPDATE SET
+        message_uuid = excluded.message_uuid,
+        session_id = excluded.session_id,
+        content = excluded.content,
+        file_path = excluded.file_path,
+        is_error = excluded.is_error
+      WHERE tool_results.message_uuid IS NOT excluded.message_uuid
+        OR tool_results.session_id IS NOT excluded.session_id
+        OR tool_results.content IS NOT excluded.content
+        OR tool_results.file_path IS NOT excluded.file_path
+        OR tool_results.is_error IS NOT excluded.is_error
+    `),
+    upsertSub: db.prepare(`
+      INSERT INTO subagents (agent_id, session_id, parent_tool_use_id, agent_type, description, duration_ms, total_tokens)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(agent_id) DO UPDATE SET
+        session_id = excluded.session_id,
+        parent_tool_use_id = excluded.parent_tool_use_id,
+        agent_type = excluded.agent_type,
+        description = excluded.description,
+        duration_ms = excluded.duration_ms,
+        total_tokens = excluded.total_tokens
+    `),
+    upsertWf: db.prepare(`
+      INSERT INTO workflows (
+        run_id, session_id, parent_tool_use_id, task_id, script, result_json,
+        timestamp, agent_count, duration_ms, total_tokens, status, workflow_name
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id) DO UPDATE SET
+        session_id = excluded.session_id,
+        parent_tool_use_id = excluded.parent_tool_use_id,
+        task_id = excluded.task_id,
+        script = excluded.script,
+        result_json = excluded.result_json,
+        timestamp = excluded.timestamp,
+        agent_count = excluded.agent_count,
+        duration_ms = excluded.duration_ms,
+        total_tokens = excluded.total_tokens,
+        status = excluded.status,
+        workflow_name = excluded.workflow_name
+    `),
+    upsertWa: db.prepare(`
+      INSERT INTO workflow_agents (
+        agent_id, run_id, session_id, agent_type, description,
+        phase, label, model, state, duration_ms, tokens, tool_calls
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(agent_id) DO UPDATE SET
+        run_id = excluded.run_id,
+        session_id = excluded.session_id,
+        agent_type = excluded.agent_type,
+        description = excluded.description,
+        phase = excluded.phase,
+        label = excluded.label,
+        model = excluded.model,
+        state = excluded.state,
+        duration_ms = excluded.duration_ms,
+        tokens = excluded.tokens,
+        tool_calls = excluded.tool_calls
+    `),
+    upsertSum: db.prepare(`
+      INSERT INTO summaries (id, session_id, timestamp, source, content, visibility, input_tokens, output_tokens)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        session_id = excluded.session_id,
+        timestamp = excluded.timestamp,
+        source = excluded.source,
+        content = excluded.content,
+        visibility = excluded.visibility,
+        input_tokens = excluded.input_tokens,
+        output_tokens = excluded.output_tokens
+    `),
+    delMsg: db.prepare('DELETE FROM messages WHERE session_id = ? AND uuid = ?'),
+    delTc: db.prepare('DELETE FROM tool_calls WHERE session_id = ? AND id = ?'),
+    delTr: db.prepare('DELETE FROM tool_results WHERE session_id = ? AND tool_use_id = ?'),
+    delSub: db.prepare('DELETE FROM subagents WHERE session_id = ? AND agent_id = ?'),
+    delWf: db.prepare('DELETE FROM workflows WHERE session_id = ? AND run_id = ?'),
+    delWa: db.prepare('DELETE FROM workflow_agents WHERE session_id = ? AND agent_id = ?'),
+    delSum: db.prepare('DELETE FROM summaries WHERE session_id = ? AND id = ?'),
+    clearTr: db.prepare('DELETE FROM tool_results WHERE session_id = ?'),
+    clearTc: db.prepare('DELETE FROM tool_calls WHERE session_id = ?'),
+    clearMsg: db.prepare('DELETE FROM messages WHERE session_id = ? OR agent_id = ?'),
+    clearSub: db.prepare('DELETE FROM subagents WHERE session_id = ? OR agent_id = ?'),
+    clearWa: db.prepare('DELETE FROM workflow_agents WHERE session_id = ?'),
+    clearWf: db.prepare('DELETE FROM workflows WHERE session_id = ?'),
+    clearSum: db.prepare('DELETE FROM summaries WHERE session_id = ?'),
+    countMainVisible: db.prepare(`
+      SELECT COUNT(*) AS n FROM messages
+      WHERE session_id = ?
+        AND agent_id IS NULL
+        AND COALESCE(visibility, 'visible') = 'visible'
+        AND COALESCE(is_meta, 0) = 0
+        AND NOT (content_type = 'thinking' AND parent_uuid IS NOT NULL AND uuid = parent_uuid || ':think')
+    `),
+    msgTimeBounds: db.prepare(
+      'SELECT MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts FROM messages WHERE session_id = ? AND timestamp IS NOT NULL',
+    ),
+    sumTimeBounds: db.prepare(
+      'SELECT MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts FROM summaries WHERE session_id = ? AND timestamp IS NOT NULL',
+    ),
+    wfTimeBounds: db.prepare(
+      'SELECT MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts FROM workflows WHERE session_id = ? AND timestamp IS NOT NULL',
+    ),
+    sessionCwds: db.prepare(`
+      SELECT cwd FROM messages
+      WHERE session_id = ? AND cwd IS NOT NULL AND cwd != ''
+      ORDER BY timestamp IS NULL, timestamp
+    `),
+  };
+  STATEMENT_CACHE.set(db, cached);
+  return cached;
+}
+
+function sqliteTxAdapter(db: SqliteDb): WriteTxDb {
+  const candidate = db as SqliteDb & { isTransaction?: boolean; inTransaction?: boolean };
+  return {
+    exec: (sql) => db.exec(sql),
+    inTransaction: () => Boolean(candidate.isTransaction ?? candidate.inTransaction),
+  };
+}
+
+function runInWriteTx<T>(db: SqliteDb, label: string, work: () => T): T {
+  const txDb = sqliteTxAdapter(db);
+  if (txDb.inTransaction()) return work();
+  return runWriteTransaction(txDb, work, { label });
+}
+
+function isTurnRef(entry: UsfTurnInput): entry is { readonly ref: string } {
+  return (
+    entry !== null
+    && typeof entry === 'object'
+    && Object.hasOwn(entry, 'ref')
+    && !Object.hasOwn(entry, 'items')
+  );
+}
+
+function normalizeAt(at: string | undefined): string | null {
+  if (!at) return null;
+  return normalizeTranscriptTimestamp(at) ?? at;
+}
+
+function visibilityFromState(state: UsfState | undefined): MessageVisibility {
+  if (state === 'inactive') return 'inactive';
+  if (state === 'hidden') return 'hidden';
+  return 'visible';
+}
+
+function inputTokensOf(usage: UsfUsage | undefined): number | null {
+  if (!usage) return null;
+  if (typeof usage.input === 'number') return usage.input;
+  if (typeof usage.cached === 'number') return usage.cached;
+  return null;
+}
+
+function outputTokensOf(usage: UsfUsage | undefined): number | null {
+  if (!usage || typeof usage.output !== 'number') return null;
+  return usage.output;
+}
+
+function minStr(a: string | null, b: string | null): string | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return a < b ? a : b;
+}
+
+function maxStr(a: string | null, b: string | null): string | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return a > b ? a : b;
+}
+
+function projectContentText(
+  content: UsfContent,
+  textLimit: number,
+  skillInstructions = false,
+): { text: string | null; contentType: string } {
+  if (typeof content === 'string') {
+    return {
+      text: sliceText(content, textLimit),
+      contentType: skillInstructions ? 'skill_instructions' : 'text',
+    };
+  }
+  const textParts: string[] = [];
+  let hasImage = false;
+  let hasFile = false;
+  for (const part of content) {
+    if (part.type === 'text') textParts.push(part.text);
+    else if (part.type === 'image') hasImage = true;
+    else if (part.type === 'file') hasFile = true;
+  }
+  if (textParts.length === 0) {
+    return {
+      text: null,
+      contentType: hasImage ? 'image' : hasFile ? 'file' : 'unknown',
+    };
+  }
+  return {
+    text: sliceText(textParts.join('\n'), textLimit),
+    contentType: skillInstructions
+      ? 'skill_instructions'
+      : hasImage || hasFile
+        ? 'mixed'
+        : 'text',
+  };
+}
+
+function flattenContentString(content: UsfContent, textLimit: number): string {
+  if (typeof content === 'string') return sliceText(content, textLimit);
+  const textParts = content.filter((p) => p.type === 'text').map((p) => p.text);
+  return sliceText(textParts.join('\n'), textLimit);
+}
+
+function computeTurnTimeSpan(turn: UsfTurn): { minAt: string | null; maxAt: string | null } {
+  let minAt: string | null = null;
+  let maxAt: string | null = null;
+  const note = (at: string | undefined) => {
+    if (!at || !isUsfTime(at)) return;
+    const norm = normalizeAt(at);
+    if (!norm) return;
+    minAt = minStr(minAt, norm);
+    maxAt = maxStr(maxAt, norm);
+  };
+  const visitRun = (run: UsfRun) => {
+    if (run.kind === 'agent') {
+      visitItems(run.items);
+    } else {
+      note(run.at);
+      for (const agent of run.agents) visitItems(agent.items);
+    }
+  };
+  const visitItems = (items: readonly UsfItem[]) => {
+    for (const item of items) {
+      note(item.at);
+      if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call') {
+            note(part.result?.at);
+            for (const r of part.runs ?? []) visitRun(r);
+          }
+        }
+      } else if (item.type === 'run') {
+        visitRun(item.run);
+      }
+    }
+  };
+  visitItems(turn.items);
+  return { minAt, maxAt };
+}
+
+interface RawTurnKeySet {
+  readonly messages: Set<string>;
+  readonly toolCalls: Set<string>;
+  readonly toolResults: Set<string>;
+  readonly subagents: Set<string>;
+  readonly workflows: Set<string>;
+  readonly workflowAgents: Set<string>;
+  readonly summaries: Set<string>;
+}
+
+function createEmptyKeySet(): RawTurnKeySet {
+  return {
+    messages: new Set(),
+    toolCalls: new Set(),
+    toolResults: new Set(),
+    subagents: new Set(),
+    workflows: new Set(),
+    workflowAgents: new Set(),
+    summaries: new Set(),
+  };
+}
+
+function collectRawTurnKeys(turn: UsfTurn, out: RawTurnKeySet): void {
+  const visitRun = (run: UsfRun, inWorkflow: boolean) => {
+    if (run.kind === 'agent') {
+      if (inWorkflow) out.workflowAgents.add(run.id);
+      else out.subagents.add(run.id);
+      visitItems(run.items);
+    } else {
+      out.workflows.add(run.id);
+      for (const agent of run.agents) visitRun(agent, true);
+    }
+  };
+  const visitItems = (items: readonly UsfItem[]) => {
+    for (const item of items) {
+      if (item.type === 'user' || item.type === 'system') {
+        out.messages.add(item.id);
+      } else if (item.type === 'assistant') {
+        out.messages.add(item.id);
+        if (Array.isArray(item.content)) {
+          const hasReasoning = item.content.some((p) => p.type === 'reasoning');
+          const hasOther = item.content.some((p) => p.type !== 'reasoning');
+          if (hasReasoning && hasOther) out.messages.add(`${item.id}:think`);
+          for (const part of item.content) {
+            if (part.type === 'tool_call') {
+              out.toolCalls.add(part.id);
+              if (part.result !== undefined) out.toolResults.add(part.id);
+              for (const r of part.runs ?? []) visitRun(r, false);
+            }
+          }
+        }
+      } else if (item.type === 'summary') {
+        out.summaries.add(item.id);
+      } else if (item.type === 'tool_result') {
+        out.messages.add(`tr:${item.id}`);
+        out.messages.add(item.id);
+        out.toolResults.add(item.id);
+      } else if (item.type === 'run') {
+        visitRun(item.run, false);
+      }
+    }
+  };
+  visitItems(turn.items);
+}
+
+function lastRawCausalItemId(turn: UsfTurn): string | null {
+  let last: string | null = null;
+  for (const item of turn.items) {
+    if (item.type === 'user' || item.type === 'assistant' || item.type === 'system') {
+      last = item.id;
+    }
+  }
+  return last;
+}
+
+function countAgentToolCalls(items: readonly UsfItem[]): number {
+  let count = 0;
+  for (const item of items) {
+    if (item.type === 'assistant' && Array.isArray(item.content)) {
+      for (const part of item.content) {
+        if (part.type === 'tool_call') count++;
+      }
+    }
+  }
+  return count;
+}
+
+interface KeyScoper {
+  scopeMsg(rawId: string, withThinkSuffix?: boolean): string;
+  scopeTool(rawId: string): string;
+  scopeSubagent(rawId: string): string;
+  scopeWorkflow(rawId: string): string;
+  scopeWorkflowAgent(rawId: string): string;
+  scopeSummary(rawId: string): string;
+  resolveExistingMsg(rawId: string): string | null;
+}
+
+function createIdentityScoper(): KeyScoper {
+  return {
+    scopeMsg: (id) => id,
+    scopeTool: (id) => id,
+    scopeSubagent: (id) => id,
+    scopeWorkflow: (id) => id,
+    scopeWorkflowAgent: (id) => id,
+    scopeSummary: (id) => id,
+    resolveExistingMsg: () => null,
+  };
+}
+
+function createDbScoper(st: PreparedStatements, storedSessionId: string, sessionPrefixed: boolean): KeyScoper {
+  const prefix = (rawId: string) => `${storedSessionId}:${rawId}`;
+  const ownedByOther = (stmt: SqliteStatement, key: string): boolean => {
+    const row = stmt.get(key);
+    return row !== undefined && String(row.session_id) !== storedSessionId;
+  };
+  return {
+    scopeMsg(rawId: string, withThinkSuffix = false): string {
+      if (sessionPrefixed) return prefix(rawId);
+      if (ownedByOther(st.msgOwner, rawId)) return prefix(rawId);
+      if (withThinkSuffix && ownedByOther(st.msgOwner, `${rawId}:think`)) return prefix(rawId);
+      return rawId;
+    },
+    scopeTool(rawId: string): string {
+      if (sessionPrefixed) return prefix(rawId);
+      if (ownedByOther(st.tcOwner, rawId) || ownedByOther(st.trOwner, rawId)) return prefix(rawId);
+      return rawId;
+    },
+    scopeSubagent(rawId: string): string {
+      if (sessionPrefixed) return prefix(rawId);
+      return ownedByOther(st.subOwner, rawId) ? prefix(rawId) : rawId;
+    },
+    scopeWorkflow(rawId: string): string {
+      if (sessionPrefixed) return prefix(rawId);
+      return ownedByOther(st.wfOwner, rawId) ? prefix(rawId) : rawId;
+    },
+    scopeWorkflowAgent(rawId: string): string {
+      if (sessionPrefixed) return prefix(rawId);
+      return ownedByOther(st.waOwner, rawId) ? prefix(rawId) : rawId;
+    },
+    scopeSummary(rawId: string): string {
+      if (sessionPrefixed) return prefix(rawId);
+      return ownedByOther(st.sumOwner, rawId) ? prefix(rawId) : rawId;
+    },
+    resolveExistingMsg(rawId: string): string | null {
+      const row = st.findSessionMsg.get(storedSessionId, prefix(rawId), rawId);
+      return row ? String(row.uuid) : null;
+    },
+  };
+}
+
+type ProjectedMessage = MessageRecord & { turn_duration_ms: number | null; attachedThink?: boolean };
+
+interface ProjectedTurnsOutput {
+  readonly messages: ProjectedMessage[];
+  readonly toolCalls: ToolCallRecord[];
+  readonly toolResults: ToolResultRecord[];
+  readonly subagents: SubagentRecord[];
+  readonly workflows: WorkflowRecord[];
+  readonly workflowAgents: WorkflowAgentRecord[];
+  readonly summaries: SummaryRecord[];
+  readonly tailMsgUuid: string | null;
+  readonly tailCwd: string | null;
+}
+
+function projectTurns(
+  turns: readonly UsfTurn[],
+  {
+    storedSessionId,
+    source,
+    textLimit,
+    initialPrevMsgUuid,
+    initialCwd,
+    scoper,
+  }: {
+    storedSessionId: string;
+    source: string;
+    textLimit: number;
+    initialPrevMsgUuid: string | null;
+    initialCwd: string | null;
+    scoper: KeyScoper;
+  },
+): ProjectedTurnsOutput {
+  const messages: ProjectedMessage[] = [];
+  const toolCalls: ToolCallRecord[] = [];
+  const toolResults: ToolResultRecord[] = [];
+  const subagents: SubagentRecord[] = [];
+  const workflows: WorkflowRecord[] = [];
+  const workflowAgents: WorkflowAgentRecord[] = [];
+  const summaries: SummaryRecord[] = [];
+
+  const msgUuidByRawId = new Map<string, string>();
+
+  const projectItemList = (
+    items: readonly UsfItem[],
+    agentId: string | null,
+    startPrevUuid: string | null,
+    startCwd: string | null,
+  ): {
+    prevUuid: string | null;
+    cwd: string | null;
+    turnMainMessages: ProjectedMessage[];
+  } => {
+    let prevUuid = startPrevUuid;
+    let currentCwd = startCwd;
+    const isSidechain: 0 | 1 = agentId === null ? 0 : 1;
+    const turnMainMessages: ProjectedMessage[] = [];
+
+    const resolveParent = (parent: string | null | undefined): string | null => {
+      if (parent === null) return null;
+      if (parent === undefined) return prevUuid;
+      return msgUuidByRawId.get(parent) ?? scoper.resolveExistingMsg(parent) ?? scoper.scopeMsg(parent);
+    };
+
+    const emitAgentRun = (run: UsfAgentRun, parentToolId: string | null, workflowRunId: string | null) => {
+      if (workflowRunId !== null) {
+        const scopedAgentId = scoper.scopeWorkflowAgent(run.id);
+        workflowAgents.push({
+          kind: 'workflow_agent',
+          agent_id: scopedAgentId,
+          run_id: workflowRunId,
+          session_id: storedSessionId,
+          ...(run.name !== undefined ? { agent_type: run.name } : {}),
+          ...(run.description !== undefined ? { description: run.description } : {}),
+          ...(run.phase !== undefined ? { phase: run.phase } : {}),
+          ...(run.label !== undefined ? { label: run.label } : {}),
+          ...(run.model !== undefined ? { model: run.model } : {}),
+          ...(run.status !== undefined ? { state: run.status } : {}),
+          ...(run.duration_ms !== undefined ? { duration_ms: run.duration_ms } : {}),
+          ...(run.tokens !== undefined ? { tokens: run.tokens } : {}),
+          tool_calls: run.tool_calls ?? countAgentToolCalls(run.items),
+        });
+        projectItemList(run.items, scopedAgentId, null, currentCwd);
+      } else {
+        const scopedAgentId = scoper.scopeSubagent(run.id);
+        subagents.push({
+          kind: 'subagent',
+          agent_id: scopedAgentId,
+          session_id: storedSessionId,
+          parent_tool_use_id: parentToolId,
+          agent_type: run.name ?? null,
+          description: run.description ?? null,
+          duration_ms: run.duration_ms ?? null,
+          total_tokens: run.tokens ?? null,
+        });
+        projectItemList(run.items, scopedAgentId, null, currentCwd);
+      }
+    };
+
+    const emitWorkflowRun = (wf: UsfWorkflowRun, parentToolId: string | null, fallbackAt: string | null) => {
+      const scopedRunId = scoper.scopeWorkflow(wf.id);
+      const resultJson = wf.result === undefined
+        ? null
+        : wf.result === null
+          ? 'null'
+          : truncJson(wf.result, textLimit);
+      workflows.push({
+        kind: 'workflow',
+        run_id: scopedRunId,
+        session_id: storedSessionId,
+        parent_tool_use_id: parentToolId,
+        task_id: wf.task_id ?? null,
+        script: wf.script !== undefined ? sliceText(wf.script, textLimit) : null,
+        result_json: resultJson,
+        timestamp: normalizeAt(wf.at) ?? fallbackAt,
+        agent_count: wf.agents.length,
+        duration_ms: wf.duration_ms ?? null,
+        total_tokens: wf.tokens ?? null,
+        status: wf.status ?? null,
+        workflow_name: wf.name ?? null,
+      });
+      for (const agent of wf.agents) {
+        emitAgentRun(agent, null, scopedRunId);
+      }
+    };
+
+    for (const item of items) {
+      const timestamp = normalizeAt(item.at);
+      const visibility = visibilityFromState(item.state);
+
+      if (item.type === 'user') {
+        if (item.cwd) currentCwd = item.cwd;
+        const uuid = scoper.scopeMsg(item.id);
+        const parentUuid = resolveParent(item.parent);
+        const { text, contentType } = projectContentText(item.content, textLimit, false);
+        const msg: ProjectedMessage = {
+          kind: 'message',
+          uuid,
+          session_id: storedSessionId,
+          type: 'user',
+          parent_uuid: parentUuid,
+          timestamp,
+          role: 'user',
+          text,
+          content_type: contentType,
+          is_meta: 0,
+          visibility,
+          model: null,
+          is_sidechain: isSidechain,
+          agent_id: agentId,
+          input_tokens: null,
+          output_tokens: null,
+          cwd: currentCwd,
+          skill: null,
+          turn_duration_ms: null,
+          source,
+          harness_kind: null,
+        };
+        messages.push(msg);
+        if (agentId === null) turnMainMessages.push(msg);
+        msgUuidByRawId.set(item.id, uuid);
+        prevUuid = uuid;
+      } else if (item.type === 'assistant') {
+        if (item.cwd) currentCwd = item.cwd;
+        const parentUuid = resolveParent(item.parent);
+        const inputTokens = inputTokensOf(item.usage);
+        const outputTokens = outputTokensOf(item.usage);
+
+        if (typeof item.content === 'string') {
+          const uuid = scoper.scopeMsg(item.id);
+          const msg: ProjectedMessage = {
+            kind: 'message',
+            uuid,
+            session_id: storedSessionId,
+            type: 'assistant',
+            parent_uuid: parentUuid,
+            timestamp,
+            role: 'assistant',
+            text: sliceText(item.content, textLimit),
+            content_type: 'text',
+            is_meta: 0,
+            visibility,
+            model: item.model ?? null,
+            is_sidechain: isSidechain,
+            agent_id: agentId,
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            cwd: currentCwd,
+            skill: item.skill ?? null,
+            turn_duration_ms: null,
+            source,
+            harness_kind: null,
+          };
+          messages.push(msg);
+          if (agentId === null) turnMainMessages.push(msg);
+          msgUuidByRawId.set(item.id, uuid);
+          prevUuid = uuid;
+        } else {
+          const textParts: string[] = [];
+          const reasoningParts: string[] = [];
+          const calls = [];
+          for (const part of item.content) {
+            if (part.type === 'text') textParts.push(part.text);
+            else if (part.type === 'reasoning') reasoningParts.push(part.text);
+            else if (part.type === 'tool_call') calls.push(part);
+          }
+          const pureReasoning = reasoningParts.length > 0 && textParts.length === 0 && calls.length === 0;
+          const needsThinkRow = reasoningParts.length > 0 && !pureReasoning;
+          const primaryUuid = scoper.scopeMsg(item.id, needsThinkRow);
+
+          const primaryText = pureReasoning
+            ? sliceText(reasoningParts.join('\n\n'), textLimit)
+            : textParts.length > 0
+              ? sliceText(textParts.join('\n'), textLimit)
+              : null;
+          const primaryContentType = pureReasoning
+            ? 'thinking'
+            : textParts.length > 0
+              ? 'text'
+              : 'tool_use';
+
+          const primaryMsg: ProjectedMessage = {
+            kind: 'message',
+            uuid: primaryUuid,
+            session_id: storedSessionId,
+            type: 'assistant',
+            parent_uuid: parentUuid,
+            timestamp,
+            role: 'assistant',
+            text: primaryText,
+            content_type: primaryContentType,
+            is_meta: 0,
+            visibility,
+            model: item.model ?? null,
+            is_sidechain: isSidechain,
+            agent_id: agentId,
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            cwd: currentCwd,
+            skill: item.skill ?? null,
+            turn_duration_ms: null,
+            source,
+            harness_kind: null,
+          };
+          messages.push(primaryMsg);
+          if (agentId === null) turnMainMessages.push(primaryMsg);
+
+          if (needsThinkRow) {
+            messages.push({
+              kind: 'message',
+              uuid: `${primaryUuid}:think`,
+              session_id: storedSessionId,
+              type: 'assistant',
+              parent_uuid: primaryUuid,
+              timestamp,
+              role: 'assistant',
+              text: sliceText(reasoningParts.join('\n\n'), textLimit),
+              content_type: 'thinking',
+              is_meta: 0,
+              visibility,
+              model: item.model ?? null,
+              is_sidechain: isSidechain,
+              agent_id: agentId,
+              input_tokens: null,
+              output_tokens: null,
+              cwd: currentCwd,
+              skill: null,
+              turn_duration_ms: null,
+              source,
+              harness_kind: null,
+              attachedThink: true,
+            });
+          }
+
+          for (const part of calls) {
+            const tcId = scoper.scopeTool(part.id);
+            const inputJson = part.raw === true
+              ? sliceText(String(part.input), textLimit)
+              : part.input === null
+                ? 'null'
+                : truncJson(part.input, textLimit) ?? '{}';
+            toolCalls.push({
+              kind: 'tool_call',
+              id: tcId,
+              message_uuid: primaryUuid,
+              session_id: storedSessionId,
+              name: part.name,
+              presentation: part.skill === true ? 'skill' : 'default',
+              input_json: inputJson,
+              file_path: part.file ?? null,
+            });
+            if (part.result !== undefined) {
+              toolResults.push({
+                kind: 'tool_result',
+                tool_use_id: tcId,
+                message_uuid: primaryUuid,
+                session_id: storedSessionId,
+                content: flattenContentString(part.result.content, textLimit),
+                file_path: part.file ?? null,
+                is_error: part.result.error === true ? 1 : 0,
+              });
+            }
+            for (const run of part.runs ?? []) {
+              if (run.kind === 'agent') emitAgentRun(run, tcId, null);
+              else emitWorkflowRun(run, tcId, timestamp);
+            }
+          }
+
+          msgUuidByRawId.set(item.id, primaryUuid);
+          prevUuid = primaryUuid;
+        }
+      } else if (item.type === 'system') {
+        if (item.cwd) currentCwd = item.cwd;
+        const uuid = scoper.scopeMsg(item.id);
+        const parentUuid = resolveParent(item.parent);
+        const isSkillInstructions = item.kind === 'context' && item.skill !== undefined;
+        const { text, contentType } = projectContentText(item.content, textLimit, isSkillInstructions);
+        const role = item.kind === 'error'
+          ? 'assistant'
+          : item.kind === 'event'
+            ? 'system'
+            : 'user';
+        const harnessKind = (
+          item.kind === 'context'
+            ? isSkillInstructions
+              ? 'skill'
+              : 'reminder'
+            : item.kind === 'event'
+              ? 'notification'
+              : item.kind
+        ) as HarnessKind;
+        const msg: ProjectedMessage = {
+          kind: 'message',
+          uuid,
+          session_id: storedSessionId,
+          type: role,
+          parent_uuid: parentUuid,
+          timestamp,
+          role,
+          text,
+          content_type: contentType,
+          is_meta: item.meta === true ? 1 : 0,
+          visibility,
+          model: item.model ?? null,
+          is_sidechain: isSidechain,
+          agent_id: agentId,
+          input_tokens: inputTokensOf(item.usage),
+          output_tokens: outputTokensOf(item.usage),
+          cwd: currentCwd,
+          skill: item.skill && item.skill.length > 0 ? item.skill : null,
+          turn_duration_ms: null,
+          source,
+          harness_kind: harnessKind,
+        };
+        messages.push(msg);
+        if (agentId === null) turnMainMessages.push(msg);
+        msgUuidByRawId.set(item.id, uuid);
+        prevUuid = uuid;
+      } else if (item.type === 'summary') {
+        summaries.push({
+          kind: 'summary',
+          id: scoper.scopeSummary(item.id),
+          session_id: storedSessionId,
+          timestamp,
+          source: item.kind,
+          content: flattenContentString(item.content, textLimit),
+          visibility,
+          input_tokens: inputTokensOf(item.usage),
+          output_tokens: outputTokensOf(item.usage),
+        });
+      } else if (item.type === 'tool_result') {
+        const tcId = scoper.scopeTool(item.id);
+        const carrierUuid = scoper.scopeMsg(`tr:${item.id}`);
+        const contentStr = flattenContentString(item.content, textLimit);
+        messages.push({
+          kind: 'message',
+          uuid: carrierUuid,
+          session_id: storedSessionId,
+          type: 'user',
+          parent_uuid: prevUuid,
+          timestamp,
+          role: 'user',
+          text: contentStr || null,
+          content_type: 'tool_result',
+          is_meta: 1,
+          visibility,
+          model: null,
+          is_sidechain: isSidechain,
+          agent_id: agentId,
+          input_tokens: null,
+          output_tokens: null,
+          cwd: currentCwd,
+          skill: null,
+          turn_duration_ms: null,
+          source,
+          harness_kind: 'result',
+        });
+        toolResults.push({
+          kind: 'tool_result',
+          tool_use_id: tcId,
+          message_uuid: carrierUuid,
+          session_id: storedSessionId,
+          content: contentStr,
+          file_path: item.file ?? null,
+          is_error: item.error === true ? 1 : 0,
+        });
+      } else if (item.type === 'run') {
+        if (item.run.kind === 'agent') emitAgentRun(item.run, null, null);
+        else emitWorkflowRun(item.run, null, timestamp);
+      }
+    }
+
+    return { prevUuid, cwd: currentCwd, turnMainMessages };
+  };
+
+  let runningPrevUuid = initialPrevMsgUuid;
+  let runningCwd = initialCwd;
+
+  for (const turn of turns) {
+    const res = projectItemList(turn.items, null, runningPrevUuid, runningCwd);
+    runningPrevUuid = res.prevUuid;
+    runningCwd = res.cwd;
+    if (typeof turn.duration_ms === 'number') {
+      const target =
+        [...res.turnMainMessages]
+          .reverse()
+          .find((m) => m.role === 'assistant' && m.visibility === 'visible' && !m.attachedThink)
+        ?? res.turnMainMessages.at(-1);
+      if (target) target.turn_duration_ms = turn.duration_ms;
+    }
+  }
+
+  return {
+    messages,
+    toolCalls,
+    toolResults,
+    subagents,
+    workflows,
+    workflowAgents,
+    summaries,
+    tailMsgUuid: runningPrevUuid,
+    tailCwd: runningCwd,
+  };
+}
+
+function validateEnvelopeAndTurns(envelope: UsfEnvelope): void {
+  if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+    throw new TypeError('persistUsf() requires a UsfEnvelope object');
+  }
+  const session = envelope.session;
+  if (!session || typeof session !== 'object' || Array.isArray(session)) {
+    throw new TypeError('persistUsf() envelope is missing "session"');
+  }
+  if (session.usf !== USF_VERSION) {
+    throw new Error(`Unsupported USF version ${JSON.stringify(session.usf)} (expected ${USF_VERSION})`);
+  }
+  if (typeof session.id !== 'string' || session.id.length === 0) {
+    throw new Error('USF session "id" must be non-empty text');
+  }
+  if (!session.harness || typeof session.harness.name !== 'string' || session.harness.name.length === 0) {
+    throw new Error('USF session "harness.name" must be non-empty text');
+  }
+  if (!Array.isArray(session.turns)) {
+    throw new Error('USF session "turns" must be a list');
+  }
+
+  const fullTurns: UsfTurn[] = [];
+  for (let i = 0; i < session.turns.length; i++) {
+    const entry = session.turns[i];
+    if (isTurnRef(entry)) {
+      const keys = Object.keys(entry);
+      if (keys.length !== 1 || typeof entry.ref !== 'string' || entry.ref.length === 0) {
+        throw new Error(`Invalid USF turn ref at turns[${i}]`);
+      }
+      continue;
+    }
+    const turn = entry as UsfTurn;
+    fullTurns.push(turn);
+    if (i > 0) {
+      const first = Array.isArray(turn.items) ? turn.items[0] : undefined;
+      if (!first || first.type !== 'user' || first.state !== undefined) {
+        throw new Error(
+          `Invalid USF session "${session.id}": turns[${i}]: a turn after the first does not start with an active user submission`,
+        );
+      }
+    }
+  }
+
+  const syntheticSession: UsfSession = {
+    usf: session.usf,
+    id: session.id,
+    harness: session.harness,
+    ...(session.title !== undefined ? { title: session.title } : {}),
+    ...(session.started_by !== undefined ? { started_by: session.started_by } : {}),
+    turns: fullTurns,
+  };
+  const problems = validateUsf(syntheticSession, { profile: 'local', verifyTurnIds: true });
+  if (problems.length > 0) {
+    throw new Error(`Invalid USF session "${session.id}": ${problems[0]}`);
+  }
+}
+
+export function projectUsfRecords(
+  envelope: UsfEnvelope,
+  options: ProjectUsfOptions = {},
+): TranscriptRecord[] {
+  validateEnvelopeAndTurns(envelope);
+  const textLimit = options.textLimit ?? TEXT_LIMIT;
+  const storedSessionId = options.sessionId ?? envelope.session.id;
+  const fullTurns: UsfTurn[] = envelope.session.turns.map((entry, idx) => {
+    if (isTurnRef(entry)) {
+      throw new Error(`projectUsfRecords() requires resolved full UsfTurns, got ref at turns[${idx}]`);
+    }
+    return entry;
+  });
+
+  const source = envelope.session.harness.name;
+  const projected = projectTurns(fullTurns, {
+    storedSessionId,
+    source,
+    textLimit,
+    initialPrevMsgUuid: null,
+    initialCwd: envelope.workspace?.cwd ?? null,
+    scoper: createIdentityScoper(),
+  });
+
+  let startedAt: string | null = null;
+  let endedAt: string | null = null;
+  for (const m of projected.messages) {
+    startedAt = minStr(startedAt, m.timestamp);
+    endedAt = maxStr(endedAt, m.timestamp);
+  }
+  for (const s of projected.summaries) {
+    startedAt = minStr(startedAt, s.timestamp);
+    endedAt = maxStr(endedAt, s.timestamp);
+  }
+  for (const w of projected.workflows) {
+    startedAt = minStr(startedAt, w.timestamp);
+    endedAt = maxStr(endedAt, w.timestamp);
+  }
+
+  const messageCount = projected.messages.filter(
+    (m) => m.agent_id === null && m.visibility === 'visible' && m.is_meta === 0 && !m.attachedThink,
+  ).length;
+
+  const sessionRecord: SessionRecord = {
+    kind: 'session',
+    id: storedSessionId,
+    title: envelope.session.title ?? null,
+    project: envelope.workspace?.project ?? null,
+    started_at: startedAt,
+    ended_at: endedAt,
+    git_branch: envelope.workspace?.branch ?? null,
+    version: envelope.session.harness.version ?? null,
+    message_count: messageCount,
+    countMode: 'total',
+    jsonl_path: envelope.origin?.source_ref ?? '',
+    source,
+    ...(envelope.session.started_by ? { started_by: envelope.session.started_by } : {}),
+  };
+
+  const out: TranscriptRecord[] = [sessionRecord];
+  for (const msg of projected.messages) {
+    const { turn_duration_ms, attachedThink: _attached, ...msgRecord } = msg;
+    out.push(msgRecord);
+    if (turn_duration_ms !== null) {
+      out.push({ kind: 'message-turn-duration', uuid: msg.uuid, turn_duration_ms });
+    }
+  }
+  out.push(
+    ...projected.toolCalls,
+    ...projected.toolResults,
+    ...projected.subagents,
+    ...projected.workflows,
+    ...projected.workflowAgents,
+    ...projected.summaries,
+  );
+  return out;
+}
+
+function resolveCollisionScopedSessionId(
+  st: PreparedStatements,
+  envelope: UsfEnvelope,
+): {
+  storedSessionId: string;
+  sessionPrefixed: boolean;
+  takingOverLocalSession: boolean;
+  prevSession: SqliteRow | undefined;
+  prevUsf: SqliteRow | undefined;
+} {
+  const rawId = envelope.session.id;
+  const source = envelope.session.harness.name;
+  const machineId = envelope.origin?.machine_id ?? null;
+  const sourceRef = envelope.origin?.source_ref ?? null;
+  const firstEntry = envelope.session.turns[0];
+  const incomingFirstTurnId = firstEntry === undefined
+    ? null
+    : isTurnRef(firstEntry)
+      ? firstEntry.ref
+      : firstEntry.id;
+
+  const prevRaw = st.getSession.get(rawId);
+  const prevRawUsf = st.getUsfSession.get(rawId);
+
+  if (prevRaw === undefined) {
+    return {
+      storedSessionId: rawId,
+      sessionPrefixed: false,
+      takingOverLocalSession: false,
+      prevSession: undefined,
+      prevUsf: prevRawUsf,
+    };
+  }
+
+  const prevSource = typeof prevRaw.source === 'string' && prevRaw.source.length > 0 ? prevRaw.source : 'claude';
+  if (prevRawUsf !== undefined) {
+    let prevFirstTurnId: string | null = null;
+    try {
+      const parsed = JSON.parse(String(prevRawUsf.turn_ids_json));
+      if (Array.isArray(parsed) && typeof parsed[0] === 'string') prevFirstTurnId = parsed[0];
+    } catch {
+      prevFirstTurnId = null;
+    }
+    const prevMachine = typeof prevRaw.machine_id === 'string' && prevRaw.machine_id.length > 0
+      ? prevRaw.machine_id
+      : null;
+    const sameLogicalSession =
+      prevSource === source
+      && (
+        prevMachine === null
+        || machineId === null
+        || prevMachine === machineId
+        || (prevFirstTurnId !== null && prevFirstTurnId === incomingFirstTurnId)
+      );
+    if (sameLogicalSession) {
+      return {
+        storedSessionId: rawId,
+        sessionPrefixed: false,
+        takingOverLocalSession: false,
+        prevSession: prevRaw,
+        prevUsf: prevRawUsf,
+      };
+    }
+  } else {
+    const prevJsonlPath = typeof prevRaw.jsonl_path === 'string' ? prevRaw.jsonl_path : '';
+    const sameLocalTranscript =
+      prevSource === source
+      && (machineId === null || (sourceRef !== null && sourceRef.length > 0 && prevJsonlPath === sourceRef));
+    if (sameLocalTranscript) {
+      return {
+        storedSessionId: rawId,
+        sessionPrefixed: false,
+        takingOverLocalSession: true,
+        prevSession: prevRaw,
+        prevUsf: undefined,
+      };
+    }
+  }
+
+  const scopePrefix = machineId && machineId.length > 0 ? machineId : source;
+  const scopedId = `${scopePrefix}:${rawId}`;
+  return {
+    storedSessionId: scopedId,
+    sessionPrefixed: true,
+    takingOverLocalSession: false,
+    prevSession: st.getSession.get(scopedId),
+    prevUsf: st.getUsfSession.get(scopedId),
+  };
+}
+
+function writeProjectedRows(st: PreparedStatements, projected: ProjectedTurnsOutput): void {
+  for (const r of projected.messages) {
+    st.upsertMsg.run(
+      r.uuid,
+      r.session_id,
+      r.type,
+      r.parent_uuid,
+      r.timestamp,
+      r.role,
+      r.text,
+      r.content_type,
+      r.is_meta,
+      r.visibility,
+      r.model,
+      r.is_sidechain,
+      r.agent_id,
+      r.input_tokens,
+      r.output_tokens,
+      r.cwd,
+      r.skill,
+      r.turn_duration_ms,
+      r.source,
+      r.harness_kind ?? null,
+    );
+  }
+  for (const tc of projected.toolCalls) {
+    st.upsertTc.run(tc.id, tc.message_uuid, tc.session_id, tc.name, tc.presentation, tc.input_json, tc.file_path);
+  }
+  for (const tr of projected.toolResults) {
+    st.upsertTr.run(tr.tool_use_id, tr.message_uuid, tr.session_id, tr.content, tr.file_path, tr.is_error);
+  }
+  for (const sub of projected.subagents) {
+    st.upsertSub.run(
+      sub.agent_id,
+      sub.session_id,
+      sub.parent_tool_use_id ?? null,
+      sub.agent_type ?? null,
+      sub.description ?? null,
+      sub.duration_ms ?? null,
+      sub.total_tokens ?? null,
+    );
+  }
+  for (const wf of projected.workflows) {
+    st.upsertWf.run(
+      wf.run_id,
+      wf.session_id,
+      wf.parent_tool_use_id ?? null,
+      wf.task_id,
+      wf.script,
+      wf.result_json,
+      wf.timestamp,
+      wf.agent_count,
+      wf.duration_ms,
+      wf.total_tokens,
+      wf.status,
+      wf.workflow_name,
+    );
+  }
+  for (const wa of projected.workflowAgents) {
+    st.upsertWa.run(
+      wa.agent_id,
+      wa.run_id,
+      wa.session_id,
+      wa.agent_type ?? null,
+      wa.description ?? null,
+      wa.phase ?? null,
+      wa.label ?? null,
+      wa.model ?? null,
+      wa.state ?? null,
+      wa.duration_ms ?? null,
+      wa.tokens ?? null,
+      wa.tool_calls ?? null,
+    );
+  }
+  for (const sum of projected.summaries) {
+    st.upsertSum.run(
+      sum.id,
+      sum.session_id,
+      sum.timestamp,
+      sum.source,
+      sum.content,
+      sum.visibility ?? 'visible',
+      sum.input_tokens ?? null,
+      sum.output_tokens ?? null,
+    );
+  }
+}
+
+export function persistUsf(
+  db: SqliteDb,
+  envelope: UsfEnvelope,
+  options: PersistUsfOptions = {},
+): PersistUsfResult {
+  validateEnvelopeAndTurns(envelope);
+  const textLimit = options.textLimit ?? TEXT_LIMIT;
+  const codec: UsfCompressionCodec = options.codec ?? 'deflate';
+  const storeTurns = options.storeTurns !== false;
+  const st = getStatements(db);
+
+  return runInWriteTx(db, `persistUsf:${envelope.session.id}`, () => {
+    const {
+      storedSessionId,
+      sessionPrefixed,
+      takingOverLocalSession,
+      prevSession,
+      prevUsf,
+    } = resolveCollisionScopedSessionId(st, envelope);
+
+    const prevTurnIds: string[] = prevUsf
+      ? (JSON.parse(String(prevUsf.turn_ids_json)) as string[])
+      : [];
+    const prevTurnsStored = prevUsf ? Number(prevUsf.turns_stored) === 1 : storeTurns;
+
+    const nextTurnIds = envelope.session.turns.map((entry) =>
+      isTurnRef(entry) ? entry.ref : entry.id,
+    );
+
+    let commonPrefixLen = 0;
+    const minLen = Math.min(prevTurnIds.length, nextTurnIds.length);
+    while (commonPrefixLen < minLen && prevTurnIds[commonPrefixLen] === nextTurnIds[commonPrefixLen]) {
+      commonPrefixLen++;
+    }
+
+    // Verify all { ref } entries before performing any mutation.
+    const missingRefs: string[] = [];
+    const seenMissing = new Set<string>();
+    for (let i = 0; i < envelope.session.turns.length; i++) {
+      const entry = envelope.session.turns[i];
+      if (!isTurnRef(entry)) continue;
+      if (storeTurns) {
+        if (!st.hasUsfTurn.get(storedSessionId, entry.ref) && !seenMissing.has(entry.ref)) {
+          seenMissing.add(entry.ref);
+          missingRefs.push(entry.ref);
+        }
+      } else if (i >= commonPrefixLen || prevTurnsStored) {
+        if (!st.hasUsfTurn.get(storedSessionId, entry.ref) && !seenMissing.has(entry.ref)) {
+          seenMissing.add(entry.ref);
+          missingRefs.push(entry.ref);
+        }
+      }
+    }
+    if (missingRefs.length > 0) {
+      return {
+        ok: false,
+        reason: 'missing_turn_refs',
+        sessionId: storedSessionId,
+        missingTurnRefs: missingRefs,
+      };
+    }
+
+    if (takingOverLocalSession) {
+      st.clearTr.run(storedSessionId);
+      st.clearTc.run(storedSessionId);
+      st.clearMsg.run(storedSessionId, storedSessionId);
+      st.clearSub.run(storedSessionId, storedSessionId);
+      st.clearWa.run(storedSessionId);
+      st.clearWf.run(storedSessionId);
+      st.clearSum.run(storedSessionId);
+    }
+
+    const scoper = createDbScoper(st, storedSessionId, sessionPrefixed);
+    const source = envelope.session.harness.name;
+    const prevTurnIdSet = new Set(prevTurnIds);
+    const nextTurnIdSet = new Set(nextTurnIds);
+    const isFastAppend =
+      !takingOverLocalSession
+      && commonPrefixLen === prevTurnIds.length
+      && !(storeTurns && !prevTurnsStored && prevTurnIds.length > 0);
+
+    let tailMsgUuid: string | null;
+    let tailCwd: string | null;
+    let turnsWritten = 0;
+    let turnsReused: number;
+    let turnsDeleted = 0;
+
+    if (isFastAppend) {
+      const initialPrevMsgUuid = prevTurnIds.length > 0 && prevUsf
+        ? (typeof prevUsf.tail_msg_uuid === 'string' ? prevUsf.tail_msg_uuid : null)
+        : null;
+      const initialCwd = prevTurnIds.length > 0 && prevUsf
+        ? (typeof prevUsf.tail_cwd === 'string' ? prevUsf.tail_cwd : envelope.workspace?.cwd ?? null)
+        : (envelope.workspace?.cwd ?? null);
+
+      const suffixTurns: UsfTurn[] = envelope.session.turns.slice(commonPrefixLen).map((entry) => {
+        if (!isTurnRef(entry)) return entry;
+        const row = st.getUsfTurn.get(storedSessionId, entry.ref);
+        if (!row) throw new Error(`Missing USF turn payload "${entry.ref}"`);
+        return decodeUsfTurnPayload(
+          row.payload as Uint8Array,
+          String(row.codec) as UsfCompressionCodec,
+        );
+      });
+
+      turnsReused = commonPrefixLen;
+      for (const turn of suffixTurns) {
+        if (storeTurns) {
+          const alreadyStored = Boolean(st.hasUsfTurn.get(storedSessionId, turn.id));
+          if (!alreadyStored) {
+            const { minAt, maxAt } = computeTurnTimeSpan(turn);
+            const payload = encodeUsfTurnPayload(turn, codec);
+            st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            turnsWritten++;
+          } else {
+            turnsReused++;
+          }
+        } else if (prevTurnIdSet.has(turn.id)) {
+          turnsReused++;
+        } else {
+          turnsWritten++;
+        }
+      }
+
+      if (suffixTurns.length === 0 && prevTurnIds.length > 0) {
+        tailMsgUuid = initialPrevMsgUuid;
+        tailCwd = initialCwd;
+      } else {
+        const projected = projectTurns(suffixTurns, {
+          storedSessionId,
+          source,
+          textLimit,
+          initialPrevMsgUuid,
+          initialCwd,
+          scoper,
+        });
+        writeProjectedRows(st, projected);
+        tailMsgUuid = projected.tailMsgUuid;
+        tailCwd = projected.tailCwd;
+      }
+    } else {
+      // Replace / rewind / storeTurns mode transition path.
+      const droppedTurnIds = prevTurnIds.filter((id) => !nextTurnIdSet.has(id));
+      turnsDeleted = droppedTurnIds.length;
+
+      const decodeStoredTurn = (turnId: string): UsfTurn | null => {
+        const row = st.getUsfTurn.get(storedSessionId, turnId);
+        if (!row) return null;
+        return decodeUsfTurnPayload(
+          row.payload as Uint8Array,
+          String(row.codec) as UsfCompressionCodec,
+        );
+      };
+
+      const effectivePrefix = storeTurns && !prevTurnsStored ? 0 : commonPrefixLen;
+
+      // Recover causal boundary at effectivePrefix - 1 by inflating at most the last causal prefix turn.
+      let boundaryPrevMsgUuid: string | null = null;
+      let boundaryCwd: string | null = envelope.workspace?.cwd ?? null;
+      if (effectivePrefix > 0 && prevTurnsStored) {
+        for (let idx = effectivePrefix - 1; idx >= 0; idx--) {
+          const prefixTurn = decodeStoredTurn(prevTurnIds[idx]);
+          if (!prefixTurn) break;
+          const rawCausalId = lastRawCausalItemId(prefixTurn);
+          if (rawCausalId !== null) {
+            const found = st.findSessionMsg.get(storedSessionId, `${storedSessionId}:${rawCausalId}`, rawCausalId);
+            if (found) {
+              boundaryPrevMsgUuid = String(found.uuid);
+              boundaryCwd = typeof found.cwd === 'string' ? found.cwd : boundaryCwd;
+            }
+            break;
+          }
+        }
+      } else if (effectivePrefix > 0 && !prevTurnsStored) {
+        // Without stored turn blobs, only full-session replacement (effectivePrefix reset to 0) can run if suffix doesn't cover all turns.
+      }
+
+      const startIdx = !prevTurnsStored && effectivePrefix < prevTurnIds.length ? 0 : effectivePrefix;
+      if (startIdx === 0) {
+        boundaryPrevMsgUuid = null;
+        boundaryCwd = envelope.workspace?.cwd ?? null;
+      }
+
+      const suffixTurns: UsfTurn[] = envelope.session.turns.slice(startIdx).map((entry) => {
+        if (!isTurnRef(entry)) return entry;
+        const decoded = decodeStoredTurn(entry.ref);
+        if (!decoded) throw new Error(`Cannot decode USF turn ref "${entry.ref}" during replace`);
+        return decoded;
+      });
+
+      const projected = projectTurns(suffixTurns, {
+        storedSessionId,
+        source,
+        textLimit,
+        initialPrevMsgUuid: boundaryPrevMsgUuid,
+        initialCwd: boundaryCwd,
+        scoper,
+      });
+
+      if (!prevTurnsStored && startIdx === 0) {
+        // Previous state stored no turn blobs; wipe session child tables and write fresh projection.
+        st.clearTr.run(storedSessionId);
+        st.clearTc.run(storedSessionId);
+        st.clearMsg.run(storedSessionId, storedSessionId);
+        st.clearSub.run(storedSessionId, storedSessionId);
+        st.clearWa.run(storedSessionId);
+        st.clearWf.run(storedSessionId);
+        st.clearSum.run(storedSessionId);
+      } else if (droppedTurnIds.length > 0) {
+        const droppedKeys = createEmptyKeySet();
+        for (const droppedId of droppedTurnIds) {
+          const decoded = decodeStoredTurn(droppedId);
+          if (decoded) collectRawTurnKeys(decoded, droppedKeys);
+          st.deleteUsfTurn.run(storedSessionId, droppedId);
+        }
+
+        // Subtract any keys still produced by the new suffix turns (or surviving prefix subagents/workflows).
+        const liveMsgUuids = new Set(projected.messages.map((m) => m.uuid));
+        const liveTcIds = new Set(projected.toolCalls.map((t) => t.id));
+        const liveTrIds = new Set(projected.toolResults.map((t) => t.tool_use_id));
+        const liveSubIds = new Set(projected.subagents.map((s) => s.agent_id));
+        const liveWfIds = new Set(projected.workflows.map((w) => w.run_id));
+        const liveWaIds = new Set(projected.workflowAgents.map((w) => w.agent_id));
+        const liveSumIds = new Set(projected.summaries.map((s) => s.id));
+
+        if (
+          startIdx > 0
+          && (droppedKeys.subagents.size > 0 || droppedKeys.workflows.size > 0 || droppedKeys.workflowAgents.size > 0)
+        ) {
+          const prefixKeys = createEmptyKeySet();
+          for (let i = 0; i < startIdx; i++) {
+            const pt = decodeStoredTurn(nextTurnIds[i]);
+            if (pt) collectRawTurnKeys(pt, prefixKeys);
+          }
+          for (const k of prefixKeys.subagents) {
+            liveSubIds.add(k);
+            liveSubIds.add(`${storedSessionId}:${k}`);
+          }
+          for (const k of prefixKeys.workflows) {
+            liveWfIds.add(k);
+            liveWfIds.add(`${storedSessionId}:${k}`);
+          }
+          for (const k of prefixKeys.workflowAgents) {
+            liveWaIds.add(k);
+            liveWaIds.add(`${storedSessionId}:${k}`);
+          }
+        }
+
+        const deleteScopedCandidates = (
+          rawKeys: Set<string>,
+          liveSet: Set<string>,
+          delStmt: SqliteStatement,
+        ) => {
+          for (const rawKey of rawKeys) {
+            for (const candidate of [rawKey, `${storedSessionId}:${rawKey}`]) {
+              if (!liveSet.has(candidate)) {
+                delStmt.run(storedSessionId, candidate);
+              }
+            }
+          }
+        };
+
+        deleteScopedCandidates(droppedKeys.toolResults, liveTrIds, st.delTr);
+        deleteScopedCandidates(droppedKeys.toolCalls, liveTcIds, st.delTc);
+        deleteScopedCandidates(droppedKeys.messages, liveMsgUuids, st.delMsg);
+        deleteScopedCandidates(droppedKeys.subagents, liveSubIds, st.delSub);
+        deleteScopedCandidates(droppedKeys.workflowAgents, liveWaIds, st.delWa);
+        deleteScopedCandidates(droppedKeys.workflows, liveWfIds, st.delWf);
+        deleteScopedCandidates(droppedKeys.summaries, liveSumIds, st.delSum);
+      }
+
+      turnsReused = startIdx;
+      if (storeTurns) {
+        for (const turn of suffixTurns) {
+          const existed = Boolean(st.hasUsfTurn.get(storedSessionId, turn.id));
+          if (!existed) {
+            const { minAt, maxAt } = computeTurnTimeSpan(turn);
+            const payload = encodeUsfTurnPayload(turn, codec);
+            st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            turnsWritten++;
+          } else {
+            turnsReused++;
+          }
+        }
+      } else {
+        st.deleteAllUsfTurns.run(storedSessionId);
+        for (const turn of suffixTurns) {
+          if (prevTurnIdSet.has(turn.id)) turnsReused++;
+          else turnsWritten++;
+        }
+      }
+
+      writeProjectedRows(st, projected);
+      tailMsgUuid = projected.tailMsgUuid;
+      tailCwd = projected.tailCwd;
+    }
+
+    st.upsertUsfSession.run(
+      storedSessionId,
+      storeTurns ? 1 : 0,
+      JSON.stringify(nextTurnIds),
+      tailMsgUuid,
+      tailCwd,
+    );
+
+    const msgBounds = st.msgTimeBounds.get(storedSessionId);
+    const sumBounds = st.sumTimeBounds.get(storedSessionId);
+    const wfBounds = st.wfTimeBounds.get(storedSessionId);
+    const startedAt = minStr(
+      minStr((msgBounds?.min_ts as string | null) ?? null, (sumBounds?.min_ts as string | null) ?? null),
+      (wfBounds?.min_ts as string | null) ?? null,
+    );
+    const endedAt = maxStr(
+      maxStr((msgBounds?.max_ts as string | null) ?? null, (sumBounds?.max_ts as string | null) ?? null),
+      (wfBounds?.max_ts as string | null) ?? null,
+    );
+    const messageCount = Number(st.countMainVisible.get(storedSessionId)?.n ?? 0);
+
+    const project = envelope.workspace?.project
+      ?? (typeof prevSession?.project === 'string' ? prevSession.project : null);
+    const cwds = st.sessionCwds.all(storedSessionId).map((r) => String(r.cwd));
+    const inferredPath = inferProjectPath(project, cwds);
+    const projectPath = inferredPath
+      ?? envelope.workspace?.cwd
+      ?? (typeof prevSession?.project_path === 'string' ? prevSession.project_path : null);
+
+    st.upsertSession.run(
+      storedSessionId,
+      envelope.session.title ?? (typeof prevSession?.title === 'string' ? prevSession.title : null),
+      project,
+      projectPath,
+      startedAt,
+      endedAt,
+      envelope.workspace?.branch
+        ?? (typeof prevSession?.git_branch === 'string' ? prevSession.git_branch : null),
+      envelope.session.harness.version
+        ?? (typeof prevSession?.version === 'string' ? prevSession.version : null),
+      messageCount,
+      envelope.origin?.source_ref
+        ?? (typeof prevSession?.jsonl_path === 'string' ? prevSession.jsonl_path : ''),
+      source,
+      envelope.session.started_by ?? null,
+      envelope.origin?.machine_id
+        ?? (typeof prevSession?.machine_id === 'string' ? prevSession.machine_id : null),
+      envelope.origin?.machine_name
+        ?? (typeof prevSession?.machine_name === 'string' ? prevSession.machine_name : null),
+      envelope.workspace?.repo
+        ?? (typeof prevSession?.repo === 'string' ? prevSession.repo : null),
+    );
+
+    return {
+      ok: true,
+      sessionId: storedSessionId,
+      turnsTotal: nextTurnIds.length,
+      turnsWritten,
+      turnsReused,
+      turnsDeleted,
+    };
+  });
+}
+
+export function retractUsfSession(
+  db: SqliteDb,
+  target: { readonly sessionId: string; readonly machineId?: string; readonly source?: string },
+): boolean {
+  const st = getStatements(db);
+  return runInWriteTx(db, `retractUsfSession:${target.sessionId}`, () => {
+    const candidates: string[] = [target.sessionId];
+    const scopePrefix = target.machineId ?? target.source;
+    if (scopePrefix) {
+      const scoped = `${scopePrefix}:${target.sessionId}`;
+      if (scoped !== target.sessionId) candidates.push(scoped);
+    }
+
+    for (const candidate of candidates) {
+      if (!st.getUsfSession.get(candidate)) continue;
+      const ses = st.getSession.get(candidate);
+      if (ses) {
+        if (
+          target.machineId !== undefined
+          && typeof ses.machine_id === 'string'
+          && ses.machine_id.length > 0
+          && ses.machine_id !== target.machineId
+        ) {
+          continue;
+        }
+        if (
+          target.source !== undefined
+          && typeof ses.source === 'string'
+          && ses.source.length > 0
+          && ses.source !== target.source
+        ) {
+          continue;
+        }
+      }
+      deleteSession(db, candidate);
+      return true;
+    }
+    return false;
+  });
+}

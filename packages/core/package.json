@@ -11,6 +11,7 @@
     "./index-finalize": "./dist/index-finalize.js",
     "./parsing": "./dist/parsing.js",
     "./persist": "./dist/persist.js",
+    "./persist-usf": "./dist/persist-usf.js",
     "./provider-indexing": "./dist/provider-indexing.js",
     "./session-detail": "./dist/session-detail.js",
     "./providers/claude": "./dist/providers/claude.js",

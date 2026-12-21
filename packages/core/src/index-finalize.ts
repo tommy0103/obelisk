@@ -62,8 +62,15 @@ export function refreshSessionProjectPaths(
   { recompute = false }: { recompute?: boolean } = {},
 ): void {
   let sessions: SqliteRow[];
+  const hasUsfSessions = Boolean(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usf_sessions'").get(),
+  );
   if (sessionIds === null) {
-    sessions = db.prepare('SELECT id, project FROM sessions').all();
+    sessions = db.prepare(
+      hasUsfSessions
+        ? 'SELECT id, project FROM sessions WHERE id NOT IN (SELECT session_id FROM usf_sessions)'
+        : 'SELECT id, project FROM sessions',
+    ).all();
   } else {
     const sessionById = db.prepare(
       recompute
@@ -215,10 +222,15 @@ export function backfillSessionTitles(db: SqliteDb): number {
  * Returns the number of sessions whose retained metadata changed.
  */
 export function repairOrphanedSessionMetadata(db: SqliteDb, familySessionIds: Iterable<string> = []): number {
+  const hasUsfSessions = Boolean(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usf_sessions'").get(),
+  );
+  const usfExclusion = hasUsfSessions ? 'AND s.id NOT IN (SELECT session_id FROM usf_sessions)' : '';
   const sessions = db.prepare(`
     SELECT s.id, s.jsonl_path, s.message_count, s.started_at, s.ended_at FROM sessions s
     WHERE COALESCE(s.source, 'claude') = 'claude'
       AND s.jsonl_path IS NOT NULL AND s.jsonl_path <> ''
+      ${usfExclusion}
       AND s.id IN (SELECT m.session_id FROM messages m INDEXED BY idx_messages_agent
                    WHERE m.agent_id IS NOT NULL)
   `).all();
@@ -227,10 +239,12 @@ export function repairOrphanedSessionMetadata(db: SqliteDb, familySessionIds: It
   // still contribute to its count. Keep that source evidence in the plan,
   // rather than interpreting provider-private paths or cursors here.
   const knownIds = new Set(sessions.map(session => String(session.id)));
+  const familyUsfExclusion = hasUsfSessions ? 'AND id NOT IN (SELECT session_id FROM usf_sessions)' : '';
   const familySession = db.prepare(`
     SELECT id, jsonl_path, message_count, started_at, ended_at FROM sessions
     WHERE id = ? AND COALESCE(source, 'claude') = 'claude'
       AND jsonl_path IS NOT NULL AND jsonl_path <> ''
+      ${familyUsfExclusion}
   `);
   for (const id of familySessionIds) {
     if (knownIds.has(id)) continue;

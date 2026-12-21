@@ -49,6 +49,12 @@ test('build:core emits an importable package with its schema resource', async ()
 
   const usf = await import('@obelisk/core/usf');
   const usfCodec = await import('@obelisk/core/usf-codec');
+  const persistUsfMod = await import('@obelisk/core/persist-usf');
+  assert.equal(typeof persistUsfMod.persistUsf, 'function');
+  assert.equal(typeof persistUsfMod.retractUsfSession, 'function');
+  assert.equal(typeof persistUsfMod.projectUsfRecords, 'function');
+  assert.equal(typeof usf.persistUsf, 'function');
+  assert.equal(typeof core.persistUsf, 'function');
   const assembled = usf.assembleUsf([{
     kind: 'message', uuid: 'package-usf', session_id: 'package-session', role: 'user',
     timestamp: null, text: 'hello', visibility: 'visible', source: 'test',
