@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
 
 import { createCodexParseMetrics, createCodexProvider, parse } from '../packages/core/src/providers/codex.ts';
 import { assertHarnessConformance } from './harness-conformance.mjs';
@@ -630,8 +631,13 @@ test('codex cursor keeps dedup state bounded without missing a distant cross-bou
   const state = cursorState(first.ret);
 
   assert.equal(state.v, 4);
-  assert.equal(Buffer.from(state.eventMessageBloom, 'base64url').length, 32 * 1024);
-  assert.equal(Buffer.from(state.responseMessageBloom, 'base64url').length, 32 * 1024);
+  const decodeTestBloom = (raw) => (raw.startsWith('z:')
+    ? inflateSync(Buffer.from(raw.slice(2), 'base64url'))
+    : Buffer.from(raw, 'base64url'));
+  assert.equal(decodeTestBloom(state.eventMessageBloom).length, 32 * 1024);
+  assert.equal(decodeTestBloom(state.responseMessageBloom).length, 32 * 1024);
+  assert.ok(state.eventMessageBloom.startsWith('z:'), 'sparse bloom filter is stored in compact zlib-deflated form');
+  assert.ok(state.eventMessageBloom.length < 256, `sparse bloom stayed small (${state.eventMessageBloom.length} chars)`);
   assert.equal('eventMessageKeys' in state, false);
   assert.equal('responseMessageKeys' in state, false);
   assert.ok(first.ret.length < 130_000, `cursor grew to ${first.ret.length} bytes`);
@@ -2088,4 +2094,92 @@ test('codex parse() hides inherited parent history in forked subagents, ignores 
   assert.equal(cursorState(v6Upgraded.ret).forkedSubagentV1, true, 'upgraded v7 cursor carries forkedSubagentV1: true');
   const upgradedSub = v6Upgraded.values.find(r => r.kind === 'subagent');
   assert.equal(upgradedSub?.duration_ms, 244_000, 'upgraded snapshot repairs poisoned v6 startedAt instead of preserving 17h duration');
+});
+
+test('codex v4 compact z: bloom cursors shrink dramatically, decode legacy raw base64url cursors, and reject corrupt/oversized payloads', () => {
+  const path = writeFixture([
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META },
+    ...Array.from({ length: 30 }, (_, index) => ({
+      type: 'event_msg',
+      timestamp: `2026-06-10T10:00:${String(index + 1).padStart(2, '0')}Z`,
+      payload: { type: index % 2 === 0 ? 'user_message' : 'agent_message', message: `turn ${index}` },
+    })),
+  ]);
+  const first = drain(parse({ key: path, sessionId: '' }, null));
+  const state = cursorState(first.ret);
+  assert.ok(state.eventMessageBloom.startsWith('z:'), 'sparse event bloom is compressed');
+  assert.ok(state.responseMessageBloom.startsWith('z:'), 'empty response bloom is compressed');
+  assert.ok(state.eventMessageBloom.length < 2048, `compressed event bloom stayed compact (got ${state.eventMessageBloom.length} bytes)`);
+  assert.ok(state.responseMessageBloom.length < 256, `compressed empty response bloom stayed compact (got ${state.responseMessageBloom.length} bytes)`);
+  assert.ok(first.ret.length < 6144, `typical 30-message cursor stayed compact (got ${first.ret.length} bytes)`);
+
+  // Backward compatibility: a legacy cursor with raw 32 KiB base64url bloom filters still resumes appends.
+  const decodeTestBloom = (raw) => (raw.startsWith('z:')
+    ? inflateSync(Buffer.from(raw.slice(2), 'base64url'))
+    : Buffer.from(raw, 'base64url'));
+  const legacyState = {
+    ...state,
+    eventMessageBloom: decodeTestBloom(state.eventMessageBloom).toString('base64url'),
+    responseMessageBloom: decodeTestBloom(state.responseMessageBloom).toString('base64url'),
+  };
+  const prefix = first.ret.split(':', 5).join(':');
+  const legacyCursor = `${prefix}:${Buffer.from(JSON.stringify(legacyState)).toString('base64url')}`;
+  assert.ok(legacyCursor.length > 100_000, 'legacy raw cursor exceeds 100 KB');
+
+  appendFileSync(path, `${JSON.stringify({
+    type: 'event_msg', timestamp: '2026-06-10T10:01:00Z', payload: { type: 'agent_message', message: 'resumed from legacy' },
+  })}\n`);
+  const metrics = createCodexParseMetrics();
+  const resumed = drain(parse({ key: path, sessionId: '' }, legacyCursor, metrics));
+  assert.notEqual(metrics.plan, 'snapshot', 'legacy raw-bloom cursor resumes incrementally without snapshot replay');
+  assert.ok(resumed.values.some(r => r.kind === 'message' && r.text === 'resumed from legacy'));
+  assert.ok(resumed.ret.length < 6144, 'resumed cursor re-encodes into compact z: form');
+
+  // Corrupt, Adler-32-tampered, trailing-garbage, or oversized (decompression-bomb & empty-stored-block bomb) z: bloom payloads fail closed to snapshot replay.
+  const validZlib = deflateSync(Buffer.alloc(32 * 1024));
+  const flippedChecksum = Buffer.from(validZlib);
+  flippedChecksum[flippedChecksum.length - 1] ^= 0x01;
+  const trailingGarbage = Buffer.concat([validZlib, Buffer.from([0x00, 0x01])]);
+  const bomb = deflateSync(Buffer.alloc(32 * 1024 + 64));
+  // Valid zlib stream padded with RFC-1951 empty stored blocks (00 00 00 ff ff)
+  // that still inflates to exact 32 KiB zeros but exceeds raw base64url length.
+  const emptyStoredBlock = Buffer.from([0x00, 0x00, 0x00, 0xff, 0xff]);
+  const zeroRawDeflate = deflateRawSync(Buffer.alloc(32 * 1024));
+  const emptyBlockBombZlib = Buffer.concat([
+    validZlib.subarray(0, 2),
+    ...Array.from({ length: 7000 }, () => emptyStoredBlock),
+    zeroRawDeflate,
+    validZlib.subarray(validZlib.length - 4),
+  ]);
+  assert.equal(inflateSync(emptyBlockBombZlib).length, 32 * 1024, 'fixture is a valid 32 KiB zlib stream');
+  assert.ok(`z:${emptyBlockBombZlib.toString('base64url')}`.length >= 43_691, 'fixture exceeds raw base64url bound');
+  for (const badBloom of [
+    'z:',
+    'z:not!base64',
+    `z:${Buffer.from('not-deflate').toString('base64url')}`,
+    `z:${deflateSync(Buffer.alloc(16)).toString('base64url')}`,
+    `z:${flippedChecksum.toString('base64url')}`,
+    `z:${trailingGarbage.toString('base64url')}`,
+    `z:${bomb.toString('base64url')}`,
+    `z:${emptyBlockBombZlib.toString('base64url')}`,
+  ]) {
+    const badCursor = `${prefix}:${Buffer.from(JSON.stringify({ ...state, eventMessageBloom: badBloom })).toString('base64url')}`;
+    const badMetrics = createCodexParseMetrics();
+    const fallback = drain(parse({ key: path, sessionId: '' }, badCursor, badMetrics));
+    assert.equal(badMetrics.plan, 'snapshot', `bad bloom ${badBloom.slice(0, 12)} must fall back to snapshot`);
+    assert.equal(fallback.values[0].kind, 'delete-session');
+  }
+
+  // Reusing the empty-bloom fast-path across multiple appends must never alias a shared mutable Buffer.
+  const pathA = writeFixture([{ type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META }]);
+  const pathB = writeFixture([{ type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META }]);
+  const initA = drain(parse({ key: pathA, sessionId: '' }, null));
+  const initB = drain(parse({ key: pathB, sessionId: '' }, null));
+  appendFileSync(pathA, `${JSON.stringify({
+    type: 'event_msg', timestamp: '2026-06-10T10:01:00Z', payload: { type: 'agent_message', message: 'only in A' },
+  })}\n`);
+  const afterA = drain(parse({ key: pathA, sessionId: '' }, initA.ret));
+  const afterB = drain(parse({ key: pathB, sessionId: '' }, initB.ret));
+  assert.notEqual(cursorState(afterA.ret).eventMessageBloom, cursorState(initB.ret).eventMessageBloom);
+  assert.equal(cursorState(afterB.ret).eventMessageBloom, cursorState(initB.ret).eventMessageBloom);
 });
