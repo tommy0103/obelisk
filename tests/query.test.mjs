@@ -21,7 +21,8 @@ import { canonicalSessionId as zcodeSessionId } from '../packages/core/src/provi
 import { opencodeSessionId } from '../packages/core/src/providers/opencode-identity.ts';
 import { devinSessionId } from '../packages/core/src/providers/devin.ts';
 import { minimaxSessionId } from '../packages/core/src/providers/minimax.ts';
-import { createQueryApi, createAttuneApi } from '../packages/core/src/query.ts';
+import { createQueryApi, createAttuneApi, messagesFtsJoinOn } from '../packages/core/src/query.ts';
+import { resolveInvokingSessionId } from '../packages/core/src/core.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const require = createRequire(import.meta.url);
@@ -1409,4 +1410,260 @@ test('recent() keeps default limit 10 while accepting sessions() option grammar'
     { name: 'RangeError', message: 'sessions() limit must be non-negative (got -1)' },
   );
   db.close();
+});
+
+test('search() joins messages_fts to messages by integer primary key rowid when external-content contract holds and falls back to uuid on legacy FTS tables', () => {
+  const db = searchDb();
+  const ftsDdl = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'").get()?.sql ?? '';
+  assert.match(ftsDdl, /\bcontent=messages\b/i);
+  assert.match(ftsDdl, /\bcontent_rowid=rowid\b/i);
+  const captured = [];
+  const trackedDb = new Proxy(db, {
+    get(target, property) {
+      if (property !== 'prepare') {
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+      return (sql) => {
+        if (sql.includes('FROM messages_fts mf')) captured.push(sql);
+        return target.prepare(sql);
+      };
+    },
+  });
+  const api = createQueryApi(trackedDb);
+  const hits = api.search('needle', { projectPath: '/tmp/quiet-zero', contextLimit: 0 });
+  assert.deepEqual(hits.map(h => h.message.uuid), ['msg-text']);
+  assert.equal(captured.length, 1);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${captured[0]}`).all('"needle"', '/tmp/quiet-zero', 20);
+  const details = plan.map(row => String(row.detail));
+  assert.ok(
+    details.some(detail => /SEARCH m USING INTEGER PRIMARY KEY \(rowid=\?\)/.test(detail)),
+    `expected rowid primary-key lookup in query plan, got: ${details.join(' | ')}`,
+  );
+  assert.ok(
+    !details.some(detail => /sqlite_autoindex_messages_1/.test(detail)),
+    `expected no secondary uuid index lookup in query plan, got: ${details.join(' | ')}`,
+  );
+  db.close();
+
+  // Legacy/standalone messages_fts whose rowids diverge from messages.rowid must fall back to m.uuid = mf.uuid.
+  const legacyDb = new DatabaseSync(':memory:');
+  legacyDb.exec(`
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, project TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, source TEXT DEFAULT 'claude');
+    CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, type TEXT, parent_uuid TEXT, timestamp TEXT, role TEXT, text TEXT, content_type TEXT, is_meta INTEGER DEFAULT 0, visibility TEXT DEFAULT 'visible', model TEXT, is_sidechain INTEGER DEFAULT 0, agent_id TEXT, input_tokens INTEGER, output_tokens INTEGER, cwd TEXT, skill TEXT, turn_duration_ms INTEGER, source TEXT DEFAULT 'claude', harness_kind TEXT);
+    CREATE VIRTUAL TABLE messages_fts USING fts5(uuid UNINDEXED, session_id UNINDEXED, text);
+  `);
+  legacyDb.prepare("INSERT INTO sessions (id, title, project, project_path, started_at, ended_at) VALUES ('s-1', 'Legacy', 'p', '/p', '2026-06-10T10:00:00Z', '2026-06-10T10:05:00Z')").run();
+  legacyDb.prepare("INSERT INTO messages (rowid, uuid, session_id, type, timestamp, role, text, content_type) VALUES (1, 'msg-wrong', 's-1', 'user', '2026-06-10T10:00:00Z', 'user', 'unrelated text', 'text')").run();
+  legacyDb.prepare("INSERT INTO messages (rowid, uuid, session_id, type, timestamp, role, text, content_type) VALUES (42, 'msg-right', 's-1', 'user', '2026-06-10T10:01:00Z', 'user', 'legacy_nonce_token payload', 'text')").run();
+  // Intentionally assign FTS rowid = 1 (colliding with msg-wrong) for msg-right.
+  legacyDb.prepare("INSERT INTO messages_fts (rowid, uuid, session_id, text) VALUES (1, 'msg-right', 's-1', 'legacy_nonce_token payload')").run();
+
+  const legacyApi = createQueryApi(legacyDb);
+  const legacyHits = legacyApi.search('legacy_nonce_token', { contextLimit: 0 });
+  assert.deepEqual(legacyHits.map(h => h.message.uuid), ['msg-right'], 'legacy standalone FTS must join by uuid, not mismatched rowid');
+  const legacySessionHits = legacyApi.search('legacy_nonce_token', { sessionId: 's-1', contextLimit: 0 });
+  assert.deepEqual(legacySessionHits.map(h => h.message.uuid), ['msg-right'], 'session-scoped legacy search filters m.session_id cleanly');
+  assert.deepEqual(legacyApi.search('legacy_nonce_token', { sessionId: 's-other', contextLimit: 0 }), []);
+  const resolved = resolveInvokingSessionId(legacyDb, 'legacy_nonce_token', {
+    nowMs: Date.parse('2026-06-10T10:02:00Z'),
+  });
+  assert.equal(resolved, 's-1', 'nonce resolution on legacy standalone FTS must fall back to uuid join');
+  legacyDb.close();
+});
+
+test('messagesFtsJoinOn handles quoted DDL, rejects comment spoofs and temp shadowing, invalidates cache on schema change, and search(sessionId) filters m.session_id', () => {
+  const baseTables = `
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, project TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, source TEXT DEFAULT 'claude');
+    CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, type TEXT, parent_uuid TEXT, timestamp TEXT, role TEXT, text TEXT, content_type TEXT, is_meta INTEGER DEFAULT 0, visibility TEXT DEFAULT 'visible', model TEXT, is_sidechain INTEGER DEFAULT 0, agent_id TEXT, input_tokens INTEGER, output_tokens INTEGER, cwd TEXT, skill TEXT, turn_duration_ms INTEGER, source TEXT DEFAULT 'claude', harness_kind TEXT);
+  `;
+
+  // 1. All SQLite quoting styles for content and content_rowid must enable rowid join.
+  for (const [label, ftsOpts] of [
+    ['single-quoted', "content='messages', content_rowid='rowid'"],
+    ['double-quoted', 'content="messages", content_rowid="rowid"'],
+    ['backtick-quoted', 'content=`messages`, content_rowid=`rowid`'],
+    ['bracket-quoted', 'content=[messages], content_rowid=[rowid]'],
+    ['unquoted', 'content=messages, content_rowid=rowid'],
+  ]) {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`${baseTables} CREATE VIRTUAL TABLE messages_fts USING fts5(uuid UNINDEXED, session_id UNINDEXED, text, ${ftsOpts});`);
+    assert.equal(messagesFtsJoinOn(db), 'm.rowid = mf.rowid', label);
+    db.close();
+  }
+
+  // 2. Standalone or contentless FTS with SQL comment or quoted-identifier spoofs must NOT use rowid join.
+  for (const [label, ftsDdl] of [
+    ['block-comment spoof', 'CREATE VIRTUAL TABLE messages_fts USING fts5(uuid UNINDEXED, session_id UNINDEXED, text /* content=messages, content_rowid=rowid */);'],
+    ['line-comment spoof', 'CREATE VIRTUAL TABLE messages_fts USING fts5(uuid UNINDEXED, session_id UNINDEXED, text -- content=messages, content_rowid=rowid\n);'],
+    ['quoted-identifier standalone spoof', 'CREATE VIRTUAL TABLE messages_fts USING fts5(uuid UNINDEXED, session_id UNINDEXED, text, "x content=messages, content_rowid=rowid" UNINDEXED);'],
+  ]) {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`${baseTables} ${ftsDdl}`);
+    db.prepare("INSERT INTO sessions (id, title, project, project_path, started_at, ended_at) VALUES ('s-1', 'Spoof', 'p', '/p', '2026-06-10T10:00:00Z', '2026-06-10T10:05:00Z')").run();
+    db.prepare("INSERT INTO messages (rowid, uuid, session_id, type, timestamp, role, text, content_type) VALUES (1, 'msg-wrong', 's-1', 'user', '2026-06-10T10:00:00Z', 'user', 'wrong payload', 'text')").run();
+    db.prepare("INSERT INTO messages (rowid, uuid, session_id, type, timestamp, role, text, content_type) VALUES (42, 'msg-right', 's-1', 'user', '2026-06-10T10:01:00Z', 'user', 'spoof_token payload', 'text')").run();
+    db.prepare("INSERT INTO messages_fts (rowid, uuid, session_id, text) VALUES (1, 'msg-right', 's-1', 'spoof_token payload')").run();
+    assert.equal(messagesFtsJoinOn(db), 'm.uuid = mf.uuid', label);
+    const hits = createQueryApi(db).search('spoof_token', { contextLimit: 0 });
+    assert.deepEqual(hits.map(h => h.message.uuid), ['msg-right'], label);
+    db.close();
+  }
+  // Contentless FTS5 (no messages_fts_content shadow table) with quoted-identifier spoof must also fall back.
+  {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`${baseTables} CREATE VIRTUAL TABLE messages_fts USING fts5(uuid UNINDEXED, session_id UNINDEXED, text, "x content=messages, content_rowid=rowid" UNINDEXED, content='');`);
+    assert.equal(messagesFtsJoinOn(db), 'm.uuid = mf.uuid', 'contentless quoted-identifier spoof');
+    db.close();
+  }
+
+  // 3. temp.messages_fts shadowing main external-content FTS must fall back to uuid join,
+  //    including when created AFTER createQueryApi(db) has already cached a main rowid join.
+  const BetterSqlite = createRequire(new URL('../app/package.json', import.meta.url))('better-sqlite3');
+  {
+    const db = new BetterSqlite(':memory:');
+    db.exec(SCHEMA);
+    db.prepare("INSERT INTO sessions (id, title, project, project_path, started_at, ended_at) VALUES ('s-1', 'Temp', 'p', '/p', '2026-06-10T10:00:00Z', '2026-06-10T10:05:00Z')").run();
+    db.prepare("INSERT INTO messages (rowid, uuid, session_id, type, timestamp, role, text, content_type) VALUES (1, 'msg-wrong', 's-1', 'user', '2026-06-10T10:00:00Z', 'user', 'unrelated', 'text')").run();
+    db.prepare("INSERT INTO messages (rowid, uuid, session_id, type, timestamp, role, text, content_type) VALUES (42, 'msg-right', 's-1', 'user', '2026-06-10T10:01:00Z', 'user', 'temp_shadow_token payload', 'text')").run();
+    const api = createQueryApi(db);
+    // Prime the cache with main external-content FTS (rowid join).
+    assert.deepEqual(api.search('temp_shadow_token', { contextLimit: 0 }).map(h => h.message.uuid), ['msg-right']);
+    // Now shadow messages_fts in temp with mismatched rowid=1 -> must invalidate via temp.schema_version!
+    db.exec('CREATE VIRTUAL TABLE temp.messages_fts USING fts5(uuid UNINDEXED, session_id UNINDEXED, text)');
+    db.prepare("INSERT INTO temp.messages_fts (rowid, uuid, session_id, text) VALUES (1, 'msg-right', 's-1', 'temp_shadow_token payload')").run();
+    assert.equal(messagesFtsJoinOn(db), 'm.uuid = mf.uuid');
+    assert.deepEqual(api.search('temp_shadow_token', { contextLimit: 0 }).map(h => h.message.uuid), ['msg-right']);
+    db.exec('DROP TABLE temp.messages_fts');
+
+    // 4. Schema replacement in main on a reused better-sqlite3 handle must invalidate via main.schema_version.
+    db.exec('DROP TRIGGER messages_fts_ai; DROP TRIGGER messages_fts_ad; DROP TRIGGER messages_fts_au; DROP TABLE messages_fts;');
+    db.exec('CREATE VIRTUAL TABLE messages_fts USING fts5(uuid UNINDEXED, session_id UNINDEXED, text)');
+    db.prepare("INSERT INTO messages_fts (rowid, uuid, session_id, text) VALUES (1, 'msg-right', 's-1', 'schema_swap_token payload')").run();
+    assert.equal(messagesFtsJoinOn(db), 'm.uuid = mf.uuid');
+    assert.deepEqual(api.search('schema_swap_token', { contextLimit: 0 }).map(h => h.message.uuid), ['msg-right']);
+    db.close();
+  }
+
+  // 5. Session-scoped search() filters m.session_id (not mf.session_id) while keeping rowid PK join.
+  {
+    const db = searchDb();
+    const captured = [];
+    const trackedDb = new Proxy(db, {
+      get(target, property) {
+        if (property !== 'prepare') {
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+        return (sql) => {
+          if (sql.includes('FROM messages_fts mf')) captured.push(sql);
+          return target.prepare(sql);
+        };
+      },
+    });
+    const api = createQueryApi(trackedDb);
+    const hits = api.search('needle', { sessionId: 'sid-search', contextLimit: 0 });
+    assert.deepEqual(hits.map(h => h.message.uuid), ['msg-text']);
+    assert.equal(captured.length, 1);
+    assert.match(captured[0], /\bm\.session_id=\?/);
+    assert.doesNotMatch(captured[0], /\bmf\.session_id=\?/);
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${captured[0]}`).all('"needle"', 'sid-search', 20);
+    assert.ok(plan.some(row => /SEARCH m USING INTEGER PRIMARY KEY \(rowid=\?\)/.test(String(row.detail))));
+    db.close();
+  }
+});
+
+test('failures(), subagents(), workflowTree(), and overview() hoist prepared statements out of per-row loops on both node:sqlite and better-sqlite3', () => {
+  const BetterSqlite = createRequire(new URL('../app/package.json', import.meta.url))('better-sqlite3');
+  for (const [driverName, openMem] of [
+    ['node:sqlite', () => new DatabaseSync(':memory:')],
+    ['better-sqlite3', () => new BetterSqlite(':memory:')],
+  ]) {
+    const db = openMem();
+    db.exec(SCHEMA);
+    const insertSession = db.prepare(
+      'INSERT INTO sessions (id, title, project, project_path, started_at, ended_at, git_branch, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insertMsg = db.prepare(
+      'INSERT INTO messages (uuid, session_id, type, timestamp, role, text, content_type, visibility, agent_id, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insertTc = db.prepare(
+      'INSERT INTO tool_calls (id, message_uuid, session_id, name, input_json) VALUES (?, ?, ?, ?, ?)',
+    );
+    const insertTr = db.prepare(
+      'INSERT INTO tool_results (tool_use_id, message_uuid, session_id, content, is_error) VALUES (?, ?, ?, ?, ?)',
+    );
+    const insertSa = db.prepare(
+      'INSERT INTO subagents (agent_id, session_id, agent_type, description) VALUES (?, ?, ?, ?)',
+    );
+    db.prepare('INSERT INTO workflows (run_id, session_id, task_id, timestamp, agent_count, status) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('run-1', 'sid-0', 'task-1', '2026-06-10T10:00:00Z', 4, 'done');
+    const insertWa = db.prepare(
+      'INSERT INTO workflow_agents (agent_id, run_id, session_id, agent_type, label) VALUES (?, ?, ?, ?, ?)',
+    );
+
+    for (let i = 0; i < 4; i++) {
+      const sid = `sid-${i}`;
+      insertSession.run(sid, `Session ${i}`, `proj-${i}`, `/tmp/proj-${i}`, `2026-06-1${i}T10:00:00Z`, `2026-06-1${i}T11:00:00Z`, `branch-${i}`, 'claude');
+      insertMsg.run(`m-call-${i}`, sid, 'assistant', `2026-06-1${i}T10:01:00Z`, 'assistant', null, 'tool_use', 'visible', null, null, null);
+      insertMsg.run(`m-res-${i}`, sid, 'user', `2026-06-1${i}T10:01:05Z`, 'user', null, 'tool_result', 'visible', null, null, null);
+      insertMsg.run(`m-next-${i}`, sid, 'assistant', `2026-06-1${i}T10:01:10Z`, 'assistant', `recovered ${i}`, 'text', 'visible', null, null, null);
+      insertTc.run(`tc-${i}`, `m-call-${i}`, sid, 'Bash', '{}');
+      insertTr.run(`tc-${i}`, `m-res-${i}`, sid, `failed ${i}`, 1);
+      insertSa.run(`sa-${i}`, sid, 'Explore', `subagent ${i}`);
+      insertMsg.run(`m-sa-${i}`, sid, 'assistant', `2026-06-1${i}T10:02:00Z`, 'assistant', 'sa text', 'text', 'visible', `sa-${i}`, 10 + i, 5);
+      insertWa.run(`wa-${i}`, 'run-1', 'sid-0', 'worker', `w${i}`);
+      insertMsg.run(`m-wa-${i}`, 'sid-0', 'assistant', `2026-06-10T10:03:0${i}Z`, 'assistant', 'wa text', 'text', 'visible', `wa-${i}`, null, null);
+    }
+
+    const prepareCounts = new Map();
+    const countedDb = new Proxy(db, {
+      get(target, property) {
+        if (property !== 'prepare') {
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+        return (sql) => {
+          const key = sql.replace(/\s+/g, ' ').trim();
+          prepareCounts.set(key, (prepareCounts.get(key) ?? 0) + 1);
+          return target.prepare(sql);
+        };
+      },
+    });
+    const api = createQueryApi(countedDb);
+
+    prepareCounts.clear();
+    const fails = api.failures({ limit: 10 });
+    assert.equal(fails.length, 4, driverName);
+    assert.equal(fails[0].nextMessages.length, 2, driverName);
+    for (const [sql, count] of prepareCounts) {
+      assert.equal(count, 1, `${driverName}: failures() prepared statement ${count} times: ${sql}`);
+    }
+
+    prepareCounts.clear();
+    const sas = api.subagents({ limit: 10 });
+    assert.equal(sas.length, 4, driverName);
+    assert.ok(sas.every(row => row.messageCount === 1 && typeof row.total_tokens === 'number'), driverName);
+    for (const [sql, count] of prepareCounts) {
+      assert.equal(count, 1, `${driverName}: subagents() prepared statement ${count} times: ${sql}`);
+    }
+
+    prepareCounts.clear();
+    const tree = api.workflowTree('run-1');
+    assert.equal(tree.agents.length, 4, driverName);
+    assert.ok(tree.agents.every(agent => agent.messageCount === 1), driverName);
+    for (const [sql, count] of prepareCounts) {
+      assert.equal(count, 1, `${driverName}: workflowTree() prepared statement ${count} times: ${sql}`);
+    }
+
+    prepareCounts.clear();
+    const view = api.overview({ projectLimit: 10 });
+    assert.equal(view.projects.length, 4, driverName);
+    assert.ok(view.projects.every(project => project.recent_branches.length === 1), driverName);
+    for (const [sql, count] of prepareCounts) {
+      assert.equal(count, 1, `${driverName}: overview() prepared statement ${count} times: ${sql}`);
+    }
+
+    db.close();
+  }
 });
