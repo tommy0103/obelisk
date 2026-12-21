@@ -9,6 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import * as nodePath from 'node:path';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -2088,4 +2089,187 @@ test('codex parse() hides inherited parent history in forked subagents, ignores 
   assert.equal(cursorState(v6Upgraded.ret).forkedSubagentV1, true, 'upgraded v7 cursor carries forkedSubagentV1: true');
   const upgradedSub = v6Upgraded.values.find(r => r.kind === 'subagent');
   assert.equal(upgradedSub?.duration_ms, 244_000, 'upgraded snapshot repairs poisoned v6 startedAt instead of preserving 17h duration');
+});
+
+test('Codex apply_patch extracts file_path for single-file patches and leaves multi-file patches null', () => {
+  const path = writeFixture([
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id: 'aaaaaaaa-1111-4222-8333-444444444444', cwd: '/workspace/repo' } },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:01Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-rel', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Update File: src/app.ts\n@@\n-old\n+new\n*** End Patch\n',
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:02Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-abs', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Add File: /abs/other.py\n+print(1)\n*** End Patch\n',
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:03Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-multi', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** Update File: src/b.ts\n@@\n-3\n+4\n*** End Patch\n',
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:04Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-move', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/new.ts\n@@\n-1\n+2\n*** End Patch\n',
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:05Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-move-only', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Move to: src/new.ts\n*** End Patch\n',
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:05Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-drive-rel-posix', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Update File: C:src\\file.ts\n*** End Patch\n',
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:05Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-dup-same', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Update File: ./src/same.ts\n@@\n-1\n+2\n*** Update File: src/same.ts\n@@\n-3\n+4\n*** End Patch\n',
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:05Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-long-multi', name: 'apply_patch',
+        input: `*** Begin Patch\n*** Update File: src/first.ts\n@@\n+${'x'.repeat(12000)}\n*** Update File: src/second.ts\n@@\n+y\n*** End Patch\n`,
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:06Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-win-abs', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Delete File: D:\\work\\proj\\sub/../old.txt\n*** End Patch\n',
+      },
+    },
+  ]);
+
+  const { values } = drain(parse({ key: path, sessionId: '' }, null));
+  const calls = Object.fromEntries(
+    values.filter(r => r.kind === 'tool_call').map(r => [r.id.split(':').at(-1), r.file_path]),
+  );
+  assert.deepEqual(calls, {
+    'call-rel': '/workspace/repo/src/app.ts',
+    'call-abs': '/abs/other.py',
+    'call-multi': null,
+    'call-move': null,
+    'call-move-only': null,
+    'call-drive-rel-posix': null,
+    'call-dup-same': '/workspace/repo/src/same.ts',
+    'call-long-multi': null,
+    'call-win-abs': 'D:\\work\\proj\\old.txt',
+  });
+});
+
+test('Codex apply_patch resolves relative and drive-relative paths against a Windows turn_context cwd', async t => {
+  const fixturePath = writeFixture([
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id: 'bbbbbbbb-1111-4222-8333-444444444444', cwd: 'D:\\work\\proj' } },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:01Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-win-rel', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Delete File: sub/old.txt\n*** End Patch\n',
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:02Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-win-same-drive-rel', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Update File: D:same.txt\n*** End Patch\n',
+      },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:03Z',
+      payload: {
+        type: 'custom_tool_call', call_id: 'call-win-other-drive-rel', name: 'apply_patch',
+        input: '*** Begin Patch\n*** Update File: C:other.txt\n*** End Patch\n',
+      },
+    },
+  ]);
+
+  const pathMock = t.mock.module('node:path', {
+    namedExports: { ...nodePath.win32, default: nodePath.win32 },
+  });
+  const winParsing = await import('../packages/core/src/parsing.ts?win32-apply-patch');
+  const parsingMock = t.mock.module(new URL('../packages/core/src/parsing.ts', import.meta.url).href, {
+    namedExports: winParsing,
+  });
+  t.after(() => {
+    parsingMock.restore();
+    pathMock.restore();
+  });
+  const { parse: winParse } = await import('../packages/core/src/providers/codex.ts?win32-apply-patch');
+
+  const { values } = drain(winParse({ key: fixturePath, sessionId: '' }, null));
+  const calls = Object.fromEntries(
+    values.filter(r => r.kind === 'tool_call').map(r => [r.id.split(':').at(-1), r.file_path]),
+  );
+  assert.deepEqual(calls, {
+    'call-win-rel': 'D:\\work\\proj\\sub\\old.txt',
+    'call-win-same-drive-rel': 'D:\\work\\proj\\same.txt',
+    'call-win-other-drive-rel': null,
+  });
+});
+
+test('Codex view_image extracts local paths and rejects URLs or blank inputs', () => {
+  const path = writeFixture([
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id: 'cccccccc-1111-4222-8333-444444444444', cwd: '/workspace/repo' } },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:01Z',
+      payload: { type: 'function_call', call_id: 'img-rel', name: 'view_image', arguments: JSON.stringify({ path: 'assets/plot.png' }) },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:02Z',
+      payload: { type: 'function_call', call_id: 'img-abs', name: 'view_image', arguments: JSON.stringify({ path: '/tmp/./chart.png' }) },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:03Z',
+      payload: { type: 'function_call', call_id: 'img-win', name: 'view_image', arguments: JSON.stringify({ path: 'C:/Users/demo/sub/../img.png' }) },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:04Z',
+      payload: { type: 'function_call', call_id: 'img-https', name: 'view_image', arguments: JSON.stringify({ path: 'https://example.com/a.png' }) },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:05Z',
+      payload: { type: 'function_call', call_id: 'img-http', name: 'view_image', arguments: JSON.stringify({ path: 'http://example.com/a.png' }) },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:06Z',
+      payload: { type: 'function_call', call_id: 'img-data', name: 'view_image', arguments: JSON.stringify({ path: 'data:image/png;base64,AAAA' }) },
+    },
+    {
+      type: 'response_item', timestamp: '2026-06-10T10:00:07Z',
+      payload: { type: 'function_call', call_id: 'img-blank', name: 'view_image', arguments: JSON.stringify({ path: '   ' }) },
+    },
+  ]);
+
+  const { values } = drain(parse({ key: path, sessionId: '' }, null));
+  const calls = Object.fromEntries(
+    values.filter(r => r.kind === 'tool_call').map(r => [r.id.split(':').at(-1), r.file_path]),
+  );
+  assert.deepEqual(calls, {
+    'img-rel': '/workspace/repo/assets/plot.png',
+    'img-abs': '/tmp/chart.png',
+    'img-win': 'C:\\Users\\demo\\img.png',
+    'img-https': null,
+    'img-http': null,
+    'img-data': null,
+    'img-blank': null,
+  });
 });

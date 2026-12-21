@@ -17,7 +17,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, posix, relative, resolve, win32 } from 'node:path';
 
 import {
-  TRANSCRIPT_FILE_FILTER, trunc, truncJson, readLines, readLinesIter, tryRealpath, extractHarnessKind,
+  TRANSCRIPT_FILE_FILTER, trunc, truncJson, filePath, resolveToolPath, readLines, readLinesIter, tryRealpath, extractHarnessKind,
   discoverCodexJsonlFiles, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue,
   codexRawId, codexDbId, codexCallId, codexLineUuid, codexParentThreadId,
   codexIsGuardianThread, codexAgentNickname, codexAgentRole, codexUsage, codexReasoningText,
@@ -56,6 +56,47 @@ const CODEX_SESSIONS_DIR = 'sessions';
 const CODEX_ARCHIVED_SESSIONS_DIR = 'archived_sessions';
 
 const HIDDEN_CONTEXT_ENVELOPE_RE = /^\s*<(environment_context|codex_internal_context)\b[^>]*>[\s\S]*<\/\1>\s*$/;
+const APPLY_PATCH_MOVE_RE = /^\*\*\* Move to:[ \t]+/m;
+const APPLY_PATCH_FILE_RE = /^\*\*\* (?:Update|Add|Delete) File:[ \t]+(.+?)\r?$/gm;
+const NON_LOCAL_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
+
+function extractApplyPatchFilePath(input: unknown, currentCwd: string | null): string | null {
+  let raw: string | null = null;
+  if (typeof input === 'string') {
+    raw = input;
+  } else if (input !== null && typeof input === 'object' && !Array.isArray(input)) {
+    const record = input as Record<string, unknown>;
+    if (typeof record.input === 'string') raw = record.input;
+    else if (typeof record.patch === 'string') raw = record.patch;
+  }
+  if (raw === null || APPLY_PATCH_MOVE_RE.test(raw)) return null;
+  const paths = new Set<string>();
+  APPLY_PATCH_FILE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = APPLY_PATCH_FILE_RE.exec(raw)) !== null) {
+    const resolved = resolveToolPath(match[1] ?? '', currentCwd);
+    if (resolved === null) return null;
+    paths.add(resolved);
+    if (paths.size > 1) return null;
+  }
+  if (paths.size !== 1) return null;
+  return [...paths][0]!;
+}
+
+function codexToolFilePath(name: string, input: unknown, currentCwd: string | null): string | null {
+  if (name === 'apply_patch') return extractApplyPatchFilePath(input, currentCwd);
+  if (input !== null && typeof input === 'object' && !Array.isArray(input)) {
+    const record = input as Record<string, unknown>;
+    if (name === 'view_image') {
+      const raw = typeof record.path === 'string' ? record.path.trim() : '';
+      if (!raw || NON_LOCAL_URI_SCHEME_RE.test(raw)) return null;
+      return resolveToolPath(raw, currentCwd);
+    }
+    const fp = filePath(name, record);
+    if (fp !== null) return resolveToolPath(fp, currentCwd);
+  }
+  return null;
+}
 
 function messageVisibility(role: string, text: string | null): 'visible' | 'hidden' {
   return role === 'user' && typeof text === 'string' && HIDDEN_CONTEXT_ENVELOPE_RE.test(text)
@@ -3953,8 +3994,18 @@ export function* parse(
       const uuid = rec.uuid;
       const name = payload.name || payload.tool || payload.type.replace(/_call$/, '');
       const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
+      const input = codexToolInput(payload);
       if (metrics && countDuringProcess) metrics.emittedRecords++;
-      yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name, presentation: name === 'Skill' ? 'skill' : 'default', input_json: truncJson(codexToolInput(payload)) as string, file_path: null };
+      yield {
+        kind: 'tool_call',
+        id: toolId,
+        message_uuid: uuid,
+        session_id: sessionId,
+        name,
+        presentation: name === 'Skill' ? 'skill' : 'default',
+        input_json: truncJson(input) as string,
+        file_path: codexToolFilePath(name, input, currentCwd),
+      };
       callMessageUuids.set(toolId, uuid);
       rememberOpenCall(toolId, uuid);
       return;
