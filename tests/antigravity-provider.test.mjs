@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs, { appendFileSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -326,6 +326,53 @@ test('Antigravity preserves cache_read_tokens as cached_tokens through USF expor
     { input: 500, cached: 500, output: 12 },
     { input: 40, output: 8 },
     { input: 50, output: 6 },
+  ]);
+  db.close();
+});
+
+test('Antigravity extracts file_path for TargetFile, file_path, and single-file edits arrays', () => {
+  const rootDir = makeTempDir('obelisk-ag-file-paths-');
+  const convId = 'eeeeeeee-1111-4222-8333-444444444444';
+  const transcript = join(rootDir, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl');
+  mkdirSync(dirname(transcript), { recursive: true });
+  writeFileSync(transcript, [
+    {
+      step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: '2026-12-01T10:00:00Z', content: '<USER_REQUEST>\nEdit files\n</USER_REQUEST>',
+    },
+    {
+      step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      created_at: '2026-12-01T10:00:01Z', content: 'Applying edits.',
+      tool_calls: [
+        { name: 'replace_file_content', args: { TargetFile: '"/repo/./target.ts"' } },
+        { name: 'write_to_file', args: { TargetFile: '"D:\\\\repo\\\\created.py"' } },
+        { name: 'edit_file', args: { file_path: '"/repo/snake.ts"' } },
+        { name: 'edit_file', args: { Path: '"/repo/with-edits.ts"', edits: JSON.stringify([{ old_text: 'a', new_text: 'b' }]) } },
+        { name: 'batch_apply_edits', args: { cwd: '"/repo"', edits: JSON.stringify([{ path: 'src/single.ts', hunks: [] }]) } },
+        { name: 'batch_apply_edits', args: { cwd: '"/repo"', edits: JSON.stringify([{ path: 'src/a.ts' }, { path: 'src/b.ts' }]) } },
+        { name: 'batch_apply_edits', args: { cwd: '"/repo"', TargetFile: '"/repo/src/a.ts"', edits: JSON.stringify([{ path: 'src/a.ts' }, { path: 'src/b.ts' }]) } },
+        { name: 'replace_file_content', args: { TargetFile: '"   "' } },
+        { name: 'unrelated_mcp_deploy', args: { file_path: '"/repo/ignored.ts"', edits: JSON.stringify([{ path: '/repo/ignored.ts' }]) } },
+      ],
+    },
+  ].map(l => JSON.stringify(l)).join('\n') + '\n');
+
+  const db = new DatabaseSync(':memory:');
+  db.exec(INDEX_SCHEMA);
+  const provider = createAntigravityProvider({ rootDir });
+  runIndex(db, [provider]);
+
+  const rows = db.prepare('SELECT name, file_path FROM tool_calls ORDER BY id').all();
+  assert.deepEqual(rows.map(r => [r.name, r.file_path]), [
+    ['replace_file_content', '/repo/target.ts'],
+    ['write_to_file', 'D:\\repo\\created.py'],
+    ['edit_file', '/repo/snake.ts'],
+    ['edit_file', '/repo/with-edits.ts'],
+    ['batch_apply_edits', '/repo/src/single.ts'],
+    ['batch_apply_edits', null],
+    ['batch_apply_edits', null],
+    ['replace_file_content', null],
+    ['unrelated_mcp_deploy', null],
   ]);
   db.close();
 });
