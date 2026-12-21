@@ -10,9 +10,15 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const coreDist = join(repoRoot, 'packages', 'core', 'dist');
+const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
 test('build:core emits an importable package with its schema resource', async () => {
-  execFileSync('npm', ['run', 'build:core'], { cwd: repoRoot, encoding: 'utf8', stdio: 'pipe' });
+  execFileSync(npmCommand, ['run', 'build:core'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+    stdio: 'pipe',
+  });
 
   assert.ok(existsSync(join(coreDist, 'schema.sql')), 'compiled Core is missing schema.sql');
   const core = await import(`${pathToFileURL(join(coreDist, 'core.js')).href}?test=${Date.now()}`);

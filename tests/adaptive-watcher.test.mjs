@@ -744,8 +744,9 @@ test('per-root state machine emits rescan for a late root even while a sibling s
     assert.ok(await waitFor(() => timers.pendingCount === 1 && releaseSlowAccess !== null),
       'missing lateRoot schedules retry while slowRoot hangs in initial access');
     fs.mkdirSync(lateRoot, { recursive: true });
+    const nativeLateRoot = fs.realpathSync.native(lateRoot);
     timers.flush();
-    assert.ok(await waitFor(() => subscriptions.some((s) => s.root === lateRoot)),
+    assert.ok(await waitFor(() => subscriptions.some((s) => s.root === nativeLateRoot)),
       'lateRoot subscribes while slowRoot is still pending');
     assert.deepEqual(invalidations, [{
       type: 'rescan',
@@ -808,7 +809,7 @@ test('parent-child and symlink tree roots subsume into one native subscription a
     // childRoot and symlinkRoot share realpath(childRoot) -> single subscription!
     assert.ok(await waitFor(() => subscriptions.filter((s) => !s.unsubscribed).length === 1),
       'childRoot and its symlink deduplicate via async realpath to one subscription');
-    assert.equal(subscriptions[0].root, childRoot);
+    assert.equal(subscriptions[0].root, fs.realpathSync.native(childRoot));
 
     // Consecutive .jsonl events never flip-flop despite /g and /y flags.
     const childSub = subscriptions[0];
@@ -823,9 +824,10 @@ test('parent-child and symlink tree roots subsume into one native subscription a
     // Now parentRoot becomes accessible: subscribing parentRoot subsumes and unsubscribes childRoot!
     parentAccessible = true;
     timers.flush();
+    const nativeParentRoot = fs.realpathSync.native(parentRoot);
     assert.ok(await waitFor(() => {
       const active = subscriptions.filter((s) => !s.unsubscribed);
-      return active.length === 1 && active[0].root === parentRoot;
+      return active.length === 1 && active[0].root === nativeParentRoot;
     }), 'establishing parentRoot unsubscribes the redundant childRoot subscription');
     assert.equal(childSub.unsubscribed, true);
 
@@ -1362,6 +1364,7 @@ test('concurrent parent and child tree probes avoid redundant child subscribe an
   const parentRoot = join(base, 'parent');
   const childRoot = join(parentRoot, 'child');
   fs.mkdirSync(childRoot, { recursive: true });
+  const nativeChildRoot = fs.realpathSync.native(childRoot);
 
   const invalidations = [];
   const subscribedRoots = [];
@@ -1383,7 +1386,7 @@ test('concurrent parent and child tree probes avoid redundant child subscribe an
     }),
     subscribe: (root, cb) => {
       subscribedRoots.push(root);
-      if (root === childRoot) {
+      if (root === nativeChildRoot) {
         return new Promise((_resolve, reject) => { rejectChildSub = reject; });
       }
       parentCb = cb;
@@ -1445,6 +1448,45 @@ test('overlapping unfiltered hot:false parent and filtered hot:true child only h
     activeSub.callback(null, [{ type: 'create', path: join(childRoot, 'notes.txt') }]);
     assert.equal(invalidations.length, 1, 'unfiltered parent delivers notes.txt');
     assert.equal(timers.pendingCount, 0, 'notes.txt does not match hot:true child filter and must not enter hotFiles');
+  } finally {
+    await watcher.close();
+  }
+});
+
+test('path normalization runs in linear time on repeated separators and rebases Windows 8.3 short paths', async () => {
+  const posixAdversarial = `/root${'/'.repeat(45_000)}x`;
+  const winAdversarial = `C:\\root${'\\'.repeat(45_000)}x`;
+  const start = performance.now();
+  assert.equal(isPathWithin('/root', posixAdversarial), true);
+  assert.equal(isPathWithin('C:\\root', winAdversarial), true);
+  assert.equal(isPathWithin('C:\\\\', 'C:\\Users\\runneradmin'), true);
+  assert.equal(isPathWithin('///', '/tmp/session.jsonl'), true);
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 25, `expected O(n) separator trimming (<25ms), got ${elapsedMs.toFixed(1)}ms`);
+
+  // Windows 8.3 short path (RUNNER~1) lexical target subscribes expanded physical path (runneradmin)
+  // while rebasing emitted physical events and rescan roots back onto lexicalPath.
+  const shortRoot = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\obelisk-short';
+  const longRoot = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\obelisk-short';
+  const invalidations = [];
+  const { subscriptions, subscribe } = fakeSubscribeStore();
+  const watcher = createAdaptiveWatcher({
+    targets: [{ kind: 'tree', path: shortRoot, filter: /\.jsonl$/, hot: false }],
+    hotPolling: false,
+    onInvalidate: (inv) => invalidations.push(inv),
+    access: async () => {},
+    realpath: async () => longRoot,
+    subscribe,
+    logger: { warn: () => {} },
+  });
+  try {
+    assert.ok(await waitFor(() => subscriptions.length === 1));
+    assert.equal(subscriptions[0].root, longRoot);
+    subscriptions[0].callback(null, [{ type: 'update', path: `${longRoot}\\sub\\turn.jsonl` }]);
+    assert.deepEqual(invalidations, [{
+      type: 'paths',
+      paths: [`${shortRoot}\\sub\\turn.jsonl`],
+    }]);
   } finally {
     await watcher.close();
   }

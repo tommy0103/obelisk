@@ -89,15 +89,33 @@ function pathBasename(raw: string): string {
   return isWin32Path(raw) ? path.win32.basename(raw) : path.basename(raw);
 }
 
+function stripTrailingChar(value: string, charCode: number, minLength: number): string {
+  let end = value.length;
+  while (end > minLength && value.charCodeAt(end - 1) === charCode) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function stripLeadingSlashes(value: string): string {
+  let start = 0;
+  while (start < value.length) {
+    const code = value.charCodeAt(start);
+    if (code !== 47 /* / */ && code !== 92 /* \ */) break;
+    start += 1;
+  }
+  return start === 0 ? value : value.slice(start);
+}
+
 function normalizeComparablePath(raw: string, win32: boolean): string {
   if (win32) {
     const slashed = raw.replace(/\//g, '\\');
-    const trimmed = /^[a-zA-Z]:\\$/.test(slashed) || slashed === '\\'
-      ? slashed
-      : slashed.replace(/\\+$/, '');
-    return trimmed.toLowerCase();
+    const minLength = /^[a-zA-Z]:\\/.test(slashed)
+      ? 3
+      : (slashed.startsWith('\\\\') ? 2 : 1);
+    return stripTrailingChar(slashed, 92 /* \ */, minLength).toLowerCase();
   }
-  return raw.length > 1 ? raw.replace(/\/+$/, '') : raw;
+  return stripTrailingChar(raw, 47 /* / */, 1);
 }
 
 function pathKey(resolvedPath: string): string {
@@ -126,9 +144,9 @@ function rebaseOntoLexical(
   if (!win32 && lexicalBase === matchedBase) return candidate;
   const candNorm = win32 ? candidate.replace(/\//g, '\\') : candidate;
   const baseNorm = win32
-    ? matchedBase.replace(/\//g, '\\').replace(/\\+$/, '')
-    : (matchedBase.length > 1 ? matchedBase.replace(/\/+$/, '') : '');
-  const suffix = candNorm.slice(baseNorm.length).replace(/^[/\\]+/, '');
+    ? stripTrailingChar(matchedBase.replace(/\//g, '\\'), 92 /* \ */, 0)
+    : stripTrailingChar(matchedBase, 47 /* / */, 0);
+  const suffix = stripLeadingSlashes(candNorm.slice(baseNorm.length));
   if (suffix.length === 0) return lexicalBase;
   return win32
     ? path.win32.join(lexicalBase, suffix)

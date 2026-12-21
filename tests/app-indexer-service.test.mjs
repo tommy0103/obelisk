@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -481,7 +481,7 @@ test('watch runner watches transcript files through a recursive @parcel/watcher 
   try {
     runner.start({ buildOnStart: false });
     assert.ok(await until(() => watchArgs !== null), 'the root is subscribed');
-    assert.equal(watchArgs, projectsDir);
+    assert.equal(watchArgs, realpathSync.native(projectsDir));
 
     emit(null, [{ type: 'update', path: join(projectsDir, 'session.jsonl') }]);
     timers.flush();
@@ -561,9 +561,11 @@ test('watch runner watches Claude projects and Codex sessions together', async (
   try {
     runner.start({ buildOnStart: false });
     assert.ok(await until(() => watchArgs.length === 2), 'both roots are subscribed');
-    assert.deepEqual([...watchArgs].sort(), [claudeProjectsDir, codexSessionsDir].sort());
+    const nativeClaudeDir = realpathSync.native(claudeProjectsDir);
+    const nativeCodexDir = realpathSync.native(codexSessionsDir);
+    assert.deepEqual([...watchArgs].sort(), [nativeClaudeDir, nativeCodexDir].sort());
 
-    emitters.get(codexSessionsDir)(null, [{
+    emitters.get(nativeCodexDir)(null, [{
       type: 'update',
       path: join(codexSessionsDir, '2026/06/15/rollout-2026-06-15T00-00-00-codex.jsonl'),
     }]);
@@ -605,13 +607,14 @@ test('watch runner starts watching a configured root that appears after startup'
   try {
     runner.start({ buildOnStart: false });
     assert.ok(await until(() => watchArgs.length === 1), 'the existing root is subscribed');
-    assert.deepEqual(watchArgs, [existingRoot]);
+    const nativeExistingRoot = realpathSync.native(existingRoot);
+    assert.deepEqual(watchArgs, [nativeExistingRoot]);
 
     mkdirSync(lateRoot, { recursive: true });
     writeFileSync(join(lateRoot, 'pre-existing.jsonl'), '{}\n');
     timers.flush();
     assert.ok(await until(() => watchArgs.length === 2), 'the late root is picked up by the retry');
-    assert.deepEqual(watchArgs, [existingRoot, lateRoot]);
+    assert.deepEqual(watchArgs, [nativeExistingRoot, realpathSync.native(lateRoot)]);
 
     timers.flush();
     await runner.idle();

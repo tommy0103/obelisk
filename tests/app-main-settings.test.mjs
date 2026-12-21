@@ -1982,7 +1982,8 @@ test('main process watches OBELISK_DIR as a tree target and debounces recap noti
       hot: false,
     }]);
     assert.deepEqual(watcherOptions.coalesce, { debounceMs: 300 });
-    for (let i = 0; i < 20 && emitObeliskEvent === null; i++) {
+    const establishDeadline = Date.now() + 2000;
+    while (emitObeliskEvent === null && Date.now() < establishDeadline) {
       await new Promise((resolve) => setImmediate(resolve));
     }
     assert.ok(emitObeliskEvent !== null, 'OBELISK_DIR tree subscription established');
@@ -2002,7 +2003,8 @@ test('main process watches OBELISK_DIR as a tree target and debounces recap noti
 
     // Non-recap extensions never notify.
     emitObeliskEvent(null, [{ type: 'create', path: join(home, '.obelisk', 'notes.txt') }]);
-    for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve));
+    const statDeadline = Date.now() + 30;
+    while (Date.now() < statDeadline) await new Promise((resolve) => setImmediate(resolve));
     mock.timers.tick(1000);
     assert.equal(sent.length, 1, 'a .txt change does not notify');
   } finally {
