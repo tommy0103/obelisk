@@ -310,3 +310,19 @@ sources retain their existing authority. When a main transcript returns, its
 normal count authority resumes. This retention policy does not change the fresh
 database canonical parse/persistence invariant: a fresh source projection cannot
 reconstruct additional history that exists only in a previously populated index.
+
+**Amendment (2026-12-21): USF lossless turn persistence and ownership fence
+(ADR-0019).** Alongside `persist()` for direct local unit streams, `@obelisk/core`
+provides `persistUsf()` (`packages/core/src/persist-usf.ts`) to ingest 4-layer
+USF v1 envelopes (`docs/usf-spec.md`) into the same SQLite schema. `persistUsf()`
+maintains two internal tables (`usf_sessions` for ordered turn-digest snapshots
+and tail append cursors, and `usf_turns` for immutable compressed lossless turn
+payloads) while projecting `10,000`-char bounded rows into the public retrieval
+tables within one write transaction. Sessions recorded in `usf_sessions` are
+fenced from local file-provenance retraction and orphan-count repair in
+`provider-indexing.ts` and `index-finalize.ts`, and are automatically staged
+through `snapshot.ts` during both in-place CLI `force` rebuilds and Electron
+desktop replacement rebuilds (`preserveDbPath`), allowing remote or pushed USF
+sessions whose `source_ref` does not exist on local disk to coexist safely with
+local provider discovery until local indexing itself converges onto
+`persistUsf({ storeTurns: false })` (ADR-0019).

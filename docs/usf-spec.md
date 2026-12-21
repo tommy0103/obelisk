@@ -1,304 +1,232 @@
 # USF（Universal Session Format）规格说明
 
-**版本：** 1（草稿）
+**版本：** 1（`USF_VERSION = 1`）
 
-**状态：** 草稿，用于讨论。装配和校验的参考实现在 `packages/core/src/usf.ts`（`assembleUsf`、`publishedUsf`、`validateUsf`），还没有接进索引和应用；遮盖、回合 ID、入库和 ATIF 导出在 Cairn 的原型里
+**状态：** 定稿。核心类型、装配、发布转换与校验位于 `packages/core/src/usf.ts`（`@obelisk/core/usf`），RFC 8785 JCS 规范化、确定性回合哈希与压缩编解码位于 `packages/core/src/usf-codec.ts`（`@obelisk/core/usf-codec`），SQLite 无损回合入库与 `10,000` 字热表投影位于 `packages/core/src/persist-usf.ts`（`@obelisk/core/persist-usf`）；架构决策见 `docs/adr/0019-usf-canonical-waist-and-lossless-turn-persistence.md`。
 
-**日期：** 2026-11-17
+**日期：** 2026-12-21
 
-## 1. 概述
+## 1. 概述与设计第一性原理
 
-USF（Universal Session Format，通用 session 格式）是一条 session 的公开、带版本号的统一表示。adapter 把各家 harness 的记录变成它，使用方只读它：
+USF（Universal Session Format，通用会话中间表示）是 Obelisk 面向 17+ 种 Agent Harness 的公开、版本化、无损且正交的规范会话表示（Canonical Session IR）：
 
-- Obelisk 的索引（由 persist 把它写成 SQLite 的行）
-- 桌面应用的 session 详情
-- Cairn 发布的快照
-- 导出成 ATIF（Agent Trajectory Interchange Format）
+- **多机自部署同步与增量传输：** 客户端按回合内容哈希（`UsfTurn.id`）计算差量，仅传输新增或变更回合，已知历史回合以 `{ "ref": "<turn_id>" }` 零拷贝引用，无需在多台机器间重复镜像原始 `.jsonl` / `.sqlite` 文件。
+- **同库无损存储与热表双层检索：** `persistUsf` 在单一 `obelisk.sqlite` 内维护有序快照头 `usf_sessions` 与不可变内容寻址压缩回合表 `usf_turns`，同时按 `TEXT_LIMIT = 10,000` 向公开检索热表（`messages`、`messages_fts`、`tool_calls`、`tool_results`、`subagents`、`workflows`、`workflow_agents`、`summaries`）投影，支撑脱离源磁盘文件的 `query.raw()` 无损分页展开。
+- **可视化与跨生态轨迹互操作：** 直接对齐一次模型生成调用（Model Generation Call）与子执行树，可零歧义驱动 Headless 对话树可视化及导出至 ATIF 1.8 与 Hugging Face Session Trace Simple Format（`STS-Format`）。
 
-现有的 `TranscriptRecord`（`packages/core/src/providers/types.ts`）不直接充当这个角色，原因是它面向 SQLite：
+USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会话本体，杜绝双判别键与“仅某分支有效”的松散可选字段袋：
 
-- 工具调用和它的结果是两条分开的记录，靠 ID 关联；子 agent 和工作流又是另外的记录。
-- 里面有只对索引有意义的记录：`message-turn-duration`、`delete-session`，以及带本机路径和计数方式的 `session`。
-- “这条用户消息是不是人打的”要从 `role`、`is_meta`、是否带工具结果三处推断。
-- 没有回合。
+1. **第一层 `UsfEnvelope`（传输、宿主机溯源、工作区与差量信封）：** 承载机器标识、原始文件路径、项目与工作目录基线，以及支持 `{ ref }` 差量引用的回合序列。
+2. **第二层 `UsfSession`（跨机可移植纯会话本体，仅 6 个字段）：** 只描述与宿主机位置无关的对话身份、产生它的 Harness、标题、启动方与完整回合列表。
+3. **第三层 `UsfTurn`（JCS 内容寻址回合，仅 3 个字段）：** 以人类一次主动提交为边界，携带 RFC 8785 JCS SHA-256 回合摘要 `id`、可选回合耗时 `duration_ms` 与有序条目 `items`。
+4. **第四层 `UsfItem` 与 `UsfRun`（单一判别键的正交条目与子执行树）：** 将“一次模型生成调用 `assistant`”升为一等公民（单次记录 `model` 与 `usage`，内部有序承载 `text`、`reasoning`、`tool_call` 部分），正交分离因果消息（`user | assistant | system`）与非因果结构条目（`summary | run | tool_result`），并以 `UsfRun`（`agent | workflow`）统一表达单子 Agent 与多 Agent Workflow 编排树。
 
-`assembleSessionDetail()` 已经在做一部分装配（消息带着工具调用，调用带着结果、子 agent 和工作流）。USF 可以看成把这个形状定成公开格式，再加上回合。
-
-## 2. 目标和非目标
-
-目标：
-
-- 一条 session 只有一种公开形态，和 harness 无关。
-- 回合是一等公民：人每提交一次开始一个回合，到下一次提交之前的所有内容都属于它。
-- 回合里面是按顺序排列的步骤，不再分层。工具调用和它的结果在同一个步骤里。
-- 文本不截断。
-- 写法是字节级确定的（见第 6 节），所以可以对回合算哈希。
-- 能导出成 ATIF（见第 8 节）。
-
-非目标：
-
-- 不替代 SQLite 的表结构。行仍然由 persist 从 USF 派生。
-- 不保证能从 ATIF 导入。
-- 不记录训练用的数据（token ID、对数概率）。
-- 不把回合里的步骤再按“一次模型调用”分组。agent 回应人的一条消息通常要调用模型很多次，每次调用的输出在这里是相邻的几个步骤，不单独成一层。
-
-## 3. 结构
-
-三层：session、回合、步骤。
+## 2. 四层结构与完整示例
 
 ```json
 {
-  "usf": 1,
-  "harness": { "name": "claude", "version": "2.1.0" },
-  "id": "…",
-  "title": "…",
-  "git_branch": "main",
-  "turns": [
-    {
-      "steps": [
-        { "by": "human", "id": "u1", "at": "2026-03-01T10:00:00.000Z", "content": "把登录改成 OAuth" },
-        { "by": "agent", "kind": "reasoning", "id": "a1", "at": "2026-03-01T10:00:03.000Z", "model": "…", "content": "先看现有实现。" },
-        { "by": "agent", "kind": "text", "id": "a2", "at": "2026-03-01T10:00:04.000Z", "model": "…", "content": "我先读一下 auth 模块。" },
-        {
-          "by": "agent", "kind": "tool", "id": "a3", "at": "2026-03-01T10:00:04.000Z", "model": "…",
-          "tool": { "id": "c1", "name": "Read", "input": { "file_path": "src/auth.ts" } },
-          "file": "src/auth.ts",
-          "result": { "at": "2026-03-01T10:00:05.000Z", "content": "…", "error": false }
-        },
-        { "by": "harness", "kind": "compaction", "id": "h1", "at": "…", "content": "……摘要……" }
-      ]
-    }
-  ]
+  "origin": {
+    "machine_id": "studio-m2",
+    "machine_name": "Mac Studio",
+    "source_ref": "/Users/dev/.claude/projects/quiet-zero/s1.jsonl"
+  },
+  "workspace": {
+    "project": "quiet-zero",
+    "repo": "github.com/tommy0103/obelisk",
+    "cwd": "/Users/dev/Code/quiet-zero",
+    "branch": "main"
+  },
+  "session": {
+    "usf": 1,
+    "id": "s1",
+    "harness": { "name": "claude", "version": "2.1.0" },
+    "title": "把登录改成 OAuth",
+    "turns": [
+      {
+        "id": "lt1_4b2e9f...",
+        "duration_ms": 4820,
+        "items": [
+          {
+            "type": "user",
+            "id": "u1",
+            "at": "2026-03-01T10:00:00.000Z",
+            "content": "把登录改成 OAuth"
+          },
+          {
+            "type": "assistant",
+            "id": "a1",
+            "at": "2026-03-01T10:00:04.000Z",
+            "model": "claude-opus-4-6",
+            "usage": { "input": 1850, "cached": 1200, "output": 320 },
+            "content": [
+              { "type": "reasoning", "text": "先检查现有认证入口与会话中间件。" },
+              { "type": "text", "text": "我先读取认证模块代码。" },
+              {
+                "type": "tool_call",
+                "id": "tc1",
+                "name": "Read",
+                "input": { "file_path": "src/auth.ts" },
+                "file": "src/auth.ts",
+                "result": {
+                  "at": "2026-03-01T10:00:04.500Z",
+                  "content": "export function login() { ... }"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
 }
 ```
 
-### 3.1 Session
+### 2.1 第一层：`UsfEnvelope`（信封层）
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `usf` | 整数 | 格式版本，现在是 1 |
-| `harness` | `{ name, version }` | 产生这条 session 的 harness。`name` 就是现在的 `source` |
-| `id` | 字符串 | session 的 ID |
-| `title` | 字符串或 null | |
-| `git_branch` | 字符串或 null | session 所在的 git 分支。adapter 现在每条 session 只给一个值 |
-| `started_by` | `agent`，或者没有 | 这条 session 是子 agent 开的。里面没有 `human` 步骤，上级 agent 交给它的内容是 `task`，整条 session 是一个回合。没有这个字段就是人开的，或者 harness 没有说 |
-| `turns` | 回合的数组 | 按顺序 |
+| `origin` | `{ machine_id: string; machine_name?: string; source_ref?: string }`（可选） | 产生该会话的宿主机标识、可读机器名与源转录定位符（文件路径或虚拟存储 URI） |
+| `workspace` | `{ project?: string; repo?: string; cwd?: string; branch?: string }`（可选） | 会话的工作区环境：项目 slug、归一化远端仓库名、初始工作目录基线 `cwd` 与 Git 分支 `branch` |
+| `session` | `Omit<UsfSession, 'turns'> & { turns: readonly (UsfTurn \| { ref: string })[] }` | 会话头信息与有序回合序列；增量同步或续写时未变更回合可直接写 `{ "ref": "lt1_..." }` |
 
-本机信息（`jsonl_path`、项目路径）不在 USF 里，由使用方另外保存。
+单独保存纯 `UsfSession` 文件时使用 `.usf.json` 后缀；包含外层 `origin` / `workspace` 的信封由传输协议或 `persistUsf(db, envelope)` 直接消费。
 
-单独存成文件时，文件名用 `.usf.json` 结尾。
-
-### 3.2 回合
-
-一个回合从一个 `human` 步骤开始，到下一个 `human` 步骤之前为止。第一次提交之前如果有步骤，它们属于第一个回合，排在那个 `human` 步骤前面。
-
-回合只有一个字段 `steps`。回合 ID、父回合这些属于发布形态，见第 7 节。
-
-### 3.3 步骤
-
-每个步骤都有：
+### 2.2 第二层：`UsfSession`（纯会话本体，6 字段）
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `by` | `human`、`agent`、`harness` | 谁产生的 |
-| `id` | 字符串 | 在这条 session 内唯一。有 harness 自己的 ID 就用它 |
-| `at` | 时间或 null | 写法见第 4 节。harness 在这个位置写的东西如果读不成时间，按没有处理 |
-| `state` | `inactive`、`hidden`，或者没有 | 只在本地形态里出现，含义同 ADR-0007 的 `visibility`。没有这个字段就是当前可见 |
-| `skill` | 字符串，或者没有 | harness 标注的、这个步骤归属的 skill 的名字 |
+| `usf` | `1` | 格式主版本号（整数常量 `1`） |
+| `id` | `string` | 非空会话 ID（保留各 Provider 规范化原生 ID） |
+| `harness` | `{ name: string; version?: string }` | 产生该会话的 Harness 名称（对应 `sessions.source`）与可选版本号 |
+| `title` | `string`（可选） | 非空会话标题；未知时省略，绝不写 `null` |
+| `started_by` | `'agent'`（可选） | 仅当该独立会话由子 Agent 启动时写出；此类会话内不允许出现 `type: 'user'` 条目，上级委派任务以 `type: 'system', kind: 'task'` 表达 |
+| `turns` | `UsfTurn[]` | 按交互顺序排列的完整回合数组 |
 
-**`human`：人提交的内容。** 只多一个字段 `content`（见 3.5）。带回工具结果的消息、harness 自己写的消息都不是 `human`。一次提交是一个步骤：文字加图片这样的几个部分放在同一个 `content` 里，不拆成几个步骤。
+### 2.3 第三层：`UsfTurn`（内容寻址回合，3 字段）
 
-**`agent`：模型输出的一段。** 用 `kind` 区分：
-
-| `kind` | 多出的字段 | 说明 |
+| 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `text` | `content` | 正文 |
-| `reasoning` | `content` | 推理的文字 |
-| `tool` | `tool`、`presentation`、`file`、`result`、`run` | 一次工具调用，见 3.4 |
-| `run` | `run` | 一个子 agent 的运行，记录里没有说是哪次调用启动的，见 3.4 |
+| `id` | `string` | 必填回合摘要：本地形态为 `lt1_<64位小写hex>`，发布形态为 `pt1_<64位小写hex>` |
+| `duration_ms` | `number`（可选） | 非负安全整数，记录该回合端到端墙钟耗时（毫秒） |
+| `items` | `UsfItem[]` | 该回合内的有序条目列表 |
 
-`text` 和 `reasoning` 的 `content` 可以是空字符串：harness 记下了这次输出，但没有留下文字（Claude Code 的推理常常是这样）。这样的步骤要保留，它说明模型在这里被调用过。只带工具调用、没有文字的消息不单独成步骤，工具调用本身就是步骤。
+**回合切分不变量：** 每条当前可见的人类主动提交（`type === 'user'` 且无 `state`）开启一个新回合；首个可见 `user` 条目之前的任何系统预热、分支非活跃条目或摘要并入第一个回合（`turns[0]`）。因此，`turns[1..N-1]` 的首条条目必为当前可见的 `user` 条目，且每个回合最多包含一条当前可见的 `user` 条目。
 
-`agent` 步骤另有两个可选字段：`model`（模型名）和 `usage`（`{ input, cached, output }`，都是整数；`input` 包含缓存命中的部分，`cached` 是其中命中缓存的数量）。`run` 步骤没有这两个字段，用量在子 agent 自己的步骤上。
+### 2.4 第四层：`UsfItem` 与 `UsfRun`
 
-一条模型消息里发起几个工具调用时，每个调用是一个步骤，这条消息的 `usage` 只写在第一个上。USF 里没有“同一条消息”这一层。
+所有 `UsfItem` 均以单一 `type` 字段判别，且在同一会话树内拥有唯一非空 `id` 与可选 RFC 3339 时间戳 `at`：
 
-**`harness`：harness 自己放进上下文的内容。**
+#### A. 三类因果消息（继承 `UsfMessageBase`）
 
-| 字段 | 说明 |
-| --- | --- |
-| `kind` | `compaction`（压缩后留下的摘要）、`recap`（人离开一阵后的回顾）、`interruption`（请求被打断）、`command`（斜杠命令的外壳）、`reminder`（系统提醒）、`skill`（skill 的说明文字）、`attachment`（附带的文件）、`task`（交给子 agent 的任务）、`error`（模型调用失败时 harness 写下的错误）、`result`（一条工具结果，发起它的调用不在记录里）、`notification`（后台的工作结束后 harness 送回来的通知，比如子 agent 或后台任务的结果）、`other` |
-| `content` | 见 3.5 |
-| `model`、`usage` | 可选，含义同 `agent` 步骤。harness 自己调用模型时才有，比如压缩 |
+因果消息共同拥有以下基础字段：
+- `id: string`：消息唯一标识。
+- `at?: string`：合法 RFC 3339 时间戳（推荐 `YYYY-MM-DDTHH:mm:ss.sssZ`）；原始值缺失或无法解析时直接省略。
+- `parent?: string | null`：**全格式唯一允许 `null` 的字段**，采用稀疏因果编码：
+  - **省略 `parent`**：首条因果消息无父节点，或当前因果消息紧接在同一执行流（主线或同一子 Agent）上一条因果消息之后（覆盖 99% 线性对话）。
+  - **`parent: "<item_id>"`**：显式分叉、回退重答或跨节点跳转（如 Pi 树状分支）。
+  - **`parent: null`**：在同一会话流中途显式开启无前驱的新根节点。
+- `state?: 'inactive' | 'hidden'`：仅 `local` 形态允许，含义与 ADR-0007 `visibility` 一致；当前可见（`visible`）一律省略，`publishedUsf()` 剥离所有带 `state` 的非可见条目并重算稀疏 `parent`。
+- `cwd?: string`：仅 `local` 形态允许，且仅在当前消息的工作目录偏离初始 `workspace.cwd`（或前一条因果消息已生效的 `cwd`）时稀疏写出；不切目录的会话在 `UsfSession` 内完全不含宿主机路径，`publishedUsf()` 一律剥离。
 
-harness 用助手的身份写的通知（切换模型的提示之类）也是 `harness` 步骤，不是 `agent` 步骤。
-
-### 3.4 工具调用
-
-`kind` 是 `tool` 的步骤：
-
-| 字段 | 说明 |
-| --- | --- |
-| `tool` | `{ id, name, input }`。`input` 是 JSON 值，不是 JSON 文本 |
-| `presentation` | `skill`，或者没有。表示这次调用是在启动一个 skill；桌面应用靠它决定怎么展示 |
-| `file` | 这次调用操作的文件的路径，没有就省略。由 adapter 按各家工具的输入给出，使用方不需要知道每种工具把路径放在哪个参数里 |
-| `result` | `{ at, content, error }`。`error` 是布尔值。还没有结果时省略 |
-| `run` | 这次调用启动的子 agent：`{ agent: { id, type, description }, steps: [...] }`。`steps` 里的步骤和上面相同，但没有 `human`；交给它的任务是一个 `kind: "task"` 的 `harness` 步骤 |
-
-结果挂在调用上，不是单独的步骤。结果回来的时间写在 `result.at`。只有一种例外：结果在，发起它的调用不在记录里，这时它是一个 `kind: "result"` 的 `harness` 步骤，出错与否写在 `extra.error`。
-
-子 agent 的运行有两种写法：
-
-- 记录说明了是哪次调用启动的：挂在那个调用的 `run` 上。
-- 记录没有说明：单独成一个 `kind: "run"` 的 `agent` 步骤，只有 `run` 一个内容字段，`id` 用子 agent 的 ID。它排在它自己第一个步骤的时间所在的位置。
-
-两种写法里 `run` 的形状相同，子 agent 还可以再有自己的子 agent。USF 不去猜一个没有说明来源的子 agent 属于哪次调用。
-
-### 3.5 内容
-
-内容是字符串，或者分段的数组：
-
-- `{ "type": "text", "text": "…" }`
-- `{ "type": "image", "media_type": "image/png", "blob": { "sha256": "…", "bytes": 12345 } }`
-- `{ "type": "file", "media_type": "…", "blob": { … } }`
-
-图片和很大的内容单独存放，USF 里只有它的哈希和大小。USF 不规定这些内容存在哪里。
-
-## 4. 规则
-
-- 时间按 RFC 3339 写：日期、`T`、时间，再加 `Z` 或时区偏移，推荐 `YYYY-MM-DDTHH:mm:ss.sssZ`。读不成时间的值不是时间，写 `null`。
-- 步骤的顺序跟消息走：消息之间用 adapter 给出它们的顺序，不按时间重排（时间可以没有，也可以相同，顺序不能靠它）。工具调用排在它所属的那条消息的位置上，不看 adapter 什么时候给出调用记录；各 adapter 给的时机不一样，有的在全部消息之前，有的在之后。摘要排在 adapter 给出它的位置：压缩摘要在逻辑上排在它保留下来的那段历史前面，而它的时间是压缩发生的时间，所以不能按时间放。
-- 数字只有整数。
-- 文本不截断。Obelisk 的索引要不要截断，是 persist 写行时的事（这和 ADR-0007 的往返不变有关，见第 9 节）。
-- 没有的字段省略，不写 `null`。例外是 `at`、`title` 和 `git_branch`，没有时写 `null`。
-- 不认识的字段不允许出现。扩展只能放在每个步骤可选的 `extra` 对象里，`extra` 的内容同样受“只有整数、不截断”的约束。
-
-## 5. 从现有记录怎么得到
-
-| USF | 现有记录 | 缺什么 |
+| `type` | 专有字段 | 说明 |
 | --- | --- | --- |
-| 回合的划分 | `human` 步骤的位置 | |
-| `human` 步骤 | `message`：`role` 是 `user`、`harness_kind` 是空、不是 `is_meta`、`content_type` 不是 `tool_result`、不在子 agent 里，所在的 session 也不是子 agent 开的。紧挨着、时间相同、并且把前一条当作父消息的几条，是同一次提交的几个部分，合成一个步骤 | “几个部分”没有明确的标记，只能靠这三个条件认 |
-| `harness` 步骤 | `harness_kind` 有值的 `message`（不论角色，也不论是不是 `is_meta`）、`is_meta` 的 `message`、角色不是 `user` 也不是 `assistant` 的 `message`，以及 `summary` | `kind` 就是 `harness_kind`，装配不读消息的文字去猜（ADR-0007）。`harness_kind` 是空时装配只补两种从结构上看得出来的：`task`（子 agent 里的、或者子 agent 开的 session 里的用户消息）和 `result`；其余是 `other`。`summary` 的 `kind` 看它的 `source`。adapter 现在还没有给出 `attachment`：附件它们还不输出 |
-| session 的 `started_by` | `session` 的 `started_by`；另外，别的 session 的 `subagent` 记录指到这条 session、而上级不在记录里时，也算子 agent 开的 | |
-| `agent` 步骤，`text` 和 `reasoning` | `content_type` 是 `text`、`thinking` 的助手 `message`，包括 `text` 为空的 | |
-| `agent` 步骤，`tool` | `tool_call`，加上 `tool_use_id` 相同的 `tool_result`。`content_type` 是 `tool_result` 的 `message` 自己不成步骤，除非它的文字和结果不一样 | |
-| `harness` 步骤，`result` | 找不到 `tool_call` 的 `tool_result` | |
-| `file` | `tool_call` 的 `file_path`，没有时用 `tool_result` 的 | |
-| `presentation` | `tool_call` 的 `presentation` | |
-| `skill` | `message` 的 `skill`；工具步骤用它所在消息的 | |
-| `git_branch` | `session` 的 `git_branch` | 原始记录里每条都有分支，adapter 只留了最后一个 |
-| `model`、`usage` | `message` 的 `model`、`input_tokens`、`output_tokens` | 没有单独的缓存命中数；用量有重复，见第 10 节 |
-| `run` | `subagent` 记录，加上这个子 agent 的 `message`：或者在同一条 session 里带着它的 `agent_id`，或者它本身是另一条 session，ID 就是 `agent_id`。`parent_tool_use_id` 有值就挂在那个调用上，没有就是 `run` 步骤 | 样本里有子 agent 的 8 个 adapter，只有 4 个给了 `parent_tool_use_id`，见 5.1 |
-| `state` | `visibility` | Claude 的 adapter 把所有消息都标成可见 |
-| 图片、附带的文件 | 没有 | adapter 现在不输出 |
+| `'user'` | `content: UsfContent` | 人类主动提交的一条完整输入（同一时间戳连续多段内容块合并为同一 `user` 条目）。子 Agent 执行流内与 `started_by: 'agent'` 会话内禁止出现 `'user'` |
+| `'assistant'` | `content: string \| readonly UsfAssistantPart[]`、`model?: string`、`usage?: UsfUsage`、`skill?: string` | **一次模型生成调用**。纯文本响应且无推理/工具调用时 `content` 直接写 `string`（允许空串 `""` 表示模型被调用但未产出可见正文）；含推理块或工具调用时写非空有序 `UsfAssistantPart[]` |
+| `'system'` | `kind: UsfSystemKind`、`content: UsfContent`、`meta?: true`、`skill?: string`、`model?: string`、`usage?: UsfUsage` | Harness 或运行时写入上下文的消息。`UsfSystemKind` 严格收敛为 5 类正交职能（见 2.5 节） |
 
-这张表里的装配不需要 adapter 提供新的信息就能做出来。“缺什么”一栏是做出来之后仍然不对或不全的地方。
+`UsfAssistantPart` 由单一 `type` 判别：
+- `{ type: 'text', text: string }`：模型正文片段。
+- `{ type: 'reasoning', text: string }`：模型思维链 / 推理块。
+- `{ type: 'tool_call', id: string, name: string, input: unknown, raw?: true, file?: string, skill?: true, result?: { at?: string, content: UsfContent, error?: true }, runs?: UsfRun[] }`：
+  - **工具入参单射保真：** 当原始 `input_json` 是合法 JSON 时，`input` 存放解析后的 JSON 值（允许有限浮点数）并省略 `raw`；当流式生成中断留下半截未闭合 JSON 文本时，写 `input: "<原始未闭合文本>", raw: true`，杜绝解析崩溃与往返二次转义。
+  - **配对结果与子执行内联：** 配对工具结果内联在 `result`（成功时省略 `error`，失败时写 `error: true`）；该次工具调用派生的 1..N 个并行子 Agent 或 Workflow 按顺序挂入 `runs`。
 
-装配截在 persist 前面：输入就是 adapter 交给 persist 的那些 `TranscriptRecord`，对所有 adapter 是同一套规则，不看是哪个 harness，也不读消息的文字。和 persist 不同的是，它要一条 session 所有 unit 的记录凑齐，而且必须是完整解析（`cursor = null`）得到的，增量解析的记录会被拒绝。
+#### B. 三类非因果结构条目
 
-现有记录里没有带进 USF 的：`workflow` 和 `workflow_agent`（见第 11 节）、`message-turn-duration`、`message` 的 `cwd`、`parent_uuid`、`is_sidechain`。
+非因果条目不参与 `parent` 因果链：
 
-是别的 session 的子 agent 的 session，嵌在上级的 `run` 里，不再单独导出；上级不在时才单独成一条。
-
-### 5.1 在 12 个 adapter 上的检验
-
-这张表的装配在 Obelisk 自己的测试样本上跑过一遍：12 个 adapter，26 组样本，72 条 session。每一条 `message`、`tool_call`、`tool_result`、`summary`、`subagent` 记录都落进了某个步骤，token 数的合计对得上；转出来的 USF 通过校验，能遮盖、能算回合 ID、能拆成数据库的行，导出的 ATIF 全部通过 Harbor 的参考校验器。样本是测试用的小样本，不是真实使用的数据量。
-
-装配的规则对所有 adapter 是同一套，没有哪一条是为某个 harness 写的。但各 adapter 给记录的方式并不一致，下面这些现在由装配来兜，放进 Obelisk 时值得在 adapter 这一侧统一：
-
-| 不一致的地方 | 现状 |
-| --- | --- |
-| 子 agent 是哪次调用启动的 | Claude、Codex、Kimi、Kiro 给了；DeepSeek、Hermes、OpenCode、ZCode 没有给，这些子 agent 只能写成 `run` 步骤。其余 4 个的样本里没有子 agent |
-| 交给子 agent 的任务 | 多数是一条普通的用户消息，靠它在子 agent 里来认；Kimi 把它标成注入，Kiro 用 `system` 角色，这两个由 adapter 标 `harness_kind: task` |
-| 子 agent 开的 session | Claude、Codex、DeepSeek、Kimi 把子 agent 并在上级的 session 里；Hermes 每个子 agent 是一条独立的 session；Kiro（cli）、OpenCode、ZCode 在上级不在时也是独立的 session。独立的这些由 adapter 在 session 上给 `started_by` |
-| harness 内容的种类 | 除 Copilot（源数据里没有这些内容）外的 adapter 都给 `harness_kind`。依据是源数据里的字段；Claude 和 Codex 的几种外壳只有固定的文字开头可认，由 adapter 自己认。源数据说不出是什么的给 `other` |
-| 带回工具结果的消息 | 角色有 `user`，也有 `toolResult`（OMP、Pi）；有的把结果的文字在消息上再写一遍；Hermes 里有结果挂在助手消息上、调用不在记录里 |
-| harness 写的通知 | ZCode、Hermes 用助手角色加 `is_meta`；Kiro、OpenCode 用 `system` 角色 |
-| 一条消息的几个部分 | Pi 每个内容块给一条记录，其余 adapter 一条消息一条记录 |
-| 记录的顺序 | 消息以外的记录没有约定在什么时候给：DeepSeek 把工具调用和结果放在全部消息之前，Kimi 把调用、结果、摘要放在全部消息之后，ZCode 把一条消息的调用放在这条消息自己的记录之前，其余的放在消息之后。工具调用由装配按所属的消息归位；摘要没有所属的消息，只能靠 adapter 在它所在的位置给出（Kimi 原先排在最后，已改）。消息之间也没有约定必须按时间，Kiro 有一处不按时间。Obelisk 的应用是按时间排的 |
-| `summary` 的 `source` | 按 Obelisk 的文档它是摘要的种类，不是来源，但没有统一的词表：`away_summary`、`compaction`（Kimi、Hermes、OpenCode、ZCode）、`kiro:compaction`、`pi:compaction`、`copilot`。Kiro 把分支对话（tangent）的回答也记成了压缩 |
-| 图片 | 只有 Pi 给了一个占位的文字，其余不给 |
-
-### 5.2 使用参考实现
-
-构建 core 后，从 `@obelisk/core/usf` 导入 `assembleUsf`、`publishedUsf` 和 `validateUsf`。调用方先收集相关 session 的所有 unit，以 `provider.parse(unit, null)` 完整解析，再把记录交给 `assembleUsf(records)`。返回值包含 `sessions`、重复消息计数和未承载的记录种类计数。
-
-装配器不截断文本，但也不能恢复 adapter 已经截掉的内容。需要全文时，调用方须在解析前通过 `@obelisk/core/parsing` 的 `setTextLimit(Infinity)` 关闭解析上限，完成后恢复原值；这是进程级设置，不应与索引任务并发修改。
-
-`publishedUsf` 只过滤非当前可见的步骤；它不遮盖秘密、不生成回合哈希，也不保证结果已经可以对外发布。`validateUsf` 检查结构、字段类型和格式约束，不检查内容是否已经脱敏，也不验证 blob 是否存在或回合哈希是否正确。
-
-没有消息头的工具结果仍保留为 `harness/result`，时间为 `null`。只有子 agent 消息或主消息为空的子 session 仍保留其后代。脱离父级的子树按祖先先于后代装配，避免输入顺序导致重复导出；循环的 session 父子关系会被拒绝。无关联调用的 `run` 按实际时间（考虑时区偏移）插入，不重排已有步骤。
-
-每个内置 adapter 的测试都用 `tests/harness-conformance.mjs` 检查自己的样本（Devin 使用真实数据库 schema 加合成记录，其他样本的来源见对应测试）：`is_meta` 的消息、角色不是用户和助手的消息都要有 `harness_kind`，装配出来的 USF 两种形态都要通过校验；`tests/provider-harness-conformance.test.mjs` 保证没有哪个 adapter 漏掉。这项检查看不出“harness 写的、但样子和模型输出一样”的消息，那要靠各 adapter 自己的测试。
-
-仓库内的 `tests/usf.test.mjs` 覆盖 Codex、DeepSeek、OMP、Pi 的 fixture 和格式回归，`tests/core-package-build.test.mjs` 覆盖构建后包的导出入口；它们由 `npm test` 和 CLI CI 的完整仓库测试执行。5.1 中的 12-adapter 端到端探针位于仓库外的 Cairn 原型，不是本仓库 CI 的覆盖承诺。
-
-## 6. 确定的写法
-
-对回合算哈希时，写法用 RFC 8785（JSON Canonicalization Scheme）：键按 UTF-16 码元排序，没有空白，字符串按 ECMAScript 的 `JSON.stringify` 转义。字符串必须是合法的 Unicode。
-
-“现有记录 → USF”的装配在 `packages/core/src/usf.ts`，12 个 adapter 的样本都跑过（见 5.1）。Cairn 的原型在它上面实现了遮盖、回合 ID、从 USF 入库和 ATIF 导出，并用同样的写法在 JavaScript 和 Go 之间对过回合 ID；导出的 ATIF 通过了 Harbor 的参考校验器。
-
-## 7. 两种形态
-
-| | 本地形态 | 发布形态 |
+| `type` | 字段 | 说明 |
 | --- | --- | --- |
-| 用在哪 | Obelisk 的索引和应用 | Cairn 的快照 |
-| 范围 | 全部步骤，可以带 `state` | 只有当前可见的步骤，没有 `state` |
-| 敏感内容 | 原样 | 已遮盖。步骤可以带 `masks`，记下每个占位符在哪个字段、什么位置 |
-| 回合 | 只有 `steps` | 另有 `v`、`parent` 和回合 ID，ID 是回合内容的哈希 |
+| `'summary'` | `id`, `at?`, `state?`, `kind: string`, `usage?: UsfUsage`, `content: UsfContent` | 独立摘要检查点（如 `compaction`、`branch_summary`、`away_summary`），保留生成摘要时的可选模型用量 `usage` |
+| `'run'` | `id`, `at?`, `state?`, `run: UsfRun` | 源数据未指明父 `tool_call` 的独立子执行（按子执行首个有效时间定位，不打乱既有消息相对顺序） |
+| `'tool_result'` | `id`, `at?`, `state?`, `error?: true`, `file?: string`, `content: UsfContent` | 仅当记录中完全不存在对应 `tool_call` 时产出的孤儿工具结果（`id` 为 `tool_use_id`） |
 
-发布形态的其余规定（遮盖、推送）属于 Cairn，不在这份文档里。session 级别的字段（`title`、`git_branch`）不在回合里，发布时放在哪由 Cairn 定。
+#### C. 子执行树 `UsfRun`（`agent | workflow`）
 
-## 8. 导出成 ATIF
+- **`UsfAgentRun`（`kind: 'agent'`）：** `{ kind: 'agent', id, name?, label?, description?, phase?, model?, status?, duration_ms?, tokens?, tool_calls?, items: UsfItem[] }`。`items` 与主会话同构（可继续递归嵌套工具调用与孙代 `runs`），但不含 `'user'` 条目。
+- **`UsfWorkflowRun`（`kind: 'workflow'`）：** `{ kind: 'workflow', id, at?, name?, task_id?, script?, result?, status?, duration_ms?, tokens?, agents: UsfAgentRun[] }`。完整承载工作流脚本、结构化返回值 `result`、状态、耗时、总 token 以及下属各阶段 `UsfAgentRun` 的轨迹。
 
-对照的是 ATIF 1.8。ATIF 的一个 step 本意是一次模型调用；这里按一个步骤导出一个 step，所以一次模型调用可能变成相邻的几个 step。ATIF 的结构允许这样写，`llm_call_count` 不填。
+### 2.5 五类正交 `UsfSystemKind` 与多模态/用量类型
 
-| USF | ATIF |
+`USF_SYSTEM_KINDS` 将各 Provider 原始的 12 种细粒度 `MessageRecord.harness_kind` 确定性收敛为 **5 个正交系统职能**：
+
+| `UsfSystemKind` | 语义职能 | 覆盖的 Provider `harness_kind` |
+| --- | --- | --- |
+| `'task'` | 上级 Agent 或调度器下发给子 Agent / Agent 会话的任务指令 | `'task'`，以及子 Agent 流或 `started_by: 'agent'` 会话内的无标记输入消息 |
+| `'context'` | Harness 注入上下文的背景材料、系统提醒、Skill 说明、附件与回顾文本 | `'reminder'`、`'skill'`（同步填充 `item.skill` 以无损标识 `skill_instructions`）、`'attachment'`、`'compaction'`、`'recap'` |
+| `'command'` | 本地斜杠命令及其标准输出/标准错误外壳 | `'command'` |
+| `'event'` | 运行时状态通知、用户打断标记、模型切换等生命周期事件 | `'notification'`、`'interruption'`、`'result'`、`'other'` |
+| `'error'` | 模型调用或传输失败时由 Harness 记录的错误消息 | `'error'` |
+
+多模态内容 `UsfContent` 为 `string` 或分段数组 `readonly UsfContentPart[]`：
+- `{ type: 'text', text: string }`
+- `{ type: 'image' | 'file', media_type: string, blob: { sha256: string, bytes: number } }`
+
+用量 `UsfUsage` 为 `{ input?: number; cached?: number; output?: number }`（均为非负安全整数；`input` 为含缓存在内的总输入 token，`cached` 为其中命中缓存的子集）。同一模型调用拆分出的多条流式记录或附属 `:think` 记录在归并进单个 `UsfAssistantItem` 时，各计费字段取非空最大值（`max`），彻底消除重复累计。
+
+## 3. RFC 8785 JCS 确定性哈希与两种形态（`local` / `published`）
+
+### 3.1 JCS 规范化与 `Turn.id`（`@obelisk/core/usf-codec`）
+
+- **规范化规则：** `canonicalizeUsfJson(value)` 严格实现 RFC 8785（JSON Canonicalization Scheme）：对象键按 UTF-16 码元字典序递归排序，剔除值为 `undefined` 的属性，无多余空白，数值采用 ECMAScript 规范化十进制表示（`-0` 归一为 `0`，拒绝 `NaN` / `Infinity`），字符串拒绝孤立代理项（Lone Surrogates）。
+- **回合哈希输入：** `computeUsfTurnId(turn, profile)` 对不含 `id` 自身的回合有效载荷对象 `{ items: turn.items, ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}) }` 执行 JCS 序列化并计算 SHA-256：
+  - `profile === 'local'` → `lt1_<sha256_hex>`
+  - `profile === 'published'` → `pt1_<sha256_hex>`
+- **严格校验：** `validateUsf(session, { profile, verifyTurnIds: true })` 校验未知字段、孤立代理项、时间戳格式、结构计数器的 `Number.isSafeInteger` 约束（同时允许 `tool_call.input` 与 `workflow.result` 内的任意有限 JSON 浮点数）、会话内 ID 唯一性、回合边界不变量以及 `Turn.id` 与 JCS SHA-256 的字节级一致性。
+
+### 3.2 `local` 与 `published` 形态对比
+
+| 维度 | 本地形态（`local`） | 发布形态（`published`） |
+| --- | --- | --- |
+| 适用场景 | Obelisk 本地/自部署服务端无损同步、`persistUsf` 入库、`query.raw()` | 对外分享、脱敏归档、公开评测集导出 |
+| 非当前可见条目 | 保留 `state: 'inactive' \| 'hidden'` 分支与隐藏证据 | `publishedUsf()` 自动剔除所有带 `state` 的条目与空回合 |
+| 本机路径与因果链 | 允许稀疏 `item.cwd` 与完整分支 `parent` | 剥离全部 `item.cwd`，并将剔除非可见节点后的线性 `parent` 自动折叠回省略态 |
+| 回合 ID 前缀 | `lt1_<sha256>` | 重算为 `pt1_<sha256>` |
+
+## 4. 无损采集与同库双层持久化（`withTextLimit` + `persistUsf`）
+
+1. **并发安全无损采集：** 调用方使用 `@obelisk/core/parsing` 的 `withTextLimit(Infinity, () => [...provider.parse(unit, null)])`（基于 `AsyncLocalStorage` 隔离作用域，不污染并发运行的默认 `10,000` 字截断任务），再传入 `assembleUsf(records)` 获得无损 `AssembledUsfSession`。
+2. **Floway 式双表无损存储与 `10,000` 字热表双写（`@obelisk/core/persist-usf`）：**
+   - `usf_sessions (session_id PRIMARY KEY, turns_stored, turn_ids_json, tail_msg_uuid, tail_cwd)`：记录当前会话的有序 `turn_id` 快照列表及末尾因果游标。99.9% 的常规尾部追加只需匹配 `turn_ids_json` 前缀，零旧回合解压即可续写新回合。
+   - `usf_turns (session_id, turn_id, codec, min_at, max_at, payload, PRIMARY KEY (session_id, turn_id))`：按内容寻址存储压缩后的完整 `UsfTurn`（默认全运行时兼容的原生 `deflate`，并在支持 `node:zlib` 原生 Zstandard 的运行时支持 `zstd`）。中途回退或压缩（`replace`）时无需平移重写存活回合 BLOB，仅解压被淘汰的 `turn_id` 提取孤儿键并配合 `WHERE session_id = ?` 精确清理 7 张子表及 FTS5 索引。
+   - 公开热表按 `TEXT_LIMIT = 10,000` 投影，跨机同 ID 异根会话通过 `preserve-with-collision-scope`（`<machine_id>:<session_id>` 与代数可逆子键前缀 `<storedSessionId>:<rawKey>`）自动隔离。
+   - `query.raw(id, { offset, limit, includeInactive })` 对 `usf_sessions.turns_stored = 1` 的会话支持 `messages.uuid`（含 `:think` 推理附属行）、`tool_use_id`（`tool_calls.id` / `tool_results.tool_use_id`）与 `summaries.id`，利用 `(min_at, max_at)` 收窄至单回合按需解压切片，彻底脱离源磁盘文件。
+
+## 5. 外部 Agent 轨迹格式互操作映射
+
+### 5.1 导出至 ATIF 1.8（Agent Trajectory Interchange Format）
+
+USF v1 将 `UsfAssistantItem` 建模为“一次模型生成调用”后，与 ATIF 1.8 的 `step` 概念形成天然 **1:1 映射**（无需再把同一次调用拆成多条散装 step）：
+
+| USF v1 | ATIF 1.8 |
 | --- | --- |
-| session | 根对象：`schema_version`、`session_id`、`agent.name`、`agent.version` |
-| `human` 步骤 | `source: "user"` 的 step，`message` 是内容 |
-| `harness` 步骤 | `source: "system"` 的 step，`message` 是内容 |
-| `harness` 步骤，`kind: "compaction"` | 同上，另加 `extra.context_management = { type: "compaction", boundary: "replace" }` |
-| `agent` 步骤，`text` | `source: "agent"` 的 step，`message` 是内容 |
-| `agent` 步骤，`reasoning` | `source: "agent"` 的 step，`message` 是空字符串，`reasoning_content` 是内容 |
-| `agent` 步骤，`tool` | `source: "agent"` 的 step，`message` 是空字符串；`tool_calls` 里一项（`tool_call_id`、`function_name`、`arguments`，`input` 不是对象时包成 `{ "input": … }`）；`observation.results` 里一项（`source_call_id`、`content`，`error` 放进 `extra.is_error`）；`file` 和 `presentation` 放进这个调用的 `extra` |
-| `run`（挂在调用上的） | 根对象的 `subagent_trajectories[]` 里的一条轨迹，`trajectory_id` 用 `agent.id`；对应的结果带 `subagent_trajectory_ref` |
-| `agent` 步骤，`run` | `source: "agent"` 的 step，`message` 是空字符串；`observation.results` 里一项，只带 `subagent_trajectory_ref` |
-| `harness` 步骤的 `model`、`usage` | step 的 `extra.model`、`extra.usage`（ATIF 只允许 agent 的 step 带模型和用量） |
-| `model`、`usage` | `model_name`；`metrics`：`prompt_tokens`、`cached_tokens`、`completion_tokens` |
-| 图片 | `ContentPart`，`source.path` 填使用方给的地址 |
-| 步骤的顺序 | `step_id` 从 1 连续编号，跨回合不重新开始 |
-| 回合的边界和 ID | 每个 step 的 `extra.turn` |
-| `skill` | step 的 `extra.skill` |
-| `git_branch` | 根对象的 `extra.git_branch` |
-| `started_by` | 根对象的 `extra.started_by` |
+| `UsfSession`（经 `publishedUsf` 归一） | 根对象：`schema_version: "ATIF-v1.8"`、`session_id: session.id`、`agent: { name: harness.name, version: harness.version }`；`title`、`started_by` 与外层 `workspace` 元数据写入根 `extra` |
+| `UsfUserItem` | `source: "user"` 的 `step`，`message` 为文本或多模态 `ContentPart[]` |
+| `UsfAssistantItem` | **单个** `source: "agent"` 的 `step`：`reasoning` 部分拼入 `reasoning_content`；`text` 部分拼入 `message`；所有 `tool_call` 部分映射为 `tool_calls[]`（`tool_call_id`、`function_name`、`arguments`；若 `raw: true` 或非对象则包为 `{ "_raw": input }`），配对 `result` 映射为同一 step 的 `observation.results[]`（`source_call_id`、`content`，`error: true` 记入 `extra.is_error`）；`model` 映射为 `model_name`，`usage` 映射为 `metrics: { prompt_tokens: input, cached_tokens: cached, completion_tokens: output }` |
+| `UsfSystemItem` | `source: "system"` 的 `step`，`message` 为内容，`extra.kind = item.kind`（可选保留 `extra.skill`、`extra.model`、`extra.usage`） |
+| `UsfSummaryItem` | `source: "system"` 的 `step`，`message` 为摘要正文，`extra.context_management = { type: "summary", kind: item.kind }` |
+| `UsfOrphanToolResultItem` | `source: "system"` 的 `step`，`observation.results: [{ source_call_id: item.id, content }]` |
+| `UsfAgentRun` / `UsfWorkflowRun` | 子 Agent 轨迹导出至根 `subagent_trajectories[]`（`trajectory_id = run.id`），父 `observation.results`（或独立 `UsfRunItem` 生成的桥接 step）通过 `subagent_trajectory_ref` 引用；`UsfWorkflowRun` 将编排元数据记入 `extra.workflow` 并展开下属 `agents` 轨迹 |
+| 回合边界 `UsfTurn` | `step_id` 从 `1` 跨回合连续递增；每个 step 的 `extra.turn = { id: turn.id, duration_ms: turn.duration_ms }` |
 
-导出时丢掉的：`state` 不是当前可见的步骤；`kind` 里 ATIF 没有对应约定的那些（保留在 `extra.kind`）。
+### 5.2 导出至 Hugging Face Session Trace Simple Format（`STS-Format` `.jsonl`）
 
-ATIF 不允许没有 step 的轨迹。所以一条没有步骤的 session 不导出；一个没有步骤的子 agent 不单独成轨迹，只在指向它的 step 的 `extra.subagent` 里留下它的描述。
+Hugging Face Hub Dataset Viewer 原生识别基于消息列表的会话轨迹行（每行一条会话 JSON 对象）：
 
-另一个打算支持的导出目标是 Hugging Face 的 session trace 格式，Hub 上的查看器认它。它只有消息这一层，没有回合、工具是否出错、子 agent 的概念，所以只用于展示。还没有做。
-
-## 9. 还没定的
-
-只有一条，不影响现在继续做：
-
-- **和 ADR-0007 的关系。** ADR-0007 规定直接装配和经过 SQLite 往返后装配必须相同。USF 不截断，而索引现在按上限截断。等 USF 接进 persist 的时候再定：要么索引也存全文，要么这条不变量重新表述。
-
-## 10. 已经按默认做法处理的
-
-下面这些草稿里已经有了做法，有不同意见再改：
-
-- **怎么得到 USF**：adapter 不动，把现有记录统一转换成 USF。
-- **第一次提交之前的步骤**并入第一个回合。
-- **步骤的顺序**跟消息走，见第 4 节。
-- **一条消息里的多个工具调用**各成一步，不保留“同一条消息”。后果是按消息计数时，Obelisk 的索引算一条，从 USF 得到的算每个调用一条。
-- **`extra`** 保留，只允许出现在步骤上，受和其他字段相同的约束。
-- **用量**原样保留在 `usage` 里。Claude Code 把一次模型调用的输出写成几条记录，每条都带着这次调用的用量（这台机器的 6 条 session 里，1,054 次模型调用有 814 次是这样，逐条相加的输出 token 数是按调用计一次的 2.57 倍），所以 `usage` 不能直接相加。以后需要准确的合计时，给 `agent` 步骤加一个可选字段标明属于哪一次调用即可，不需要改结构。上一条里按消息计数的差别也可以用同一个字段消掉。
-
-## 11. 遇到再说的
-
-- 工作流（Claude 的 workflow 运行记录）怎么表示。`workflow` 和 `workflow_agent` 记录现在不读：工作流里的子 agent 写成 `run` 步骤，它们属于哪次调用、阶段和状态都没有带上。一次调用启动多个子 agent 时，`run` 只能挂一个，要带上这层关系就得让它能挂多个。
-- 没有步骤的子 agent、单独存在的子 session 这类边角，现在按最简单的办法处理。
+| USF v1 | Hugging Face `STS-Format` 行字段 |
+| --- | --- |
+| `UsfSession` + `UsfEnvelope` | 顶层 `{ session_id: id, harness: harness.name, harness_version: harness.version, title, project: workspace?.project, repo: workspace?.repo, branch: workspace?.branch, messages: [...] }` |
+| `UsfUserItem` | `{ id, role: "user", timestamp: at, content }` |
+| `UsfAssistantItem` | `{ id, role: "assistant", timestamp: at, model, usage, reasoning_content?, content, tool_calls?: [{ id, type: "function", function: { name, arguments } }] }`，紧随每个含 `result` 的 `tool_call` 追加一条 `{ role: "tool", tool_call_id: part.id, name: part.name, is_error: Boolean(part.result.error), content: part.result.content }` |
+| `UsfSystemItem` / `UsfSummaryItem` | `{ id, role: "system", name: kind, timestamp: at, content }` |
+| `tool_call.runs` / `UsfRunItem` | 主 `messages` 保持主线可读性；子执行轨迹按 `{ id: run.id, kind: run.kind, parent_tool_call_id?, messages: [...] }` 收入顶层 `subtraces[]`，兼顾 Hub 默认聊天视图渲染与结构化多 Agent 训练/评测消费 |
