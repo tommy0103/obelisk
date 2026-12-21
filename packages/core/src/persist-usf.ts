@@ -691,11 +691,21 @@ function projectTurns(
 
   const msgUuidByRawId = new Map<string, string>();
 
+function combineUsfState(
+  inherited: UsfState | undefined,
+  own: UsfState | undefined,
+): UsfState | undefined {
+  if (inherited === 'hidden' || own === 'hidden') return 'hidden';
+  if (inherited === 'inactive' || own === 'inactive') return 'inactive';
+  return undefined;
+}
+
   const projectItemList = (
     items: readonly UsfItem[],
     agentId: string | null,
     startPrevUuid: string | null,
     startCwd: string | null,
+    inheritedState?: UsfState,
   ): {
     prevUuid: string | null;
     cwd: string | null;
@@ -712,7 +722,12 @@ function projectTurns(
       return msgUuidByRawId.get(parent) ?? scoper.resolveExistingMsg(parent) ?? scoper.scopeMsg(parent);
     };
 
-    const emitAgentRun = (run: UsfAgentRun, parentToolId: string | null, workflowRunId: string | null) => {
+    const emitAgentRun = (
+      run: UsfAgentRun,
+      parentToolId: string | null,
+      workflowRunId: string | null,
+      runState: UsfState | undefined,
+    ) => {
       if (workflowRunId !== null) {
         const scopedAgentId = scoper.scopeWorkflowAgent(run.id);
         workflowAgents.push({
@@ -730,7 +745,7 @@ function projectTurns(
           ...(run.tokens !== undefined ? { tokens: run.tokens } : {}),
           tool_calls: run.tool_calls ?? countAgentToolCalls(run.items),
         });
-        projectItemList(run.items, scopedAgentId, null, currentCwd);
+        projectItemList(run.items, scopedAgentId, null, currentCwd, runState);
       } else {
         const scopedAgentId = scoper.scopeSubagent(run.id);
         subagents.push({
@@ -743,11 +758,16 @@ function projectTurns(
           duration_ms: run.duration_ms ?? null,
           total_tokens: run.tokens ?? null,
         });
-        projectItemList(run.items, scopedAgentId, null, currentCwd);
+        projectItemList(run.items, scopedAgentId, null, currentCwd, runState);
       }
     };
 
-    const emitWorkflowRun = (wf: UsfWorkflowRun, parentToolId: string | null, fallbackAt: string | null) => {
+    const emitWorkflowRun = (
+      wf: UsfWorkflowRun,
+      parentToolId: string | null,
+      fallbackAt: string | null,
+      runState: UsfState | undefined,
+    ) => {
       const scopedRunId = scoper.scopeWorkflow(wf.id);
       const resultJson = wf.result === undefined
         ? null
@@ -770,13 +790,14 @@ function projectTurns(
         workflow_name: wf.name ?? null,
       });
       for (const agent of wf.agents) {
-        emitAgentRun(agent, null, scopedRunId);
+        emitAgentRun(agent, null, scopedRunId, runState);
       }
     };
 
     for (const item of items) {
       const timestamp = normalizeAt(item.at);
-      const visibility = visibilityFromState(item.state);
+      const effectiveState = combineUsfState(inheritedState, item.state);
+      const visibility = visibilityFromState(effectiveState);
 
       if (item.type === 'user') {
         if (item.cwd) currentCwd = item.cwd;
@@ -951,8 +972,8 @@ function projectTurns(
               });
             }
             for (const run of part.runs ?? []) {
-              if (run.kind === 'agent') emitAgentRun(run, tcId, null);
-              else emitWorkflowRun(run, tcId, timestamp);
+              if (run.kind === 'agent') emitAgentRun(run, tcId, null, effectiveState);
+              else emitWorkflowRun(run, tcId, timestamp, effectiveState);
             }
           }
 
@@ -1055,8 +1076,8 @@ function projectTurns(
           is_error: item.error === true ? 1 : 0,
         });
       } else if (item.type === 'run') {
-        if (item.run.kind === 'agent') emitAgentRun(item.run, null, null);
-        else emitWorkflowRun(item.run, null, timestamp);
+        if (item.run.kind === 'agent') emitAgentRun(item.run, null, null, effectiveState);
+        else emitWorkflowRun(item.run, null, timestamp, effectiveState);
       }
     }
 
@@ -1093,14 +1114,82 @@ function projectTurns(
   };
 }
 
+function assertAllowedKeys(
+  where: string,
+  obj: Record<string, unknown>,
+  allowed: readonly string[],
+): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (!allowedSet.has(key)) {
+      throw new Error(`Invalid USF ${where}: unknown field "${key}"`);
+    }
+  }
+}
+
+function assertOptionalStringFields(
+  where: string,
+  obj: Record<string, unknown>,
+  fields: readonly string[],
+): void {
+  for (const f of fields) {
+    if (Object.hasOwn(obj, f) && obj[f] !== undefined && typeof obj[f] !== 'string') {
+      throw new Error(`Invalid USF ${where}: "${f}" must be text`);
+    }
+  }
+}
+
+function assertLeadingActiveUserTurn(sessionId: string, index: number, turn: UsfTurn): void {
+  if (index <= 0) return;
+  const first = Array.isArray(turn.items) ? turn.items[0] : undefined;
+  if (!first || first.type !== 'user' || first.state !== undefined) {
+    throw new Error(
+      `Invalid USF session "${sessionId}": turns[${index}]: a turn after the first does not start with an active user submission`,
+    );
+  }
+}
+
 function validateEnvelopeAndTurns(envelope: UsfEnvelope): void {
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
     throw new TypeError('persistUsf() requires a UsfEnvelope object');
   }
+  assertAllowedKeys('envelope', envelope as unknown as Record<string, unknown>, [
+    'origin',
+    'workspace',
+    'session',
+  ]);
+  if (envelope.origin !== undefined) {
+    if (!envelope.origin || typeof envelope.origin !== 'object' || Array.isArray(envelope.origin)) {
+      throw new Error('Invalid USF envelope.origin: must be an object');
+    }
+    const originObj = envelope.origin as unknown as Record<string, unknown>;
+    assertAllowedKeys('envelope.origin', originObj, ['machine_id', 'machine_name', 'source_ref']);
+    if (typeof originObj.machine_id !== 'string' || originObj.machine_id.length === 0) {
+      throw new Error('Invalid USF envelope.origin: "machine_id" must be non-empty text');
+    }
+    assertOptionalStringFields('envelope.origin', originObj, ['machine_name', 'source_ref']);
+  }
+  if (envelope.workspace !== undefined) {
+    if (!envelope.workspace || typeof envelope.workspace !== 'object' || Array.isArray(envelope.workspace)) {
+      throw new Error('Invalid USF envelope.workspace: must be an object');
+    }
+    const wsObj = envelope.workspace as unknown as Record<string, unknown>;
+    assertAllowedKeys('envelope.workspace', wsObj, ['project', 'repo', 'cwd', 'branch']);
+    assertOptionalStringFields('envelope.workspace', wsObj, ['project', 'repo', 'cwd', 'branch']);
+  }
+
   const session = envelope.session;
   if (!session || typeof session !== 'object' || Array.isArray(session)) {
     throw new TypeError('persistUsf() envelope is missing "session"');
   }
+  assertAllowedKeys('session', session as unknown as Record<string, unknown>, [
+    'usf',
+    'id',
+    'harness',
+    'title',
+    'started_by',
+    'turns',
+  ]);
   if (session.usf !== USF_VERSION) {
     throw new Error(`Unsupported USF version ${JSON.stringify(session.usf)} (expected ${USF_VERSION})`);
   }
@@ -1126,14 +1215,7 @@ function validateEnvelopeAndTurns(envelope: UsfEnvelope): void {
     }
     const turn = entry as UsfTurn;
     fullTurns.push(turn);
-    if (i > 0) {
-      const first = Array.isArray(turn.items) ? turn.items[0] : undefined;
-      if (!first || first.type !== 'user' || first.state !== undefined) {
-        throw new Error(
-          `Invalid USF session "${session.id}": turns[${i}]: a turn after the first does not start with an active user submission`,
-        );
-      }
-    }
+    assertLeadingActiveUserTurn(session.id, i, turn);
   }
 
   const syntheticSession: UsfSession = {
@@ -1249,73 +1331,96 @@ function resolveCollisionScopedSessionId(
       ? firstEntry.ref
       : firstEntry.id;
 
-  const prevRaw = st.getSession.get(rawId);
-  const prevRawUsf = st.getUsfSession.get(rawId);
-
-  if (prevRaw === undefined) {
-    return {
-      storedSessionId: rawId,
-      sessionPrefixed: false,
-      takingOverLocalSession: false,
-      prevSession: undefined,
-      prevUsf: prevRawUsf,
-    };
+  const baseCandidates = machineId && machineId.length > 0
+    ? [rawId, `${machineId}:${rawId}`, `${machineId}:${source}:${rawId}`]
+    : [rawId, `${source}:${rawId}`];
+  const seenCandidates = new Set<string>();
+  const candidates: string[] = [];
+  for (const c of baseCandidates) {
+    if (!seenCandidates.has(c)) {
+      seenCandidates.add(c);
+      candidates.push(c);
+    }
   }
 
-  const prevSource = typeof prevRaw.source === 'string' && prevRaw.source.length > 0 ? prevRaw.source : 'claude';
-  if (prevRawUsf !== undefined) {
-    let prevFirstTurnId: string | null = null;
-    try {
-      const parsed = JSON.parse(String(prevRawUsf.turn_ids_json));
-      if (Array.isArray(parsed) && typeof parsed[0] === 'string') prevFirstTurnId = parsed[0];
-    } catch {
-      prevFirstTurnId = null;
-    }
-    const prevMachine = typeof prevRaw.machine_id === 'string' && prevRaw.machine_id.length > 0
-      ? prevRaw.machine_id
-      : null;
-    const sameLogicalSession =
-      prevSource === source
-      && (
-        prevMachine === null
-        || machineId === null
-        || prevMachine === machineId
-        || (prevFirstTurnId !== null && prevFirstTurnId === incomingFirstTurnId)
-      );
-    if (sameLogicalSession) {
+  const tryCandidate = (candidate: string) => {
+    const prev = st.getSession.get(candidate);
+    const prevUsf = st.getUsfSession.get(candidate);
+    const sessionPrefixed = candidate !== rawId;
+
+    if (prev === undefined) {
       return {
-        storedSessionId: rawId,
-        sessionPrefixed: false,
+        storedSessionId: candidate,
+        sessionPrefixed,
         takingOverLocalSession: false,
-        prevSession: prevRaw,
-        prevUsf: prevRawUsf,
+        prevSession: undefined,
+        prevUsf,
       };
     }
-  } else {
-    const prevJsonlPath = typeof prevRaw.jsonl_path === 'string' ? prevRaw.jsonl_path : '';
+
+    const prevSource = typeof prev.source === 'string' && prev.source.length > 0 ? prev.source : 'claude';
+    const prevJsonlPath = typeof prev.jsonl_path === 'string' ? prev.jsonl_path : '';
+    const matchingSourceRef =
+      sourceRef !== null && sourceRef.length > 0 && prevJsonlPath.length > 0 && prevJsonlPath === sourceRef;
+
+    if (prevUsf !== undefined) {
+      let prevFirstTurnId: string | null = null;
+      try {
+        const parsed = JSON.parse(String(prevUsf.turn_ids_json));
+        if (Array.isArray(parsed) && typeof parsed[0] === 'string') prevFirstTurnId = parsed[0];
+      } catch {
+        prevFirstTurnId = null;
+      }
+      const prevMachine = typeof prev.machine_id === 'string' && prev.machine_id.length > 0
+        ? prev.machine_id
+        : null;
+      const sameLogicalSession =
+        prevSource === source
+        && (
+          (prevMachine !== null && machineId !== null && prevMachine === machineId)
+          || (prevFirstTurnId !== null && prevFirstTurnId === incomingFirstTurnId)
+          || (prevMachine === null && machineId === null)
+          || (matchingSourceRef && (prevMachine === null || machineId === null))
+        );
+      if (sameLogicalSession) {
+        return {
+          storedSessionId: candidate,
+          sessionPrefixed,
+          takingOverLocalSession: false,
+          prevSession: prev,
+          prevUsf,
+        };
+      }
+      return null;
+    }
+
     const sameLocalTranscript =
       prevSource === source
-      && (machineId === null || (sourceRef !== null && sourceRef.length > 0 && prevJsonlPath === sourceRef));
+      && (machineId === null || matchingSourceRef);
     if (sameLocalTranscript) {
       return {
-        storedSessionId: rawId,
-        sessionPrefixed: false,
+        storedSessionId: candidate,
+        sessionPrefixed,
         takingOverLocalSession: true,
-        prevSession: prevRaw,
+        prevSession: prev,
         prevUsf: undefined,
       };
     }
+    return null;
+  };
+
+  for (const candidate of candidates) {
+    const matched = tryCandidate(candidate);
+    if (matched !== null) return matched;
   }
 
-  const scopePrefix = machineId && machineId.length > 0 ? machineId : source;
-  const scopedId = `${scopePrefix}:${rawId}`;
-  return {
-    storedSessionId: scopedId,
-    sessionPrefixed: true,
-    takingOverLocalSession: false,
-    prevSession: st.getSession.get(scopedId),
-    prevUsf: st.getUsfSession.get(scopedId),
-  };
+  let suffix = 2;
+  const fallbackBase = machineId && machineId.length > 0 ? `${machineId}:${source}` : source;
+  for (;;) {
+    const matched = tryCandidate(`${fallbackBase}#${suffix}:${rawId}`);
+    if (matched !== null) return matched;
+    suffix++;
+  }
 }
 
 function writeProjectedRows(st: PreparedStatements, projected: ProjectedTurnsOutput): void {
@@ -1441,22 +1546,24 @@ export function persistUsf(
       commonPrefixLen++;
     }
 
+    const isFastAppend =
+      !takingOverLocalSession
+      && commonPrefixLen === prevTurnIds.length
+      && !(storeTurns && !prevTurnsStored && prevTurnIds.length > 0);
+    const effectivePrefix = storeTurns && !prevTurnsStored ? 0 : commonPrefixLen;
+    const replaceStartIdx = !prevTurnsStored && effectivePrefix < prevTurnIds.length ? 0 : effectivePrefix;
+    const requiredDecodeStart = isFastAppend ? commonPrefixLen : replaceStartIdx;
+
     // Verify all { ref } entries before performing any mutation.
     const missingRefs: string[] = [];
     const seenMissing = new Set<string>();
     for (let i = 0; i < envelope.session.turns.length; i++) {
       const entry = envelope.session.turns[i];
       if (!isTurnRef(entry)) continue;
-      if (storeTurns) {
-        if (!st.hasUsfTurn.get(storedSessionId, entry.ref) && !seenMissing.has(entry.ref)) {
-          seenMissing.add(entry.ref);
-          missingRefs.push(entry.ref);
-        }
-      } else if (i >= commonPrefixLen || prevTurnsStored) {
-        if (!st.hasUsfTurn.get(storedSessionId, entry.ref) && !seenMissing.has(entry.ref)) {
-          seenMissing.add(entry.ref);
-          missingRefs.push(entry.ref);
-        }
+      const needsStoredBlob = storeTurns || i >= requiredDecodeStart;
+      if (needsStoredBlob && !st.hasUsfTurn.get(storedSessionId, entry.ref) && !seenMissing.has(entry.ref)) {
+        seenMissing.add(entry.ref);
+        missingRefs.push(entry.ref);
       }
     }
     if (missingRefs.length > 0) {
@@ -1466,6 +1573,21 @@ export function persistUsf(
         sessionId: storedSessionId,
         missingTurnRefs: missingRefs,
       };
+    }
+
+    // Verify turn-boundary leading active user invariant on any { ref } placed at i > 0.
+    for (let i = 1; i < envelope.session.turns.length; i++) {
+      const entry = envelope.session.turns[i];
+      if (!isTurnRef(entry)) continue;
+      if (i < commonPrefixLen && prevTurnIds[i] === entry.ref) continue;
+      const row = st.getUsfTurn.get(storedSessionId, entry.ref);
+      if (row) {
+        const decoded = decodeUsfTurnPayload(
+          row.payload as Uint8Array,
+          String(row.codec) as UsfCompressionCodec,
+        );
+        assertLeadingActiveUserTurn(envelope.session.id, i, decoded);
+      }
     }
 
     if (takingOverLocalSession) {
@@ -1482,10 +1604,6 @@ export function persistUsf(
     const source = envelope.session.harness.name;
     const prevTurnIdSet = new Set(prevTurnIds);
     const nextTurnIdSet = new Set(nextTurnIds);
-    const isFastAppend =
-      !takingOverLocalSession
-      && commonPrefixLen === prevTurnIds.length
-      && !(storeTurns && !prevTurnsStored && prevTurnIds.length > 0);
 
     let tailMsgUuid: string | null;
     let tailCwd: string | null;
@@ -1510,6 +1628,10 @@ export function persistUsf(
           String(row.codec) as UsfCompressionCodec,
         );
       });
+
+      if (!storeTurns && prevTurnsStored) {
+        st.deleteAllUsfTurns.run(storedSessionId);
+      }
 
       turnsReused = commonPrefixLen;
       for (const turn of suffixTurns) {
@@ -1560,8 +1682,6 @@ export function persistUsf(
         );
       };
 
-      const effectivePrefix = storeTurns && !prevTurnsStored ? 0 : commonPrefixLen;
-
       // Recover causal boundary at effectivePrefix - 1 by inflating at most the last causal prefix turn.
       let boundaryPrevMsgUuid: string | null = null;
       let boundaryCwd: string | null = envelope.workspace?.cwd ?? null;
@@ -1579,11 +1699,9 @@ export function persistUsf(
             break;
           }
         }
-      } else if (effectivePrefix > 0 && !prevTurnsStored) {
-        // Without stored turn blobs, only full-session replacement (effectivePrefix reset to 0) can run if suffix doesn't cover all turns.
       }
 
-      const startIdx = !prevTurnsStored && effectivePrefix < prevTurnIds.length ? 0 : effectivePrefix;
+      const startIdx = replaceStartIdx;
       if (startIdx === 0) {
         boundaryPrevMsgUuid = null;
         boundaryCwd = envelope.workspace?.cwd ?? null;
@@ -1727,9 +1845,8 @@ export function persistUsf(
     const project = envelope.workspace?.project
       ?? (typeof prevSession?.project === 'string' ? prevSession.project : null);
     const cwds = st.sessionCwds.all(storedSessionId).map((r) => String(r.cwd));
-    const inferredPath = inferProjectPath(project, cwds);
-    const projectPath = inferredPath
-      ?? envelope.workspace?.cwd
+    const projectPath = envelope.workspace?.cwd
+      ?? inferProjectPath(null, cwds)
       ?? (typeof prevSession?.project_path === 'string' ? prevSession.project_path : null);
 
     st.upsertSession.run(
@@ -1773,33 +1890,22 @@ export function retractUsfSession(
 ): boolean {
   const st = getStatements(db);
   return runInWriteTx(db, `retractUsfSession:${target.sessionId}`, () => {
-    const candidates: string[] = [target.sessionId];
-    const scopePrefix = target.machineId ?? target.source;
-    if (scopePrefix) {
-      const scoped = `${scopePrefix}:${target.sessionId}`;
-      if (scoped !== target.sessionId) candidates.push(scoped);
-    }
+    const rawCandidates = [
+      target.sessionId,
+      ...(target.machineId ? [`${target.machineId}:${target.sessionId}`] : []),
+      ...(target.machineId && target.source ? [`${target.machineId}:${target.source}:${target.sessionId}`] : []),
+      ...(!target.machineId && target.source ? [`${target.source}:${target.sessionId}`] : []),
+    ];
+    const candidates = [...new Set(rawCandidates)];
 
     for (const candidate of candidates) {
       if (!st.getUsfSession.get(candidate)) continue;
       const ses = st.getSession.get(candidate);
-      if (ses) {
-        if (
-          target.machineId !== undefined
-          && typeof ses.machine_id === 'string'
-          && ses.machine_id.length > 0
-          && ses.machine_id !== target.machineId
-        ) {
-          continue;
-        }
-        if (
-          target.source !== undefined
-          && typeof ses.source === 'string'
-          && ses.source.length > 0
-          && ses.source !== target.source
-        ) {
-          continue;
-        }
+      if (target.machineId !== undefined) {
+        if (!ses || ses.machine_id !== target.machineId) continue;
+      }
+      if (target.source !== undefined) {
+        if (!ses || ses.source !== target.source) continue;
       }
       deleteSession(db, candidate);
       return true;

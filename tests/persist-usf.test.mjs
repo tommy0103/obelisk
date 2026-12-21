@@ -12,9 +12,11 @@ import * as zlib from 'node:zlib';
 import { installSchema } from '../packages/core/src/db.ts';
 import {
   backfillSessionTitles,
+  backfillUnresolvedSessionProjectPathsOnce,
   refreshSessionProjectPaths,
   repairOrphanedSessionMetadata,
 } from '../packages/core/src/index-finalize.ts';
+import { buildIndex as buildDesktopIndex } from '../app/src/main/indexer.ts';
 import { TEXT_LIMIT, withTextLimit } from '../packages/core/src/parsing.ts';
 import { deleteSession } from '../packages/core/src/persist.ts';
 import {
@@ -1150,6 +1152,298 @@ test('query.raw() reads lossless messages, :think rows, tool calls/results, summ
       assert.match(localRaw.text, /live_local_disk_fallback_content/);
     } finally {
       reader.close();
+    }
+  } finally {
+    close();
+  }
+});
+
+class BufferSqliteDatabase {
+  constructor(dbPath) {
+    this.db = new DatabaseSync(dbPath);
+  }
+  get inTransaction() {
+    return this.db.isTransaction;
+  }
+  pragma(statement) {
+    this.db.exec(`PRAGMA ${statement}`);
+  }
+  exec(sql) {
+    return this.db.exec(sql);
+  }
+  prepare(sql) {
+    const stmt = this.db.prepare(sql);
+    const wrapRow = (row) => {
+      if (!row || typeof row !== 'object') return row;
+      const copy = { ...row };
+      if (copy.payload instanceof Uint8Array && !Buffer.isBuffer(copy.payload)) {
+        copy.payload = Buffer.from(copy.payload.buffer, copy.payload.byteOffset, copy.payload.byteLength);
+      }
+      return copy;
+    };
+    return {
+      run: (...args) => stmt.run(...args),
+      get: (...args) => wrapRow(stmt.get(...args)),
+      all: (...args) => stmt.all(...args).map(wrapRow),
+    };
+  }
+  close() {
+    return this.db.close();
+  }
+}
+
+test('review regressions: retractUsfSession machineId safety, secondary collision scoping, storeTurns=false replace/cleanup, project_path Windows/cwd-less safety, inherited run state, envelope validation, and Desktop preserveDbPath', () => {
+  const { dir, dbPath, writeDb, openReader, close } = openTestPair('persist-usf-review-');
+  try {
+    // 1. Critical #1 & #2a: local USF session with machine_id = NULL must NOT be overwritten by remote machine with different root turn,
+    // and retractUsfSession({ sessionId, machineId: 'remote-vm' }) must NOT delete the local machine_id = NULL session!
+    const localTurn = makeSimpleTurn(0, { text: 'local null-machine USF prompt' });
+    const remoteTurn = makeSimpleTurn(1, { text: 'remote distinct USF prompt' });
+    const locRes = persistUsf(writeDb, {
+      session: { usf: USF_VERSION, id: 'shared_id', harness: { name: 'claude' }, turns: [localTurn] },
+    });
+    assert.equal(locRes.sessionId, 'shared_id');
+    const remRes = persistUsf(writeDb, {
+      origin: { machine_id: 'remote-vm' },
+      session: { usf: USF_VERSION, id: 'shared_id', harness: { name: 'claude' }, turns: [remoteTurn] },
+    });
+    assert.equal(remRes.sessionId, 'remote-vm:shared_id');
+    assert.equal(retractUsfSession(writeDb, { sessionId: 'shared_id', machineId: 'other-vm' }), false);
+    assert.ok(writeDb.prepare('SELECT id FROM sessions WHERE id = ?').get('shared_id'), 'local null-machine session preserved');
+    assert.equal(retractUsfSession(writeDb, { sessionId: 'shared_id', machineId: 'remote-vm' }), true);
+    assert.equal(writeDb.prepare('SELECT id FROM sessions WHERE id = ?').get('remote-vm:shared_id'), undefined);
+    assert.ok(writeDb.prepare('SELECT id FROM sessions WHERE id = ?').get('shared_id'), 'local null-machine session still intact');
+
+    // 2. Critical #2b: secondary collision when machine B has both claude and codex sessions sharing rawId while machine A holds rawId
+    const codexTurnB = makeSimpleTurn(2, { text: 'mac-b codex prompt' });
+    const claudeTurnB = makeSimpleTurn(3, { text: 'mac-b claude prompt' });
+    const b1 = persistUsf(writeDb, {
+      origin: { machine_id: 'mac-b' },
+      session: { usf: USF_VERSION, id: 'shared_id', harness: { name: 'codex' }, turns: [codexTurnB] },
+    });
+    const b2 = persistUsf(writeDb, {
+      origin: { machine_id: 'mac-b' },
+      session: { usf: USF_VERSION, id: 'shared_id', harness: { name: 'claude' }, turns: [claudeTurnB] },
+    });
+    assert.notEqual(b1.sessionId, b2.sessionId);
+    assert.equal(writeDb.prepare('SELECT source FROM sessions WHERE id = ?').get(b1.sessionId).source, 'codex');
+    assert.equal(writeDb.prepare('SELECT source FROM sessions WHERE id = ?').get(b2.sessionId).source, 'claude');
+
+    // 3. Important #2: storeTurns: false replace with { ref } returns missing_turn_refs (no throw!),
+    // and transitioning from storeTurns: true -> storeTurns: false cleans up stranded usf_turns BLOBs.
+    const st0 = makeSimpleTurn(10, { text: 'st0' });
+    const st1 = makeSimpleTurn(11, { text: 'st1' });
+    const st1Alt = makeSimpleTurn(12, { text: 'st1Alt' });
+    persistUsf(
+      writeDb,
+      { session: { usf: USF_VERSION, id: 'no_blob_replace', harness: { name: 'codex' }, turns: [st0, st1] } },
+      { storeTurns: false },
+    );
+    const badReplace = persistUsf(
+      writeDb,
+      { session: { usf: USF_VERSION, id: 'no_blob_replace', harness: { name: 'codex' }, turns: [{ ref: st0.id }, st1Alt] } },
+      { storeTurns: false },
+    );
+    assert.deepEqual(badReplace, {
+      ok: false,
+      reason: 'missing_turn_refs',
+      sessionId: 'no_blob_replace',
+      missingTurnRefs: [st0.id],
+    });
+
+    persistUsf(
+      writeDb,
+      { session: { usf: USF_VERSION, id: 'mode_flip', harness: { name: 'codex' }, turns: [st0] } },
+      { storeTurns: true },
+    );
+    assert.equal(writeDb.prepare('SELECT COUNT(*) AS n FROM usf_turns WHERE session_id = ?').get('mode_flip').n, 1);
+    persistUsf(
+      writeDb,
+      { session: { usf: USF_VERSION, id: 'mode_flip', harness: { name: 'codex' }, turns: [{ ref: st0.id }, st1] } },
+      { storeTurns: false },
+    );
+    assert.equal(writeDb.prepare('SELECT COUNT(*) AS n FROM usf_turns WHERE session_id = ?').get('mode_flip').n, 0);
+
+    // 4. Important #3: Windows cwd & cwd-less sessions never fabricate '/quiet/zero' from slug,
+    // and backfillUnresolvedSessionProjectPathsOnce / refreshSessionProjectPaths(db, set) respect usf_sessions fence.
+    persistUsf(writeDb, {
+      workspace: { project: 'quiet-zero', cwd: 'C:\\Users\\dev\\quiet-zero' },
+      session: { usf: USF_VERSION, id: 'win_ses', harness: { name: 'codex' }, turns: [makeSimpleTurn(20)] },
+    });
+    assert.equal(
+      writeDb.prepare('SELECT project_path FROM sessions WHERE id = ?').get('win_ses').project_path,
+      'C:\\Users\\dev\\quiet-zero',
+    );
+    persistUsf(writeDb, {
+      workspace: { project: 'quiet-zero' },
+      session: { usf: USF_VERSION, id: 'cwdless_ses', harness: { name: 'codex' }, turns: [makeSimpleTurn(21)] },
+    });
+    assert.equal(writeDb.prepare('SELECT project_path FROM sessions WHERE id = ?').get('cwdless_ses').project_path, null);
+    refreshSessionProjectPaths(writeDb, new Set(['cwdless_ses']));
+    backfillUnresolvedSessionProjectPathsOnce(writeDb);
+    assert.equal(writeDb.prepare('SELECT project_path FROM sessions WHERE id = ?').get('cwdless_ses').project_path, null);
+
+    // 5. Important #4: UsfRunItem.state and UsfAssistantItem.state propagate into child run messages
+    const hiddenRunItems = [
+      { type: 'user', id: 'hr_u1', at: '2026-06-01T10:00:00.000Z', content: 'run hidden work' },
+      {
+        type: 'run',
+        id: 'hr_run_1',
+        state: 'hidden',
+        run: {
+          kind: 'agent',
+          id: 'hr_sub_1',
+          items: [{ type: 'assistant', id: 'hr_sub_msg', at: '2026-06-01T10:00:01.000Z', content: 'secret_hidden_subagent_token' }],
+        },
+      },
+      {
+        type: 'assistant',
+        id: 'hr_inact_a',
+        state: 'inactive',
+        content: [
+          {
+            type: 'tool_call',
+            id: 'hr_inact_tc',
+            name: 'Task',
+            input: {},
+            runs: [
+              {
+                kind: 'agent',
+                id: 'hr_inact_sub',
+                items: [{ type: 'assistant', id: 'hr_inact_sub_msg', content: 'superseded_subagent_token' }],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const hrTurn = { id: computeUsfTurnId({ items: hiddenRunItems }, 'local'), items: hiddenRunItems };
+    persistUsf(writeDb, {
+      session: { usf: USF_VERSION, id: 'state_prop_ses', harness: { name: 'claude' }, turns: [hrTurn] },
+    });
+
+    // 6. Important #6: envelope validation rejects invalid origin/workspace/unknown envelope keys & non-user turn ref at turns[1]
+    assert.throws(
+      () => persistUsf(writeDb, {
+        unknownEnvelopeField: true,
+        session: { usf: USF_VERSION, id: 'bad_env', harness: { name: 'codex' }, turns: [] },
+      }),
+      /unknown field/i,
+    );
+    assert.throws(
+      () => persistUsf(writeDb, {
+        origin: { machine_id: '' },
+        session: { usf: USF_VERSION, id: 'bad_origin', harness: { name: 'codex' }, turns: [] },
+      }),
+      /machine_id/i,
+    );
+    const nonUserTurn0Items = [{ type: 'system', id: 'sys_only_0', kind: 'event', content: 'boot' }];
+    const nonUserTurn0 = { id: computeUsfTurnId({ items: nonUserTurn0Items }, 'local'), items: nonUserTurn0Items };
+    persistUsf(writeDb, {
+      session: { usf: USF_VERSION, id: 'non_user_ref_ses', harness: { name: 'codex' }, turns: [nonUserTurn0] },
+    });
+    assert.throws(
+      () => persistUsf(writeDb, {
+        session: {
+          usf: USF_VERSION,
+          id: 'non_user_ref_ses',
+          harness: { name: 'codex' },
+          turns: [makeSimpleTurn(30), { ref: nonUserTurn0.id }],
+        },
+      }),
+      /active user submission/i,
+    );
+
+    // 7. Important #7.3: child-key collision scoping when storedSessionId === rawSessionId resolves raw() for msg, :think, tool, and summary
+    const ownerItems = [
+      { type: 'user', id: 'ck_u', at: '2026-06-02T10:00:00.000Z', content: 'owner user' },
+      {
+        type: 'assistant',
+        id: 'ck_a',
+        at: '2026-06-02T10:00:01.000Z',
+        content: [
+          { type: 'reasoning', text: 'owner thinking' },
+          { type: 'tool_call', id: 'ck_tc', name: 'Read', input: { p: 'owner' }, result: { content: 'owner out' } },
+        ],
+      },
+      { type: 'summary', id: 'ck_sum', at: '2026-06-02T10:00:02.000Z', kind: 'compaction', content: 'owner summary' },
+    ];
+    persistUsf(writeDb, {
+      session: {
+        usf: USF_VERSION,
+        id: 'ck_owner',
+        harness: { name: 'claude' },
+        turns: [{ id: computeUsfTurnId({ items: ownerItems }, 'local'), items: ownerItems }],
+      },
+    });
+    const colliderItems = [
+      { type: 'user', id: 'ck_u', at: '2026-06-02T11:00:00.000Z', content: 'collider_unprefixed_session_user' },
+      {
+        type: 'assistant',
+        id: 'ck_a',
+        at: '2026-06-02T11:00:01.000Z',
+        content: [
+          { type: 'reasoning', text: 'collider_unprefixed_session_thinking' },
+          { type: 'tool_call', id: 'ck_tc', name: 'Read', input: { p: 'collider_tool_in' }, result: { content: 'collider_tool_out' } },
+        ],
+      },
+      { type: 'summary', id: 'ck_sum', at: '2026-06-02T11:00:02.000Z', kind: 'compaction', content: 'collider_unprefixed_summary' },
+    ];
+    const colRes = persistUsf(writeDb, {
+      session: {
+        usf: USF_VERSION,
+        id: 'ck_collider',
+        harness: { name: 'claude' },
+        turns: [{ id: computeUsfTurnId({ items: colliderItems }, 'local'), items: colliderItems }],
+      },
+    });
+    assert.equal(colRes.sessionId, 'ck_collider');
+
+    const reader = openReader();
+    try {
+      const query = createQueryApi(reader);
+      assert.equal(query.search('secret_hidden_subagent_token', { includeInactive: true }).length, 0);
+      assert.equal(query.search('superseded_subagent_token').length, 0);
+      assert.equal(query.search('superseded_subagent_token', { includeInactive: true }).length, 1);
+
+      assert.match(query.raw('ck_collider:ck_u').text, /collider_unprefixed_session_user/);
+      assert.match(query.raw('ck_collider:ck_a:think').text, /collider_unprefixed_session_thinking/);
+      assert.match(query.raw('ck_collider:ck_tc').text, /collider_tool_out/);
+      assert.match(query.raw('ck_collider:ck_sum').text, /collider_unprefixed_summary/);
+    } finally {
+      reader.close();
+    }
+
+    // 8. Important #7.2: Exercise real Desktop app/src/main/indexer.ts buildIndex({ force: true, preserveDbPath }) with Buffer BLOBs
+    const claudeDir = join(dir, 'desktop-claude');
+    mkdirSync(join(claudeDir, 'projects'), { recursive: true });
+    const desktopRegistry = createProviderRegistry([
+      createClaudeProvider({ rootDir: claudeDir, defaultRoot: claudeDir }),
+    ]);
+    const nextDesktopDbPath = join(dir, 'desktop-replaced.sqlite');
+    const desktopBuild = buildDesktopIndex({
+      dbPath: nextDesktopDbPath,
+      preserveDbPath: dbPath,
+      claudeDir,
+      providerRegistry: desktopRegistry,
+      DatabaseImpl: BufferSqliteDatabase,
+      force: true,
+    });
+    assert.equal(desktopBuild.complete, true);
+    const verifyBufDb = new BufferSqliteDatabase(nextDesktopDbPath);
+    try {
+      const desktopQuery = createQueryApi(verifyBufDb);
+      assert.match(desktopQuery.raw('ck_collider:ck_tc').text, /collider_tool_out/);
+      assert.equal(
+        verifyBufDb.prepare('SELECT project_path FROM sessions WHERE id = ?').get('win_ses').project_path,
+        'C:\\Users\\dev\\quiet-zero',
+      );
+      assert.equal(
+        verifyBufDb.prepare('SELECT project_path FROM sessions WHERE id = ?').get('cwdless_ses').project_path,
+        null,
+      );
+    } finally {
+      verifyBufDb.close();
     }
   } finally {
     close();

@@ -201,3 +201,27 @@ test('direct session assembly rejects an incomplete provider delta', () => {
     message_count: 1, countMode: 'delta', jsonl_path: '/session.jsonl', source: 'test',
   }]), /fresh full parse/);
 });
+
+test('multi-step assistant tool_use turns preserve intermediate attached :think blocks instead of dropping them on merge', () => {
+  const detail = assembleSessionDetail({
+    messages: [
+      { uuid: 'a1', type: 'assistant', timestamp: '2026-06-10T10:00:01.000Z', content_type: 'tool_use', text: null },
+      { uuid: 'a1:think', type: 'assistant', parent_uuid: 'a1', timestamp: '2026-06-10T10:00:01.000Z', content_type: 'thinking', text: 'first step thought' },
+      { uuid: 'a2', type: 'assistant', timestamp: '2026-06-10T10:00:02.000Z', content_type: 'tool_use', text: null, turn_duration_ms: 900 },
+      { uuid: 'a2:think', type: 'assistant', parent_uuid: 'a2', timestamp: '2026-06-10T10:00:02.000Z', content_type: 'thinking', text: 'second step thought' },
+    ],
+    toolCalls: [
+      { id: 'tc1', message_uuid: 'a1', name: 'Read', presentation: 'default', input_json: '{"file_path":"/a"}' },
+      { id: 'tc2', message_uuid: 'a2', name: 'Edit', presentation: 'default', input_json: '{"file_path":"/b"}' },
+    ],
+    toolResults: [
+      { tool_use_id: 'tc1', message_uuid: 'a1', content: 'body a', is_error: 0 },
+      { tool_use_id: 'tc2', message_uuid: 'a2', content: 'body b', is_error: 0 },
+    ],
+  });
+
+  assert.equal(detail.messages.length, 2);
+  assert.equal(detail.messages[0]._thinking, 'first step thought');
+  assert.equal(detail.messages[1]._thinking, 'second step thought');
+  assert.equal(detail.messages[1].turn_duration_ms, 900);
+});

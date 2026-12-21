@@ -72,11 +72,12 @@ export function refreshSessionProjectPaths(
         : 'SELECT id, project FROM sessions',
     ).all();
   } else {
+    const usfFilter = hasUsfSessions ? 'AND id NOT IN (SELECT session_id FROM usf_sessions)' : '';
     const sessionById = db.prepare(
       recompute
-        ? 'SELECT id, project FROM sessions WHERE id = ?'
+        ? `SELECT id, project FROM sessions WHERE id = ? ${usfFilter}`
         : `SELECT id, project FROM sessions
-           WHERE id = ? AND (project_path IS NULL OR project_path = '')`,
+           WHERE id = ? AND (project_path IS NULL OR project_path = '') ${usfFilter}`,
     );
     sessions = [...sessionIds]
       .map(sessionId => sessionById.get(sessionId))
@@ -314,8 +315,13 @@ export function backfillUnresolvedSessionProjectPathsOnce(db: SqliteDb): boolean
   const done = db.prepare('SELECT jsonl_path FROM index_state WHERE jsonl_path = ?')
     .get(PROJECT_PATH_BACKFILL_MARKER);
   if (done) return false;
+  const hasUsfSessions = Boolean(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usf_sessions'").get(),
+  );
   const unresolved = new Set(db.prepare(
-    "SELECT id FROM sessions WHERE project_path IS NULL OR project_path = ''",
+    hasUsfSessions
+      ? "SELECT id FROM sessions WHERE (project_path IS NULL OR project_path = '') AND id NOT IN (SELECT session_id FROM usf_sessions)"
+      : "SELECT id FROM sessions WHERE project_path IS NULL OR project_path = ''",
   ).all().map((session: SqliteRow) => String(session.id)));
   refreshSessionProjectPaths(db, unresolved);
   db.prepare(

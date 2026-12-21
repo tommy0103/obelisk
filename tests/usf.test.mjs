@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { copyFileSync, cpSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as zlib from 'node:zlib';
 
 import { createCodexProvider } from '../packages/core/src/providers/codex.ts';
 import { createDeepseekProvider } from '../packages/core/src/providers/deepseek.ts';
@@ -552,8 +553,34 @@ test('usf-codec: RFC 8785 JCS canonicalization, deterministic lt1_/pt1_ turn has
   const deflated = encodeUsfTurnPayload(turn, 'deflate');
   assert.deepEqual(decodeUsfTurnPayload(deflated, 'deflate'), turn);
 
-  const zstdCompressed = encodeUsfTurnPayload(turn, 'zstd');
-  assert.deepEqual(decodeUsfTurnPayload(zstdCompressed, 'zstd'), turn);
+  if (typeof zlib.zstdCompressSync === 'function') {
+    const zstdCompressed = encodeUsfTurnPayload(turn, 'zstd');
+    assert.deepEqual(decodeUsfTurnPayload(zstdCompressed, 'zstd'), turn);
+  } else {
+    assert.throws(() => encodeUsfTurnPayload(turn, 'zstd'), /Native zstd compression requires Node\.js/);
+  }
+});
+
+test('antecedent :think record pointing to an empty carrier message produces pure reasoning without empty text part', () => {
+  const { session: usf, stats } = only([
+    session(),
+    message('u1', 'user', 'think only please', 1),
+    message('a1:think0', 'assistant', 'deep reasoning thought', 2, {
+      content_type: 'thinking',
+      parent_uuid: 'a1',
+    }),
+    message('a1', 'assistant', null, 2, {
+      content_type: 'unknown',
+      parent_uuid: 'u1',
+      model: 'zcode-reasoner',
+      input_tokens: 100,
+      output_tokens: 40,
+    }),
+  ]);
+  assert.equal(stats.emptyContent, 0);
+  const assistant = usf.turns[0].items[1];
+  assert.equal(assistant.type, 'assistant');
+  assert.deepEqual(assistant.content, [{ type: 'reasoning', text: 'deep reasoning thought' }]);
 });
 
 test('validation rejects cyclic objects, non-JSON values, non-integer structural counters, unknown fields, andcyclic subagents', () => {

@@ -328,7 +328,7 @@ function assembleMessages(
           nextIndex++;
           continue;
         }
-        if (!skillOnly && next.type === 'assistant' && next.content_type === 'tool_use') {
+        if (!skillOnly && next.type === 'assistant' && next.content_type === 'tool_use' && !next._thinking) {
           if (next.tool_calls) mergedCalls.push(...next.tool_calls);
           if (next.text && !merged.text) merged.text = next.text;
           if (typeof next.turn_duration_ms === 'number') merged.turn_duration_ms = next.turn_duration_ms;
@@ -364,7 +364,7 @@ function assembleMessages(
           nextIndex++;
           continue;
         }
-        if (next.type === 'assistant' && next.content_type === 'tool_use') {
+        if (next.type === 'assistant' && next.content_type === 'tool_use' && !next._thinking) {
           if (next.tool_calls) assembled.tool_calls.push(...next.tool_calls);
           if (typeof next.turn_duration_ms === 'number') assembled.turn_duration_ms = next.turn_duration_ms;
           nextIndex++;

@@ -512,16 +512,24 @@ for unsupported options, including `limit`, `after`, and `before`. Use
 
 #### `raw(uuid, opts?)`
 
-Windowed access to the source record for one indexed message, normally its
-original JSONL line. Use this when indexed text, tool inputs, or tool results
-were truncated and you need the raw source. Pi returns the selected source
-message object for both direct and retained-tail storage, so one physical
-compaction line never exposes other retained messages.
+Windowed access to the lossless source record for one indexed item. Use this
+when indexed text, tool inputs, tool results, or summaries were truncated to
+10,000 characters and you need the complete payload.
+
+For sessions backed by stored USF turns (`usf_sessions.turns_stored = 1`),
+`raw()` decompresses the matching turn directly from SQLite (no local transcript
+file required) and accepts a message `uuid` (including `:think` reasoning rows),
+a tool call/result `tool_use_id` (`tool_calls.id` / `tool_results.tool_use_id`),
+or a summary `id` (`summaries.id`). For local sessions without stored USF turn
+blobs, `raw()` looks up `messages.uuid` in the local transcript source via the
+provider adapter (for example, the original JSONL line or OpenCode SQLite row;
+Pi returns only the selected message object even on retained-tail compaction
+lines).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| `uuid` | `string` | Message UUID |
-| `opts.offset` | `number` | Character offset into the JSONL line, default 0 |
+| `uuid` | `string` | `messages.uuid` (or `tool_use_id` / `summaries.id` on USF-stored sessions) |
+| `opts.offset` | `number` | Character offset into the raw payload, default 0 |
 | `opts.limit` | `number` | Max characters, default 10000 |
 | `opts.includeInactive` | `boolean` | Allow a superseded target, default false |
 

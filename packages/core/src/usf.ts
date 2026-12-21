@@ -1015,16 +1015,17 @@ function assembleSession(input: SessionRecords): {
           const partsOut: UsfAssistantPart[] = [];
           let hasToolOrReasoning = false;
           for (const g of group) {
-            for (const th of antecedentThinkingOf.get(g.uuid) ?? []) {
+            const antecedentThinking = antecedentThinkingOf.get(g.uuid) ?? [];
+            for (const th of antecedentThinking) {
               hasToolOrReasoning = true;
               partsOut.push({ type: 'reasoning', text: th.text ?? '' });
             }
             const gCalls = callsOf.get(g.uuid) ?? [];
             if (g.content_type === 'thinking') {
               hasToolOrReasoning = true;
-              if (g.text == null && gCalls.length === 0) stats.emptyContent++;
+              if (g.text == null && gCalls.length === 0 && antecedentThinking.length === 0) stats.emptyContent++;
               partsOut.push({ type: 'reasoning', text: g.text ?? '' });
-            } else if (gCalls.length > 0) {
+            } else if (gCalls.length > 0 || antecedentThinking.length > 0) {
               hasToolOrReasoning = true;
               if (g.text != null && g.text.length > 0) {
                 partsOut.push({ type: 'text', text: g.text });
