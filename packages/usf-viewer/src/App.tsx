@@ -1,0 +1,229 @@
+// Copyright (C) 2026 tommy0103 and contributors.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { UsfProfile } from '@obelisk/core/usf-interop';
+import { InspectorPanel } from './components/Inspector.tsx';
+import { ThreadView } from './components/ThreadView.tsx';
+import { TopBar, type Selection } from './components/TopBar.tsx';
+import { provenance, sessionTitle } from './components/session-info.ts';
+import type { InspectTarget } from './components/viewer-context.ts';
+import { CloseIcon } from './icons.tsx';
+import { SAMPLE_TRACES } from './samples.ts';
+import { useTheme } from './theme.ts';
+import { fetchPreload, loadTraceText, type LoadedTrace } from './trace-source.ts';
+import { projectEnvelope, type ViewMode } from './usf-adapter.ts';
+
+const ACCEPT = '.json,.jsonl,application/json,application/x-ndjson,text/plain';
+
+function loadSamples(): LoadedTrace[] {
+  return SAMPLE_TRACES.map((sample) => loadTraceText(sample.text, sample.filename, 'sample'));
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+interface Toast {
+  readonly title: string;
+  readonly detail: string;
+}
+
+export function App() {
+  const [traces, setTraces] = useState<LoadedTrace[]>(loadSamples);
+  const [selection, setSelection] = useState<Selection | null>(() => (traces[0] ? { traceKey: traces[0].key, index: 0 } : null));
+  const [mode, setMode] = useState<ViewMode>('reader');
+  const [profile, setProfile] = useState<UsfProfile>('local');
+  const [target, setTarget] = useState<InspectTarget | null>(null);
+  const [toast, setToast] = useState<Toast | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [theme, toggleTheme] = useTheme();
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  const select = useCallback((next: Selection) => {
+    setSelection(next);
+    setTarget(null);
+  }, []);
+
+  const addTraces = useCallback((loaded: LoadedTrace[], replaceSamples: boolean) => {
+    if (loaded.length === 0) return;
+    setTraces((prev) => [...loaded, ...prev.filter((t) => !(replaceSamples && t.origin === 'sample'))]);
+    select({ traceKey: loaded[0].key, index: 0 });
+  }, [select]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchPreload().then(
+      (preload) => {
+        if (!cancelled && preload) addTraces([preload], true);
+      },
+      (err: unknown) => {
+        if (!cancelled) setToast({ title: 'Could not load the preloaded trace', detail: errorMessage(err) });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [addTraces]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 9000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const openFiles = useCallback(async (files: readonly File[]) => {
+    const loaded: LoadedTrace[] = [];
+    for (const file of files) {
+      try {
+        loaded.push(loadTraceText(await file.text(), file.name, 'file'));
+      } catch (err) {
+        setToast({ title: `Could not open ${file.name}`, detail: errorMessage(err) });
+      }
+    }
+    addTraces(loaded, true);
+  }, [addTraces]);
+
+  // Whole-window drop target. The counter keeps the overlay up while the
+  // pointer crosses child elements, which fire their own enter/leave pairs.
+  useEffect(() => {
+    let depth = 0;
+    const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes('Files') ?? false;
+    const onEnter = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      depth += 1;
+      setDragging(true);
+    };
+    const onOver = (event: DragEvent) => {
+      if (hasFiles(event)) event.preventDefault();
+    };
+    const onLeave = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setDragging(false);
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      depth = 0;
+      setDragging(false);
+      void openFiles([...(event.dataTransfer?.files ?? [])]);
+    };
+    window.addEventListener('dragenter', onEnter);
+    window.addEventListener('dragover', onOver);
+    window.addEventListener('dragleave', onLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onEnter);
+      window.removeEventListener('dragover', onOver);
+      window.removeEventListener('dragleave', onLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [openFiles]);
+
+  const loaded = traces.find((t) => t.key === selection?.traceKey);
+  const base = selection ? loaded?.envelopes[selection.index] : undefined;
+  const view = useMemo(
+    () => (base ? (mode === 'inspector' ? projectEnvelope(base, profile) : base) : undefined),
+    [base, mode, profile],
+  );
+
+  const changeMode = (next: ViewMode) => {
+    setMode(next);
+    if (next === 'reader') setTarget(null);
+  };
+
+  const changeProfile = (next: UsfProfile) => {
+    setProfile(next);
+    setTarget(null);
+  };
+
+  const header = view && (
+    <header className="doc-head">
+      <h1 className="doc-title">{sessionTitle(view.session)}</h1>
+      <div className="doc-meta">
+        {provenance(view).map((part, i) => (
+          <span key={i}>{part}</span>
+        ))}
+      </div>
+    </header>
+  );
+
+  return (
+    <div className="shell">
+      <TopBar
+        traces={traces}
+        selection={selection}
+        onSelect={select}
+        onOpen={() => fileInput.current?.click()}
+        mode={mode}
+        onMode={changeMode}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+      />
+      <input
+        ref={fileInput}
+        type="file"
+        accept={ACCEPT}
+        multiple
+        hidden
+        onChange={(event) => {
+          const files = [...(event.target.files ?? [])];
+          event.target.value = '';
+          void openFiles(files);
+        }}
+      />
+      <main className={mode === 'inspector' ? 'body with-inspector' : 'body'}>
+        {view && base && loaded && selection ? (
+          <>
+            <ThreadView
+              key={`${selection.traceKey}:${selection.index}`}
+              envelope={view}
+              mode={mode}
+              header={header}
+              selectedKey={target?.key ?? null}
+              onSelect={setTarget}
+            />
+            {mode === 'inspector' && (
+              <aside className="inspector" aria-label="Inspector">
+                <InspectorPanel
+                  base={base}
+                  view={view}
+                  sourceFormat={loaded.format}
+                  profile={profile}
+                  onProfile={changeProfile}
+                  target={target}
+                  onClearTarget={() => setTarget(null)}
+                />
+              </aside>
+            )}
+          </>
+        ) : (
+          <div className="empty">
+            <p>Drop a trace anywhere, or use Open.</p>
+          </div>
+        )}
+      </main>
+      {dragging && (
+        <div className="drop" role="status">
+          <div className="drop-card">
+            <strong>Drop to open</strong>
+            <span>.usf.json · .usf.jsonl · .atif.json · .sts.jsonl</span>
+          </div>
+        </div>
+      )}
+      {toast && (
+        <div className="toast" role="alert">
+          <div className="toast-msg">
+            <b>{toast.title}</b>
+            {toast.detail}
+          </div>
+          <button type="button" className="btn btn-icon" aria-label="Dismiss" onClick={() => setToast(null)}>
+            <CloseIcon />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

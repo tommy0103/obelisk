@@ -9,12 +9,13 @@
     "packages/*"
   ],
   "scripts": {
-    "pretest": "npm run build:core && npm run build:cli && npm run build --workspace @obelisk/dsh-obelisk-plugin",
+    "pretest": "npm run build:core && npm run build:cli && npm run build:viewer && npm run build --workspace @obelisk/dsh-obelisk-plugin",
     "test": "node --experimental-test-module-mocks --test tests/*.test.mjs",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p app/tsconfig.json && npm --prefix app run typecheck",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p packages/usf-viewer/tsconfig.json && tsc --noEmit -p packages/usf-viewer/tsconfig.node.json && tsc --noEmit -p app/tsconfig.json && npm --prefix app run typecheck",
     "lint": "eslint . && knip && knip --production",
     "build:core": "npm run build --workspace @obelisk/core",
     "build:cli": "npm run build --workspace @obelisk-apps/cli",
+    "build:viewer": "npm run build --workspace @obelisk/usf-viewer",
     "build:skill": "node packaging/build-skill.mjs",
     "release:cli:check": "node scripts/release-cli-check.mjs",
     "eval:context-window": "node scripts/context-window-ab-eval.mjs",
