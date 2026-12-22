@@ -63,12 +63,13 @@
   --err-soft: light-dark(rgba(192, 57, 43, 0.05), rgba(245, 138, 138, 0.07));
   --err-rail: light-dark(rgba(192, 57, 43, 0.28), rgba(245, 138, 138, 0.3));
 
-  --cat-prompt: light-dark(#cf5f99, #f17fb5);
-  --cat-reply: light-dark(#7c6cbc, #a78bfa);
-  --cat-thinking: light-dark(#bba9ef, #d9cdfd);
-  --cat-tool: light-dark(#5b67d8, #818cf8);
-  --cat-subagent: light-dark(#5a86d1, #8fb2f5);
-  --cat-context: light-dark(#b3b5c8, #50556f);
+  /* Pastel tints of the hero nebula: the bar should read as light, not loud. */
+  --cat-prompt: light-dark(#eda3c8, #f3a9cd);
+  --cat-reply: light-dark(#ab9ce3, #b8a6fa);
+  --cat-thinking: light-dark(#d9d0f7, #e2dafd);
+  --cat-tool: light-dark(#97a2f0, #9ea8fa);
+  --cat-subagent: light-dark(#9fbdee, #a9c6fa);
+  --cat-context: light-dark(#d3d5e1, #4b5069);
 
   --glow-lilac: light-dark(rgba(167, 139, 250, 0.22), rgba(167, 139, 250, 0.2));
   --glow-rose: light-dark(rgba(215, 137, 177, 0.16), rgba(236, 72, 153, 0.1));
@@ -1579,71 +1580,70 @@ select {
 
 .ov-bar {
   display: flex;
-  gap: 2px;
-  height: 22px;
+  align-items: center;
+  gap: 3px;
+  height: 14px;
 }
 
 .ov-bar.is-dense {
-  gap: 1px;
+  gap: 1.5px;
 }
 
 .ov-slice {
   flex-basis: 0;
-  min-width: 3px;
+  min-width: 4px;
+  height: 7px;
   padding: 0;
   border: 0;
-  border-radius: 3px;
+  border-radius: 99px;
   cursor: pointer;
   transition:
+    height var(--dur-fast) var(--ease),
     opacity var(--dur-fast) var(--ease),
-    transform var(--dur-fast) var(--ease);
+    box-shadow var(--dur-fast) var(--ease);
 }
 
 .ov-bar.is-dense .ov-slice {
   min-width: 2px;
-  border-radius: 2px;
 }
 
-.ov-slice:first-child {
-  border-top-left-radius: 6px;
-  border-bottom-left-radius: 6px;
-}
-
-.ov-slice:last-child {
-  border-top-right-radius: 6px;
-  border-bottom-right-radius: 6px;
-}
-
-.ov-slice:hover {
-  transform: scaleY(1.12);
+.ov-slice:hover,
+.ov-slice.is-lit {
+  height: 11px;
+  box-shadow: 0 0 12px 0 color-mix(in srgb, var(--c) 55%, transparent);
 }
 
 .ov-slice.is-dimmed,
 .ov-legend-row.is-dimmed {
-  opacity: 0.28;
+  opacity: 0.3;
 }
 
 .ov-slice.is-rolled-back {
+  opacity: 0.4;
   background-image: repeating-linear-gradient(
     -45deg,
-    transparent 0 3px,
-    color-mix(in srgb, var(--bg-raised) 70%, transparent) 3px 5px
+    transparent 0 2px,
+    color-mix(in srgb, var(--bg-raised) 75%, transparent) 2px 4px
   );
-  opacity: 0.55;
 }
 
-.cat-prompt { background-color: var(--cat-prompt); }
-.cat-reply { background-color: var(--cat-reply); }
-.cat-thinking { background-color: var(--cat-thinking); }
-.cat-tool { background-color: var(--cat-tool); }
-.cat-subagent { background-color: var(--cat-subagent); }
-.cat-context { background-color: var(--cat-context); }
+.cat-prompt { --c: var(--cat-prompt); }
+.cat-reply { --c: var(--cat-reply); }
+.cat-thinking { --c: var(--cat-thinking); }
+.cat-tool { --c: var(--cat-tool); }
+.cat-subagent { --c: var(--cat-subagent); }
+.cat-context { --c: var(--cat-context); }
+
+.ov-slice,
+.dot {
+  background-color: var(--c);
+}
 
 .ov-legend {
   margin: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px 22px;
+  gap: 6px 24px;
 }
 
 .ov-legend-row {
@@ -1651,7 +1651,7 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: 12px;
   transition: opacity var(--dur-fast) var(--ease);
 }
 
@@ -1664,14 +1664,15 @@ select {
 
 .ov-legend-row dd {
   margin: 0;
-  color: var(--text-1);
+  color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
 
-.swatch {
-  width: 9px;
-  height: 9px;
-  border-radius: 2.5px;
+.dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
   flex: none;
 }
 
@@ -1705,7 +1706,7 @@ select {
 }
 
 .meter-label b {
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-1);
   font-variant-numeric: tabular-nums;
 }
@@ -1720,53 +1721,97 @@ select {
 }
 
 .meter-track {
-  height: 6px;
-  border-radius: 99px;
-  background: var(--surface-control);
-  overflow: hidden;
-}
-
-.meter-split {
   display: flex;
   gap: 2px;
-  background: transparent;
+  height: 4px;
 }
 
 .meter-fill {
+  flex-basis: 0;
+  min-width: 3px;
   height: 100%;
   border-radius: 99px;
-  transition: width var(--dur) var(--ease);
 }
 
-.meter-split .meter-fill {
-  flex-basis: 0;
-  min-width: 4px;
+.tone-accent,
+.tone-fresh { --c: var(--cat-reply); }
+.tone-cached { --c: var(--cat-thinking); }
+.tone-output { --c: var(--cat-prompt); }
+.tone-warn { --c: color-mix(in srgb, var(--warn) 70%, transparent); }
+.tone-err { --c: var(--err); }
+.tone-empty { --c: var(--surface-control); }
+
+.meter-fill,
+.meter-key .dot {
+  background-color: var(--c);
 }
 
-.tone-accent { background: var(--accent); }
-.tone-warn { background: var(--warn); }
-.tone-err { background: var(--err); }
+.meter-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
 
-.ov-facts {
-  margin: 0;
+.meter-key span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.meter-key .dot {
+  width: 6px;
+  height: 6px;
+}
+
+.ov-identity {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   padding-top: 12px;
   border-top: 0.5px solid var(--hairline);
-  display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
-  gap: 5px 10px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1.45;
 }
 
-.ov-facts dt {
+.id-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 10px 0 8px;
+  border: 0;
+  border-radius: 99px;
+  background: var(--surface-sunken);
+  box-shadow: inset 0 0 0 0.5px var(--hairline);
+  font-size: 11.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.id-chip svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
   color: var(--text-3);
 }
 
-.ov-facts dd {
-  margin: 0;
-  color: var(--text-2);
-  overflow-wrap: anywhere;
+.id-chip-button {
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.id-chip-button:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.id-chip-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
 }
 
 /* Top bar */

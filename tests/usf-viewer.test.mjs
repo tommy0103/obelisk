@@ -295,10 +295,10 @@ test('the page separates facts with space and commas, never a middle dot', { tim
 test('the Inspector shows machine and working directory only while they exist', { timeout: 120_000 }, async () => {
   const { renderInspector } = await renderer();
   const local = renderInspector(richText, 'demo.usf.json', 'local');
-  assert.match(local, /<dt>Machine<\/dt><dd>dev-box<\/dd>/);
-  assert.match(local, /<dt>CWD<\/dt><dd>\/home\/dev\/demo<\/dd>/);
+  assert.match(local, /dev-box/);
+  assert.match(local, /title="\/home\/dev\/demo"/, 'the full working directory is one hover away');
   const published = renderInspector(richText, 'demo.usf.json', 'published');
-  assert.doesNotMatch(published, /Machine|CWD|dev-box|\/home\/dev/, 'nothing about the machine survives publishing');
+  assert.doesNotMatch(published, /dev-box|m-1|\/home\/dev/, 'nothing about the machine survives publishing');
   assert.match(published, /pt1_/);
 });
 

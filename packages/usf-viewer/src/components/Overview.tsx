@@ -5,7 +5,7 @@
 // order, then the few ratios worth checking. Every slice of the bar is a
 // button that jumps to its message.
 
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { UsfProfile } from '@obelisk/core/usf-interop';
 import {
   CONTENT_CATEGORIES,
@@ -15,6 +15,7 @@ import {
   type ResolvedEnvelope,
   type TraceComposition,
 } from '../usf-adapter.ts';
+import { FolderIcon, HashIcon, LaptopIcon } from '../icons.tsx';
 
 const CATEGORY_LABELS: Record<ContentCategory, string> = {
   prompt: 'Prompts',
@@ -33,14 +34,14 @@ function Meter({
   label,
   value,
   aside,
-  fill,
-  tone = 'accent',
+  foot,
+  children,
 }: {
   label: string;
   value: ReactNode;
-  aside: ReactNode;
-  fill: number;
-  tone?: 'accent' | 'warn';
+  aside?: ReactNode;
+  foot?: ReactNode;
+  children: ReactNode;
 }) {
   return (
     <div className="meter">
@@ -49,30 +50,81 @@ function Meter({
           {label}
           <b>{value}</b>
         </span>
-        <span className="meter-aside">{aside}</span>
+        {aside}
       </div>
-      <div className="meter-track">
-        <div className={`meter-fill tone-${tone}`} style={{ width: `${Math.max(0, Math.min(100, fill))}%` }} />
-      </div>
+      <div className="meter-track">{children}</div>
+      {foot}
     </div>
   );
 }
 
-function ToolMeter({ total, failed }: { total: number; failed: number }) {
-  const ok = total - failed;
+function Fill({ grow, tone }: { grow: number; tone: string }) {
+  return grow > 0 ? <div className={`meter-fill ${tone}`} style={{ flexGrow: grow }} /> : null;
+}
+
+/** Model-reported tokens: cached input, fresh input and output side by side. */
+function TokenMeter({ input, cached, output }: { input: number; cached: number; output: number }) {
+  const fresh = Math.max(0, input - cached);
   return (
-    <div className="meter">
-      <div className="meter-head">
-        <span className="meter-label">
-          Tool calls
-          <b>{total}</b>
+    <Meter
+      label="Model tokens"
+      value={formatTokens(input + output)}
+      aside={<span className="meter-aside">{percent(cached, input)}% cached</span>}
+      foot={
+        <div className="meter-key">
+          {cached > 0 && <span><i className="dot tone-cached" />{formatTokens(cached)} cached</span>}
+          {fresh > 0 && <span><i className="dot tone-fresh" />{formatTokens(fresh)} fresh</span>}
+          {output > 0 && <span><i className="dot tone-output" />{formatTokens(output)} out</span>}
+        </div>
+      }
+    >
+      <Fill grow={cached} tone="tone-cached" />
+      <Fill grow={fresh} tone="tone-fresh" />
+      <Fill grow={output} tone="tone-output" />
+    </Meter>
+  );
+}
+
+function shortId(id: string): string {
+  return id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+}
+
+function shortPath(path: string): string {
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : path;
+}
+
+/** Where the session came from, as quiet chips; the session id copies on click. */
+function Identity({ envelope }: { envelope: ResolvedEnvelope }) {
+  const { session, origin, workspace } = envelope;
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const copyId = () => {
+    navigator.clipboard.writeText(session.id).then(() => {
+      setCopied(true);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setCopied(false), 1200);
+    }, () => setCopied(false));
+  };
+  return (
+    <div className="ov-identity">
+      {origin && (
+        <span className="id-chip" title={origin.machine_id}>
+          <LaptopIcon />
+          {origin.machine_name || origin.machine_id}
         </span>
-        <span className={failed ? 'meter-aside is-err' : 'meter-aside'}>{failed ? `${failed} failed` : 'All succeeded'}</span>
-      </div>
-      <div className="meter-track meter-split">
-        <div className="meter-fill tone-accent" style={{ flexGrow: ok }} />
-        {failed > 0 && <div className="meter-fill tone-err" style={{ flexGrow: failed }} />}
-      </div>
+      )}
+      {workspace?.cwd && (
+        <span className="id-chip" title={workspace.cwd}>
+          <FolderIcon />
+          {shortPath(workspace.cwd)}
+        </span>
+      )}
+      <button type="button" className="id-chip id-chip-button" title={session.id} onClick={copyId}>
+        <HashIcon />
+        <span className="id-chip-mono">{copied ? 'Copied' : shortId(session.id)}</span>
+      </button>
     </div>
   );
 }
@@ -93,8 +145,7 @@ export function Overview({
   const [hovered, setHovered] = useState<ContentCategory | null>(null);
   const { slices, totals, total, usage, tools, items, rolledBack } = composition;
   const present = CONTENT_CATEGORIES.filter((c) => totals[c] > 0);
-  const { session, origin, workspace } = envelope;
-  const turns = session.turns.length;
+  const turns = envelope.session.turns.length;
 
   return (
     <section className="card overview" aria-label="Session overview">
@@ -125,6 +176,7 @@ export function Overview({
                 `cat-${slice.category}`,
                 slice.rolledBack ? 'is-rolled-back' : '',
                 hovered && hovered !== slice.category ? 'is-dimmed' : '',
+                hovered === slice.category ? 'is-lit' : '',
               ].filter(Boolean).join(' ')}
               style={{ flexGrow: slice.weight }}
               title={`${CATEGORY_LABELS[slice.category]}, turn ${slice.turnIndex}, ≈ ${formatTokens(slice.weight)} tokens`}
@@ -147,7 +199,7 @@ export function Overview({
             onPointerLeave={() => setHovered(null)}
           >
             <dt>
-              <i className={`swatch cat-${category}`} aria-hidden="true" />
+              <i className={`dot cat-${category}`} aria-hidden="true" />
               {CATEGORY_LABELS[category]}
             </dt>
             <dd>{formatTokens(totals[category])}</dd>
@@ -157,51 +209,27 @@ export function Overview({
 
       {(usage.input > 0 || tools.total > 0 || rolledBack > 0) && (
         <div className="ov-meters">
-          {usage.input > 0 && (
+          {usage.input > 0 && <TokenMeter input={usage.input} cached={usage.cached} output={usage.output} />}
+          {tools.total > 0 && (
             <Meter
-              label="Cache hit"
-              value={`${percent(usage.cached, usage.input)}%`}
-              aside={`${formatTokens(usage.cached)} of ${formatTokens(usage.input)} input`}
-              fill={percent(usage.cached, usage.input)}
-            />
+              label="Tool calls"
+              value={tools.total}
+              aside={tools.failed > 0 ? <span className="meter-aside is-err">{tools.failed} failed</span> : undefined}
+            >
+              <Fill grow={tools.total - tools.failed} tone="tone-accent" />
+              <Fill grow={tools.failed} tone="tone-err" />
+            </Meter>
           )}
-          {tools.total > 0 && <ToolMeter total={tools.total} failed={tools.failed} />}
           {rolledBack > 0 && (
-            <Meter
-              label="Rolled back"
-              value={rolledBack}
-              aside={`of ${items} items`}
-              fill={percent(rolledBack, items)}
-              tone="warn"
-            />
+            <Meter label="Rolled back" value={`${rolledBack} of ${items}`}>
+              <Fill grow={rolledBack} tone="tone-warn" />
+              <Fill grow={items - rolledBack} tone="tone-empty" />
+            </Meter>
           )}
         </div>
       )}
 
-      <dl className="ov-facts">
-        <div className="kv-row">
-          <dt>Session</dt>
-          <dd>{session.id}</dd>
-        </div>
-        {origin && (
-          <div className="kv-row">
-            <dt>Machine</dt>
-            <dd>{origin.machine_name || origin.machine_id}</dd>
-          </div>
-        )}
-        {workspace?.cwd && (
-          <div className="kv-row">
-            <dt>CWD</dt>
-            <dd>{workspace.cwd}</dd>
-          </div>
-        )}
-        {usage.output > 0 && (
-          <div className="kv-row">
-            <dt>Output</dt>
-            <dd>{formatTokens(usage.output)} tokens</dd>
-          </div>
-        )}
-      </dl>
+      <Identity envelope={envelope} />
     </section>
   );
 }

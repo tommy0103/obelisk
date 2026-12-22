@@ -157,6 +157,23 @@ export function InfoIcon(props: IconProps) {
   );
 }
 
+export function LaptopIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <rect x="4.5" y="5" width="15" height="10.5" rx="1.8" />
+      <path d="M2.5 19h19" />
+    </svg>
+  );
+}
+
+export function HashIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <path d="M9.5 4 7.5 20M16.5 4l-2 16M4.5 9h16M3.5 15h16" />
+    </svg>
+  );
+}
+
 export function FolderIcon(props: IconProps) {
   return (
     <svg viewBox="0 0 24 24" {...stroke} {...props}>
