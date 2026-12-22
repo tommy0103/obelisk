@@ -34,6 +34,7 @@
     "./tx": "./dist/tx.js",
     "./usf": "./dist/usf.js",
     "./usf-codec": "./dist/usf-codec.js",
+    "./usf-interop": "./dist/usf-interop.js",
     "./watch-runner": "./dist/watch-runner.js",
     "./write-coordinator": "./dist/write-coordinator.js",
     "./writer-lease": "./dist/writer-lease.js"

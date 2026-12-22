@@ -38,16 +38,46 @@ import {
   type PersistUsfResult,
   type ProjectUsfOptions,
 } from './persist-usf.ts';
+import {
+  detectTraceFormat,
+  fromAtif,
+  fromHfSts,
+  parseTraceText,
+  serializeTrace,
+  toAtif,
+  toHfSts,
+  toHfStsLines,
+  type AtifTrajectory,
+  type HfStsLine,
+  type ParsedExternalTraces,
+  type TraceExportOptions,
+  type TraceImportReport,
+  type UsfTraceFormat,
+} from './usf-interop.ts';
 
 export {
   buildIndex,
   DB_PATH,
+  detectTraceFormat,
+  fromAtif,
+  fromHfSts,
+  parseTraceText,
   persistUsf,
   projectUsfRecords,
   retractUsfSession,
+  serializeTrace,
+  toAtif,
+  toHfSts,
+  toHfStsLines,
+  type AtifTrajectory,
+  type HfStsLine,
+  type ParsedExternalTraces,
   type PersistUsfOptions,
   type PersistUsfResult,
   type ProjectUsfOptions,
+  type TraceExportOptions,
+  type TraceImportReport,
+  type UsfTraceFormat,
 };
 
 type SandboxApi = Record<string, unknown>;
