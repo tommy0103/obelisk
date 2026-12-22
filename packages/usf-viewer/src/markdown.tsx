@@ -1,33 +1,57 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Markdown for trace text, which a third-party agent wrote and an attacker may
-// control. react-markdown builds React elements only: raw HTML in the source
-// is rendered as literal text, `javascript:` and other unsafe URLs are dropped
-// by its default URL transform, and images are shown as their alt text so a
-// trace cannot make the reader's browser fetch remote URLs.
+// Markdown for trace text through assistant-ui's MarkdownTextPrimitive, which
+// renders the current text part with react-markdown. Trace text is written by
+// third-party agents and may be attacker-controlled: react-markdown builds
+// React elements only, so raw HTML stays literal text, its default URL
+// transform drops `javascript:` and other unsafe links, and images render as
+// their alt text so a trace cannot make the browser fetch remote URLs.
 
-import { memo, type ComponentProps } from 'react';
-import Markdown, { type Components } from 'react-markdown';
+import { TextMessagePartProvider } from '@assistant-ui/react';
+import { MarkdownTextPrimitive, type CodeHeaderProps } from '@assistant-ui/react-markdown';
+import type { ComponentProps } from 'react';
 import remarkGfm from 'remark-gfm';
+import { CopyButton } from './copy.tsx';
 
 const remarkPlugins = [remarkGfm];
 
-const components: Components = {
-  img: ({ alt }) => <span className="md-img">[image{alt ? `: ${alt}` : ''}]</span>,
+function CodeHeader({ language, code }: CodeHeaderProps) {
+  return (
+    <div className="code-head">
+      <span>{language && language !== 'unknown' ? language : ''}</span>
+      <CopyButton text={code} label="Copy code" />
+    </div>
+  );
+}
+
+const components = {
+  img: ({ alt }: ComponentProps<'img'>) => <span className="md-img">[image{alt ? `: ${alt}` : ''}]</span>,
   a: ({ href, children }: ComponentProps<'a'>) => (
     <a href={href} target="_blank" rel="noopener noreferrer">
       {children}
     </a>
   ),
+  CodeHeader,
 };
 
-export const MarkdownText = memo(function MarkdownText({ text, className }: { text: string; className?: string }) {
+/** Renders the enclosing assistant-ui text part. */
+export function MarkdownPart({ className }: { className?: string }) {
   return (
-    <div className={className ? `md ${className}` : 'md'}>
-      <Markdown remarkPlugins={remarkPlugins} components={components}>
-        {text}
-      </Markdown>
-    </div>
+    <MarkdownTextPrimitive
+      className={className ? `md ${className}` : 'md'}
+      remarkPlugins={remarkPlugins}
+      components={components}
+      smooth={false}
+    />
   );
-});
+}
+
+/** Renders text that is not a part of a thread message (nested runs, summaries). */
+export function MarkdownText({ text, className }: { text: string; className?: string }) {
+  return (
+    <TextMessagePartProvider text={text}>
+      <MarkdownPart className={className} />
+    </TextMessagePartProvider>
+  );
+}

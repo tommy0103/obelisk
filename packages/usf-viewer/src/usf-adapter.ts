@@ -300,13 +300,16 @@ export type ContentCategory = 'prompt' | 'reply' | 'thinking' | 'tool' | 'subage
 /** Legend order of the composition bar. */
 export const CONTENT_CATEGORIES: readonly ContentCategory[] = ['prompt', 'reply', 'thinking', 'tool', 'subagent', 'context'];
 
-export interface CompositionSlice {
-  readonly category: ContentCategory;
-  /** Estimated tokens of text in this slice. */
-  readonly weight: number;
-  /** The top-level item the slice belongs to (a subagent slice points at its tool call's message). */
+/** A top-level item and the turn it sits in: enough to open it and scroll to it. */
+export interface ItemRef {
   readonly item: UsfItem;
   readonly turnIndex: number;
+}
+
+export interface CompositionSlice extends ItemRef {
+  readonly category: ContentCategory;
+  /** Estimated tokens of text in this slice. A subagent slice belongs to its tool call's item. */
+  readonly weight: number;
   readonly rolledBack: boolean;
 }
 
@@ -316,9 +319,10 @@ export interface TraceComposition {
   readonly total: number;
   /** Model-reported usage; `cached` is the part of `input` served from cache. */
   readonly usage: { readonly input: number; readonly cached: number; readonly output: number };
-  readonly tools: { readonly total: number; readonly failed: number };
+  readonly tools: { readonly total: number; readonly failed: number; readonly firstFailed?: ItemRef };
   readonly items: number;
   readonly rolledBack: number;
+  readonly firstRolledBack?: ItemRef;
 }
 
 const WIDE_CHARS = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/g;
@@ -362,14 +366,23 @@ export function traceComposition(session: UsfSession): TraceComposition {
   const raw: CompositionSlice[] = [];
   const totals: Record<ContentCategory, number> = { prompt: 0, reply: 0, thinking: 0, tool: 0, subagent: 0, context: 0 };
   const usage = { input: 0, cached: 0, output: 0 };
-  const tools = { total: 0, failed: 0 };
+  const tools: { total: number; failed: number; firstFailed?: ItemRef } = { total: 0, failed: 0 };
   let items = 0;
   let rolledBack = 0;
+  let firstRolledBack: ItemRef | undefined;
 
   session.turns.forEach((turn, i) => {
     for (const item of turn.items) {
       items++;
-      if (item.state) rolledBack++;
+      const ref: ItemRef = { item, turnIndex: i + 1 };
+      if (item.state) {
+        rolledBack++;
+        firstRolledBack ??= ref;
+      }
+      const fail = () => {
+        tools.failed++;
+        tools.firstFailed ??= ref;
+      };
       const push = (category: ContentCategory, text: string) => {
         const weight = estimateTokens(text);
         if (weight === 0) return;
@@ -396,7 +409,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
             else if (part.type === 'reasoning') push('thinking', part.text);
             else {
               tools.total++;
-              if (part.result?.error) tools.failed++;
+              if (part.result?.error) fail();
               push('tool', `${safeStringify(part.input)}\n${part.result ? contentText(part.result.content) : ''}`);
               for (const run of part.runs ?? []) push('subagent', runText(run));
             }
@@ -404,7 +417,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
           break;
         case 'tool_result':
           tools.total++;
-          if (item.error) tools.failed++;
+          if (item.error) fail();
           push('tool', contentText(item.content));
           break;
         case 'run':
@@ -431,7 +444,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
   }
 
   const total = CONTENT_CATEGORIES.reduce((n, c) => n + totals[c], 0);
-  return { slices, totals, total, usage, tools, items, rolledBack };
+  return { slices, totals, total, usage, tools, items, rolledBack, ...(firstRolledBack ? { firstRolledBack } : {}) };
 }
 
 /** One-line human summary of a tool call, e.g. the shell command or the file it read. */

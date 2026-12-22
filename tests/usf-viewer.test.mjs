@@ -179,7 +179,10 @@ test('the composition bar follows the timeline: one slice per kind of text, with
     ],
   );
   assert.equal(c.slices[0].weight, 5, '"Find the flaky test" is 19 characters, about 5 tokens');
-  assert.deepEqual(c.tools, { total: 2, failed: 1 });
+  assert.equal(c.tools.total, 2);
+  assert.equal(c.tools.failed, 1);
+  assert.equal(c.tools.firstFailed.item.id, 'a1', 'the failure note jumps to the message with the failed call');
+  assert.equal(c.firstRolledBack.item.id, 'draft');
   assert.deepEqual(c.usage, { input: 1200, cached: 0, output: 80 });
   assert.equal(c.items, 8);
   assert.equal(c.rolledBack, 1);
@@ -276,6 +279,15 @@ test('Reader shows the prompt and the answer, and keeps tool output folded away 
   assert.match(inspector, /Rolled back/);
   assert.match(inspector, /lt1_/);
   assert.match(renderTrace(richText, 'demo.usf.json', 'inspector', 'published'), /pt1_/);
+});
+
+test('every message and every code block offers one-click copy', { timeout: 120_000 }, async () => {
+  const { renderTrace } = await renderer();
+  const reader = renderTrace(richText, 'demo.usf.json', 'reader');
+  assert.equal(reader.match(/aria-label="Copy message"/g)?.length, 4, 'two prompts and two replies');
+  const atif = SAMPLE_TRACES.find((t) => t.filename.endsWith('.atif.json'));
+  const html = renderTrace(atif.text, atif.filename, 'reader');
+  assert.match(html, /<div class="code-head"><span>python<\/span><button[^>]*aria-label="Copy code"/);
 });
 
 test('the page separates facts with space and commas, never a middle dot', { timeout: 120_000 }, async () => {

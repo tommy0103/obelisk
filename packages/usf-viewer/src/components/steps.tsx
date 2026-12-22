@@ -6,7 +6,7 @@
 // directly, so the same components render a top-level assistant message (via
 // assistant-ui parts) and the items inside a nested run.
 
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import type {
   UsfAgentRun,
   UsfItem,
@@ -25,6 +25,7 @@ import {
   TerminalIcon,
   ToolIcon,
 } from '../icons.tsx';
+import { CopyButton } from '../copy.tsx';
 import { MarkdownText } from '../markdown.tsx';
 import { contentText, formatDuration, summarizeToolCall, toolCommand } from '../usf-adapter.ts';
 import { Disclosure, InspectChip } from './Disclosure.tsx';
@@ -47,6 +48,16 @@ function isFlatRecord(value: unknown): value is Record<string, string | number |
   const entries = Object.entries(value);
   return entries.length > 0 && entries.length <= 8
     && entries.every(([, v]) => v === null || ['string', 'number', 'boolean'].includes(typeof v));
+}
+
+/** A block with a copy button that appears on hover. */
+function Copyable({ text, className, children }: { text: string; className?: string; children: ReactNode }) {
+  return (
+    <div className={className ? `copyable ${className}` : 'copyable'}>
+      {children}
+      <CopyButton text={text} />
+    </div>
+  );
 }
 
 /** Trailing facts of a row, separated by space rather than punctuation. */
@@ -77,7 +88,7 @@ function toolIcon(call: UsfToolCallPart) {
 export function ThinkingView({ text }: { text: string }) {
   return (
     <Disclosure label={<span className="thought-label">Thought<span className="thought-preview">{firstLine(text)}</span></span>} railClassName="thinking">
-      {text}
+      <Copyable text={text}>{text}</Copyable>
     </Disclosure>
   );
 }
@@ -86,7 +97,9 @@ export function ToolCallView({ call }: { call: UsfToolCallPart }) {
   const { mode } = useViewer();
   const failed = call.result?.error === true;
   const command = toolCommand(call);
-  const output = call.result ? clip(contentText(call.result.content)) : '';
+  const fullOutput = call.result ? contentText(call.result.content) : '';
+  const output = clip(fullOutput);
+  const inputText = typeof call.input === 'string' ? call.input : JSON.stringify(call.input, null, 2) ?? '';
   const agents = call.runs?.filter((r) => r.kind === 'agent').length ?? 0;
   const workflows = (call.runs?.length ?? 0) - agents;
 
@@ -111,20 +124,30 @@ export function ToolCallView({ call }: { call: UsfToolCallPart }) {
     >
       <div className={failed ? 'term is-err' : 'term'}>
         {command !== undefined ? (
-          <pre className="term-pre">{`$ ${command}`}</pre>
+          <Copyable text={command}>
+            <pre className="term-pre">{`$ ${command}`}</pre>
+          </Copyable>
         ) : isFlatRecord(call.input) ? (
-          <dl className="kv">
-            {Object.entries(call.input).map(([k, v]) => (
-              <div key={k} className="kv-row">
-                <dt>{k}</dt>
-                <dd>{String(v)}</dd>
-              </div>
-            ))}
-          </dl>
+          <Copyable text={JSON.stringify(call.input, null, 2)}>
+            <dl className="kv">
+              {Object.entries(call.input).map(([k, v]) => (
+                <div key={k} className="kv-row">
+                  <dt>{k}</dt>
+                  <dd>{String(v)}</dd>
+                </div>
+              ))}
+            </dl>
+          </Copyable>
         ) : (
-          <pre className="term-pre">{typeof call.input === 'string' ? call.input : JSON.stringify(call.input, null, 2)}</pre>
+          <Copyable text={inputText}>
+            <pre className="term-pre">{inputText}</pre>
+          </Copyable>
         )}
-        {output && <pre className={failed ? 'term-pre is-err' : 'term-pre'}>{output}</pre>}
+        {output && (
+          <Copyable text={fullOutput} className="term-out">
+            <pre className={failed ? 'term-pre is-err' : 'term-pre'}>{output}</pre>
+          </Copyable>
+        )}
       </div>
       {call.runs?.map((run) => <RunView key={run.id} run={run} />)}
     </Disclosure>
@@ -204,9 +227,9 @@ export function SummaryView({ item }: { item: UsfSummaryItem }) {
         </button>
       </div>
       {open && (
-        <div className="divider-body">
+        <Copyable text={contentText(item.content)} className="divider-body">
           <MarkdownText text={contentText(item.content)} />
-        </div>
+        </Copyable>
       )}
     </div>
   );
@@ -220,7 +243,7 @@ export function SystemView({ item }: { item: UsfSystemItem }) {
       label={<span className="thought-label">System {item.kind}<span className="thought-preview">{firstLine(text, 72)}</span></span>}
       railClassName="thinking"
     >
-      {clip(text)}
+      <Copyable text={text}>{clip(text)}</Copyable>
     </Disclosure>
   );
 }
@@ -236,7 +259,9 @@ export function OrphanResultView({ item }: { item: UsfOrphanToolResultItem }) {
       railClassName="tool-detail"
     >
       <div className={failed ? 'term is-err' : 'term'}>
-        <pre className={failed ? 'term-pre is-err' : 'term-pre'}>{clip(contentText(item.content))}</pre>
+        <Copyable text={contentText(item.content)}>
+          <pre className={failed ? 'term-pre is-err' : 'term-pre'}>{clip(contentText(item.content))}</pre>
+        </Copyable>
       </div>
     </Disclosure>
   );
@@ -253,9 +278,9 @@ function NestedItems({ items }: { items: readonly UsfItem[] }) {
         switch (item.type) {
           case 'user':
             return (
-              <div key={key} className={item.state ? 'nested-prompt rolled-back' : 'nested-prompt'}>
+              <Copyable key={key} text={contentText(item.content)} className={item.state ? 'nested-prompt rolled-back' : 'nested-prompt'}>
                 <MarkdownText text={contentText(item.content)} />
-              </div>
+              </Copyable>
             );
           case 'assistant': {
             const parts = typeof item.content === 'string' ? [{ type: 'text' as const, text: item.content }] : item.content;

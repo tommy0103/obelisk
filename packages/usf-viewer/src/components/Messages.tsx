@@ -6,10 +6,10 @@
 // out by `MessagePrimitive.GroupedParts`, which folds every part marked as
 // process into one quiet disclosure and leaves the answer on the page.
 
-import { MessagePrimitive, useAuiState } from '@assistant-ui/react';
+import { ActionBarPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui/react';
 import { useState, type ReactNode } from 'react';
-import { FileIcon, ImageIcon } from '../icons.tsx';
-import { MarkdownText } from '../markdown.tsx';
+import { CheckIcon, CopyIcon, FileIcon, ImageIcon } from '../icons.tsx';
+import { MarkdownPart } from '../markdown.tsx';
 import {
   PROCESS,
   formatBytes,
@@ -69,6 +69,25 @@ function msgClass(base: string, turn: TurnMeta | undefined, extra?: string | fal
   return [base, turn?.isStart ? 'turn-start' : '', extra || ''].filter(Boolean).join(' ');
 }
 
+/** assistant-ui's copy action for the whole message, revealed on hover. */
+function CopyMessage() {
+  const copied = useAuiState((s) => s.message.isCopied);
+  const hasText = useAuiState((s) => s.message.content.some((part) => part.type === 'text'));
+  if (!hasText) return null;
+  return (
+    <ActionBarPrimitive.Root className="msg-actions" autohide="never">
+      <ActionBarPrimitive.Copy
+        className={copied ? 'copy-btn is-copied' : 'copy-btn'}
+        copiedDuration={1400}
+        aria-label={copied ? 'Copied' : 'Copy message'}
+        title={copied ? 'Copied' : 'Copy message'}
+      >
+        {copied ? <CheckIcon /> : <CopyIcon />}
+      </ActionBarPrimitive.Copy>
+    </ActionBarPrimitive.Root>
+  );
+}
+
 function UserText({ text }: { text: string }) {
   const lines = text.split('\n').length;
   const long = lines > 14 || text.length > 1400;
@@ -110,11 +129,10 @@ export function UserMessage() {
           <MessagePrimitive.Parts components={{ Text: UserText }} />
         </div>
       </MessagePrimitive.If>
-      {mode === 'inspector' && (
-        <div className="chip-row chip-row-end">
-          <InspectChip target={itemTarget(item, turn.index)} label={item.id} />
-        </div>
-      )}
+      <div className="msg-foot msg-foot-end">
+        {mode === 'inspector' && <InspectChip target={itemTarget(item, turn.index)} label={item.id} />}
+        <CopyMessage />
+      </div>
     </MessagePrimitive.Root>
   );
 }
@@ -147,9 +165,7 @@ function AssistantParts({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assis
           case 'group-process':
             return <ProcessFold summary={meta.process}>{children}</ProcessFold>;
           case 'text':
-            return part.parentId === PROCESS
-              ? <MarkdownText className="narration" text={part.text} />
-              : <MarkdownText className="answer" text={part.text} />;
+            return <MarkdownPart className={part.parentId === PROCESS ? 'narration' : 'answer'} />;
           case 'reasoning':
             return <ThinkingView text={part.text} />;
           case 'tool-call': {
@@ -166,7 +182,7 @@ function AssistantParts({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assis
 
 function AssistantChips({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assistant' }> }) {
   return (
-    <div className="chip-row">
+    <>
       {meta.items.map((item) => (
         <span key={item.id} className="chip-group">
           <InspectChip target={itemTarget(item, meta.turn.index)} label={item.id} />
@@ -179,7 +195,7 @@ function AssistantChips({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assis
           )}
         </span>
       ))}
-    </div>
+    </>
   );
 }
 
@@ -229,7 +245,10 @@ export function AssistantMessage() {
       <TurnStrip turn={meta.turn} />
       <RolledBackTag state={state} />
       <AssistantParts meta={meta} />
-      {mode === 'inspector' && <AssistantChips meta={meta} />}
+      <div className="msg-foot">
+        <CopyMessage />
+        {mode === 'inspector' && <AssistantChips meta={meta} />}
+      </div>
     </MessagePrimitive.Root>
   );
 }

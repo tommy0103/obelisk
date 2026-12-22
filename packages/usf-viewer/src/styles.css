@@ -497,11 +497,11 @@ select {
 /* Each message brings its own top margin so the turn rhythm is set by
  * content kind, not by a uniform gap. */
 .msg {
-  margin-top: 22px;
+  margin-top: 8px;
 }
 
 .msg.turn-start {
-  margin-top: 40px;
+  margin-top: 30px;
 }
 
 .stream > .msg:first-child,
@@ -825,8 +825,11 @@ select {
   overflow-y: auto;
 }
 
-.term-pre + .term-pre {
+.term > .copyable + .copyable {
   border-top: 0.5px solid var(--hairline);
+}
+
+.term-out .term-pre {
   color: var(--text-2);
 }
 
@@ -1769,49 +1772,221 @@ select {
 .ov-identity {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 6px 18px;
   padding-top: 12px;
   border-top: 0.5px solid var(--hairline);
 }
 
-.id-chip {
+.id-item {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   max-width: 100%;
-  height: 24px;
-  padding: 0 10px 0 8px;
+  padding: 0;
   border: 0;
-  border-radius: 99px;
-  background: var(--surface-sunken);
-  box-shadow: inset 0 0 0 0.5px var(--hairline);
+  background: none;
   font-size: 11.5px;
-  color: var(--text-2);
+  color: var(--text-3);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.id-chip svg {
+.id-item svg {
   width: 12px;
   height: 12px;
   flex: none;
-  color: var(--text-3);
+  opacity: 0.8;
 }
 
-.id-chip-button {
+.id-copy {
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease);
+  transition: color var(--dur-fast) var(--ease);
 }
 
-.id-chip-button:hover {
+.id-copy:hover {
+  color: var(--text-1);
+}
+
+.id-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.ov-notes {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: -4px;
+}
+
+.ov-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: -6px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.ov-note:hover {
   background: var(--surface-hover);
   color: var(--text-1);
 }
 
-.id-chip-mono {
+.ov-note-chev {
+  width: 11px;
+  height: 11px;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+.ov-note:hover .ov-note-chev {
+  opacity: 0.7;
+}
+
+.dot.dot-hatched {
+  background: repeating-linear-gradient(-45deg, var(--text-3) 0 1.5px, transparent 1.5px 3px);
+  box-shadow: inset 0 0 0 0.5px var(--text-3);
+}
+
+/* Copy */
+
+.copyable {
+  position: relative;
+}
+
+.copy-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
+  box-shadow: inset 0 0 0 0.5px var(--hairline-strong);
+  color: var(--text-3);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+
+.copy-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.copy-btn:hover {
+  color: var(--text-1);
+}
+
+.copy-btn.is-copied {
+  color: var(--accent-text);
+}
+
+.copyable:hover > .copy-btn,
+.copy-btn:focus-visible,
+.copy-btn.is-copied {
+  opacity: 1;
+}
+
+.thinking > .copyable > .copy-btn {
+  top: -2px;
+  right: 0;
+}
+
+/* Message footer: assistant-ui's copy action, then Inspector chips. */
+.msg-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  margin-top: 2px;
+}
+
+.msg-foot-end {
+  justify-content: flex-end;
+}
+
+.msg-actions {
+  display: inline-flex;
+}
+
+.msg-actions .copy-btn {
+  position: static;
+  background: transparent;
+  box-shadow: none;
+}
+
+.msg-actions .copy-btn:hover {
+  background: var(--surface-hover);
+}
+
+.msg:hover .msg-actions .copy-btn {
+  opacity: 1;
+}
+
+.msg-foot .chip-group + .chip-group {
+  margin-left: 8px;
+}
+
+/* Code blocks get a slim header with the language and a copy button. */
+.md .code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 30px;
+  margin-top: 0.2em;
+  padding: 0 4px 0 14px;
+  border-radius: 10px 10px 0 0;
+  background: var(--surface-code);
+  box-shadow: inset 0 0 0 0.5px var(--hairline);
   font-family: var(--font-mono);
   font-size: 11px;
+  color: var(--text-3);
+}
+
+.md .code-head .copy-btn {
+  position: static;
+  opacity: 0.75;
+  background: transparent;
+  box-shadow: none;
+}
+
+.md .code-head .copy-btn:hover {
+  opacity: 1;
+  background: var(--surface-hover);
+}
+
+.md .code-head + pre {
+  margin-top: 0;
+  border-radius: 0 0 10px 10px;
+  border-top: 0.5px solid var(--hairline);
+}
+
+@media (hover: none) {
+  .copy-btn {
+    opacity: 1;
+  }
 }
 
 /* Top bar */

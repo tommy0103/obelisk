@@ -8,7 +8,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { serializeTrace, type UsfProfile, type UsfTraceFormat } from '@obelisk/core/usf-interop';
 import { BackIcon } from '../icons.tsx';
-import { formatBytes, traceComposition, type CompositionSlice, type ResolvedEnvelope } from '../usf-adapter.ts';
+import { formatBytes, traceComposition, type ItemRef, type ResolvedEnvelope } from '../usf-adapter.ts';
 import { Overview } from './Overview.tsx';
 import type { InspectTarget } from './viewer-context.ts';
 
@@ -66,7 +66,7 @@ export function InspectorPanel({
   onProfile: (profile: UsfProfile) => void;
   target: InspectTarget | null;
   onClearTarget: () => void;
-  onPick: (slice: CompositionSlice) => void;
+  onPick: (ref: ItemRef) => void;
 }) {
   const [format, setFormat] = useState<UsfTraceFormat>('usf');
   const [copied, copy] = useCopy();

@@ -13,10 +13,10 @@
   },
   "dependencies": {
     "@assistant-ui/react": "0.15.45",
+    "@assistant-ui/react-markdown": "0.14.29",
     "@fontsource-variable/newsreader": "5.3.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1"
   },
   "devDependencies": {

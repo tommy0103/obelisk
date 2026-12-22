@@ -5,17 +5,18 @@
 // order, then the few ratios worth checking. Every slice of the bar is a
 // button that jumps to its message.
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { UsfProfile } from '@obelisk/core/usf-interop';
 import {
   CONTENT_CATEGORIES,
   formatTokens,
-  type CompositionSlice,
   type ContentCategory,
+  type ItemRef,
   type ResolvedEnvelope,
   type TraceComposition,
 } from '../usf-adapter.ts';
-import { FolderIcon, HashIcon, LaptopIcon } from '../icons.tsx';
+import { useCopyText } from '../copy.tsx';
+import { ChevronRight, FolderIcon, HashIcon, LaptopIcon } from '../icons.tsx';
 
 const CATEGORY_LABELS: Record<ContentCategory, string> = {
   prompt: 'Prompts',
@@ -85,6 +86,17 @@ function TokenMeter({ input, cached, output }: { input: number; cached: number; 
   );
 }
 
+/** A clickable line that jumps to the first item it counts. */
+function Note({ dot, onClick, children }: { dot: string; onClick: () => void; children: ReactNode }) {
+  return (
+    <button type="button" className="ov-note" onClick={onClick}>
+      <i className={`dot ${dot}`} aria-hidden="true" />
+      <span>{children}</span>
+      <ChevronRight className="ov-note-chev" />
+    </button>
+  );
+}
+
 function shortId(id: string): string {
   return id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
 }
@@ -97,33 +109,25 @@ function shortPath(path: string): string {
 /** Where the session came from, as quiet chips; the session id copies on click. */
 function Identity({ envelope }: { envelope: ResolvedEnvelope }) {
   const { session, origin, workspace } = envelope;
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  const copyId = () => {
-    navigator.clipboard.writeText(session.id).then(() => {
-      setCopied(true);
-      window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setCopied(false), 1200);
-    }, () => setCopied(false));
-  };
+  const [copied, copy] = useCopyText();
+  const copyId = () => copy(session.id);
   return (
     <div className="ov-identity">
       {origin && (
-        <span className="id-chip" title={origin.machine_id}>
+        <span className="id-item" title={origin.machine_id}>
           <LaptopIcon />
           {origin.machine_name || origin.machine_id}
         </span>
       )}
       {workspace?.cwd && (
-        <span className="id-chip" title={workspace.cwd}>
+        <span className="id-item" title={workspace.cwd}>
           <FolderIcon />
           {shortPath(workspace.cwd)}
         </span>
       )}
-      <button type="button" className="id-chip id-chip-button" title={session.id} onClick={copyId}>
+      <button type="button" className="id-item id-copy" title={`Copy ${session.id}`} onClick={copyId}>
         <HashIcon />
-        <span className="id-chip-mono">{copied ? 'Copied' : shortId(session.id)}</span>
+        <span className="id-mono">{copied ? 'Copied' : shortId(session.id)}</span>
       </button>
     </div>
   );
@@ -140,10 +144,10 @@ export function Overview({
   composition: TraceComposition;
   profile: UsfProfile;
   onProfile: (profile: UsfProfile) => void;
-  onPick: (slice: CompositionSlice) => void;
+  onPick: (ref: ItemRef) => void;
 }) {
   const [hovered, setHovered] = useState<ContentCategory | null>(null);
-  const { slices, totals, total, usage, tools, items, rolledBack } = composition;
+  const { slices, totals, total, usage, tools, rolledBack, firstRolledBack } = composition;
   const present = CONTENT_CATEGORIES.filter((c) => totals[c] > 0);
   const turns = envelope.session.turns.length;
 
@@ -207,25 +211,24 @@ export function Overview({
         ))}
       </dl>
 
-      {(usage.input > 0 || tools.total > 0 || rolledBack > 0) && (
+      {(tools.firstFailed || firstRolledBack) && (
+        <div className="ov-notes">
+          {tools.firstFailed && (
+            <Note dot="tone-err" onClick={() => tools.firstFailed && onPick(tools.firstFailed)}>
+              {tools.failed === 1 ? '1 tool call failed' : `${tools.failed} tool calls failed`}
+            </Note>
+          )}
+          {firstRolledBack && (
+            <Note dot="dot-hatched" onClick={() => onPick(firstRolledBack)}>
+              {rolledBack === 1 ? '1 item rolled back' : `${rolledBack} items rolled back`}
+            </Note>
+          )}
+        </div>
+      )}
+
+      {usage.input > 0 && (
         <div className="ov-meters">
-          {usage.input > 0 && <TokenMeter input={usage.input} cached={usage.cached} output={usage.output} />}
-          {tools.total > 0 && (
-            <Meter
-              label="Tool calls"
-              value={tools.total}
-              aside={tools.failed > 0 ? <span className="meter-aside is-err">{tools.failed} failed</span> : undefined}
-            >
-              <Fill grow={tools.total - tools.failed} tone="tone-accent" />
-              <Fill grow={tools.failed} tone="tone-err" />
-            </Meter>
-          )}
-          {rolledBack > 0 && (
-            <Meter label="Rolled back" value={`${rolledBack} of ${items}`}>
-              <Fill grow={rolledBack} tone="tone-warn" />
-              <Fill grow={items - rolledBack} tone="tone-empty" />
-            </Meter>
-          )}
+          <TokenMeter input={usage.input} cached={usage.cached} output={usage.output} />
         </div>
       )}
 

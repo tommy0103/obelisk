@@ -12,7 +12,7 @@ import { BranchIcon, CloseIcon, FolderIcon, SparkIcon } from './icons.tsx';
 import { SAMPLE_TRACES } from './samples.ts';
 import { useTheme } from './theme.ts';
 import { fetchPreload, loadTraceText, type LoadedTrace } from './trace-source.ts';
-import { projectEnvelope, type CompositionSlice, type ViewMode } from './usf-adapter.ts';
+import { projectEnvelope, type ItemRef, type ViewMode } from './usf-adapter.ts';
 
 const ACCEPT = '.json,.jsonl,application/json,application/x-ndjson,text/plain';
 
@@ -129,10 +129,10 @@ export function App() {
     [base, mode, profile],
   );
 
-  // A slice of the overview bar opens its item and brings its message into view.
-  const pick = useCallback((slice: CompositionSlice) => {
-    setTarget(itemTarget(slice.item, slice.turnIndex));
-    const el = document.querySelector<HTMLElement>(`[data-usf-items~="${CSS.escape(slice.item.id)}"]`);
+  // The overview opens an item and brings its message into view.
+  const pick = useCallback((ref: ItemRef) => {
+    setTarget(itemTarget(ref.item, ref.turnIndex));
+    const el = document.querySelector<HTMLElement>(`[data-usf-items~="${CSS.escape(ref.item.id)}"]`);
     if (!el) return;
     el.scrollIntoView({ block: 'center', behavior: 'smooth' });
     el.classList.remove('is-flash');
