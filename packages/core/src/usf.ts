@@ -837,7 +837,11 @@ function assembleSession(input: SessionRecords): {
           childRuns.push(buildWorkflowRun(child.wf));
         }
       }
-      const resAt = result ? time(messages.get(result.message_uuid)?.timestamp) : undefined;
+      const resAt = result
+        ? result.timestamp !== undefined
+          ? time(result.timestamp)
+          : time(messages.get(result.message_uuid)?.timestamp)
+        : undefined;
       return {
         type: 'tool_call',
         id: record.id,
@@ -1127,10 +1131,11 @@ function assembleSession(input: SessionRecords): {
         for (const res of carried) {
           if (calls.has(res.tool_use_id)) continue;
           stats.resultsWithoutCall++;
+          const resAt = res.timestamp !== undefined ? time(res.timestamp) : msgAt;
           items.push({
             type: 'tool_result',
             id: res.tool_use_id,
-            ...(msgAt ? { at: msgAt } : {}),
+            ...(resAt ? { at: resAt } : {}),
             ...(msgState ? { state: msgState } : {}),
             ...(res.is_error ? { error: true as const } : {}),
             ...(res.file_path ? { file: res.file_path } : {}),
@@ -1155,9 +1160,11 @@ function assembleSession(input: SessionRecords): {
         && !calls.has(record.tool_use_id)
       ) {
         stats.resultsWithoutCall++;
+        const resAt = time(record.timestamp);
         items.push({
           type: 'tool_result',
           id: record.tool_use_id,
+          ...(resAt ? { at: resAt } : {}),
           ...(record.is_error ? { error: true as const } : {}),
           ...(record.file_path ? { file: record.file_path } : {}),
           content: record.content ?? '',

@@ -189,6 +189,8 @@ export interface ToolResultRecord {
   content: string;
   file_path: string | null;
   is_error: 0 | 1;
+  /** Time the result event appeared when it differs from the carrier message's timestamp. */
+  timestamp?: string | null;
 }
 
 export interface SummaryRecord {

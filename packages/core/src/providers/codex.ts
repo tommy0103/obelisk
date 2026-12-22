@@ -3370,7 +3370,7 @@ export function* parse(
       // call. An empty anchor is explicit evidence of the missing association;
       // silently dropping the source record would create a timeline hole.
       if (metrics && countDuringProcess) metrics.emittedRecords++;
-      yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(codexToolOutput(payload) || ''), file_path: null, is_error: payload.is_error ? 1 : 0 };
+      yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(codexToolOutput(payload) || ''), file_path: null, is_error: payload.is_error ? 1 : 0, timestamp: ts };
       openCallMessageUuids.delete(toolId);
     }
   }

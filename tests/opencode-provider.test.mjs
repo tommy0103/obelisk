@@ -2454,3 +2454,40 @@ test('a session restored while its tombstone is being verified keeps its last-go
     assert.equal(idx.db.prepare('SELECT text FROM messages').get()?.text, 'last-good');
   } finally { source.db.close(); idx.close(); }
 });
+
+test('v2 user prompt retains skill and inline text attachment content, and one assistant row stays one USF generation', () => {
+  const source = upstreamStore('v2.0.32');
+  const data = Buffer.from('FILE_MARKER').toString('base64');
+  try {
+    upstreamSession(source.db, 'ses_prompt', 'session_v2');
+    upstreamMessage(source.db, 'ses_prompt', 'u1', 'user', 1, {
+      text: 'QUESTION_MARKER',
+      skills: [{ id: 'rules', name: 'rules', text: 'SKILL_MARKER' }],
+      files: [{ name: 'note.txt', mime: 'text/plain', source: { type: 'inline' }, data }],
+    });
+    upstreamMessage(source.db, 'ses_prompt', 'a1', 'assistant', 2, {
+      content: ['A', 'B'].map(id => ({
+        type: 'tool', id, name: 'lookup',
+        state: { status: 'completed', input: { id }, content: [{ type: 'text', text: `OUT_${id}` }] },
+      })),
+    });
+    const units = discover(source.provider);
+    assert.equal(units.length, 1);
+    const { values } = drain(source.provider.parse(units[0], null));
+    const user = values.find(record => record.kind === 'message' && record.role === 'user');
+    assert.ok(user?.text?.includes('SKILL_MARKER'));
+    assert.ok(user?.text?.includes('QUESTION_MARKER'));
+    assert.ok(user?.text?.includes('FILE_MARKER'));
+    assert.ok(!user.text.includes(data), 'the decoded attachment text replaces the encoded payload');
+
+    const [{ session: usf }] = assembleUsf(values).sessions;
+    const assistantItems = usf.turns.flatMap(turn => turn.items)
+      .filter(item => item.type === 'assistant' && Array.isArray(item.content));
+    assert.equal(assistantItems.length, 1, 'one v2 assistant row is one model generation');
+    const calls = assistantItems[0].content.filter(part => part.type === 'tool_call');
+    assert.deepEqual(calls.map(call => call.result?.content), ['OUT_A', 'OUT_B']);
+    const usfText = JSON.stringify(usf);
+    assert.ok(usfText.includes('SKILL_MARKER'));
+    assert.ok(usfText.includes('FILE_MARKER'));
+  } finally { source.db.close(); }
+});

@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createCodexParseMetrics, createCodexProvider, parse } from '../packages/core/src/providers/codex.ts';
+import { assembleUsf } from '../packages/core/src/usf.ts';
 import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -92,6 +93,37 @@ test('codex parse() yields a deduped, tool-aware record stream with a total sess
   assert.equal(sessions[0].countMode, 'total');
   assert.equal(sessions[0].message_count, 3);
   assert.equal(sessions[0].git_branch, 'main');
+});
+
+test('codex parse() keeps result event times separate from the call message and omits unknown times', () => {
+  const path = writeFixture([
+    { type: 'session_meta', timestamp: '2026-06-10T10:00:00.000Z', payload: META },
+    { type: 'response_item', timestamp: '2026-06-10T10:00:02.000Z', payload: { type: 'function_call', call_id: 'A', name: 'shell', arguments: '{}' } },
+    { type: 'response_item', timestamp: '2026-06-10T10:00:04.000Z', payload: { type: 'function_call', call_id: 'B', name: 'shell', arguments: '{}' } },
+    { type: 'response_item', timestamp: '2026-06-10T10:00:05.000Z', payload: { type: 'function_call_output', call_id: 'A', output: 'OUT_A' } },
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'B', output: 'OUT_B' } },
+    { type: 'response_item', timestamp: '2026-06-10T10:00:07.000Z', payload: { type: 'function_call_output', call_id: 'missing', output: 'OUT_MISSING' } },
+  ]);
+  const { values } = drain(parse({ key: path, sessionId: '' }, null));
+  const results = values.filter(record => record.kind === 'tool_result');
+  assert.deepEqual(results.map(record => [record.tool_use_id.split(':').at(-1), record.timestamp]), [
+    ['A', '2026-06-10T10:00:05.000Z'],
+    ['B', null],
+    ['missing', '2026-06-10T10:00:07.000Z'],
+  ]);
+  assert.equal(results[0].message_uuid, `codex:${META.id}:000002`, 'the result still links to the call message');
+  assert.equal(results[1].message_uuid, `codex:${META.id}:000003`);
+
+  const [{ session: usf }] = assembleUsf(values).sessions;
+  const calls = usf.turns.flatMap(turn => turn.items)
+    .filter(item => item.type === 'assistant' && Array.isArray(item.content))
+    .flatMap(item => item.content.filter(part => part.type === 'tool_call'));
+  assert.deepEqual(calls.map(call => call.result?.at), [
+    '2026-06-10T10:00:05.000Z',
+    undefined,
+  ]);
+  const orphan = usf.turns.flatMap(turn => turn.items).find(item => item.type === 'tool_result');
+  assert.equal(orphan?.at, '2026-06-10T10:00:07.000Z');
 });
 
 // Real filesystem identities vary by Windows volume. Exercise both contracts
