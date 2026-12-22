@@ -80,6 +80,10 @@ test('build:core emits an importable package with its schema resource', async ()
 
   // @obelisk/core/usf-interop must have zero transitive node:* imports for browser reuse (Module 2c).
   const usfInterop = await import('@obelisk/core/usf-interop');
+  const traceIo = await import('@obelisk/core/trace-io');
+  assert.equal(typeof traceIo.selectIndexedSessions, 'function');
+  assert.equal(typeof traceIo.exportIndexedSessionsAsUsf, 'function');
+  assert.equal(typeof traceIo.importExternalTraceIntoDb, 'function');
   assert.equal(typeof usfInterop.toAtif, 'function');
   assert.equal(typeof usfInterop.fromAtif, 'function');
   assert.equal(typeof usfInterop.toHfSts, 'function');
