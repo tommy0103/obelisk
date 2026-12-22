@@ -8,7 +8,6 @@
 
 import { MessagePrimitive, useAuiState } from '@assistant-ui/react';
 import { useState, type ReactNode } from 'react';
-import type { UsfItem } from '@obelisk/core/usf-interop';
 import { FileIcon, ImageIcon } from '../icons.tsx';
 import { MarkdownText } from '../markdown.tsx';
 import {
@@ -23,7 +22,7 @@ import {
 } from '../usf-adapter.ts';
 import { Disclosure, InspectChip } from './Disclosure.tsx';
 import { OrphanResultView, RunView, SummaryView, SystemView, ThinkingView, ToolCallView } from './steps.tsx';
-import { useViewer, type InspectTarget } from './viewer-context.ts';
+import { itemTarget, useViewer } from './viewer-context.ts';
 
 function useUsfMeta(): UsfMessageMeta | undefined {
   return useAuiState((s) => readUsfMeta(s.message.metadata));
@@ -39,19 +38,6 @@ function processLabel(p: ProcessSummary): { lead: string; detail?: string } {
   if (counts.length === 0) return { lead: dur ? `Thought for ${dur}` : 'Thought' };
   if (!dur) return { lead: counts.join(', ') };
   return { lead: `Worked for ${dur}`, detail: counts.join(', ') };
-}
-
-const ITEM_KINDS: Record<UsfItem['type'], string> = {
-  user: 'User message',
-  assistant: 'Assistant message',
-  system: 'System event',
-  summary: 'Summary',
-  run: 'Run',
-  tool_result: 'Tool output',
-};
-
-function itemTarget(item: UsfItem, turn: TurnMeta): InspectTarget {
-  return { key: `item:${turn.index}:${item.id}`, kind: ITEM_KINDS[item.type], id: item.id, payload: item };
 }
 
 function shortHash(id: string): string {
@@ -105,7 +91,7 @@ export function UserMessage() {
   if (meta?.kind !== 'user') return null;
   const { item, turn, media } = meta;
   return (
-    <MessagePrimitive.Root className={msgClass('msg msg-user', turn, item.state && 'rolled-back')}>
+    <MessagePrimitive.Root className={msgClass('msg msg-user', turn, item.state && 'rolled-back')} data-usf-items={item.id}>
       <TurnStrip turn={turn} />
       <RolledBackTag state={item.state} />
       {media.length > 0 && (
@@ -126,7 +112,7 @@ export function UserMessage() {
       </MessagePrimitive.If>
       {mode === 'inspector' && (
         <div className="chip-row chip-row-end">
-          <InspectChip target={itemTarget(item, turn)} label={item.id} />
+          <InspectChip target={itemTarget(item, turn.index)} label={item.id} />
         </div>
       )}
     </MessagePrimitive.Root>
@@ -183,7 +169,7 @@ function AssistantChips({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assis
     <div className="chip-row">
       {meta.items.map((item) => (
         <span key={item.id} className="chip-group">
-          <InspectChip target={itemTarget(item, meta.turn)} label={item.id} />
+          <InspectChip target={itemTarget(item, meta.turn.index)} label={item.id} />
           {item.type === 'assistant' && item.model && <span className="chip-meta">{item.model}</span>}
           {item.type === 'assistant' && item.usage && (
             <>
@@ -221,13 +207,13 @@ export function AssistantMessage() {
   if (meta.kind === 'special') {
     const { item, turn } = meta;
     return (
-      <MessagePrimitive.Root className={msgClass('msg msg-special', turn, item.state && 'rolled-back')}>
+      <MessagePrimitive.Root className={msgClass('msg msg-special', turn, item.state && 'rolled-back')} data-usf-items={item.id}>
         <TurnStrip turn={turn} />
         <RolledBackTag state={item.state} />
         <SpecialItemView meta={meta} />
         {mode === 'inspector' && (
           <div className="chip-row">
-            <InspectChip target={itemTarget(item, turn)} label={item.id} />
+            <InspectChip target={itemTarget(item, turn.index)} label={item.id} />
           </div>
         )}
       </MessagePrimitive.Root>
@@ -236,7 +222,10 @@ export function AssistantMessage() {
 
   const state = meta.items.find((it) => it.state)?.state;
   return (
-    <MessagePrimitive.Root className={msgClass('msg msg-assistant', meta.turn, state && 'rolled-back')}>
+    <MessagePrimitive.Root
+      className={msgClass('msg msg-assistant', meta.turn, state && 'rolled-back')}
+      data-usf-items={meta.items.map((it) => it.id).join(' ')}
+    >
       <TurnStrip turn={meta.turn} />
       <RolledBackTag state={state} />
       <AssistantParts meta={meta} />

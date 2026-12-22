@@ -52,6 +52,17 @@ export function OpenIcon(props: IconProps) {
   );
 }
 
+/** A window with its right pane open: the Inspector. */
+export function PanelIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+      <path d="M14.5 4.5v15" />
+      <path className="panel-icon-fill" d="M14.5 4.5h3.5a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-3.5z" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
 export function SunIcon(props: IconProps) {
   return (
     <svg viewBox="0 0 24 24" {...stroke} {...props}>

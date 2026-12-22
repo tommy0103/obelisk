@@ -36,6 +36,7 @@ export function renderInspector(text: string, filename: string, profile: 'local'
       onProfile={() => {}}
       target={null}
       onClearTarget={() => {}}
+      onPick={() => {}}
     />,
   );
 }

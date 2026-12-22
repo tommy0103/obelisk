@@ -1,14 +1,15 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// The Inspector side panel: the whole session re-serialized as USF, ATIF or
-// HF STS under the Local or Published profile, or one selected node of the
-// trace in full.
+// The Inspector side panel: an overview of the session, the session
+// re-serialized as USF, ATIF or HF STS under the Local or Published profile,
+// or one selected node of the trace in full.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { serializeTrace, type UsfProfile, type UsfTraceFormat } from '@obelisk/core/usf-interop';
 import { BackIcon } from '../icons.tsx';
-import { formatBytes, formatTokens, traceStats, type ResolvedEnvelope } from '../usf-adapter.ts';
+import { formatBytes, traceComposition, type CompositionSlice, type ResolvedEnvelope } from '../usf-adapter.ts';
+import { Overview } from './Overview.tsx';
 import type { InspectTarget } from './viewer-context.ts';
 
 const FORMATS: readonly { id: UsfTraceFormat; label: string; ext: string }[] = [
@@ -57,6 +58,7 @@ export function InspectorPanel({
   onProfile,
   target,
   onClearTarget,
+  onPick,
 }: {
   base: ResolvedEnvelope;
   view: ResolvedEnvelope;
@@ -64,6 +66,7 @@ export function InspectorPanel({
   onProfile: (profile: UsfProfile) => void;
   target: InspectTarget | null;
   onClearTarget: () => void;
+  onPick: (slice: CompositionSlice) => void;
 }) {
   const [format, setFormat] = useState<UsfTraceFormat>('usf');
   const [copied, copy] = useCopy();
@@ -75,98 +78,53 @@ export function InspectorPanel({
       return { error: err instanceof Error ? err.message : String(err) };
     }
   }, [base, format, profile]);
-  const stats = useMemo(() => traceStats(view.session), [view]);
+  const composition = useMemo(() => traceComposition(view.session), [view]);
   const bytes = useMemo(() => (serialized.text ? new TextEncoder().encode(serialized.text).length : 0), [serialized]);
 
   if (target) {
     const json = JSON.stringify(target.payload, null, 2) ?? 'undefined';
     return (
-      <div className="panel" role="region" aria-label={`${target.kind} ${target.id}`}>
-        <div className="panel-head">
-          <button type="button" className="btn btn-icon" aria-label="Back to session" onClick={onClearTarget}>
-            <BackIcon />
-          </button>
-          <div className="target-title">
-            <span>{target.kind}</span>
-            <code title={target.id}>{target.id}</code>
+      <div className="inspector-stack">
+        <section className="card card-fill" aria-label={`${target.kind} ${target.id}`}>
+          <div className="card-head">
+            <button type="button" className="btn btn-icon" aria-label="Back to session" onClick={onClearTarget}>
+              <BackIcon />
+            </button>
+            <div className="target-title">
+              <span>{target.kind}</span>
+              <code title={target.id}>{target.id}</code>
+            </div>
+            <button type="button" className="mini" onClick={() => copy('target', json)}>
+              {copied === 'target' ? 'Copied' : 'Copy'}
+            </button>
           </div>
-          <button type="button" className="mini" onClick={() => copy('target', json)}>
-            {copied === 'target' ? 'Copied' : 'Copy'}
-          </button>
-        </div>
-        <pre className="code">{json}</pre>
+          <pre className="code">{json}</pre>
+        </section>
       </div>
     );
   }
 
-  const { session, origin, workspace } = view;
   const ext = FORMATS.find((f) => f.id === format)?.ext ?? '.json';
-  const tokens = stats.tokensIn > 0 || stats.tokensOut > 0;
   return (
-    <div className="panel" role="region" aria-label="Session inspector">
-      <div className="panel-head">
-        <div className="seg seg-mono" role="tablist" aria-label="Output format">
-          {FORMATS.map((f) => (
-            <button key={f.id} type="button" role="tab" aria-selected={format === f.id} onClick={() => setFormat(f.id)}>
-              {f.label}
-            </button>
-          ))}
-        </div>
-        <div className="seg" role="group" aria-label="Profile">
-          <button type="button" aria-pressed={profile === 'local'} onClick={() => onProfile('local')}>
-            Local
-          </button>
-          <button type="button" aria-pressed={profile === 'published'} onClick={() => onProfile('published')}>
-            Published
-          </button>
-        </div>
-      </div>
-
-      <dl className="panel-kv">
-        <div className="kv-row">
-          <dt>Session</dt>
-          <dd>{session.id}</dd>
-        </div>
-        {origin && (
-          <div className="kv-row">
-            <dt>Machine</dt>
-            <dd>{origin.machine_name || origin.machine_id}</dd>
+    <div className="inspector-stack">
+      <Overview envelope={view} composition={composition} profile={profile} onProfile={onProfile} onPick={onPick} />
+      <section className="card card-fill" aria-label="Serialized trace">
+        <div className="card-head">
+          <div className="seg seg-mono" role="tablist" aria-label="Output format">
+            {FORMATS.map((f) => (
+              <button key={f.id} type="button" role="tab" aria-selected={format === f.id} onClick={() => setFormat(f.id)}>
+                {f.label}
+              </button>
+            ))}
           </div>
-        )}
-        {workspace?.cwd && (
-          <div className="kv-row">
-            <dt>CWD</dt>
-            <dd>{workspace.cwd}</dd>
-          </div>
-        )}
-        <div className="kv-row">
-          <dt>Turns</dt>
-          <dd>{stats.turns}</dd>
+          <span className="panel-size">{serialized.text ? formatBytes(bytes) : ''}</span>
         </div>
-        <div className="kv-row">
-          <dt>Tools</dt>
-          <dd>{stats.toolCalls}</dd>
-        </div>
-        {tokens && (
-          <div className="kv-row">
-            <dt>Tokens</dt>
-            <dd className="kv-pair">
-              <span>{formatTokens(stats.tokensIn)} in</span>
-              <span>{formatTokens(stats.tokensOut)} out</span>
-            </dd>
-          </div>
+        {serialized.error !== undefined ? (
+          <div className="notice is-err">{serialized.error}</div>
+        ) : (
+          <pre className="code">{serialized.text}</pre>
         )}
-      </dl>
-
-      {serialized.error !== undefined ? (
-        <div className="notice is-err">{serialized.error}</div>
-      ) : (
-        <pre className="code">{serialized.text}</pre>
-      )}
-
-      <div className="panel-foot">
-        <span className="panel-size">{serialized.text ? formatBytes(bytes) : ''}</span>
-        <div className="panel-actions">
+        <div className="card-foot">
           <button type="button" className="mini" disabled={!serialized.text} onClick={() => serialized.text && copy('trace', serialized.text)}>
             {copied === 'trace' ? 'Copied' : 'Copy'}
           </button>
@@ -174,12 +132,12 @@ export function InspectorPanel({
             type="button"
             className="mini"
             disabled={!serialized.text}
-            onClick={() => serialized.text && download(`${safeFilePart(session.id)}.${profile}${ext}`, serialized.text)}
+            onClick={() => serialized.text && download(`${safeFilePart(base.session.id)}.${profile}${ext}`, serialized.text)}
           >
             Export
           </button>
         </div>
-      </div>
+      </section>
     </div>
   );
 }

@@ -7,12 +7,12 @@ import { InspectorPanel } from './components/Inspector.tsx';
 import { ThreadView } from './components/ThreadView.tsx';
 import { TopBar, type Selection } from './components/TopBar.tsx';
 import { provenance, sessionTitle } from './components/session-info.ts';
-import type { InspectTarget } from './components/viewer-context.ts';
+import { itemTarget, type InspectTarget } from './components/viewer-context.ts';
 import { BranchIcon, CloseIcon, FolderIcon, SparkIcon } from './icons.tsx';
 import { SAMPLE_TRACES } from './samples.ts';
 import { useTheme } from './theme.ts';
 import { fetchPreload, loadTraceText, type LoadedTrace } from './trace-source.ts';
-import { projectEnvelope, type ViewMode } from './usf-adapter.ts';
+import { projectEnvelope, type CompositionSlice, type ViewMode } from './usf-adapter.ts';
 
 const ACCEPT = '.json,.jsonl,application/json,application/x-ndjson,text/plain';
 
@@ -129,6 +129,17 @@ export function App() {
     [base, mode, profile],
   );
 
+  // A slice of the overview bar opens its item and brings its message into view.
+  const pick = useCallback((slice: CompositionSlice) => {
+    setTarget(itemTarget(slice.item, slice.turnIndex));
+    const el = document.querySelector<HTMLElement>(`[data-usf-items~="${CSS.escape(slice.item.id)}"]`);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el.classList.remove('is-flash');
+    void el.offsetWidth;
+    el.classList.add('is-flash');
+  }, []);
+
   const changeMode = (next: ViewMode) => {
     setMode(next);
     if (next === 'reader') setTarget(null);
@@ -199,6 +210,7 @@ export function App() {
                   onProfile={changeProfile}
                   target={target}
                   onClearTarget={() => setTarget(null)}
+                  onPick={pick}
                 />
               </aside>
             )}

@@ -14,9 +14,11 @@ import { computeUsfTurnId } from '../packages/core/src/usf-hash.ts';
 import {
   ANSWER,
   PROCESS,
+  estimateTokens,
   projectEnvelope,
   readUsfMeta,
   toThreadMessages,
+  traceComposition,
 } from '../packages/usf-viewer/src/usf-adapter.ts';
 import { fetchPreload, loadTraceText } from '../packages/usf-viewer/src/trace-source.ts';
 import { SAMPLE_TRACES } from '../packages/usf-viewer/src/samples.ts';
@@ -155,6 +157,55 @@ test('every built-in sample opens in its own format: USF, ATIF 1.8 and HF STS', 
     return trace.format;
   });
   assert.deepEqual(formats, ['usf', 'atif', 'sts']);
+});
+
+test('the composition bar follows the timeline: one slice per kind of text, with usage and tool outcomes', () => {
+  const { envelopes: [env] } = loadTraceText(richText, 'demo.usf.json', 'file');
+  const c = traceComposition(env.session);
+  assert.deepEqual(
+    c.slices.map((s) => [s.category, s.item.id, s.rolledBack]),
+    [
+      ['prompt', 'u1', false],
+      ['reply', 'draft', true],
+      ['context', 'sys1', false],
+      ['thinking', 'a1', false],
+      ['reply', 'a1', false],
+      ['tool', 'a1', false],
+      ['tool', 'a2', false],
+      ['subagent', 'a2', false],
+      ['reply', 'a3', false],
+      ['prompt', 'u2', false],
+      ['reply', 'a4', false],
+    ],
+  );
+  assert.equal(c.slices[0].weight, 5, '"Find the flaky test" is 19 characters, about 5 tokens');
+  assert.deepEqual(c.tools, { total: 2, failed: 1 });
+  assert.deepEqual(c.usage, { input: 1200, cached: 0, output: 80 });
+  assert.equal(c.items, 8);
+  assert.equal(c.rolledBack, 1);
+  assert.equal(c.total, Object.values(c.totals).reduce((a, b) => a + b, 0));
+});
+
+test('token estimates count CJK characters one each and other text four characters a token', () => {
+  assert.equal(estimateTokens(''), 0);
+  assert.equal(estimateTokens('abcd'), 1);
+  assert.equal(estimateTokens('abcde'), 2);
+  assert.equal(estimateTokens('你好abcd'), 3);
+});
+
+test('a long run of the same kind folds into one slice so the bar stays legible', () => {
+  const calls = Array.from({ length: 120 }, (_, i) => ({
+    type: 'assistant', id: `a${i}`,
+    content: [{ type: 'tool_call', id: `c${i}`, name: 'Read', input: { file_path: `f${i}.ts` }, result: { content: 'x'.repeat(40) } }],
+  }));
+  const { envelopes: [env] } = loadTraceText(
+    JSON.stringify(envelope([turn([{ type: 'user', id: 'u', content: 'read everything' }, ...calls])])),
+    'long.usf.json',
+    'file',
+  );
+  const c = traceComposition(env.session);
+  assert.deepEqual(c.slices.map((s) => s.category), ['prompt', 'tool']);
+  assert.equal(c.tools.total, 120);
 });
 
 test('opening an empty or unreadable file fails with a message naming the file', () => {

@@ -20,6 +20,7 @@ import {
   type UsfOrigin,
   type UsfOrphanToolResultItem,
   type UsfProfile,
+  type UsfRun,
   type UsfRunItem,
   type UsfSession,
   type UsfSummaryItem,
@@ -294,35 +295,143 @@ export function readUsfMeta(metadata: { readonly custom?: Record<string, unknown
   return value && typeof value === 'object' ? (value as UsfMessageMeta) : undefined;
 }
 
-export interface TraceStats {
-  readonly turns: number;
-  readonly items: number;
-  readonly toolCalls: number;
-  readonly tokensIn: number;
-  readonly tokensOut: number;
-  readonly models: readonly string[];
+export type ContentCategory = 'prompt' | 'reply' | 'thinking' | 'tool' | 'subagent' | 'context';
+
+/** Legend order of the composition bar. */
+export const CONTENT_CATEGORIES: readonly ContentCategory[] = ['prompt', 'reply', 'thinking', 'tool', 'subagent', 'context'];
+
+export interface CompositionSlice {
+  readonly category: ContentCategory;
+  /** Estimated tokens of text in this slice. */
+  readonly weight: number;
+  /** The top-level item the slice belongs to (a subagent slice points at its tool call's message). */
+  readonly item: UsfItem;
+  readonly turnIndex: number;
+  readonly rolledBack: boolean;
 }
 
-export function traceStats(session: UsfSession): TraceStats {
+export interface TraceComposition {
+  readonly slices: readonly CompositionSlice[];
+  readonly totals: Readonly<Record<ContentCategory, number>>;
+  readonly total: number;
+  /** Model-reported usage; `cached` is the part of `input` served from cache. */
+  readonly usage: { readonly input: number; readonly cached: number; readonly output: number };
+  readonly tools: { readonly total: number; readonly failed: number };
+  readonly items: number;
+  readonly rolledBack: number;
+}
+
+const WIDE_CHARS = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/g;
+
+/**
+ * Rough token count of text: about one token per CJK character and one per
+ * four other characters. Good enough to compare parts of one trace.
+ * @internal Exported for tests.
+ */
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  const wide = text.match(WIDE_CHARS)?.length ?? 0;
+  return wide + Math.ceil((text.length - wide) / 4);
+}
+
+function itemsText(items: readonly UsfItem[]): string {
+  return items.map(itemText).join('\n');
+}
+
+function runText(run: UsfRun): string {
+  return run.kind === 'agent' ? itemsText(run.items) : run.agents.map((agent) => itemsText(agent.items)).join('\n');
+}
+
+function itemText(item: UsfItem): string {
+  switch (item.type) {
+    case 'assistant':
+      return assistantParts(item.content)
+        .map((p) => (p.type === 'tool_call' ? `${safeStringify(p.input)}\n${p.result ? contentText(p.result.content) : ''}` : p.text))
+        .join('\n');
+    case 'run':
+      return runText(item.run);
+    default:
+      return contentText(item.content);
+  }
+}
+
+const MAX_SLICES = 96;
+
+/** Where the text of a session goes, in timeline order, plus usage and tool outcomes. */
+export function traceComposition(session: UsfSession): TraceComposition {
+  const raw: CompositionSlice[] = [];
+  const totals: Record<ContentCategory, number> = { prompt: 0, reply: 0, thinking: 0, tool: 0, subagent: 0, context: 0 };
+  const usage = { input: 0, cached: 0, output: 0 };
+  const tools = { total: 0, failed: 0 };
   let items = 0;
-  let toolCalls = 0;
-  let tokensIn = 0;
-  let tokensOut = 0;
-  const models = new Set<string>();
-  for (const turn of session.turns) {
+  let rolledBack = 0;
+
+  session.turns.forEach((turn, i) => {
     for (const item of turn.items) {
       items++;
+      if (item.state) rolledBack++;
+      const push = (category: ContentCategory, text: string) => {
+        const weight = estimateTokens(text);
+        if (weight === 0) return;
+        totals[category] += weight;
+        const last = raw[raw.length - 1];
+        if (last && last.item === item && last.category === category) {
+          raw[raw.length - 1] = { ...last, weight: last.weight + weight };
+        } else {
+          raw.push({ category, weight, item, turnIndex: i + 1, rolledBack: Boolean(item.state) });
+        }
+      };
       if ('usage' in item && item.usage) {
-        tokensIn += item.usage.input ?? 0;
-        tokensOut += item.usage.output ?? 0;
+        usage.input += item.usage.input ?? 0;
+        usage.cached += item.usage.cached ?? 0;
+        usage.output += item.usage.output ?? 0;
       }
-      if (item.type === 'assistant') {
-        if (item.model) models.add(item.model);
-        if (Array.isArray(item.content)) toolCalls += item.content.filter((p) => p.type === 'tool_call').length;
+      switch (item.type) {
+        case 'user':
+          push('prompt', contentText(item.content));
+          break;
+        case 'assistant':
+          for (const part of assistantParts(item.content)) {
+            if (part.type === 'text') push('reply', part.text);
+            else if (part.type === 'reasoning') push('thinking', part.text);
+            else {
+              tools.total++;
+              if (part.result?.error) tools.failed++;
+              push('tool', `${safeStringify(part.input)}\n${part.result ? contentText(part.result.content) : ''}`);
+              for (const run of part.runs ?? []) push('subagent', runText(run));
+            }
+          }
+          break;
+        case 'tool_result':
+          tools.total++;
+          if (item.error) tools.failed++;
+          push('tool', contentText(item.content));
+          break;
+        case 'run':
+          push('subagent', itemText(item));
+          break;
+        default:
+          push('context', contentText(item.content));
+      }
+    }
+  });
+
+  // Long sessions: fold neighbours of one kind together so the bar stays legible.
+  let slices = raw;
+  if (raw.length > MAX_SLICES) {
+    slices = [];
+    for (const slice of raw) {
+      const last = slices[slices.length - 1];
+      if (last && last.category === slice.category && last.rolledBack === slice.rolledBack) {
+        slices[slices.length - 1] = { ...last, weight: last.weight + slice.weight };
+      } else {
+        slices.push(slice);
       }
     }
   }
-  return { turns: session.turns.length, items, toolCalls, tokensIn, tokensOut, models: [...models] };
+
+  const total = CONTENT_CATEGORIES.reduce((n, c) => n + totals[c], 0);
+  return { slices, totals, total, usage, tools, items, rolledBack };
 }
 
 /** One-line human summary of a tool call, e.g. the shell command or the file it read. */

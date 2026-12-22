@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { useEffect, useRef, useState } from 'react';
-import { BrandMark, ChevronDown, MoonIcon, OpenIcon, SunIcon } from '../icons.tsx';
+import { BrandMark, ChevronDown, MoonIcon, OpenIcon, PanelIcon, SunIcon } from '../icons.tsx';
 import type { LoadedTrace } from '../trace-source.ts';
 import type { ViewMode } from '../usf-adapter.ts';
 import type { Theme } from '../theme.ts';
@@ -15,19 +15,21 @@ export interface Selection {
 
 const FORMAT_NAMES = { usf: 'USF', atif: 'ATIF', sts: 'HF STS' } as const;
 
-function SessionPicker({
+/** The session title is the menu: switch sessions or open another trace. */
+function SessionMenu({
   traces,
   selection,
   onSelect,
+  onOpen,
 }: {
   traces: readonly LoadedTrace[];
   selection: Selection;
   onSelect: (selection: Selection) => void;
+  onOpen: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
   const current = traces.find((t) => t.key === selection.traceKey)?.envelopes[selection.index];
-  const total = traces.reduce((n, t) => n + t.envelopes.length, 0);
 
   useEffect(() => {
     if (!open) return;
@@ -46,16 +48,12 @@ function SessionPicker({
   }, [open]);
 
   const label = current ? sessionTitle(current.session) : 'No session';
-  if (total <= 1) {
-    return <span className="bar-title" title={label}>{label}</span>;
-  }
-
   return (
     <div className="picker" ref={wrap}>
       <button
         type="button"
         className="btn picker-trigger"
-        aria-haspopup="listbox"
+        aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         title={label}
@@ -64,7 +62,7 @@ function SessionPicker({
         <ChevronDown className="chev-down" />
       </button>
       {open && (
-        <div className="menu" role="listbox" aria-label="Sessions">
+        <div className="menu" role="menu" aria-label="Sessions">
           {traces.map((trace) => (
             <div key={trace.key} className="menu-group">
               <div className="menu-label">
@@ -78,8 +76,8 @@ function SessionPicker({
                   <button
                     key={`${env.session.id}:${index}`}
                     type="button"
-                    role="option"
-                    aria-selected={selected}
+                    role="menuitemradio"
+                    aria-checked={selected}
                     className="menu-item"
                     onClick={() => {
                       onSelect({ traceKey: trace.key, index });
@@ -98,6 +96,21 @@ function SessionPicker({
               })}
             </div>
           ))}
+          <div className="menu-group">
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-action"
+              onClick={() => {
+                setOpen(false);
+                onOpen();
+              }}
+            >
+              <OpenIcon />
+              <span>Open trace file</span>
+              <kbd>.usf .atif .sts</kbd>
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -123,6 +136,7 @@ export function TopBar({
   theme: Theme;
   onToggleTheme: () => void;
 }) {
+  const inspecting = mode === 'inspector';
   return (
     <header className="bar">
       <div className="bar-group bar-start">
@@ -130,35 +144,36 @@ export function TopBar({
           <BrandMark />
           <span>Obelisk</span>
         </span>
-        {selection && (
-          <>
-            <span className="bar-slash" aria-hidden="true">/</span>
-            <SessionPicker traces={traces} selection={selection} onSelect={onSelect} />
-          </>
+        <span className="bar-slash" aria-hidden="true">/</span>
+        {selection ? (
+          <SessionMenu traces={traces} selection={selection} onSelect={onSelect} onOpen={onOpen} />
+        ) : (
+          <button type="button" className="btn" onClick={onOpen}>
+            <OpenIcon />
+            <span>Open trace file</span>
+          </button>
         )}
       </div>
       <div className="bar-group">
-        <button type="button" className="btn" onClick={onOpen} title="Open a .usf.json, .usf.jsonl, .atif.json or .sts.jsonl file">
-          <OpenIcon />
-          <span className="hide-narrow">Open</span>
-        </button>
         <button
           type="button"
           className="btn btn-icon"
           onClick={onToggleTheme}
-          aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          aria-label={theme === 'dark' ? 'Light theme' : 'Dark theme'}
           title={theme === 'dark' ? 'Light theme' : 'Dark theme'}
         >
           {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
         </button>
-        <div className="seg" role="group" aria-label="View mode">
-          <button type="button" aria-pressed={mode === 'reader'} onClick={() => onMode('reader')}>
-            Reader
-          </button>
-          <button type="button" aria-pressed={mode === 'inspector'} onClick={() => onMode('inspector')}>
-            Inspector
-          </button>
-        </div>
+        <button
+          type="button"
+          className="btn btn-icon btn-toggle"
+          aria-pressed={inspecting}
+          aria-label="Inspector"
+          title="Inspector"
+          onClick={() => onMode(inspecting ? 'reader' : 'inspector')}
+        >
+          <PanelIcon />
+        </button>
       </div>
     </header>
   );
