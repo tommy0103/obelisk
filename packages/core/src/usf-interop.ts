@@ -32,7 +32,6 @@ import {
   type UsfSummaryItem,
   type UsfSystemItem,
   type UsfSystemKind,
-  type UsfToolCallPart,
   type UsfToolResultValue,
   type UsfTurn,
   type UsfUsage,
@@ -2508,7 +2507,7 @@ function parseUsfText(text: string): ParsedExternalTraces {
 
   // Single JSON object or JSONL of UsfEnvelope / UsfSession objects
   let parsedSingle: unknown;
-  let isSingle = false;
+  let isSingle: boolean;
   try {
     parsedSingle = JSON.parse(trimmed);
     isSingle = true;

@@ -83,23 +83,36 @@ two-table lossless turn store inside `obelisk.sqlite`:
      retains `usf_sessions` and `usf_turns` rows so missing remote `source_ref`
      paths are never tombstoned or overwritten by passive local indexing.
 
-4. **Disk-free `query.raw(id, opts)` and two-PR single-funnel convergence.**
-   - `query.raw(id, opts)` keeps its signature and `{ text, totalLength, offset, limit, hasMore, visibility } | null`
-     envelope unchanged. When the target row belongs to a session with
-     `usf_sessions.turns_stored = 1`, `raw()` resolves `messages.uuid`
-     (including auxiliary `:think` rows), `tool_use_id` (`tool_calls.id` /
-     `tool_results.tool_use_id`), and `summaries.id` by narrowing `usf_turns`
-     through `(min_at, max_at)`, decompressing the matching turn, and slicing
-     the lossless USF JSON.
-   - To keep review scope bounded while converging local and remote behavior onto
-     one canonical funnel: this first step (**PR 2a**) lands USF v1,
-     `persistUsf` (including `storeTurns?: boolean`), the ownership fence, and
-     `usf_turns`-backed `query.raw()` with fallback to `providerRegistry.raw()`
-     for non-BLOB local sessions; the immediate follow-up (**PR 2b**, prior to
-     the headless server module) switches local `buildIndex`, the Desktop
-     indexer worker, and local non-BLOB `query.raw()` onto
-     `Adapter -> USF v1 -> persistUsf({ storeTurns: false })` so local and
-     server Obelisk instances share identical projection and `raw()` semantics.
+4. **Explicit `SessionStorageMode` (`'self-contained' | 'external'`) and strict two-way full-text dispatch.**
+   - `getSessionStorageMode(db, sessionId)` classifies each indexed session into
+     `'self-contained'` (`usf_sessions.turns_stored = 1`) or `'external'`
+     (`turns_stored = 0` or absent from `usf_sessions`), decoupling per-session
+     storage truth from how the session was ingested or what global indexing
+     mode is currently active.
+   - `query.raw(id, opts)` (maintaining `{ text, totalLength, offset, limit, hasMore, visibility } | null`),
+     Electron Desktop `db:getMessageFullText`, and `obelisk trace export`
+     dispatch strictly on `getSessionStorageMode(db, sessionId)`:
+     - `'self-contained'` sessions read exclusively from in-DB `usf_turns`
+       (covering `messages.uuid`, `:think` rows, `tool_use_id`, and
+       `summaries.id`), never falling through to probe `sessions.jsonl_path` on
+       the local filesystem or spawning Desktop store-reader workers.
+     - `'external'` sessions skip `usf_turns` and read their external provider
+       transcript file or store (`providerRegistry.raw()` / targeted
+       `withTextLimit(Infinity)` unit re-parse).
+
+5. **Browser-pure external trace interoperability (`@obelisk/core/usf-interop`) and lossless CLI trace I/O (`@obelisk/core/trace-io`).**
+   - Pure RFC 8785 JCS + synchronous FIPS 180-4 SHA-256 (`usf-hash.ts`) and USF
+     model/validation (`usf-model.ts`) have zero `node:*` imports so
+     `@obelisk/core/usf-interop` (`toAtif`/`fromAtif` for Harbor `ATIF-v1.8` and
+     `toHfSts`/`fromHfSts` for Hugging Face streaming `STS-Format`) bundles
+     directly in browser viewers as well as Node and Electron.
+   - `obelisk trace <export | convert | import>` provides lossless export
+     (default `published` profile, `--profile local` opt-in, strict fail-closed
+     when an `'external'` session's source artifact is missing), DB-free format
+     conversion, and writer-lease / `__app_heartbeat__`-arbitrated import that
+     mints `'self-contained'` sessions (`origin.machine_id` defaulting to
+     `'imported'`) immediately queryable through `sql()`, `--search`, `--query`,
+     `raw()`, and the Desktop UI.
 
 **Consequences.** A single `obelisk.sqlite` file is now self-contained for both
 fast `10,000`-char FTS/relational queries and lossless on-demand `raw()`

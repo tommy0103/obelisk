@@ -2,7 +2,7 @@
 
 **版本：** 1（`USF_VERSION = 1`）
 
-**状态：** 定稿。核心类型、装配、发布转换与校验位于 `packages/core/src/usf.ts`（`@obelisk/core/usf`），RFC 8785 JCS 规范化、确定性回合哈希与压缩编解码位于 `packages/core/src/usf-codec.ts`（`@obelisk/core/usf-codec`），SQLite 无损回合入库与 `10,000` 字热表投影位于 `packages/core/src/persist-usf.ts`（`@obelisk/core/persist-usf`）；架构决策见 `docs/adr/0019-usf-canonical-waist-and-lossless-turn-persistence.md`。
+**状态：** 定稿。核心类型、装配、发布转换与校验位于 `packages/core/src/usf-model.ts` 与 `packages/core/src/usf.ts`（`@obelisk/core/usf`），RFC 8785 JCS 规范化、纯 JS 确定性回合哈希与压缩编解码位于 `packages/core/src/usf-hash.ts` 与 `packages/core/src/usf-codec.ts`（`@obelisk/core/usf-codec`），SQLite 无损回合入库、`SessionStorageMode` 二路分流与 `10,000` 字热表投影位于 `packages/core/src/persist-usf.ts`（`@obelisk/core/persist-usf`），零 `node:*` 传递依赖的 ATIF 1.8 / Hugging Face `STS-Format` 双向互操作位于 `packages/core/src/usf-interop.ts`（`@obelisk/core/usf-interop`），库内无损导出与受控导入位于 `packages/core/src/trace-io.ts`（`@obelisk/core/trace-io`）；架构决策见 `docs/adr/0019-usf-canonical-waist-and-lossless-turn-persistence.md`。
 
 **日期：** 2026-12-21
 
@@ -89,7 +89,7 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 | `workspace` | `{ project?: string; repo?: string; cwd?: string; branch?: string }`（可选） | 会话的工作区环境：项目 slug、归一化远端仓库名、初始工作目录基线 `cwd` 与 Git 分支 `branch` |
 | `session` | `Omit<UsfSession, 'turns'> & { turns: readonly (UsfTurn \| { ref: string })[] }` | 会话头信息与有序回合序列；增量同步或续写时未变更回合可直接写 `{ "ref": "lt1_..." }` |
 
-单独保存纯 `UsfSession` 文件时使用 `.usf.json` 后缀；包含外层 `origin` / `workspace` 的信封由传输协议或 `persistUsf(db, envelope)` 直接消费。
+标准导出文件（单会话 `.usf.json` 与多会话流 `.usf.jsonl`）统一以正交 `UsfEnvelope` 为根对象：`published` 形态自动剥离 `origin` 与 `workspace.cwd`（仅保留可移植的 `project`、`repo`、`branch`），`local` 形态保留完整 `origin` 与 `workspace`；读取端（`parseTraceText`）同时兼容标准 `UsfEnvelope` 与裸 `UsfSession` 输入。
 
 ### 2.2 第二层：`UsfSession`（纯会话本体，6 字段）
 
@@ -200,33 +200,35 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
    - `usf_sessions (session_id PRIMARY KEY, turns_stored, turn_ids_json, tail_msg_uuid, tail_cwd)`：记录当前会话的有序 `turn_id` 快照列表及末尾因果游标。99.9% 的常规尾部追加只需匹配 `turn_ids_json` 前缀，零旧回合解压即可续写新回合。
    - `usf_turns (session_id, turn_id, codec, min_at, max_at, payload, PRIMARY KEY (session_id, turn_id))`：按内容寻址存储压缩后的完整 `UsfTurn`（默认全运行时兼容的原生 `deflate`，并在支持 `node:zlib` 原生 Zstandard 的运行时支持 `zstd`）。中途回退或压缩（`replace`）时无需平移重写存活回合 BLOB，仅解压被淘汰的 `turn_id` 提取孤儿键并配合 `WHERE session_id = ?` 精确清理 7 张子表及 FTS5 索引。
    - 公开热表按 `TEXT_LIMIT = 10,000` 投影，跨机同 ID 异根会话通过 `preserve-with-collision-scope`（`<machine_id>:<session_id>` 与代数可逆子键前缀 `<storedSessionId>:<rawKey>`）自动隔离。
-   - `query.raw(id, { offset, limit, includeInactive })` 对 `usf_sessions.turns_stored = 1` 的会话支持 `messages.uuid`（含 `:think` 推理附属行）、`tool_use_id`（`tool_calls.id` / `tool_results.tool_use_id`）与 `summaries.id`，利用 `(min_at, max_at)` 收窄至单回合按需解压切片，彻底脱离源磁盘文件。
+   - **显式 `SessionStorageMode = 'self-contained' | 'external'` 二路严格分流：** `getSessionStorageMode(db, sessionId)` 将 `usf_sessions.turns_stored = 1` 映射为 `'self-contained'`，其余映射为 `'external'`。下游全文消费方（CLI `query.raw()`、Electron 桌面端 `db:getMessageFullText` 以及 `obelisk trace export`）统一仅按该会话级模式二路分流——`'self-contained'` 会话仅以库内 `usf_turns` 为唯一权威源（覆盖 `messages.uuid`、`:think` 推理附属行、`tool_use_id` 与 `summaries.id`，未命中时直接返回 `null`，绝不回落探查本地磁盘路径），`'external'` 会话跳过 `usf_turns` 直接回源读取外部转录文件/存储。
 
-## 5. 外部 Agent 轨迹格式互操作映射
+## 5. 外部 Agent 轨迹格式双向互操作（`@obelisk/core/usf-interop`）
 
-### 5.1 导出至 ATIF 1.8（Agent Trajectory Interchange Format）
+`@obelisk/core/usf-interop` 传递依赖图不含任何 `node:*` 模块，可在 Node 22+、Electron 与纯浏览器前端（如静态 Web Viewer）零 Polyfill 直接运行，并由 CLI `obelisk trace <export | convert | import>` 统一暴露。
 
-USF v1 将 `UsfAssistantItem` 建模为“一次模型生成调用”后，与 ATIF 1.8 的 `step` 概念形成天然 **1:1 映射**（无需再把同一次调用拆成多条散装 step）：
+### 5.1 Harbor `ATIF-v1.8` 双向映射（`toAtif` / `fromAtif`）
 
-| USF v1 | ATIF 1.8 |
+USF v1 将 `UsfAssistantItem` 建模为“一次模型生成调用”后，与上游 Harbor `ATIF-v1.8` 的 `StepObject` 形成 **1:1 双向映射**：
+
+| USF v1 | Harbor `ATIF-v1.8` |
 | --- | --- |
-| `UsfSession`（经 `publishedUsf` 归一） | 根对象：`schema_version: "ATIF-v1.8"`、`session_id: session.id`、`agent: { name: harness.name, version: harness.version }`；`title`、`started_by` 与外层 `workspace` 元数据写入根 `extra` |
-| `UsfUserItem` | `source: "user"` 的 `step`，`message` 为文本或多模态 `ContentPart[]` |
-| `UsfAssistantItem` | **单个** `source: "agent"` 的 `step`：`reasoning` 部分拼入 `reasoning_content`；`text` 部分拼入 `message`；所有 `tool_call` 部分映射为 `tool_calls[]`（`tool_call_id`、`function_name`、`arguments`；若 `raw: true` 或非对象则包为 `{ "_raw": input }`），配对 `result` 映射为同一 step 的 `observation.results[]`（`source_call_id`、`content`，`error: true` 记入 `extra.is_error`）；`model` 映射为 `model_name`，`usage` 映射为 `metrics: { prompt_tokens: input, cached_tokens: cached, completion_tokens: output }` |
-| `UsfSystemItem` | `source: "system"` 的 `step`，`message` 为内容，`extra.kind = item.kind`（可选保留 `extra.skill`、`extra.model`、`extra.usage`） |
-| `UsfSummaryItem` | `source: "system"` 的 `step`，`message` 为摘要正文，`extra.context_management = { type: "summary", kind: item.kind }` |
-| `UsfOrphanToolResultItem` | `source: "system"` 的 `step`，`observation.results: [{ source_call_id: item.id, content }]` |
-| `UsfAgentRun` / `UsfWorkflowRun` | 子 Agent 轨迹导出至根 `subagent_trajectories[]`（`trajectory_id = run.id`），父 `observation.results`（或独立 `UsfRunItem` 生成的桥接 step）通过 `subagent_trajectory_ref` 引用；`UsfWorkflowRun` 将编排元数据记入 `extra.workflow` 并展开下属 `agents` 轨迹 |
-| 回合边界 `UsfTurn` | `step_id` 从 `1` 跨回合连续递增；每个 step 的 `extra.turn = { id: turn.id, duration_ms: turn.duration_ms }` |
+| `UsfEnvelope` / `UsfSession`（默认 `publishedUsf`） | 根对象：`schema_version: "ATIF-v1.8"`、`session_id: session.id`、`agent: { name: harness.name, version?, model_name? }`、`final_metrics: { total_prompt_tokens?, total_cached_tokens?, total_completion_tokens?, total_steps }`；`title`、`started_by`、过滤后的 `workspace`（及 `local` 形态下的 `origin`）写入根 `extra`。0 步骤空会话在 `toAtif()` 中按 ATIF 非空步骤不变量严格报错 |
+| `UsfUserItem` | `source: "user"` 的 `step`，`message` 为文本或多模态 `ContentPart[]`（`image` / `audio` 以 `sha256:<hex>?bytes=<n>` 承载摘要，非音频 `file` 以可逆 `[usf-file:...]` 标记保留） |
+| `UsfAssistantItem` | **单个** `source: "agent"` 的 `step`：`reasoning` 部分拼入 `reasoning_content`；`text` 部分拼入 `message`；`tool_call` 部分映射为 `tool_calls[]`（`tool_call_id`、`function_name`、`arguments`；非普通对象或 `raw: true` 未闭合 JSON 包装为 `{ _usf_raw_input, _usf_unparsed? }`），配对 `result` 与子轨迹引用映射为同一 step 的 `observation.results[]`（`source_call_id`、`content`、`subagent_trajectory_ref`）；`model` → `model_name`，`usage` → `metrics: { prompt_tokens, cached_tokens, completion_tokens }` |
+| `UsfSystemItem` | `source: "system"` 的 `step`，`message` 为内容，`extra.system_kind = item.kind`（遵守 ATIF 仅允许 `agent` step 顶层携带 `model_name`/`metrics` 的约束，可选 `skill`/`meta`/`model`/`usage` 置于 `extra`） |
+| `UsfSummaryItem` | `source: "system"` 的 `step`，`message` 为摘要正文，`extra.context_management = { type: "summary", kind: item.kind, usage? }` |
+| `UsfOrphanToolResultItem` | `source: "system"` 的 `step`，`message: ""`，`observation.results: [{ source_call_id: item.id, content }]`，`extra.orphan_result` 记录 `error` / `file` |
+| `UsfAgentRun` / `UsfWorkflowRun` | 含非空步骤的 `UsfAgentRun` 递归导出至 `subagent_trajectories[]`（`trajectory_id`），父 `observation.results`（或独立 `UsfRunItem` 桥接 step）通过 `subagent_trajectory_ref` 引用；0 步骤空子 Agent 记入 `extra.empty_subagents`；`UsfWorkflowRun` 元数据记入 `extra.workflows` 并展开下属非空 `agents` |
+| `fromAtif` 外部兼容 | 支持 `ATIF-v1.x` 输入：自动将跨 step 的独立 `observation.results`（`source: "system" \| "user"` 且 `message` 为空）缝合回前序 `UsfToolCallPart.result`；将外部相对媒体路径转为确定性 SHA-256 `UsfBlob` 并计入 `warnings`；无法进入 USF v1 的外部评测扩展字段（如 `cost_usd`）汇总至 `report.droppedFields` |
 
-### 5.2 导出至 Hugging Face Session Trace Simple Format（`STS-Format` `.jsonl`）
+### 5.2 Hugging Face `STS-Format`（`.sts.jsonl`）双向映射（`toHfSts` / `fromHfSts`）
 
-Hugging Face Hub Dataset Viewer 原生识别基于消息列表的会话轨迹行（每行一条会话 JSON 对象）：
+严格对齐上游 Hugging Face Hub Agent Trace Viewer 官方流式 JSONL 规范（每个会话由首行 `type: "session"` 会话头与后续 `type: "message"` 驼峰消息封套行组成）：
 
-| USF v1 | Hugging Face `STS-Format` 行字段 |
+| USF v1 | Hugging Face `STS-Format` JSONL 行序列 |
 | --- | --- |
-| `UsfSession` + `UsfEnvelope` | 顶层 `{ session_id: id, harness: harness.name, harness_version: harness.version, title, project: workspace?.project, repo: workspace?.repo, branch: workspace?.branch, messages: [...] }` |
-| `UsfUserItem` | `{ id, role: "user", timestamp: at, content }` |
-| `UsfAssistantItem` | `{ id, role: "assistant", timestamp: at, model, usage, reasoning_content?, content, tool_calls?: [{ id, type: "function", function: { name, arguments } }] }`，紧随每个含 `result` 的 `tool_call` 追加一条 `{ role: "tool", tool_call_id: part.id, name: part.name, is_error: Boolean(part.result.error), content: part.result.content }` |
-| `UsfSystemItem` / `UsfSummaryItem` | `{ id, role: "system", name: kind, timestamp: at, content }` |
-| `tool_call.runs` / `UsfRunItem` | 主 `messages` 保持主线可读性；子执行轨迹按 `{ id: run.id, kind: run.kind, parent_tool_call_id?, messages: [...] }` 收入顶层 `subtraces[]`，兼顾 Hub 默认聊天视图渲染与结构化多 Agent 训练/评测消费 |
+| 会话头（Line 1） | `{ "type": "session", "harness": harness.name, "id": session.id, "name"?: title, "harnessVersion"?: harness.version, "startedBy"?: started_by, "workspace"?: ..., "subtraces"?: [...] }`（`detectTraceFormat` 严判 `type === "session"` 必须携带字符串 `harness`，以区分无 `harness` 字段的原生 Pi/OMP `.jsonl` 会话头） |
+| `UsfUserItem` | `{ "type": "message", "message": { "id", "role": "user", "content", "timestamp"?: <epoch_ms> } }` |
+| `UsfAssistantItem` | `{ "type": "message", "message": { "id", "role": "assistant", "content", "reasoningContent"?, "toolCalls"?: [{ "id", "function": { "name", "arguments": "<json_string>" } }], "model"?, "usage"?, "timestamp"? } }`；紧随每个含 `result` 的工具调用输出一条 `{ "type": "message", "message": { "role": "tool", "toolCallId": part.id, "name": part.name, "isError"?: true, "content", "timestamp"? } }` |
+| `UsfSystemItem` / `UsfSummaryItem` | `{ "type": "message", "message": { "id", "role": "system", "name": kind \| "summary:<kind>", "content", "timestamp"? } }` |
+| 子执行轨迹与 `fromHfSts` 导入 | 子 Agent 与 Workflow 轨迹挂入会话头 `subtraces[]`，保持主消息流清晰且支持无损往返；`fromHfSts` 同时兼容官方流式 `type: "session" \| "message"`（驼峰与蛇形字段双兼容、无头消息流按首回合确定性合成 `sts-<sha256_12>`）以及数据集单行 `{ session_id, messages: [...] }` 变体 |
