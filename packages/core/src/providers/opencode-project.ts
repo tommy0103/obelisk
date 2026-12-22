@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { normalizeObservedCwd, projectSlugFromPath, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
 import type { IndexUnit, MessageRecord, MessageVisibility, SessionRecord, SubagentRecord, SummaryRecord, TranscriptRecord } from './types.ts';
@@ -301,6 +302,70 @@ function toolFilePath(toolName: string, input: unknown): string | null {
   return null;
 }
 
+function attachmentLocation(sourceType: string | null, sourceUri: string | null): string | null {
+  if (sourceType !== 'uri' || sourceUri === null) return null;
+  try {
+    const url = new URL(sourceUri);
+    if (url.protocol !== 'file:') return null;
+    return fileURLToPath(url);
+  } catch {
+    return null;
+  }
+}
+
+function promptFileText(file: unknown): string | null {
+  if (!isRecord(file)) return null;
+  const mime = str(file.mime);
+  const name = str(file.name);
+  const description = str(file.description);
+  const source = isRecord(file.source) ? file.source : null;
+  const sourceType = source ? str(source.type) : null;
+  const sourceUri = source ? str(source.uri) : null;
+  const decoded = typeof file.data === 'string'
+    ? Buffer.from(file.data, 'base64').toString('utf8')
+    : null;
+  if (mime === 'text/plain' && decoded !== null) {
+    const label = name ?? (sourceType === 'uri' ? sourceUri ?? 'inline attachment' : 'inline attachment');
+    return [
+      `Attached file: ${label}`,
+      ...(description !== null ? [`Description: ${description}`] : []),
+      '',
+      decoded,
+    ].join('\n');
+  }
+  if (mime === 'application/x-directory' && decoded !== null) {
+    const label = attachmentLocation(sourceType, sourceUri)
+      ?? name ?? (sourceType === 'uri' ? sourceUri ?? 'directory' : 'directory');
+    return [
+      `Attached directory: ${label}`,
+      ...(description !== null ? [`Description: ${description}`] : []),
+      ...(decoded.length > 0 ? ['', decoded] : []),
+    ].join('\n');
+  }
+  return null;
+}
+
+export function userPromptText(data: Record<string, unknown>): string | null {
+  const rawText = str(data.text);
+  const parts: string[] = [];
+  if (Array.isArray(data.skills)) {
+    for (const skill of data.skills) {
+      if (!isRecord(skill)) continue;
+      const skillText = str(skill.text);
+      if (skillText !== null) parts.push(skillText);
+    }
+  }
+  if (rawText !== null) parts.push(rawText);
+  if (Array.isArray(data.files)) {
+    for (const file of data.files) {
+      const fileText = promptFileText(file);
+      if (fileText !== null) parts.push(fileText);
+    }
+  }
+  if (parts.length === 0) return rawText;
+  return parts.join('\n');
+}
+
 function recordedThinking(records: readonly MessageRecord[]): boolean {
   return records.some(record => record.content_type === 'thinking');
 }
@@ -595,7 +660,7 @@ export function* parseV2(
 
     if (m.type === 'user') {
       const uuid = `${sessionId}:m:${String(m.seq).padStart(6, '0')}:${encodeURIComponent(m.id)}:msg`;
-      const userText = str(data.text);
+      const userText = userPromptText(data);
       visibleCount += baseVisibility === 'visible' ? 1 : 0;
       records.push({
         kind: 'message',
@@ -626,6 +691,7 @@ export function* parseV2(
       const model = parseModelRef(data.model) ?? parseModelRef(session.model) ?? null;
       const content = Array.isArray(data.content) ? data.content : [];
       const assistantRecords: MessageRecord[] = [];
+      const toolRecords: TranscriptRecord[] = [];
       let hasToolCall = false;
 
       for (let cIdx = 0; cIdx < content.length; cIdx++) {
@@ -659,9 +725,9 @@ export function* parseV2(
             cwd: session.directory ?? null,
             skill: null,
             source: name,
+            call_id: m.id,
           };
           assistantRecords.push(record);
-          records.push(record);
           previousMessageUuid = uuid;
         } else if (itemType === 'reasoning') {
           const thinkVal = str(item.text);
@@ -688,9 +754,9 @@ export function* parseV2(
             cwd: session.directory ?? null,
             skill: null,
             source: name,
+            call_id: m.id,
           };
           assistantRecords.push(record);
-          records.push(record);
           previousMessageUuid = uuid;
         } else if (itemType === 'tool') {
           const callId = str(item.id);
@@ -726,12 +792,12 @@ export function* parseV2(
             cwd: session.directory ?? null,
             skill: null,
             source: name,
+            call_id: m.id,
           };
           assistantRecords.push(record);
-          records.push(record);
           previousMessageUuid = uuid;
 
-          records.push({
+          toolRecords.push({
             kind: 'tool_call',
             id: toolCallId,
             message_uuid: uuid,
@@ -760,7 +826,7 @@ export function* parseV2(
                 ? state.output
                 : JSON.stringify(state.output);
             }
-            records.push({
+            toolRecords.push({
               kind: 'tool_result',
               tool_use_id: toolCallId,
               message_uuid: uuid,
@@ -797,11 +863,12 @@ export function* parseV2(
           cwd: session.directory ?? null,
           skill: null,
           source: name,
+          call_id: m.id,
         };
         assistantRecords.push(record);
-        records.push(record);
         previousMessageUuid = uuid;
       }
+      records.push(...assistantRecords, ...toolRecords);
 
       // Attach token usage to the final assistant message record
       if (assistantRecords.length > 0) {
