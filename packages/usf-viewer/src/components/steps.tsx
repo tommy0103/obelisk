@@ -18,15 +18,15 @@ import type {
   UsfWorkflowRun,
 } from '@obelisk/core/usf-interop';
 import {
-  BranchIcon,
   ChevronRight,
   FileIcon,
-  SparkIcon,
+  InfoIcon,
+  RunIcon,
   TerminalIcon,
   ToolIcon,
 } from '../icons.tsx';
 import { MarkdownText } from '../markdown.tsx';
-import { contentText, formatDuration, formatTokens, summarizeToolCall, toolCommand } from '../usf-adapter.ts';
+import { contentText, formatDuration, summarizeToolCall, toolCommand } from '../usf-adapter.ts';
 import { Disclosure, InspectChip } from './Disclosure.tsx';
 import { useViewer } from './viewer-context.ts';
 
@@ -34,7 +34,7 @@ const OUTPUT_LIMIT = 40_000;
 
 function clip(text: string): string {
   if (text.length <= OUTPUT_LIMIT) return text;
-  return `${text.slice(0, OUTPUT_LIMIT)}\n… ${(text.length - OUTPUT_LIMIT).toLocaleString()} more characters (full text in Inspector)`;
+  return `${text.slice(0, OUTPUT_LIMIT)}\n… ${(text.length - OUTPUT_LIMIT).toLocaleString()} more characters`;
 }
 
 function firstLine(text: string, max = 96): string {
@@ -49,8 +49,23 @@ function isFlatRecord(value: unknown): value is Record<string, string | number |
     && entries.every(([, v]) => v === null || ['string', 'number', 'boolean'].includes(typeof v));
 }
 
+/** Trailing facts of a row, separated by space rather than punctuation. */
+function Trail({ bits, error = false }: { bits: readonly string[]; error?: boolean }) {
+  const shown = bits.filter(Boolean);
+  if (shown.length === 0) return null;
+  return (
+    <span className={error ? 'row-trail is-err' : 'row-trail'}>
+      {shown.map((bit) => <span key={bit}>{bit}</span>)}
+    </span>
+  );
+}
+
+function plural(n: number, one: string, many: string): string {
+  return n === 1 ? `1 ${one}` : `${n} ${many}`;
+}
+
 function toolIcon(call: UsfToolCallPart) {
-  if (call.runs?.length) return <BranchIcon className="row-icon" />;
+  if (call.runs?.length) return <RunIcon className="row-icon run-icon" />;
   if (toolCommand(call) !== undefined) return <TerminalIcon className="row-icon" />;
   const input = call.input as Record<string, unknown> | null;
   if (call.file || (input && typeof input === 'object' && typeof input.file_path === 'string')) {
@@ -74,17 +89,13 @@ export function ToolCallView({ call }: { call: UsfToolCallPart }) {
   const output = call.result ? clip(contentText(call.result.content)) : '';
   const agents = call.runs?.filter((r) => r.kind === 'agent').length ?? 0;
   const workflows = (call.runs?.length ?? 0) - agents;
-  const runLabel = [
-    agents ? (agents === 1 ? '1 subagent' : `${agents} subagents`) : '',
-    workflows ? (workflows === 1 ? '1 workflow' : `${workflows} workflows`) : '',
-  ].filter(Boolean).join(' · ');
 
   const trail = failed
-    ? <span className="row-trail is-err">Failed</span>
-    : runLabel
-      ? <span className="row-trail">{runLabel}</span>
+    ? <Trail bits={['Failed']} error />
+    : agents || workflows
+      ? <Trail bits={[agents ? plural(agents, 'subagent', 'subagents') : '', workflows ? plural(workflows, 'workflow', 'workflows') : '']} />
       : !call.result
-        ? <span className="row-trail">No result</span>
+        ? <Trail bits={['No result']} />
         : null;
 
   return (
@@ -94,30 +105,11 @@ export function ToolCallView({ call }: { call: UsfToolCallPart }) {
       label={<span className="row-label-mono">{summarizeToolCall(call)}</span>}
       trail={trail}
       extra={mode === 'inspector' ? (
-        <InspectChip
-          target={{
-            key: `call:${call.id}`,
-            title: `${call.name} call`,
-            facts: [
-              ['Tool', call.name],
-              ['Call ID', call.id],
-              ['Status', failed ? 'error' : call.result ? 'ok' : 'no result'],
-              ...(call.file ? [['File', call.file] as const] : []),
-            ],
-            payload: call,
-          }}
-          label="JSON"
-        />
+        <InspectChip target={{ key: `call:${call.id}`, kind: call.name, id: call.id, payload: call }} label="JSON" />
       ) : undefined}
       railClassName="tool-detail"
     >
       <div className={failed ? 'term is-err' : 'term'}>
-        {mode === 'inspector' && (
-          <div className="term-head">
-            <span>{call.name}</span>
-            <span>{call.id}</span>
-          </div>
-        )}
         {command !== undefined ? (
           <pre className="term-pre">{`$ ${command}`}</pre>
         ) : isFlatRecord(call.input) ? (
@@ -139,30 +131,17 @@ export function ToolCallView({ call }: { call: UsfToolCallPart }) {
   );
 }
 
-function runFacts(run: UsfRun): (readonly [string, string])[] {
-  const facts: (readonly [string, string])[] = [
-    ['Kind', run.kind === 'agent' ? 'Subagent' : 'Workflow'],
-    ['ID', run.id],
-  ];
-  if (run.kind === 'agent' && run.model) facts.push(['Model', run.model]);
-  if (run.status) facts.push(['Status', run.status]);
-  if (run.duration_ms !== undefined) facts.push(['Duration', formatDuration(run.duration_ms)]);
-  if (run.tokens !== undefined) facts.push(['Tokens', formatTokens(run.tokens)]);
-  return facts;
-}
-
 function AgentRunView({ run }: { run: UsfAgentRun }) {
   const { mode } = useViewer();
   const label = run.name || run.label || run.description || 'Subagent';
-  const bits = [formatDuration(run.duration_ms), run.tool_calls ? `${run.tool_calls} tools` : ''].filter(Boolean);
   return (
     <Disclosure
       full
-      icon={<BranchIcon className="row-icon run-icon" />}
+      icon={<RunIcon className="row-icon run-icon" />}
       label={label}
-      trail={bits.length ? <span className="row-trail">{bits.join(' · ')}</span> : undefined}
+      trail={<Trail bits={[run.tool_calls ? plural(run.tool_calls, 'tool', 'tools') : '', formatDuration(run.duration_ms)]} />}
       extra={mode === 'inspector' ? (
-        <InspectChip target={{ key: `run:${run.id}`, title: label, facts: runFacts(run), payload: run }} label="JSON" />
+        <InspectChip target={{ key: `run:${run.id}`, kind: 'Subagent', id: run.id, payload: run }} label="JSON" />
       ) : undefined}
       railClassName="rail rail-run"
     >
@@ -180,18 +159,14 @@ function WorkflowRunView({ run }: { run: UsfWorkflowRun }) {
     const phase = agent.phase || '';
     phases.set(phase, [...(phases.get(phase) ?? []), agent]);
   }
-  const bits = [
-    run.agents.length === 1 ? '1 agent' : `${run.agents.length} agents`,
-    formatDuration(run.duration_ms),
-  ].filter(Boolean);
   return (
     <Disclosure
       full
-      icon={<BranchIcon className="row-icon run-icon" />}
+      icon={<RunIcon className="row-icon run-icon" />}
       label={label}
-      trail={<span className="row-trail">{bits.join(' · ')}</span>}
+      trail={<Trail bits={[plural(run.agents.length, 'agent', 'agents'), formatDuration(run.duration_ms)]} />}
       extra={mode === 'inspector' ? (
-        <InspectChip target={{ key: `run:${run.id}`, title: label, facts: runFacts(run), payload: run }} label="JSON" />
+        <InspectChip target={{ key: `run:${run.id}`, kind: 'Workflow', id: run.id, payload: run }} label="JSON" />
       ) : undefined}
       railClassName="rail rail-run"
     >
@@ -209,6 +184,10 @@ export function RunView({ run }: { run: UsfRun }) {
   return run.kind === 'agent' ? <AgentRunView run={run} /> : <WorkflowRunView run={run} />;
 }
 
+function capitalize(text: string): string {
+  return text ? text[0].toUpperCase() + text.slice(1) : text;
+}
+
 const SUMMARY_LABELS: Record<string, string> = {
   compaction: 'Earlier context summarized',
   recap: 'Recap',
@@ -220,7 +199,7 @@ export function SummaryView({ item }: { item: UsfSummaryItem }) {
     <div className="divider">
       <div className="divider-line">
         <button type="button" className="row" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-          <span className="row-label">{SUMMARY_LABELS[item.kind] ?? `Summary · ${item.kind}`}</span>
+          <span className="row-label">{SUMMARY_LABELS[item.kind] ?? `${capitalize(item.kind)} summary`}</span>
           <ChevronRight className="chev" />
         </button>
       </div>
@@ -237,8 +216,8 @@ export function SystemView({ item }: { item: UsfSystemItem }) {
   const text = contentText(item.content);
   return (
     <Disclosure
-      icon={<SparkIcon className="row-icon" />}
-      label={<span className="thought-label">System · {item.kind}<span className="thought-preview">{firstLine(text, 72)}</span></span>}
+      icon={<InfoIcon className="row-icon" />}
+      label={<span className="thought-label">System {item.kind}<span className="thought-preview">{firstLine(text, 72)}</span></span>}
       railClassName="thinking"
     >
       {clip(text)}
@@ -252,8 +231,8 @@ export function OrphanResultView({ item }: { item: UsfOrphanToolResultItem }) {
     <Disclosure
       full
       icon={<TerminalIcon className="row-icon" />}
-      label={<span className="row-label-mono">{item.file ? `Tool output · ${item.file}` : 'Tool output'}</span>}
-      trail={failed ? <span className="row-trail is-err">Failed</span> : undefined}
+      label={<span className="thought-label">Tool output{item.file && <span className="thought-preview row-label-mono">{item.file}</span>}</span>}
+      trail={failed ? <Trail bits={['Failed']} error /> : undefined}
       railClassName="tool-detail"
     >
       <div className={failed ? 'term is-err' : 'term'}>

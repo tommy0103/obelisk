@@ -34,14 +34,20 @@ function firstTimestamp(session: UsfSession): string | undefined {
   return undefined;
 }
 
+export interface ProvenancePart {
+  readonly kind: 'harness' | 'project' | 'branch' | 'date';
+  readonly text: string;
+}
+
 /** One quiet provenance line: harness, project, branch, date. */
-export function provenance(envelope: ResolvedEnvelope): string[] {
+export function provenance(envelope: ResolvedEnvelope): ProvenancePart[] {
   const { session, workspace } = envelope;
   const at = firstTimestamp(session);
-  const date = at
-    ? new Date(at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
-    : undefined;
-  return [session.harness.name, workspace?.project, workspace?.branch, date].filter(
-    (part): part is string => typeof part === 'string' && part.length > 0,
-  );
+  const parts: (ProvenancePart | null)[] = [
+    { kind: 'harness', text: session.harness.name },
+    workspace?.project ? { kind: 'project', text: workspace.project } : null,
+    workspace?.branch ? { kind: 'branch', text: workspace.branch } : null,
+    at ? { kind: 'date', text: new Date(at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) } : null,
+  ];
+  return parts.filter((part): part is ProvenancePart => part !== null && part.text.length > 0);
 }

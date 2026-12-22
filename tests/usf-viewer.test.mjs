@@ -215,7 +215,7 @@ test('Reader shows the prompt and the answer, and keeps tool output folded away 
   const html = renderTrace(richText, 'demo.usf.json', 'reader');
   assert.match(html, /Find the flaky test/);
   assert.match(html, /FINAL-ANSWER: commit abc made the test flaky\./);
-  assert.match(html, /Worked for 8\.4s · 2 steps · 1 subagent/);
+  assert.match(html, /<span>Worked for 8\.4s<\/span><span class="process-detail">2 steps, 1 subagent<\/span>/);
   assert.doesNotMatch(html, /TOOL-OUTPUT-1/, 'tool output is inside the closed process fold');
   assert.doesNotMatch(html, /Abandoned draft answer/);
   assert.doesNotMatch(html, /lt1_/, 'Reader shows no content hashes');
@@ -225,6 +225,30 @@ test('Reader shows the prompt and the answer, and keeps tool output folded away 
   assert.match(inspector, /Rolled back/);
   assert.match(inspector, /lt1_/);
   assert.match(renderTrace(richText, 'demo.usf.json', 'inspector', 'published'), /pt1_/);
+});
+
+test('the page separates facts with space and commas, never a middle dot', { timeout: 120_000 }, async () => {
+  const { renderTrace, renderInspector } = await renderer();
+  for (const sample of SAMPLE_TRACES) {
+    for (const html of [
+      renderTrace(sample.text, sample.filename, 'reader'),
+      renderTrace(sample.text, sample.filename, 'inspector'),
+      renderInspector(sample.text, sample.filename, 'local'),
+      renderInspector(sample.text, sample.filename, 'published'),
+    ]) {
+      assert.doesNotMatch(html, /\u00b7/, `${sample.filename} renders a middle dot`);
+    }
+  }
+});
+
+test('the Inspector shows machine and working directory only while they exist', { timeout: 120_000 }, async () => {
+  const { renderInspector } = await renderer();
+  const local = renderInspector(richText, 'demo.usf.json', 'local');
+  assert.match(local, /<dt>Machine<\/dt><dd>dev-box<\/dd>/);
+  assert.match(local, /<dt>CWD<\/dt><dd>\/home\/dev\/demo<\/dd>/);
+  const published = renderInspector(richText, 'demo.usf.json', 'published');
+  assert.doesNotMatch(published, /Machine|CWD|dev-box|\/home\/dev/, 'nothing about the machine survives publishing');
+  assert.match(published, /pt1_/);
 });
 
 test('trace text renders as text: HTML, javascript: links and remote images in a trace never become markup', { timeout: 120_000 }, async () => {

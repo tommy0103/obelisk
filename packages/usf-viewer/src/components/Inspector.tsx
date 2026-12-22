@@ -17,8 +17,6 @@ const FORMATS: readonly { id: UsfTraceFormat; label: string; ext: string }[] = [
   { id: 'sts', label: 'HF STS', ext: '.sts.jsonl' },
 ];
 
-const FORMAT_NAMES: Record<UsfTraceFormat, string> = { usf: 'USF v1', atif: 'ATIF 1.8', sts: 'HF STS' };
-
 function useCopy(): [string | null, (key: string, text: string) => void] {
   const [copied, setCopied] = useState<string | null>(null);
   const timer = useRef<number | undefined>(undefined);
@@ -55,7 +53,6 @@ function safeFilePart(id: string): string {
 export function InspectorPanel({
   base,
   view,
-  sourceFormat,
   profile,
   onProfile,
   target,
@@ -63,7 +60,6 @@ export function InspectorPanel({
 }: {
   base: ResolvedEnvelope;
   view: ResolvedEnvelope;
-  sourceFormat: UsfTraceFormat;
   profile: UsfProfile;
   onProfile: (profile: UsfProfile) => void;
   target: InspectTarget | null;
@@ -85,25 +81,19 @@ export function InspectorPanel({
   if (target) {
     const json = JSON.stringify(target.payload, null, 2) ?? 'undefined';
     return (
-      <div className="panel" role="region" aria-label="Selected trace node">
+      <div className="panel" role="region" aria-label={`${target.kind} ${target.id}`}>
         <div className="panel-head">
-          <button type="button" className="btn" onClick={onClearTarget}>
+          <button type="button" className="btn btn-icon" aria-label="Back to session" onClick={onClearTarget}>
             <BackIcon />
-            <span>Session</span>
           </button>
+          <div className="target-title">
+            <span>{target.kind}</span>
+            <code title={target.id}>{target.id}</code>
+          </div>
           <button type="button" className="mini" onClick={() => copy('target', json)}>
-            {copied === 'target' ? 'Copied' : 'Copy JSON'}
+            {copied === 'target' ? 'Copied' : 'Copy'}
           </button>
         </div>
-        <div className="panel-title">{target.title}</div>
-        <dl className="panel-kv">
-          {target.facts.map(([k, v]) => (
-            <div key={k} className="kv-row">
-              <dt>{k}</dt>
-              <dd>{v}</dd>
-            </div>
-          ))}
-        </dl>
         <pre className="code">{json}</pre>
       </div>
     );
@@ -111,6 +101,7 @@ export function InspectorPanel({
 
   const { session, origin, workspace } = view;
   const ext = FORMATS.find((f) => f.id === format)?.ext ?? '.json';
+  const tokens = stats.tokensIn > 0 || stats.tokensOut > 0;
   return (
     <div className="panel" role="region" aria-label="Session inspector">
       <div className="panel-head">
@@ -122,10 +113,10 @@ export function InspectorPanel({
           ))}
         </div>
         <div className="seg" role="group" aria-label="Profile">
-          <button type="button" aria-pressed={profile === 'local'} onClick={() => onProfile('local')} title="As recorded on this machine">
+          <button type="button" aria-pressed={profile === 'local'} onClick={() => onProfile('local')}>
             Local
           </button>
-          <button type="button" aria-pressed={profile === 'published'} onClick={() => onProfile('published')} title="As shared: no machine, no paths, no rolled-back drafts">
+          <button type="button" aria-pressed={profile === 'published'} onClick={() => onProfile('published')}>
             Published
           </button>
         </div>
@@ -136,21 +127,35 @@ export function InspectorPanel({
           <dt>Session</dt>
           <dd>{session.id}</dd>
         </div>
+        {origin && (
+          <div className="kv-row">
+            <dt>Machine</dt>
+            <dd>{origin.machine_name || origin.machine_id}</dd>
+          </div>
+        )}
+        {workspace?.cwd && (
+          <div className="kv-row">
+            <dt>CWD</dt>
+            <dd>{workspace.cwd}</dd>
+          </div>
+        )}
         <div className="kv-row">
-          <dt>Format</dt>
-          <dd>
-            {FORMAT_NAMES[sourceFormat]} → {FORMAT_NAMES[format]}
-            {serialized.text ? ` · ${formatBytes(bytes)}` : ''}
-          </dd>
+          <dt>Turns</dt>
+          <dd>{stats.turns}</dd>
         </div>
         <div className="kv-row">
-          <dt>Machine</dt>
-          <dd className={origin ? undefined : 'muted'}>{origin ? origin.machine_name || origin.machine_id : profile === 'published' ? 'Removed when published' : 'Not recorded'}</dd>
+          <dt>Tools</dt>
+          <dd>{stats.toolCalls}</dd>
         </div>
-        <div className="kv-row">
-          <dt>CWD</dt>
-          <dd className={workspace?.cwd ? undefined : 'muted'}>{workspace?.cwd || (profile === 'published' ? 'Removed when published' : 'Not recorded')}</dd>
-        </div>
+        {tokens && (
+          <div className="kv-row">
+            <dt>Tokens</dt>
+            <dd className="kv-pair">
+              <span>{formatTokens(stats.tokensIn)} in</span>
+              <span>{formatTokens(stats.tokensOut)} out</span>
+            </dd>
+          </div>
+        )}
       </dl>
 
       {serialized.error !== undefined ? (
@@ -160,16 +165,7 @@ export function InspectorPanel({
       )}
 
       <div className="panel-foot">
-        <div className="panel-stats">
-          <span>
-            {stats.turns === 1 ? '1 turn' : `${stats.turns} turns`} · {stats.items} items · {stats.toolCalls} tool calls
-          </span>
-          {(stats.tokensIn > 0 || stats.tokensOut > 0) && (
-            <span>
-              {formatTokens(stats.tokensIn)} tokens in · {formatTokens(stats.tokensOut)} out
-            </span>
-          )}
-        </div>
+        <span className="panel-size">{serialized.text ? formatBytes(bytes) : ''}</span>
         <div className="panel-actions">
           <button type="button" className="mini" disabled={!serialized.text} onClick={() => serialized.text && copy('trace', serialized.text)}>
             {copied === 'trace' ? 'Copied' : 'Copy'}

@@ -107,7 +107,7 @@ export function projectEnvelope(envelope: ResolvedEnvelope, profile: UsfProfile)
 export function contentText(content: UsfContent): string {
   if (typeof content === 'string') return content;
   return content
-    .map((part) => (part.type === 'text' ? part.text : `[${part.type} · ${part.media_type} · ${formatBytes(part.blob.bytes)}]`))
+    .map((part) => (part.type === 'text' ? part.text : `[${part.media_type}, ${formatBytes(part.blob.bytes)}]`))
     .join('\n');
 }
 

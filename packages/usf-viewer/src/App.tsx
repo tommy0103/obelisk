@@ -8,7 +8,7 @@ import { ThreadView } from './components/ThreadView.tsx';
 import { TopBar, type Selection } from './components/TopBar.tsx';
 import { provenance, sessionTitle } from './components/session-info.ts';
 import type { InspectTarget } from './components/viewer-context.ts';
-import { CloseIcon } from './icons.tsx';
+import { BranchIcon, CloseIcon, FolderIcon, SparkIcon } from './icons.tsx';
 import { SAMPLE_TRACES } from './samples.ts';
 import { useTheme } from './theme.ts';
 import { fetchPreload, loadTraceText, type LoadedTrace } from './trace-source.ts';
@@ -143,8 +143,13 @@ export function App() {
     <header className="doc-head">
       <h1 className="doc-title">{sessionTitle(view.session)}</h1>
       <div className="doc-meta">
-        {provenance(view).map((part, i) => (
-          <span key={i}>{part}</span>
+        {provenance(view).map((part) => (
+          <span key={part.kind} className="doc-meta-item" title={part.kind === 'date' ? undefined : part.kind}>
+            {part.kind === 'harness' && <SparkIcon />}
+            {part.kind === 'project' && <FolderIcon />}
+            {part.kind === 'branch' && <BranchIcon />}
+            {part.text}
+          </span>
         ))}
       </div>
     </header>
@@ -190,7 +195,6 @@ export function App() {
                 <InspectorPanel
                   base={base}
                   view={view}
-                  sourceFormat={loaded.format}
                   profile={profile}
                   onProfile={changeProfile}
                   target={target}
@@ -209,7 +213,11 @@ export function App() {
         <div className="drop" role="status">
           <div className="drop-card">
             <strong>Drop to open</strong>
-            <span>.usf.json · .usf.jsonl · .atif.json · .sts.jsonl</span>
+            <span className="drop-formats">
+              {['.usf.json', '.usf.jsonl', '.atif.json', '.sts.jsonl'].map((ext) => (
+                <code key={ext}>{ext}</code>
+              ))}
+            </span>
           </div>
         </div>
       )}

@@ -8,8 +8,9 @@ import type { ViewMode } from '../usf-adapter.ts';
 /** A node of the trace the Inspector can show in full. */
 export interface InspectTarget {
   readonly key: string;
-  readonly title: string;
-  readonly facts: readonly (readonly [string, string])[];
+  /** What the node is, e.g. "Turn 2", "Bash", "Subagent". */
+  readonly kind: string;
+  readonly id: string;
   readonly payload: unknown;
 }
 

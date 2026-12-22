@@ -105,6 +105,7 @@ export function ToolIcon(props: IconProps) {
   );
 }
 
+/** A git branch. */
 export function BranchIcon(props: IconProps) {
   return (
     <svg viewBox="0 0 24 24" {...stroke} {...props}>
@@ -116,10 +117,39 @@ export function BranchIcon(props: IconProps) {
   );
 }
 
+/** Work handed to a subagent or a workflow: one node fanning out to two. */
+export function RunIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <rect x="3.5" y="9" width="6" height="6" rx="1.5" />
+      <rect x="14.5" y="3.5" width="6" height="6" rx="1.5" />
+      <rect x="14.5" y="14.5" width="6" height="6" rx="1.5" />
+      <path d="M9.5 12h2.5M12 6.5v11M12 6.5h2.5M12 17.5h2.5" />
+    </svg>
+  );
+}
+
 export function SparkIcon(props: IconProps) {
   return (
     <svg viewBox="0 0 24 24" {...stroke} {...props}>
       <path d="M12 3.5c.6 4.4 1.9 5.9 6 6.5-4.1.6-5.4 2.1-6 6.5-.6-4.4-1.9-5.9-6-6.5 4.1-.6 5.4-2.1 6-6.5Z" />
+    </svg>
+  );
+}
+
+export function InfoIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 11v5.5M12 7.8v.1" />
+    </svg>
+  );
+}
+
+export function FolderIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
     </svg>
   );
 }

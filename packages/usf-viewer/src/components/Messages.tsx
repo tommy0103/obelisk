@@ -29,31 +29,29 @@ function useUsfMeta(): UsfMessageMeta | undefined {
   return useAuiState((s) => readUsfMeta(s.message.metadata));
 }
 
-function processLabel(p: ProcessSummary): string {
+/** "Worked for 8.4s" leads; the counts follow in a quieter tone. */
+function processLabel(p: ProcessSummary): { lead: string; detail?: string } {
   const dur = formatDuration(p.durationMs);
-  const bits: string[] = [];
-  if (p.steps > 0) bits.push(p.steps === 1 ? '1 step' : `${p.steps} steps`);
-  if (p.subagents > 0) bits.push(p.subagents === 1 ? '1 subagent' : `${p.subagents} subagents`);
-  if (p.workflows > 0) bits.push(p.workflows === 1 ? '1 workflow' : `${p.workflows} workflows`);
-  if (bits.length === 0) return dur ? `Thought for ${dur}` : 'Thought';
-  return dur ? `Worked for ${dur} · ${bits.join(' · ')}` : bits.join(' · ');
+  const counts: string[] = [];
+  if (p.steps > 0) counts.push(p.steps === 1 ? '1 step' : `${p.steps} steps`);
+  if (p.subagents > 0) counts.push(p.subagents === 1 ? '1 subagent' : `${p.subagents} subagents`);
+  if (p.workflows > 0) counts.push(p.workflows === 1 ? '1 workflow' : `${p.workflows} workflows`);
+  if (counts.length === 0) return { lead: dur ? `Thought for ${dur}` : 'Thought' };
+  if (!dur) return { lead: counts.join(', ') };
+  return { lead: `Worked for ${dur}`, detail: counts.join(', ') };
 }
 
+const ITEM_KINDS: Record<UsfItem['type'], string> = {
+  user: 'User message',
+  assistant: 'Assistant message',
+  system: 'System event',
+  summary: 'Summary',
+  run: 'Run',
+  tool_result: 'Tool output',
+};
+
 function itemTarget(item: UsfItem, turn: TurnMeta): InspectTarget {
-  const facts: (readonly [string, string])[] = [
-    ['Type', item.type],
-    ['Item ID', item.id],
-    ['Turn', `#${turn.index}`],
-  ];
-  if (item.state) facts.push(['State', item.state]);
-  if ('cwd' in item && item.cwd) facts.push(['CWD', item.cwd]);
-  if ('model' in item && item.model) facts.push(['Model', item.model]);
-  if ('usage' in item && item.usage) {
-    const u = item.usage;
-    facts.push(['Usage', `${u.input ?? 0} in · ${u.cached ?? 0} cached · ${u.output ?? 0} out`]);
-  }
-  if (item.at) facts.push(['At', item.at]);
-  return { key: `item:${turn.index}:${item.id}`, title: `${item.type} item`, facts, payload: item };
+  return { key: `item:${turn.index}:${item.id}`, kind: ITEM_KINDS[item.type], id: item.id, payload: item };
 }
 
 function shortHash(id: string): string {
@@ -68,16 +66,7 @@ function TurnStrip({ turn }: { turn: TurnMeta }) {
     <div className="turn-strip">
       <span>Turn {turn.index}</span>
       <InspectChip
-        target={{
-          key: `turn:${turn.index}`,
-          title: `Turn ${turn.index}`,
-          facts: [
-            ['Turn ID', turn.id],
-            ['Items', String(turn.itemCount)],
-            ...(turn.durationMs !== undefined ? [['Duration', formatDuration(turn.durationMs)] as const] : []),
-          ],
-          payload,
-        }}
+        target={{ key: `turn:${turn.index}`, kind: `Turn ${turn.index}`, id: turn.id, payload }}
         label={shortHash(turn.id)}
       />
       {turn.durationMs !== undefined && <span>{formatDuration(turn.durationMs)}</span>}
@@ -145,8 +134,17 @@ export function UserMessage() {
 }
 
 function ProcessFold({ summary, children }: { summary: ProcessSummary; children: ReactNode }) {
+  const { lead, detail } = processLabel(summary);
   return (
-    <Disclosure label={processLabel(summary)} railClassName="rail process-rail">
+    <Disclosure
+      label={
+        <span className="process-label">
+          <span>{lead}</span>
+          {detail && <span className="process-detail">{detail}</span>}
+        </span>
+      }
+      railClassName="rail process-rail"
+    >
       {children}
     </Disclosure>
   );
@@ -183,13 +181,18 @@ function AssistantParts({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assis
 function AssistantChips({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assistant' }> }) {
   return (
     <div className="chip-row">
-      {meta.items.map((item) => {
-        const usage = item.type === 'assistant' && item.usage
-          ? ` · ${formatTokens(item.usage.input)} in / ${formatTokens(item.usage.output)} out`
-          : '';
-        const model = item.type === 'assistant' && item.model ? ` · ${item.model}` : '';
-        return <InspectChip key={item.id} target={itemTarget(item, meta.turn)} label={`${item.id}${model}${usage}`} />;
-      })}
+      {meta.items.map((item) => (
+        <span key={item.id} className="chip-group">
+          <InspectChip target={itemTarget(item, meta.turn)} label={item.id} />
+          {item.type === 'assistant' && item.model && <span className="chip-meta">{item.model}</span>}
+          {item.type === 'assistant' && item.usage && (
+            <>
+              <span className="chip-meta">{formatTokens(item.usage.input)} in</span>
+              <span className="chip-meta">{formatTokens(item.usage.output)} out</span>
+            </>
+          )}
+        </span>
+      ))}
     </div>
   );
 }

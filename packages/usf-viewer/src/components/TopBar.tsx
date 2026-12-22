@@ -68,8 +68,8 @@ function SessionPicker({
           {traces.map((trace) => (
             <div key={trace.key} className="menu-group">
               <div className="menu-label">
-                {trace.filename}
-                {trace.origin === 'sample' ? ' · sample' : ''}
+                <span className="menu-label-text">{trace.filename}</span>
+                {trace.origin === 'sample' && <span className="menu-tag">Sample</span>}
               </div>
               {trace.envelopes.map((env, index) => {
                 const selected = trace.key === selection.traceKey && index === selection.index;
@@ -89,7 +89,9 @@ function SessionPicker({
                     <span className="menu-item-title">{sessionTitle(env.session)}</span>
                     {selected ? <span className="menu-item-dot" aria-hidden="true" /> : <span />}
                     <span className="menu-item-meta">
-                      {env.session.harness.name} · {FORMAT_NAMES[trace.format]} · {turns === 1 ? '1 turn' : `${turns} turns`}
+                      <span>{env.session.harness.name}</span>
+                      <span>{FORMAT_NAMES[trace.format]}</span>
+                      <span>{turns === 1 ? '1 turn' : `${turns} turns`}</span>
                     </span>
                   </button>
                 );
