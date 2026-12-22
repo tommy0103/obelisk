@@ -102,8 +102,7 @@ test('build:core emits an importable package with its schema resource', async ()
     if (visited.has(resolved)) return;
     visited.add(resolved);
     const content = readFileSync(resolved, 'utf8');
-    let match;
-    while ((match = importPattern.exec(content)) !== null) {
+    for (const match of content.matchAll(importPattern)) {
       const spec = match[1] ?? match[2];
       if (!spec) continue;
       if (spec.startsWith('node:')) {
@@ -114,20 +113,26 @@ test('build:core emits an importable package with its schema resource', async ()
     }
   };
   walkModuleGraph(interopEntry);
+  assert.ok(visited.size >= 3, 'module graph walk must traverse usf-interop.js, usf-hash.js, and usf-model.js');
   assert.deepEqual(nodeImports, [], 'dist/usf-interop.js transitive graph must contain zero node:* imports');
 
-  // Verify pure-JS SHA-256 turn digest matches node:crypto across UTF-8 & block boundaries.
+  // Verify pure-JS SHA-256 directly on exact 55/56/63/64/65/119/120/128-byte UTF-8 boundaries, astral emoji, and >1MB.
+  const usfHash = await import(`${pathToFileURL(join(coreDist, 'usf-hash.js')).href}?test=${Date.now()}`);
   for (const text of [
     '',
     'a'.repeat(55),
     'b'.repeat(56),
-    'c'.repeat(64),
+    'c'.repeat(63),
+    'd'.repeat(64),
+    'e'.repeat(65),
+    'f'.repeat(119),
+    'g'.repeat(120),
+    'h'.repeat(128),
+    '🚀'.repeat(14), // 56 UTF-8 bytes
     'Obelisk USF v1 🚀 多字节 Emoji 校验 — 𝔘𝔫𝔦𝔠𝔬𝔡𝔢',
     'x'.repeat(1_050_000),
   ]) {
-    const turn = { items: [{ type: 'user', id: 'u1', content: text }] };
-    const canonical = usfCodec.canonicalizeUsfJson({ items: turn.items });
-    const expected = `lt1_${createHash('sha256').update(canonical, 'utf8').digest('hex')}`;
-    assert.equal(usfCodec.computeUsfTurnId(turn, 'local'), expected);
+    const expectedHex = createHash('sha256').update(text, 'utf8').digest('hex');
+    assert.equal(usfHash.sha256Hex(text), expectedHex);
   }
 });

@@ -5,12 +5,16 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 
+import { sanitizeTraceFilenameBase, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
 import { runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
+
+const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
 
 function seedLocalClaudeSession(home, {
   projectSlug = '-work-trace-proj',
@@ -329,4 +333,119 @@ test('obelisk trace import: self-contained ingest supports sql(), search, messag
   assert.equal(blocked.status, 1);
   assert.equal(blocked.stdout, '', 'stdout must remain empty on trace import failure');
   assert.match(blocked.stderr, /daemon_active/);
+});
+
+test('review regressions: title backfill on import, atomic multi-session rollback, --source all, legacy pre-393 schema export, explicit parent+child export, CON.1 filename safety, and quiet published convert', () => {
+  const home = makeTempDir('obelisk-trace-regressions-');
+
+  // 1. Copy DeepSeek fixture (which has both a parent session AND a standalone seeded child subagent session in `sessions`)
+  const dshSessions = join(home, '.dsh', 'sessions');
+  cpSync(fixture('deepseek/sessions'), dshSessions, { recursive: true });
+  assert.equal(runCli(['--build'], { home }).status, 0);
+
+  // `--source all` exports top-level sessions (matching `--search` / Desktop `source === 'all'`)
+  const sourceAll = runCli(['trace', 'export', '--source', 'all', '--format', 'usf'], { home });
+  assert.equal(sourceAll.status, 0, sourceAll.stderr);
+  assert.ok(sourceAll.stdout.trim().length > 0, '--source all must not filter for literal provider "all"');
+
+  // Explicit `--session-id <parent> --session-id <child>` exports BOTH without child absorption failure!
+  const sessionList = runQueryJson(
+    home,
+    `
+      const subs = sql("SELECT session_id, agent_id FROM subagents WHERE agent_id IN (SELECT id FROM sessions) LIMIT 1");
+      return subs;
+    `,
+  );
+  if (sessionList.length > 0) {
+    const { session_id: parentId, agent_id: childId } = sessionList[0];
+    const bothExport = runCli(
+      ['trace', 'export', '--session-id', parentId, '--session-id', childId, '--format', 'usf'],
+      { home },
+    );
+    assert.equal(bothExport.status, 0, bothExport.stderr);
+    const lines = bothExport.stdout.trim().split('\n').map((l) => JSON.parse(l).session.id);
+    assert.deepEqual(lines, [parentId, childId]);
+  }
+
+  // 2. Converting Obelisk's own default `published` USF output to ATIF emits zero warnings on stderr
+  const onePubUsf = join(home, 'one-pub.usf.json');
+  assert.equal(runCli(['trace', 'export', '--limit', '1', '--out', onePubUsf], { home }).status, 0);
+  const quietConvert = runCli(['trace', 'convert', onePubUsf, '--to', 'atif'], { home });
+  assert.equal(quietConvert.status, 0, quietConvert.stderr);
+  assert.equal(quietConvert.stderr, '', 'converting default published USF must not emit spurious warnings');
+
+  // 3. Importing an untitled Harbor ATIF trajectory backfills `sessions.title` automatically
+  const untitledAtif = JSON.stringify({
+    schema_version: 'ATIF-v1.8',
+    session_id: 'harbor-untitled-backfill',
+    agent: { name: 'swe-agent' },
+    steps: [
+      { step_id: 1, source: 'user', message: 'Backfill this title from first user prompt' },
+      { step_id: 2, source: 'agent', message: 'Title backfilled!' },
+    ],
+    final_metrics: { total_steps: 2 },
+  });
+  const impUntitled = runCli(['trace', 'import', '-'], { home, input: untitledAtif });
+  assert.equal(impUntitled.status, 0, impUntitled.stderr);
+  const titleRows = runQueryJson(
+    home,
+    "return sql(\"SELECT title FROM sessions WHERE id = 'harbor-untitled-backfill'\");",
+  );
+  assert.equal(titleRows[0].title, 'Backfill this title from first user prompt');
+
+  // 4. Atomic multi-session import: if session #2 has an unresolved `{ ref }` turn, session #1 MUST NOT be committed
+  const partialBatch = [
+    JSON.stringify({
+      session: {
+        usf: 1,
+        id: 'atomic-should-rollback-1',
+        harness: { name: 'claude' },
+        turns: [],
+      },
+    }),
+    JSON.stringify({
+      session: {
+        usf: 1,
+        id: 'atomic-bad-2',
+        harness: { name: 'claude' },
+        turns: [{ ref: 'lt1_' + 'f'.repeat(64) }],
+      },
+    }),
+  ].join('\n');
+  const failedBatch = runCli(['trace', 'import', '-'], { home, input: partialBatch });
+  assert.equal(failedBatch.status, 1);
+  assert.equal(failedBatch.stdout, '');
+  const leakedRows = runQueryJson(
+    home,
+    "return sql(\"SELECT id FROM sessions WHERE id = 'atomic-should-rollback-1'\");",
+  );
+  assert.equal(leakedRows.length, 0, 'failed multi-session import must commit zero partial sessions');
+
+  // 5. Legacy pre-#393 read-only sessions table without machine_id/machine_name/repo/started_by columns
+  const legacyDb = new DatabaseSync(':memory:');
+  try {
+    legacyDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, title TEXT, project TEXT, project_path TEXT,
+        started_at TEXT, ended_at TEXT, git_branch TEXT, version TEXT,
+        message_count INTEGER DEFAULT 0, jsonl_path TEXT, source TEXT DEFAULT 'claude'
+      );
+      INSERT INTO sessions (id, title, source) VALUES ('legacy-1', 'Legacy Session', 'claude');
+    `);
+    const rows = selectIndexedSessions(legacyDb, { all: true });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, 'legacy-1');
+    assert.equal(rows[0].machine_id, null);
+    assert.equal(rows[0].repo, null);
+  } finally {
+    legacyDb.close();
+  }
+
+  // 6. Windows dot-suffixed reserved device names (`CON.1`, `NUL.trace`) & astral emoji code-point slicing
+  const used = new Set();
+  const safeConDot = sanitizeTraceFilenameBase('CON.1', used);
+  assert.equal(/^CON(?:\.|$)/i.test(safeConDot), false, `CON.1 must not start with raw DOS device CON.: ${safeConDot}`);
+  const emojiId = 's'.repeat(99) + '🚀tail';
+  const safeEmoji = sanitizeTraceFilenameBase(emojiId, used);
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(safeEmoji), false);
 });

@@ -661,3 +661,198 @@ test('detectTraceFormat, parseTraceText, and serializeTrace auto-detect external
   // Malformed JSON
   assert.throws(() => detectTraceFormat('{not valid json'), /Invalid JSON/i);
 });
+
+test('review regressions: headless STS full-turn ID synthesis, ATIF flat grandchild subagents & turn-group preservation, cross-step observations, and quiet pt1_ conversion', () => {
+  // 1. Critical #1: two headless STS streams sharing an identical opening system message MUST get distinct IDs
+  const sharedSys = JSON.stringify({
+    type: 'message',
+    message: { role: 'system', content: 'You are a coding assistant.' },
+  });
+  const streamA = [
+    sharedSys,
+    JSON.stringify({ type: 'message', message: { role: 'user', content: 'Fix login bug' } }),
+    JSON.stringify({ type: 'message', message: { role: 'assistant', content: 'Fixed login.' } }),
+  ].join('\n');
+  const streamB = [
+    sharedSys,
+    JSON.stringify({ type: 'message', message: { role: 'user', content: 'Add dark mode' } }),
+    JSON.stringify({ type: 'message', message: { role: 'assistant', content: 'Added dark mode.' } }),
+  ].join('\n');
+  const idA = fromHfSts(streamA).envelopes[0].session.id;
+  const idB = fromHfSts(streamB).envelopes[0].session.id;
+  assert.notEqual(idA, idB, 'headless STS streams with shared preamble must hash full first turn');
+
+  // 2. Important #2: ATIF cross-step observation edge cases:
+  //    (a) empty ContentPart[] `[{ type: "text", text: "" }]` stitches without blank item,
+  //    (b) non-empty system/user message WITH observation.results keeps both message and stitched/orphan result,
+  //    (c) active user turn boundary clears prior turn pendingCalls so turn 2 late orphan is not stitched into turn 1.
+  const crossStepAtif = {
+    schema_version: 'ATIF-v1.8',
+    session_id: 'harbor-edge-obs',
+    agent: { name: 'harbor-agent' },
+    steps: [
+      { step_id: 1, source: 'user', message: 'Turn 1 prompt' },
+      {
+        step_id: 2,
+        source: 'agent',
+        message: '',
+        tool_calls: [
+          { tool_call_id: 'c_empty_parts', function_name: 'ls', arguments: {} },
+          { tool_call_id: 'c_with_msg', function_name: 'pwd', arguments: {} },
+          { tool_call_id: 'c_unanswered_t1', function_name: 'whoami', arguments: {} },
+        ],
+      },
+      {
+        step_id: 3,
+        source: 'system',
+        message: [{ type: 'text', text: '' }],
+        observation: { results: [{ source_call_id: 'c_empty_parts', content: 'README.md' }] },
+      },
+      {
+        step_id: 4,
+        source: 'system',
+        message: 'Environment note during observation',
+        observation: { results: [{ source_call_id: 'c_with_msg', content: '/workspace' }] },
+      },
+      { step_id: 5, source: 'user', message: 'Turn 2 prompt' },
+      {
+        step_id: 6,
+        source: 'system',
+        message: '',
+        observation: { results: [{ source_call_id: 'c_unanswered_t1', content: 'late turn-2 orphan observation' }] },
+      },
+    ],
+    final_metrics: { total_steps: 6 },
+  };
+  const parsedEdge = fromAtif(crossStepAtif).envelope.session;
+  assert.deepEqual(validateUsf(parsedEdge, { verifyTurnIds: true }), []);
+  assert.equal(parsedEdge.turns.length, 2);
+  const t1Items = parsedEdge.turns[0].items;
+  // Step 3 must not emit a blank system message; Step 4 MUST emit its non-empty system message AND stitch c_with_msg!
+  assert.equal(t1Items.filter((it) => it.type === 'system').length, 1);
+  assert.equal(t1Items.find((it) => it.type === 'system').content, 'Environment note during observation');
+  const t1Asst = t1Items.find((it) => it.type === 'assistant');
+  assert.equal(t1Asst.content.find((p) => p.id === 'c_empty_parts').result.content, 'README.md');
+  assert.equal(t1Asst.content.find((p) => p.id === 'c_with_msg').result.content, '/workspace');
+  assert.equal(t1Asst.content.find((p) => p.id === 'c_unanswered_t1').result, undefined, 'turn 2 observation must not stitch across user turn boundary');
+  assert.equal(
+    parsedEdge.turns[1].items.some(
+      (it) => it.type === 'tool_result' && it.id.startsWith('c_unanswered_t1') && it.content === 'late turn-2 orphan observation',
+    ),
+    true,
+  );
+
+  // 3. Important #3: Grandchild subagents flatten into root subagent_trajectories[] & reject empty steps in subagents
+  const nestedItems = [
+    { type: 'user', id: 'nu1', content: 'Spawn nested' },
+    {
+      type: 'assistant',
+      id: 'na1',
+      content: [
+        {
+          type: 'tool_call',
+          id: 'ntc1',
+          name: 'Task',
+          input: {},
+          runs: [
+            {
+              kind: 'agent',
+              id: 'child_sub',
+              items: [
+                {
+                  type: 'assistant',
+                  id: 'ca1',
+                  content: [
+                    {
+                      type: 'tool_call',
+                      id: 'ctc1',
+                      name: 'Task',
+                      input: {},
+                      runs: [
+                        {
+                          kind: 'agent',
+                          id: 'grandchild_sub',
+                          items: [{ type: 'assistant', id: 'gca1', content: 'deep leaf' }],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  const nestedSession = {
+    usf: USF_VERSION,
+    id: 'nested-sub-ses',
+    harness: { name: 'claude' },
+    turns: [{ id: computeUsfTurnId({ items: nestedItems }, 'local'), items: nestedItems }],
+  };
+  const nestedAtif = toAtif(nestedSession);
+  assert.equal(nestedAtif.subagent_trajectories.length, 2, 'both child and grandchild flattened to root subagent_trajectories');
+  assert.equal(
+    nestedAtif.subagent_trajectories.every((s) => s.subagent_trajectories === undefined),
+    true,
+    'root subagent_trajectories entries do not nest grandchild subagent_trajectories',
+  );
+  const restoredNested = fromAtif(nestedAtif).envelope.session;
+  assert.deepEqual(validateUsf(restoredNested, { verifyTurnIds: true }), []);
+  assert.equal(restoredNested.turns[0].items.some((it) => it.type === 'run'), false, 'grandchild must not leak as detached root run');
+  const restoredChild = restoredNested.turns[0].items[1].content[0].runs[0];
+  assert.equal(restoredChild.items[0].content[0].runs[0].id, 'grandchild_sub');
+
+  assert.throws(
+    () =>
+      fromAtif({
+        schema_version: 'ATIF-v1.8',
+        session_id: 'bad-sub',
+        agent: { name: 'claude' },
+        steps: [{ step_id: 1, source: 'user', message: 'hi' }],
+        subagent_trajectories: [
+          { schema_version: 'ATIF-v1.8', session_id: 'bad-sub', trajectory_id: 's1', agent: { name: 'sub' }, steps: [], final_metrics: { total_steps: 0 } },
+        ],
+        final_metrics: { total_steps: 1 },
+      }),
+    /subagent.*steps/i,
+  );
+
+  // 4. Important #4: Local profile 2-turn session where turns[0] has only inactive user prompt preserves both turns & durations
+  const t0InactiveItems = [
+    { type: 'user', id: 'iu0', state: 'inactive', content: 'abandoned prompt' },
+    { type: 'assistant', id: 'ia0', state: 'inactive', content: 'abandoned reply' },
+  ];
+  const t1ActiveItems = [
+    { type: 'user', id: 'au1', content: 'active prompt' },
+    { type: 'assistant', id: 'aa1', content: 'active reply' },
+  ];
+  const twoTurnLocal = {
+    usf: USF_VERSION,
+    id: 'two-turn-inactive-lead',
+    harness: { name: 'pi' },
+    turns: [
+      { id: computeUsfTurnId({ duration_ms: 1111, items: t0InactiveItems }, 'local'), duration_ms: 1111, items: t0InactiveItems },
+      { id: computeUsfTurnId({ duration_ms: 2222, items: t1ActiveItems }, 'local'), duration_ms: 2222, items: t1ActiveItems },
+    ],
+  };
+  assert.deepEqual(validateUsf(twoTurnLocal, { profile: 'local', verifyTurnIds: true }), []);
+  const restoredTwoTurn = fromAtif(toAtif(twoTurnLocal, { profile: 'local' })).envelope.session;
+  assert.equal(restoredTwoTurn.turns.length, 2, 'extra.turn.id preserves 2-turn split');
+  assert.equal(restoredTwoTurn.turns[0].duration_ms, 1111);
+  assert.equal(restoredTwoTurn.turns[1].duration_ms, 2222);
+
+  // 5. Regraded Minor #3: parsing published USF (`pt1_`) emits zero spurious warnings, and rejects unresolved `{ ref }` turns clearly
+  const pubUsfText = serializeTrace([{ session: twoTurnLocal }], { format: 'usf', profile: 'published' });
+  assert.deepEqual(parseTraceText(pubUsfText).report.warnings, []);
+  assert.throws(
+    () =>
+      parseTraceText(
+        JSON.stringify({
+          session: { usf: 1, id: 'delta-only', harness: { name: 'claude' }, turns: [{ ref: 'lt1_' + '0'.repeat(64) }] },
+        }),
+      ),
+    /turn reference|ref/i,
+  );
+});

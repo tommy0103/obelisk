@@ -462,6 +462,8 @@ function finalizeImportedSession(
     readonly started_by?: 'agent';
     readonly flatItems: readonly UsfItem[];
     readonly durationByLeadId: ReadonlyMap<string, number>;
+    readonly turnGroupByItemIdx?: readonly number[];
+    readonly durationByTurnGroup?: ReadonlyMap<number, number>;
   },
   warnings: string[],
 ): UsfSession {
@@ -545,24 +547,65 @@ function finalizeImportedSession(
   };
 
   const cleanMain = sanitizeItems(rawSession.flatItems, !agentStarted);
-  const drafts: { items: UsfItem[]; duration_ms?: number }[] = [];
   const isActiveUser = (it: UsfItem) => it.type === 'user' && !it.state;
 
-  for (const item of cleanMain) {
-    if (isActiveUser(item) && !(drafts.length === 1 && !drafts[0].items.some(isActiveUser))) {
-      drafts.push({ items: [] });
+  // Attempt to preserve explicit `extra.turn.id` groupings when provided and valid under USF v1.
+  let drafts: { items: UsfItem[]; duration_ms?: number }[] | null = null;
+  if (
+    rawSession.turnGroupByItemIdx
+    && rawSession.turnGroupByItemIdx.length === cleanMain.length
+    && cleanMain.length > 0
+  ) {
+    const candidateGroups: { groupId: number; items: UsfItem[]; duration_ms?: number }[] = [];
+    for (let i = 0; i < cleanMain.length; i++) {
+      const gid = rawSession.turnGroupByItemIdx[i];
+      if (candidateGroups.length === 0 || candidateGroups[candidateGroups.length - 1].groupId !== gid) {
+        const dur = rawSession.durationByTurnGroup?.get(gid);
+        candidateGroups.push({
+          groupId: gid,
+          items: [cleanMain[i]],
+          ...(dur !== undefined ? { duration_ms: dur } : {}),
+        });
+      } else {
+        candidateGroups[candidateGroups.length - 1].items.push(cleanMain[i]);
+      }
     }
-    if (drafts.length === 0) drafts.push({ items: [] });
-    drafts[drafts.length - 1].items.push(item);
+    const validGrouping = candidateGroups.every((grp, tIdx) => {
+      const activeIdxs = grp.items
+        .map((it, idx) => (isActiveUser(it) ? idx : -1))
+        .filter((idx) => idx >= 0);
+      if (activeIdxs.length > 1) return false;
+      if (tIdx > 0 && activeIdxs[0] !== 0) return false;
+      return true;
+    });
+    if (validGrouping) {
+      drafts = candidateGroups.map(({ items: grpItems, duration_ms }) => ({
+        items: grpItems,
+        ...(duration_ms !== undefined ? { duration_ms } : {}),
+      }));
+    }
+  }
+
+  if (drafts === null) {
+    drafts = [];
+    for (const item of cleanMain) {
+      if (isActiveUser(item) && !(drafts.length === 1 && !drafts[0].items.some(isActiveUser))) {
+        drafts.push({ items: [] });
+      }
+      if (drafts.length === 0) drafts.push({ items: [] });
+      drafts[drafts.length - 1].items.push(item);
+    }
   }
 
   const turns: UsfTurn[] = drafts.map((draft) => {
-    let dur: number | undefined;
-    for (const it of draft.items) {
-      const d = rawSession.durationByLeadId.get(it.id);
-      if (d !== undefined) {
-        dur = d;
-        break;
+    let dur = draft.duration_ms;
+    if (dur === undefined) {
+      for (const it of draft.items) {
+        const d = rawSession.durationByLeadId.get(it.id);
+        if (d !== undefined) {
+          dur = d;
+          break;
+        }
       }
     }
     const turnBody = dur !== undefined ? { duration_ms: dur, items: draft.items } : { items: draft.items };
@@ -642,9 +685,10 @@ function buildAtifTrajectoryFromItems(params: {
   readonly profile: UsfProfile;
   readonly rootExtra?: Record<string, unknown>;
   readonly usedTrajectoryIds: Set<string>;
+  readonly rootSubagentTrajectories: AtifTrajectory[];
+  readonly isRoot: boolean;
 }): AtifTrajectory | null {
   const steps: AtifStep[] = [];
-  const subagentTrajectories: AtifTrajectory[] = [];
 
   let totalPromptTokens = 0;
   let hasPromptTokens = false;
@@ -664,9 +708,11 @@ function buildAtifTrajectoryFromItems(params: {
       profile: params.profile,
       rootExtra: { usf_agent_run: serializeAgentMeta(agentRun) },
       usedTrajectoryIds: params.usedTrajectoryIds,
+      rootSubagentTrajectories: params.rootSubagentTrajectories,
+      isRoot: false,
     });
     if (subTraj === null) return null;
-    subagentTrajectories.push(subTraj);
+    params.rootSubagentTrajectories.push(subTraj);
     return trajId;
   };
 
@@ -959,7 +1005,9 @@ function buildAtifTrajectoryFromItems(params: {
       ...(primaryModel ? { model_name: primaryModel } : {}),
     },
     steps,
-    ...(subagentTrajectories.length > 0 ? { subagent_trajectories: subagentTrajectories } : {}),
+    ...(params.isRoot && params.rootSubagentTrajectories.length > 0
+      ? { subagent_trajectories: params.rootSubagentTrajectories }
+      : {}),
     final_metrics: {
       ...(hasPromptTokens ? { total_prompt_tokens: totalPromptTokens } : {}),
       ...(hasCachedTokens ? { total_cached_tokens: totalCachedTokens } : {}),
@@ -983,6 +1031,7 @@ export function toAtif(input: UsfEnvelope | UsfSession, options: TraceExportOpti
   if (profile === 'local' && origin) rootExtra.origin = origin;
 
   const usedTrajectoryIds = new Set<string>();
+  const rootSubagentTrajectories: AtifTrajectory[] = [];
   const trajectory = buildAtifTrajectoryFromItems({
     sessionId: session.id,
     harnessName: session.harness.name,
@@ -991,6 +1040,8 @@ export function toAtif(input: UsfEnvelope | UsfSession, options: TraceExportOpti
     profile,
     rootExtra,
     usedTrajectoryIds,
+    rootSubagentTrajectories,
+    isRoot: true,
   });
 
   if (trajectory === null) {
@@ -1055,14 +1106,28 @@ interface MutableToolCallEntry {
   noResultFlag: boolean;
 }
 
+function isAtifMessageEmpty(raw: unknown): boolean {
+  if (raw === undefined || raw === '') return true;
+  if (Array.isArray(raw)) {
+    return raw.every(
+      (part) => isPlainObject(part) && part.type === 'text' && (part.text === undefined || part.text === ''),
+    );
+  }
+  return false;
+}
+
 function parseAtifTrajectoryItems(
   traj: Record<string, unknown>,
   warnings: string[],
   dropped: Set<string>,
   isRoot: boolean,
+  sharedSubTrajMap?: Map<string, Record<string, unknown>>,
+  sharedClaimedSubIds?: Set<string>,
 ): {
   readonly items: UsfItem[];
   readonly durationByLeadId: Map<string, number>;
+  readonly turnGroupByItemIdx: number[];
+  readonly durationByTurnGroup: Map<number, number>;
 } {
   for (const k of Object.keys(traj)) {
     if (!KNOWN_ATIF_ROOT_KEYS.has(k)) dropped.add(isRoot ? k : `subagent_trajectories[].${k}`);
@@ -1086,20 +1151,28 @@ function parseAtifTrajectoryItems(
     }
   }
 
-  const subTrajMap = new Map<string, Record<string, unknown>>();
+  const subTrajMap = sharedSubTrajMap ?? new Map<string, Record<string, unknown>>();
   if (Array.isArray(traj.subagent_trajectories)) {
-    for (const sub of traj.subagent_trajectories) {
-      if (isPlainObject(sub)) {
-        const subId = typeof sub.trajectory_id === 'string' && sub.trajectory_id
-          ? sub.trajectory_id
-          : typeof sub.session_id === 'string' && sub.session_id
-            ? sub.session_id
-            : `sub_${subTrajMap.size + 1}`;
-        subTrajMap.set(subId, sub);
+    for (let sIdx = 0; sIdx < traj.subagent_trajectories.length; sIdx++) {
+      const sub = traj.subagent_trajectories[sIdx];
+      if (!isPlainObject(sub)) {
+        throw new Error(`Invalid ATIF subagent_trajectories[${sIdx}]: expected JSON object`);
       }
+      if (!isPlainObject(sub.agent) || typeof sub.agent.name !== 'string' || !sub.agent.name.trim()) {
+        throw new Error(`Invalid ATIF subagent_trajectories[${sIdx}]: "agent.name" must be a non-empty string`);
+      }
+      if (!Array.isArray(sub.steps) || sub.steps.length === 0) {
+        throw new Error(`Invalid ATIF subagent_trajectories[${sIdx}]: "steps" must be a non-empty array`);
+      }
+      const subId = typeof sub.trajectory_id === 'string' && sub.trajectory_id
+        ? sub.trajectory_id
+        : typeof sub.session_id === 'string' && sub.session_id
+          ? sub.session_id
+          : `sub_${subTrajMap.size + 1}`;
+      subTrajMap.set(subId, sub);
     }
   }
-  const claimedSubIds = new Set<string>();
+  const claimedSubIds = sharedClaimedSubIds ?? new Set<string>();
 
   const buildSubAgentRun = (trajId: string): UsfAgentRun | null => {
     const subDoc = subTrajMap.get(trajId);
@@ -1108,7 +1181,7 @@ function parseAtifTrajectoryItems(
       return null;
     }
     claimedSubIds.add(trajId);
-    const parsedSub = parseAtifTrajectoryItems(subDoc, warnings, dropped, false);
+    const parsedSub = parseAtifTrajectoryItems(subDoc, warnings, dropped, false, subTrajMap, claimedSubIds);
     const subAgent = isPlainObject(subDoc.agent) ? subDoc.agent : {};
     const subExtra = isPlainObject(subDoc.extra) && isPlainObject(subDoc.extra.usf_agent_run)
       ? subDoc.extra.usf_agent_run
@@ -1160,8 +1233,72 @@ function parseAtifTrajectoryItems(
   const steps = Array.isArray(traj.steps) ? traj.steps : [];
   const items: UsfItem[] = [];
   const durationByLeadId = new Map<string, number>();
+  const turnGroupByItemIdx: number[] = [];
+  const durationByTurnGroup = new Map<number, number>();
+  let currentTurnGroup = 0;
+  let lastExplicitTurnKey: string | null = null;
+  let hasExplicitTurnGroups = false;
   const recordedTurnIds = new Set<string>();
   const pendingCalls = new Map<string, MutableToolCallEntry>();
+
+  const pushItem = (item: UsfItem) => {
+    items.push(item);
+    turnGroupByItemIdx.push(currentTurnGroup);
+  };
+
+  const stitchOrEmitObservations = (
+    obsResults: readonly Record<string, unknown>[],
+    at: string | undefined,
+    state: UsfState | undefined,
+    itemIdPrefix: string,
+  ) => {
+    for (let u = 0; u < obsResults.length; u++) {
+      const res = obsResults[u];
+      const callId = typeof res.source_call_id === 'string' ? res.source_call_id : '';
+      const target = callId ? pendingCalls.get(callId) : undefined;
+      if (target && target.part.result === undefined) {
+        target.part.result = {
+          ...(at ? { at } : {}),
+          content: fromAtifContent(res.content, warnings),
+        };
+        if (Array.isArray(res.subagent_trajectory_ref)) {
+          const subRuns: UsfRun[] = [...(target.part.runs ?? [])];
+          for (const ref of res.subagent_trajectory_ref) {
+            if (isPlainObject(ref) && typeof ref.trajectory_id === 'string' && !claimedSubIds.has(ref.trajectory_id)) {
+              const sub = buildSubAgentRun(ref.trajectory_id);
+              if (sub) subRuns.push(sub);
+            }
+          }
+          if (subRuns.length > 0) target.part.runs = subRuns;
+        }
+      } else {
+        const orphanId = callId || `${itemIdPrefix}_obs_${u + 1}`;
+        pushItem({
+          type: 'tool_result',
+          id: orphanId,
+          ...(at ? { at } : {}),
+          ...(state ? { state } : {}),
+          content: fromAtifContent(res.content, warnings),
+        });
+        if (Array.isArray(res.subagent_trajectory_ref)) {
+          for (const ref of res.subagent_trajectory_ref) {
+            if (isPlainObject(ref) && typeof ref.trajectory_id === 'string' && !claimedSubIds.has(ref.trajectory_id)) {
+              const sub = buildSubAgentRun(ref.trajectory_id);
+              if (sub) {
+                pushItem({
+                  type: 'run',
+                  id: `run_${ref.trajectory_id}`,
+                  ...(at ? { at } : {}),
+                  ...(state ? { state } : {}),
+                  run: sub,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  };
 
   for (let idx = 0; idx < steps.length; idx++) {
     const rawStep = steps[idx];
@@ -1193,19 +1330,29 @@ function parseAtifTrajectoryItems(
       && (extra.parent === null || typeof extra.parent === 'string');
     const parent = hasExplicitParent ? (extra.parent as string | null) : undefined;
 
-    if (isPlainObject(extra.turn) && typeof extra.turn.id === 'string' && !recordedTurnIds.has(extra.turn.id)) {
-      recordedTurnIds.add(extra.turn.id);
+    if (isPlainObject(extra.turn) && typeof extra.turn.id === 'string') {
+      hasExplicitTurnGroups = true;
+      if (lastExplicitTurnKey === null) {
+        lastExplicitTurnKey = extra.turn.id;
+      } else if (extra.turn.id !== lastExplicitTurnKey) {
+        currentTurnGroup++;
+        lastExplicitTurnKey = extra.turn.id;
+      }
       const dur = nonNegSafeInt(extra.turn.duration_ms);
-      if (dur !== undefined) durationByLeadId.set(itemId, dur);
+      if (dur !== undefined && !durationByTurnGroup.has(currentTurnGroup)) {
+        durationByTurnGroup.set(currentTurnGroup, dur);
+      }
+      if (!recordedTurnIds.has(extra.turn.id)) {
+        recordedTurnIds.add(extra.turn.id);
+        if (dur !== undefined) durationByLeadId.set(itemId, dur);
+      }
     }
 
     const source = rawStep.source;
     const obsResults = isPlainObject(rawStep.observation) && Array.isArray(rawStep.observation.results)
       ? rawStep.observation.results.filter(isPlainObject)
       : [];
-    const msgEmpty = rawStep.message === undefined
-      || rawStep.message === ''
-      || (Array.isArray(rawStep.message) && rawStep.message.length === 0);
+    const msgEmpty = isAtifMessageEmpty(rawStep.message);
 
     // 1. Detached `UsfRunItem` bridge step round-trip
     if (isPlainObject(extra.detached_run)) {
@@ -1226,7 +1373,7 @@ function parseAtifTrajectoryItems(
           ...(state ? { state } : {}),
           run,
         };
-        items.push(runItem);
+        pushItem(runItem);
         continue;
       }
     }
@@ -1247,7 +1394,7 @@ function parseAtifTrajectoryItems(
         ...(typeof orMeta.file === 'string' && orMeta.file ? { file: orMeta.file } : {}),
         content: fromAtifContent(res0.content, warnings),
       };
-      items.push(orphan);
+      pushItem(orphan);
       continue;
     }
 
@@ -1264,57 +1411,21 @@ function parseAtifTrajectoryItems(
         ...(usage ? { usage } : {}),
         content: fromAtifContent(rawStep.message, warnings),
       };
-      items.push(sumItem);
+      pushItem(sumItem);
       continue;
     }
 
-    // 4. Cross-step Harbor observation stitching:
-    // Native Harbor trajectories often emit `source: "system"` (or `"user"`) steps with empty
-    // `message` carrying `observation.results` for tool_calls emitted in the preceding agent step.
+    // 4. Cross-step Harbor observation stitching when message is empty:
     if ((source === 'system' || source === 'user') && msgEmpty && obsResults.length > 0 && !extra.system_kind) {
-      const unstitched: Record<string, unknown>[] = [];
-      for (const res of obsResults) {
-        const callId = typeof res.source_call_id === 'string' ? res.source_call_id : '';
-        const target = callId ? pendingCalls.get(callId) : undefined;
-        if (target && target.part.result === undefined) {
-          target.part.result = {
-            ...(at ? { at } : {}),
-            content: fromAtifContent(res.content, warnings),
-          };
-          if (Array.isArray(res.subagent_trajectory_ref)) {
-            const subRuns: UsfRun[] = [...(target.part.runs ?? [])];
-            for (const ref of res.subagent_trajectory_ref) {
-              if (isPlainObject(ref) && typeof ref.trajectory_id === 'string') {
-                const sub = buildSubAgentRun(ref.trajectory_id);
-                if (sub) subRuns.push(sub);
-              }
-            }
-            if (subRuns.length > 0) target.part.runs = subRuns;
-          }
-        } else {
-          unstitched.push(res);
-        }
-      }
-      if (unstitched.length === 0) {
-        continue;
-      }
-      for (let u = 0; u < unstitched.length; u++) {
-        const res = unstitched[u];
-        const orphanId = typeof res.source_call_id === 'string' && res.source_call_id
-          ? res.source_call_id
-          : `${itemId}_obs_${u + 1}`;
-        items.push({
-          type: 'tool_result',
-          id: orphanId,
-          ...(at ? { at } : {}),
-          ...(state ? { state } : {}),
-          content: fromAtifContent(res.content, warnings),
-        });
-      }
+      stitchOrEmitObservations(obsResults, at, state, itemId);
       continue;
     }
 
     if (source === 'user') {
+      // An active user submission opens a new USF turn; prior turn's unanswered calls do not stitch across turns.
+      if (!state) {
+        pendingCalls.clear();
+      }
       const userItem: UsfUserItem = {
         type: 'user',
         id: itemId,
@@ -1324,7 +1435,10 @@ function parseAtifTrajectoryItems(
         ...(cwd ? { cwd } : {}),
         content: fromAtifContent(rawStep.message, warnings),
       };
-      items.push(userItem);
+      pushItem(userItem);
+      if (obsResults.length > 0) {
+        stitchOrEmitObservations(obsResults, at, state, itemId);
+      }
     } else if (source === 'system') {
       const rawKind = extra.system_kind;
       const sysKind: UsfSystemKind = (USF_SYSTEM_KINDS as readonly unknown[]).includes(rawKind)
@@ -1345,7 +1459,10 @@ function parseAtifTrajectoryItems(
         ...(usage ? { usage } : {}),
         content: fromAtifContent(rawStep.message, warnings),
       };
-      items.push(sysItem);
+      pushItem(sysItem);
+      if (obsResults.length > 0) {
+        stitchOrEmitObservations(obsResults, at, state, itemId);
+      }
     } else if (source === 'agent') {
       const toolMetaMap = isPlainObject(extra.tool_meta) ? extra.tool_meta : {};
       const toolResultsMetaMap = isPlainObject(extra.tool_results) ? extra.tool_results : {};
@@ -1478,7 +1595,7 @@ function parseAtifTrajectoryItems(
             if (isPlainObject(ref) && typeof ref.trajectory_id === 'string' && !claimedSubIds.has(ref.trajectory_id)) {
               const sub = buildSubAgentRun(ref.trajectory_id);
               if (sub) {
-                items.push({
+                pushItem({
                   type: 'run',
                   id: `run_${ref.trajectory_id}`,
                   ...(at ? { at } : {}),
@@ -1508,26 +1625,33 @@ function parseAtifTrajectoryItems(
         ...(usage ? { usage } : {}),
         content,
       };
-      items.push(asstItem);
+      pushItem(asstItem);
     } else {
       throw new Error(`Unsupported ATIF step source ${JSON.stringify(source)} at step_id=${String(stepNum)}`);
     }
   }
 
-  // Attach any unreferenced subagent_trajectories as detached UsfRunItems so nothing is lost
-  for (const [subId] of subTrajMap) {
-    if (claimedSubIds.has(subId)) continue;
-    const sub = buildSubAgentRun(subId);
-    if (sub) {
-      items.push({
-        type: 'run',
-        id: `detached_${subId}`,
-        run: sub,
-      });
+  // Only the root trajectory attaches remaining unreferenced subagent_trajectories as detached UsfRunItems
+  if (isRoot) {
+    for (const [subId] of subTrajMap) {
+      if (claimedSubIds.has(subId)) continue;
+      const sub = buildSubAgentRun(subId);
+      if (sub) {
+        pushItem({
+          type: 'run',
+          id: `detached_${subId}`,
+          run: sub,
+        });
+      }
     }
   }
 
-  return { items, durationByLeadId };
+  return {
+    items,
+    durationByLeadId,
+    turnGroupByItemIdx: hasExplicitTurnGroups ? turnGroupByItemIdx : [],
+    durationByTurnGroup,
+  };
 }
 
 /** Import a Harbor `ATIF-v1.x` JSON object into a validated local `UsfEnvelope`. */
@@ -1573,6 +1697,8 @@ export function fromAtif(doc: unknown): { readonly envelope: UsfEnvelope; readon
       ...(startedBy ? { started_by: startedBy } : {}),
       flatItems: parsed.items,
       durationByLeadId: parsed.durationByLeadId,
+      ...(parsed.turnGroupByItemIdx.length > 0 ? { turnGroupByItemIdx: parsed.turnGroupByItemIdx } : {}),
+      ...(parsed.durationByTurnGroup.size > 0 ? { durationByTurnGroup: parsed.durationByTurnGroup } : {}),
     },
     warnings,
   );
@@ -2237,14 +2363,9 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
 
     const flatItems = stsMessagesToUsfItems(params.messages, params.subtraces, warnings, dropped);
 
-    let sessionId: string;
-    if (h && typeof (h.id ?? h.session_id) === 'string' && String(h.id ?? h.session_id).trim()) {
-      sessionId = String(h.id ?? h.session_id).trim();
-    } else {
-      const seedMaterial = flatItems.length > 0 ? canonicalizeUsfJson(flatItems[0]) : canonicalizeUsfJson(params.messages);
-      sessionId = `sts-${sha256Hex(seedMaterial).slice(0, 12)}`;
-      warnings.push(`STS stream omitted session header; synthesized deterministic session id "${sessionId}"`);
-    }
+    const explicitSessionId = h && typeof (h.id ?? h.session_id) === 'string' && String(h.id ?? h.session_id).trim()
+      ? String(h.id ?? h.session_id).trim()
+      : null;
 
     const harnessName = h && typeof h.harness === 'string' && h.harness.trim()
       ? h.harness.trim()
@@ -2268,9 +2389,9 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
     }
     const origin = h ? sanitizeOrigin(h.origin) : undefined;
 
-    const session = finalizeImportedSession(
+    const draftSession = finalizeImportedSession(
       {
-        id: sessionId,
+        id: explicitSessionId ?? '__sts_pending__',
         harness: {
           name: harnessName,
           ...(harnessVersion ? { version: harnessVersion } : {}),
@@ -2282,6 +2403,18 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
       },
       warnings,
     );
+
+    let session: UsfSession;
+    if (explicitSessionId !== null) {
+      session = draftSession;
+    } else {
+      const turn0Hash12 = draftSession.turns.length > 0
+        ? draftSession.turns[0].id.slice(4, 16)
+        : sha256Hex(canonicalizeUsfJson(params.messages)).slice(0, 12);
+      const synthesizedId = `sts-${turn0Hash12}`;
+      warnings.push(`STS stream omitted session header; synthesized deterministic session id "${synthesizedId}"`);
+      session = { ...draftSession, id: synthesizedId };
+    }
 
     const problems = validateUsf(session, { profile: 'local', verifyTurnIds: true });
     if (problems.length > 0) {
@@ -2448,7 +2581,7 @@ export function detectTraceFormat(text: string, _filenameHint?: string): UsfTrac
   );
 }
 
-function parseUsfObject(raw: unknown, warnings: string[]): UsfEnvelope {
+function parseUsfObject(raw: unknown): UsfEnvelope {
   if (!isPlainObject(raw)) {
     throw new Error('Invalid USF input: expected JSON object');
   }
@@ -2466,9 +2599,16 @@ function parseUsfObject(raw: unknown, warnings: string[]): UsfEnvelope {
     throw new Error('Invalid USF input: expected UsfEnvelope or UsfSession with usf === 1');
   }
 
-  // Detect whether input is a `published` (`pt1_`) or `local` (`lt1_`) session, validate it,
-  // and normalize `pt1_` turn IDs to `lt1_` if needed so in-DB storage stays uniform.
   const turnsArr = Array.isArray(rawSession.turns) ? rawSession.turns : [];
+  for (let i = 0; i < turnsArr.length; i++) {
+    const t = turnsArr[i];
+    if (isPlainObject(t) && typeof t.ref === 'string' && !Object.hasOwn(t, 'items')) {
+      throw new Error(
+        `Cannot parse USF session "${String(rawSession.id ?? '')}" with unresolved delta turn reference "${t.ref}" at turns[${i}]`,
+      );
+    }
+  }
+
   const isPublished = turnsArr.length > 0
     && turnsArr.every((t) => isPlainObject(t) && typeof t.id === 'string' && t.id.startsWith('pt1_'));
   const checkProfile: UsfProfile = isPublished ? 'published' : 'local';
@@ -2488,10 +2628,6 @@ function parseUsfObject(raw: unknown, warnings: string[]): UsfEnvelope {
       }
     : typedSession;
 
-  if (isPublished) {
-    warnings.push(`Normalized published pt1_ turn digests to local lt1_ digests for session "${typedSession.id}"`);
-  }
-
   return {
     ...(origin ? { origin } : {}),
     ...(workspace ? { workspace } : {}),
@@ -2502,10 +2638,8 @@ function parseUsfObject(raw: unknown, warnings: string[]): UsfEnvelope {
 function parseUsfText(text: string): ParsedExternalTraces {
   const trimmed = text.trim();
   if (!trimmed) throw new Error('Cannot parse empty USF input');
-  const warnings: string[] = [];
   const envelopes: UsfEnvelope[] = [];
 
-  // Single JSON object or JSONL of UsfEnvelope / UsfSession objects
   let parsedSingle: unknown;
   let isSingle: boolean;
   try {
@@ -2516,7 +2650,7 @@ function parseUsfText(text: string): ParsedExternalTraces {
   }
 
   if (isSingle) {
-    envelopes.push(parseUsfObject(parsedSingle, warnings));
+    envelopes.push(parseUsfObject(parsedSingle));
   } else {
     const lines = trimmed.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
@@ -2530,7 +2664,7 @@ function parseUsfText(text: string): ParsedExternalTraces {
           cause: err,
         });
       }
-      envelopes.push(parseUsfObject(obj, warnings));
+      envelopes.push(parseUsfObject(obj));
     }
   }
 
@@ -2538,7 +2672,7 @@ function parseUsfText(text: string): ParsedExternalTraces {
     envelopes,
     report: {
       format: 'usf',
-      warnings,
+      warnings: [],
       droppedFields: [],
     },
   };

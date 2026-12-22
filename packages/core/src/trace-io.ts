@@ -9,9 +9,11 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { DB_PATH, openDb, openReadDb, openWriterLeaseDb } from './db.ts';
+import { backfillSessionTitles } from './index-finalize.ts';
 import { buildIndex } from './indexer.ts';
 import { withTextLimit } from './parsing.ts';
 import { getSessionStorageMode, persistUsf } from './persist-usf.ts';
+import { readProviderSessionProvenance, storedRawCursor } from './provider-indexing.ts';
 import {
   createConfiguredBuiltinProviderRuntime,
   readPersistedProviderSettings,
@@ -22,6 +24,7 @@ import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts
 import type { ProviderRegistry } from './providers/registry.ts';
 import type { TranscriptRecord } from './providers/types.ts';
 import type { SqliteDb, SqliteRow } from './sqlite-types.ts';
+import { nodeSqliteTransactionAdapter } from './tx.ts';
 import { assembleUsf } from './usf.ts';
 import { decodeUsfTurnPayload, type UsfCompressionCodec } from './usf-codec.ts';
 import { computeUsfTurnId, sha256Hex } from './usf-hash.ts';
@@ -36,13 +39,15 @@ import {
   validateUsf,
   type UsfEnvelope,
   type UsfOrigin,
+  type UsfSession,
   type UsfTurn,
   type UsfWorkspace,
 } from './usf-model.ts';
+import { runRetryableWriteTransaction } from './write-coordinator.ts';
 import { acquireWriterLease, writerLockPathFor } from './writer-lease.ts';
 
 const APP_HEARTBEAT_FRESH_MS = 60_000;
-const WINDOWS_RESERVED_NAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const WINDOWS_RESERVED_NAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)/i;
 
 export interface TraceSessionFilter {
   readonly sessionIds?: readonly string[];
@@ -158,7 +163,14 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
     }
   }
 
+  const sessionColumns = new Set(
+    db.prepare('PRAGMA table_info(sessions)').all().map((c) => String(c.name)),
+  );
+  const colExpr = (name: string) => (sessionColumns.has(name) ? `s.${name}` : `NULL AS ${name}`);
+  const sourceExpr = sessionColumns.has('source') ? "COALESCE(s.source, 'claude')" : "'claude'";
+
   if (filter.projectPath !== undefined) {
+    if (!sessionColumns.has('project_path')) return [];
     const candidates = new Set<string>([filter.projectPath]);
     const norm = normalizeUsfCwd(filter.projectPath);
     if (norm) candidates.add(norm);
@@ -175,8 +187,8 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
     params.push(...list);
   }
 
-  if (filter.source !== undefined) {
-    clauses.push("COALESCE(s.source, 'claude') = ?");
+  if (filter.source !== undefined && filter.source !== 'all') {
+    clauses.push(`${sourceExpr} = ?`);
     params.push(filter.source);
   }
 
@@ -193,19 +205,19 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
   let sql = `
     SELECT
       s.id,
-      s.title,
-      s.project,
-      s.project_path,
-      s.started_at,
-      s.ended_at,
-      s.git_branch,
-      s.version,
-      s.jsonl_path,
-      COALESCE(s.source, 'claude') AS source,
-      s.started_by,
-      s.machine_id,
-      s.machine_name,
-      s.repo
+      ${colExpr('title')},
+      ${colExpr('project')},
+      ${colExpr('project_path')},
+      ${colExpr('started_at')},
+      ${colExpr('ended_at')},
+      ${colExpr('git_branch')},
+      ${colExpr('version')},
+      ${colExpr('jsonl_path')},
+      ${sourceExpr} AS source,
+      ${colExpr('started_by')},
+      ${colExpr('machine_id')},
+      ${colExpr('machine_name')},
+      ${colExpr('repo')}
     FROM sessions s
     WHERE ${clauses.join(' AND ')}
     ORDER BY COALESCE(s.started_at, s.ended_at) ASC, s.id ASC
@@ -373,6 +385,7 @@ export function exportIndexedSessionsAsUsf(
 
   if (externalBySource.size > 0) {
     const registry = options.providerRegistry ?? createDefaultProviderRegistry();
+    const allProvenance = readProviderSessionProvenance(db);
     for (const [source, group] of externalBySource) {
       const provider = registry.get(source);
       if (!provider) {
@@ -381,6 +394,10 @@ export function exportIndexedSessionsAsUsf(
           `Cannot export session "${first.id}" losslessly: source artifact "${first.jsonl_path ?? 'unknown'}" is unavailable and lossless turns are not stored in obelisk.sqlite`,
         );
       }
+
+      const indexedSessions = allProvenance
+        .filter((entry) => entry.source === source)
+        .map(({ sessionId, jsonlPath, memberSessionIds }) => ({ sessionId, jsonlPath, memberSessionIds }));
 
       const neededIds = collectTransitiveChildAgentIds(
         db,
@@ -392,7 +409,14 @@ export function exportIndexedSessionsAsUsf(
 
       let units;
       try {
-        units = provider.discover({ lastCursor: () => null });
+        units = provider.discover({
+          force: true,
+          readMode: 'strict',
+          snapshotRequired: true,
+          lastCursor: () => null,
+          previousCursor: (key) => storedRawCursor(db, key),
+          indexedSessions: () => indexedSessions,
+        });
       } catch (err) {
         const first = group[0];
         throw new Error(
@@ -409,21 +433,41 @@ export function exportIndexedSessionsAsUsf(
             || neededPaths.has(u.key)),
       );
 
-      const records: TranscriptRecord[] = withTextLimit(Infinity, () => {
+      const recordsByUnit = new Map<typeof matchedUnits[number], TranscriptRecord[]>();
+      const allRecords: TranscriptRecord[] = withTextLimit(Infinity, () => {
         const collected: TranscriptRecord[] = [];
         for (const unit of matchedUnits) {
-          for (const rec of provider.parse(unit, null)) {
-            collected.push(rec);
-          }
+          const unitRecords = [...provider.parse(unit, null)];
+          recordsByUnit.set(unit, unitRecords);
+          for (const rec of unitRecords) collected.push(rec);
         }
         return collected;
       });
 
-      const assembled = assembleUsf(records);
+      const assembled = assembleUsf(allRecords);
       const assembledById = new Map(assembled.sessions.map((s) => [s.session.id, s]));
 
       for (const row of group) {
-        const hit = assembledById.get(row.id);
+        let hit = assembledById.get(row.id);
+        // When both a parent session and its standalone child subagent session are explicitly
+        // requested together (`--session-id <parent> --session-id <child>`), batch `assembleUsf`
+        // embeds `<child>` inside `<parent>`. Re-assemble `<child>`'s subtree standalone.
+        if (!hit) {
+          const rowSubtreeIds = collectTransitiveChildAgentIds(db, [row.id]);
+          const singleRecords: TranscriptRecord[] = [];
+          for (const [u, unitRecs] of recordsByUnit) {
+            if (
+              rowSubtreeIds.has(u.sessionId)
+              || (u.agentId != null && rowSubtreeIds.has(u.agentId))
+              || (row.jsonl_path != null && u.key === row.jsonl_path)
+            ) {
+              for (const rec of unitRecs) singleRecords.push(rec);
+            }
+          }
+          if (singleRecords.length > 0) {
+            hit = assembleUsf(singleRecords).sessions.find((s) => s.session.id === row.id);
+          }
+        }
         if (!hit) {
           throw new Error(
             `Cannot export session "${row.id}" losslessly: source artifact "${row.jsonl_path ?? 'unknown'}" is unavailable and lossless turns are not stored in obelisk.sqlite`,
@@ -529,6 +573,44 @@ export function importExternalTraceIntoDb(
   });
   const report: TraceImportReport = parsed.report;
 
+  // Validate and normalize every envelope up front before acquiring locks or mutating SQLite
+  const preparedEnvelopes: {
+    readonly origin: UsfOrigin;
+    readonly workspace?: UsfWorkspace;
+    readonly session: UsfSession;
+  }[] = parsed.envelopes.map((env) => {
+    const concreteTurns: UsfTurn[] = env.session.turns.map((t, idx) => {
+      if ('ref' in t && !('items' in t)) {
+        throw new Error(
+          `Cannot import delta turn reference "${t.ref}" at turns[${idx}] in session "${env.session.id}" without full turn items`,
+        );
+      }
+      const ct = t as UsfTurn;
+      const expectedId = computeUsfTurnId(ct, 'local');
+      return ct.id === expectedId ? ct : { ...ct, id: expectedId };
+    });
+    const normalizedSession: UsfSession = {
+      ...env.session,
+      turns: concreteTurns,
+    };
+    const problems = validateUsf(normalizedSession, { profile: 'local', verifyTurnIds: true });
+    if (problems.length > 0) {
+      throw new Error(`Invalid USF v1 session "${normalizedSession.id}": ${problems[0]}`);
+    }
+    const effectiveMachineId = options.machineId ?? env.origin?.machine_id ?? 'imported';
+    const effectiveMachineName = options.machineName ?? env.origin?.machine_name;
+    const origin: UsfOrigin = {
+      machine_id: effectiveMachineId,
+      ...(effectiveMachineName ? { machine_name: effectiveMachineName } : {}),
+      ...(env.origin?.source_ref ? { source_ref: env.origin.source_ref } : {}),
+    };
+    return {
+      origin,
+      ...(env.workspace ? { workspace: env.workspace } : {}),
+      session: normalizedSession,
+    };
+  });
+
   assertDaemonNotOwningWritesReadOnly(DB_PATH);
 
   const lease = acquireWriterLease({
@@ -546,70 +628,42 @@ export function importExternalTraceIntoDb(
     assertDaemonNotOwningWritesReadOnly(DB_PATH);
     const db = openDb();
     try {
-      const importedSessions: string[] = [];
-      let turnsWritten = 0;
-      let turnsReused = 0;
+      const txDb = nodeSqliteTransactionAdapter(db);
+      return runRetryableWriteTransaction(
+        txDb,
+        () => {
+          const importedSessions: string[] = [];
+          let turnsWritten = 0;
+          let turnsReused = 0;
 
-      for (const env of parsed.envelopes) {
-        const concreteTurns: UsfTurn[] = env.session.turns.map((t, idx) => {
-          if ('ref' in t && !('items' in t)) {
-            throw new Error(
-              `Cannot import delta turn reference "${t.ref}" at turns[${idx}] in session "${env.session.id}" without full turn items`,
-            );
+          for (const prepared of preparedEnvelopes) {
+            const res = persistUsf(db, prepared, { storeTurns: true });
+            if (!res.ok) {
+              throw new Error(
+                `Failed to persist imported session "${prepared.session.id}": missing turn refs ${res.missingTurnRefs.join(', ')}`,
+              );
+            }
+            importedSessions.push(res.sessionId);
+            turnsWritten += res.turnsWritten;
+            turnsReused += res.turnsReused;
           }
-          const ct = t as UsfTurn;
-          const expectedId = computeUsfTurnId(ct, 'local');
-          return ct.id === expectedId ? ct : { ...ct, id: expectedId };
-        });
 
-        const normalizedSession = {
-          ...env.session,
-          turns: concreteTurns,
-        };
-        const problems = validateUsf(normalizedSession, { profile: 'local', verifyTurnIds: true });
-        if (problems.length > 0) {
-          throw new Error(`Invalid USF v1 session "${normalizedSession.id}": ${problems[0]}`);
-        }
+          // Derive fallback titles from the first visible user prompt for untitled external traces (e.g. Harbor ATIF)
+          backfillSessionTitles(db);
 
-        const effectiveMachineId = options.machineId
-          ?? env.origin?.machine_id
-          ?? 'imported';
-        const effectiveMachineName = options.machineName ?? env.origin?.machine_name;
-        const origin: UsfOrigin = {
-          machine_id: effectiveMachineId,
-          ...(effectiveMachineName ? { machine_name: effectiveMachineName } : {}),
-          ...(env.origin?.source_ref ? { source_ref: env.origin.source_ref } : {}),
-        };
-
-        const res = persistUsf(
-          db,
-          {
-            origin,
-            ...(env.workspace ? { workspace: env.workspace } : {}),
-            session: normalizedSession,
-          },
-          { storeTurns: true },
-        );
-        if (!res.ok) {
-          throw new Error(
-            `Failed to persist imported session "${normalizedSession.id}": missing turn refs ${res.missingTurnRefs.join(', ')}`,
-          );
-        }
-        importedSessions.push(res.sessionId);
-        turnsWritten += res.turnsWritten;
-        turnsReused += res.turnsReused;
-      }
-
-      return {
-        ok: true,
-        db: DB_PATH,
-        format: report.format,
-        importedSessions,
-        turnsWritten,
-        turnsReused,
-        warnings: report.warnings,
-        droppedFields: report.droppedFields,
-      };
+          return {
+            ok: true as const,
+            db: DB_PATH,
+            format: report.format,
+            importedSessions,
+            turnsWritten,
+            turnsReused,
+            warnings: report.warnings,
+            droppedFields: report.droppedFields,
+          };
+        },
+        { label: 'trace-import' },
+      );
     } finally {
       db.close();
     }
@@ -622,14 +676,17 @@ export function importExternalTraceIntoDb(
 export function sanitizeTraceFilenameBase(sessionId: string, usedLowerNames: Set<string>): string {
   // eslint-disable-next-line no-control-regex -- intentionally strips ASCII control characters from untrusted session IDs
   let clean = sessionId.replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, '_').replace(/^[.\s]+|[.\s]+$/g, '');
+  let wasReserved = false;
   if (!clean || clean === '.' || clean === '..' || WINDOWS_RESERVED_NAME_RE.test(clean)) {
+    wasReserved = true;
     clean = `session_${clean || 'unnamed'}`;
   }
-  if (clean.length > 100) {
-    clean = clean.slice(0, 100);
+  const codePoints = [...clean];
+  if (codePoints.length > 100) {
+    clean = codePoints.slice(0, 100).join('');
   }
   const hash8 = sha256Hex(sessionId).slice(0, 8);
-  let candidate = clean !== sessionId ? `${clean}-${hash8}` : clean;
+  let candidate = wasReserved || clean !== sessionId ? `${clean}-${hash8}` : clean;
   if (usedLowerNames.has(candidate.toLowerCase())) {
     candidate = `${clean}-${hash8}`;
     let counter = 2;
