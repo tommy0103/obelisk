@@ -51,3 +51,15 @@ Session keyset pagination is deterministic on a stable snapshot; pages across
 concurrent indexing can change, so it is not a snapshot token. Bounded rows do not imply bounded scan work
 in every filtered path.
 Compatibility helpers are retained until deliberate migration/deletion work.
+
+**Amendment (2026-12-21): in-database lossless `raw()` over USF turns
+(ADR-0019).** `raw(id, opts?)` keeps its signature, pagination options,
+visibility gating (`hidden` returns `null`; `inactive` requires
+`includeInactive: true`), and `{ text, totalLength, offset, limit, hasMore, visibility } | null`
+return shape unchanged. For sessions backed by stored lossless USF turns
+(`usf_sessions.turns_stored = 1`), `raw()` resolves `messages.uuid` (including
+`:think` reasoning rows), `tool_use_id` (`tool_calls.id` /
+`tool_results.tool_use_id`), and `summaries.id` directly from compressed
+`usf_turns` blobs narrowed by `(min_at, max_at)` without touching local source
+files on disk; sessions without stored turn blobs continue falling back to
+`providerRegistry.raw()`.

@@ -48,13 +48,21 @@ test('build:core emits an importable package with its schema resource', async ()
   assert.equal(dsbotExport.createDsBotProvider().descriptor.id, 'dsbot');
 
   const usf = await import('@obelisk/core/usf');
+  const usfCodec = await import('@obelisk/core/usf-codec');
+  const persistUsfMod = await import('@obelisk/core/persist-usf');
+  assert.equal(typeof persistUsfMod.persistUsf, 'function');
+  assert.equal(typeof persistUsfMod.retractUsfSession, 'function');
+  assert.equal(typeof persistUsfMod.projectUsfRecords, 'function');
+  assert.equal(typeof usf.persistUsf, 'function');
+  assert.equal(typeof core.persistUsf, 'function');
   const assembled = usf.assembleUsf([{
     kind: 'message', uuid: 'package-usf', session_id: 'package-session', role: 'user',
     timestamp: null, text: 'hello', visibility: 'visible', source: 'test',
   }]);
-  assert.equal(assembled.sessions[0].session.turns[0].steps[0].content, 'hello');
-  assert.deepEqual(usf.validateUsf(assembled.sessions[0].session), []);
-  assert.deepEqual(usf.validateUsf(usf.publishedUsf(assembled.sessions[0].session), { profile: 'published' }), []);
+  assert.equal(assembled.sessions[0].session.turns[0].items[0].content, 'hello');
+  assert.equal(typeof usfCodec.canonicalizeUsfJson, 'function');
+  assert.deepEqual(usf.validateUsf(assembled.sessions[0].session, { verifyTurnIds: true }), []);
+  assert.deepEqual(usf.validateUsf(usf.publishedUsf(assembled.sessions[0].session), { profile: 'published', verifyTurnIds: true }), []);
 
   // Self-contained flat dist layout vendors _adaptive-watcher and rewrites relative declaration specifiers.
   assert.ok(existsSync(join(coreDist, '_adaptive-watcher', 'index.js')), 'compiled Core is missing vendored _adaptive-watcher/index.js');

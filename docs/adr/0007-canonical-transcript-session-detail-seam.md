@@ -61,3 +61,18 @@ survives a database round-trip. Codex-owned normalization now classifies hidden
 context envelopes and structurally removes image wrappers before duplicate
 reconciliation. Adding another provider does not add branches to the app's
 session-detail code.
+
+**Amendment (2026-12-21): USF v1 canonical waist and dual-tier round-trip
+invariant (ADR-0019).** When provider streams are assembled into 4-layer
+orthogonal USF v1 (`assembleUsf()` under `withTextLimit(Infinity, ...)`,
+`docs/usf-spec.md`), provider-emitted `harness_kind` values converge
+deterministically into the five orthogonal `UsfSystemKind` categories
+(`task | context | command | event | error`) while preserving explicit
+presentation markers (`item.skill` -> `content_type = 'skill_instructions'` for
+`_skillMd`, reasoning parts -> auxiliary `:think` rows for `_thinking`,
+`tool_call.skill` -> `presentation = 'skill'`, `turn.duration_ms`, and parent
+tool-call links on subagent and workflow runs). Persistence through
+`persistUsf()` separates lossless turn storage (`usf_turns`) from the
+`10,000`-char hot SQLite projection, establishing the USF waist round-trip
+invariant: `assembleSessionDetail(projectUsfRecords(envelope))` is identical to
+`assembleSessionDetail(persistedRows)` after a SQLite round-trip.

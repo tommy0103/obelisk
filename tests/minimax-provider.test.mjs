@@ -552,7 +552,7 @@ test('started_by and session filtering: no-SQLite human sessions, archived conve
   assert.equal(noSqlSession.started_by, null);
   const usf = assembleUsf(noSqlRecs);
   assert.equal(usf.sessions[0].session.turns.length, 2);
-  assert.equal(usf.sessions[0].session.turns[0].steps[0].by, 'human');
+  assert.equal(usf.sessions[0].session.turns[0].items[0].type, 'user');
 
   // 2. With SQLite: archived conversation with parent_session_id -> null; task with visibility=hidden -> agent; peek/cron/non-task hidden -> excluded
   const sqlRoot = makeTempDir('obelisk-minimax-filter-');

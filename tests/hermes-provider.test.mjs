@@ -1644,8 +1644,8 @@ test('parse() records a delegated session as a subagent link without suppressing
     assert.equal(startedBy(splitId), null, 'a compression-triggered split is still the person\'s session');
     assert.equal(startedBy(parentId), null);
     const [{ session: childUsf }] = assembleUsf(childRecords).sessions;
-    assert.deepEqual(childUsf.turns.flatMap(turn => turn.steps).map(step => [step.by, step.kind, step.content]),
-      [['harness', 'task', 'audit this'], ['agent', 'text', 'audited']]);
+    assert.deepEqual(childUsf.turns.flatMap(turn => turn.items).map(item => [item.type, item.kind ?? null, item.content]),
+      [['system', 'task', 'audit this'], ['assistant', null, 'audited']]);
     assert.equal(records(splitId).some(record => record.kind === 'subagent'), false,
       'a compression-triggered split is not a subagent');
     assert.equal(records(parentId).some(record => record.kind === 'subagent'), false);

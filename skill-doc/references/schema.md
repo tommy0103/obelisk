@@ -80,6 +80,9 @@ One row per root session.
 | `jsonl_path` | Source JSONL path |
 | `source` | Provider ID: `claude`, `codex`, `deepseek`, `kimi`, `omp`, or `pi`; DS Bot rows use `dsbot` |
 | `started_by` | `agent` when the source says a sub-agent created the session; its user messages are then tasks, not a person's prompts. NULL: not stated, or indexed before the column existed |
+| `machine_id` | Originating host identifier for multi-machine USF sessions; NULL for local direct-indexed sessions |
+| `machine_name` | Human-readable originating host name when provided by the USF envelope; otherwise NULL |
+| `repo` | Normalized repository identifier when provided by the USF workspace envelope; otherwise NULL |
 
 ### `messages`
 

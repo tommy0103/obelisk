@@ -12,9 +12,10 @@ test('canonical transcript persistence schema changes only by explicit decision'
   const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url));
   assert.equal(
     createHash('sha256').update(schema).digest('hex'),
-    // 2026-11-18: messages.harness_kind and sessions.started_by. Both are
-    // nullable additions; stored rows stay valid, so no provider replays for them.
-    '73f18a42aa43cd3504b95516f0773f8a706ed5c7c0143b2e2ec8a98a3f55c791',
+    // 2026-12-21: sessions.{machine_id,machine_name,repo} + idx_sessions_repo,
+    // and internal USF snapshot/turn tables usf_sessions and usf_turns (ADR-0019).
+    // All sessions additions are nullable; existing local rows stay valid.
+    '27440598dde009d5a75f9ca1cd522669547be834851ba1606378f565b1fe7db4',
   );
 });
 

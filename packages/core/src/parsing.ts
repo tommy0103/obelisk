@@ -5,6 +5,7 @@
 // providers can be consumed by the app (better-sqlite3 / a Node without
 // node:sqlite). Originally extracted verbatim from db/indexer; it now exposes a
 // typed seam while remaining limited to node:fs/path/os.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, normalize } from 'node:path';
@@ -66,10 +67,17 @@ function sliceText(s: string, limit: number): string {
 // The limit every adapter applies to the text it emits. TEXT_LIMIT is the default and is what
 // the Obelisk index is built with; the app and the skill docs describe indexed text by it.
 let textLimit: number = TEXT_LIMIT;
+const textLimitStorage = new AsyncLocalStorage<number>();
+
+function assertValidTextLimit(limit: number, caller: string): void {
+  if (limit !== Infinity && (!Number.isInteger(limit) || limit < 1)) {
+    throw new RangeError(`${caller}() limit must be a positive integer or Infinity`);
+  }
+}
 
 /** The limit adapters currently apply to emitted text, in UTF-16 code units. */
 function getTextLimit(): number {
-  return textLimit;
+  return textLimitStorage.getStore() ?? textLimit;
 }
 
 /**
@@ -81,17 +89,25 @@ function getTextLimit(): number {
  * keep the default.
  */
 function setTextLimit(limit: number): void {
-  if (limit !== Infinity && (!Number.isInteger(limit) || limit < 1)) {
-    throw new RangeError('setTextLimit() limit must be a positive integer or Infinity');
-  }
+  assertValidTextLimit(limit, 'setTextLimit');
   textLimit = limit;
 }
 
-function trunc(s: any, limit = textLimit): any {
+/**
+ * Run `fn` with an AsyncLocalStorage-scoped adapter text limit (e.g. `Infinity`
+ * for lossless USF extraction) without mutating process-wide `textLimit` or
+ * interfering with concurrent indexing tasks.
+ */
+function withTextLimit<T>(limit: number, fn: () => T): T {
+  assertValidTextLimit(limit, 'withTextLimit');
+  return textLimitStorage.run(limit, fn);
+}
+
+function trunc(s: any, limit = getTextLimit()): any {
   return typeof s === 'string' ? sliceText(s, limit) : s;
 }
 
-function truncJson(obj: JsonValue, limit = textLimit): string | null {
+function truncJson(obj: JsonValue, limit = getTextLimit()): string | null {
   if (obj === null || obj === undefined) return null;
   const walk = (v: JsonValue): JsonValue => {
     if (typeof v === 'string') return v.length > limit ? sliceText(v, limit) + '...[truncated]' : v;
@@ -106,7 +122,7 @@ function truncJson(obj: JsonValue, limit = textLimit): string | null {
   return JSON.stringify(walk(obj));
 }
 
-function extractText(content: JsonValue, limit = textLimit): string | null {
+function extractText(content: JsonValue, limit = getTextLimit()): string | null {
   if (typeof content === 'string') return trunc(content, limit);
   if (!Array.isArray(content)) return null;
   const parts: string[] = [];
@@ -812,7 +828,7 @@ function codexToolOutput(payload: JsonRecord): string | null {
 const TRANSCRIPT_FILE_FILTER = /\.(?:jsonl(?:\.zstd?)?|json)$/;
 
 export {
-  CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, TRANSCRIPT_FILE_FILTER, getTextLimit, setTextLimit,
+  CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, TRANSCRIPT_FILE_FILTER, getTextLimit, setTextLimit, withTextLimit, sliceText,
   trunc, truncJson, extractText, extractContentType, extractHarnessKind, extractMessageIsMeta, isSkillInstructions, filePath, isDir, readLines, readLinesIter, tryRealpath,
   isCodexCompressedPath, isCodexTranscriptPath, readZstdLines, readCodexBufferLines, readCodexLines,
   normalizeObservedCwd, projectSlugFromPath, inferProjectPath,

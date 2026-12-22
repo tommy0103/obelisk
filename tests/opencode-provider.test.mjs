@@ -791,8 +791,8 @@ test('ADR-0007 canonical transcript round-trip equals SQLite persistence assembl
   assert.equal(directDetail.session.message_count, reassembledDetail.session.message_count);
 });
 
-function indexFixture(provider) {
-  const db = new DatabaseSync(':memory:');
+function indexFixture(provider, dbPath = ':memory:') {
+  const db = new DatabaseSync(dbPath);
   db.exec(SCHEMA);
   const registry = createProviderRegistry([provider]);
   const run = (options = {}) => {
@@ -1663,8 +1663,8 @@ test('P2-10: parent classification consistency: rechecked within snapshot, and o
   // Its parent is gone, so it stands alone; the store still says a sub-agent created it.
   assert.equal(orphanRecords.find(r => r.kind === 'session').started_by, 'agent');
   assert.equal(orphanRecords.find(r => r.kind === 'message').is_meta, 0, 'and it stays searchable');
-  assert.deepEqual(assembleUsf(orphanRecords).sessions[0].session.turns.flatMap(turn => turn.steps).map(step => [step.by, step.kind, step.content]),
-    [['harness', 'task', 'orphan text']]);
+  assert.deepEqual(assembleUsf(orphanRecords).sessions[0].session.turns.flatMap(turn => turn.items).map(item => [item.type, item.kind, item.content]),
+    [['system', 'task', 'orphan text']]);
 
   // Raw lookup with freshly parsed cursor must succeed and not fail fingerprint
   const sessionId = opencodeSessionId('ses_orphan', dbPath);
@@ -1722,11 +1722,14 @@ test('review regression: v1.19.3 modern writer and legacy history coexist throug
     .run('msg_legacy', 'legacy', 1000, 1000, JSON.stringify({ role: 'user' }));
   db.prepare('INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)')
     .run('part_legacy', 'msg_legacy', 'legacy', 1000, 1000, JSON.stringify({ type: 'text', text: 'legacy prompt' }));
-  const idx = indexFixture(provider);
+  const idxPath = join(makeTempDir('opencode-coexist-'), 'index.sqlite');
+  const idx = indexFixture(provider, idxPath);
+  let readDb;
   try {
     idx.run();
     const id = opencodeSessionId('modern', path);
-    const query = createQueryApi(idx.db, { providerRegistry: createProviderRegistry([provider]) });
+    readDb = new DatabaseSync(idxPath, { readOnly: true });
+    const query = createQueryApi(readDb, { providerRegistry: createProviderRegistry([provider]) });
     const modern = query.messages({ sessionId: id });
     assert.equal(modern.messages.length, 2, 'the actual modern writer retains both messages');
     assert.equal(query.sessions({ source: 'opencode' }).length, 3);
@@ -1756,7 +1759,7 @@ test('review regression: v1.19.3 modern writer and legacy history coexist throug
     db.prepare('DELETE FROM session_message WHERE id=?').run('msg_answer');
     idx.run();
     assert.equal(query.messages({ sessionId: id }).messages.length, 1);
-  } finally { db.close(); idx.close(); }
+  } finally { readDb?.close(); db.close(); idx.close(); }
 });
 
 test('review regression: malformed payloads retain the last complete snapshot and cursor, then recover', () => {

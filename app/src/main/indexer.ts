@@ -35,11 +35,13 @@ import {
   readRecentTranscriptHints,
   readProviderIndexState,
   readProviderSessionProvenance,
+  readUsfRetainedSessions,
   writeProviderIndexMarkers,
   type ProviderIndexItem,
   type ProviderIndexResult,
   type ProviderInventoryIssue,
   type ProviderSessionProvenance,
+  type RetainedSession,
   type StoredProviderState,
 } from '../../../packages/core/src/provider-indexing.ts';
 import { runWriteTransaction, configureConnection, betterSqliteTransactionAdapter } from '../../../packages/core/src/tx.ts';
@@ -80,7 +82,11 @@ function openIndexDb({ dbPath = DEFAULT_DB_PATH, schemaPath = resolveSchemaPath(
   return db;
 }
 
-function copyPreservedDataFromDb(db: Database.Database, sourceDbPath: string): { sessions: ProviderSessionProvenance[]; indexState: ReadonlyMap<string, StoredProviderState> } {
+function copyPreservedDataFromDb(db: Database.Database, sourceDbPath: string): {
+  sessions: ProviderSessionProvenance[];
+  usfSessions: RetainedSession[];
+  indexState: ReadonlyMap<string, StoredProviderState>;
+} {
   if (!sourceDbPath || !fs.existsSync(sourceDbPath)) {
     throw new Error(`Preserved Obelisk database is unavailable: ${sourceDbPath}`);
   }
@@ -130,7 +136,8 @@ function copyPreservedDataFromDb(db: Database.Database, sourceDbPath: string): {
       throw new Error(`Preserved Obelisk sessions schema is incomplete: ${sourceDbPath}`);
     }
     const sessions = readProviderSessionProvenance(db, 'previous_obelisk');
-    return { sessions, indexState: readProviderIndexState(db, 'previous_obelisk') };
+    const usfSessions = readUsfRetainedSessions(db, 'previous_obelisk');
+    return { sessions, usfSessions, indexState: readProviderIndexState(db, 'previous_obelisk') };
   } finally {
     db.exec('DETACH DATABASE previous_obelisk');
   }
@@ -311,10 +318,12 @@ function buildIndex({
     let messageFtsTriggersDropped = false;
     try {
       let priorSessions: ProviderSessionProvenance[] | undefined;
+      let priorUsfSessions: RetainedSession[] | undefined;
       let priorIndexState: ReadonlyMap<string, StoredProviderState> | undefined;
       if (preserveDbPath && path.resolve(preserveDbPath) !== path.resolve(dbPath)) {
         const previous = copyPreservedDataFromDb(db, preserveDbPath);
         priorSessions = previous.sessions;
+        priorUsfSessions = previous.usfSessions;
         priorIndexState = previous.indexState;
       }
       const defaultHome = os.homedir();
@@ -427,6 +436,7 @@ function buildIndex({
         force,
         changedPaths,
         priorSessions,
+        priorUsfSessions,
         priorIndexState,
         readMode,
       });

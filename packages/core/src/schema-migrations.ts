@@ -21,6 +21,9 @@ const COLUMN_MIGRATIONS = [
   ['memories', 'anchors', 'TEXT'],
   ['memories', 'deleted_at', 'TEXT'],
   ['memories', 'deleted_reason', 'TEXT'],
+  ['sessions', 'machine_id', 'TEXT'],
+  ['sessions', 'machine_name', 'TEXT'],
+  ['sessions', 'repo', 'TEXT'],
 ] as const;
 
 function tableExists(db: SqliteDb, table: string): boolean {
@@ -28,6 +31,7 @@ function tableExists(db: SqliteDb, table: string): boolean {
 }
 
 export function coreSchemaNeedsMigration(db: SqliteDb): boolean {
+  if (!tableExists(db, 'usf_sessions') || !tableExists(db, 'usf_turns')) return true;
   const columnsByTable = new Map<string, Set<string>>();
   for (const [table, column] of COLUMN_MIGRATIONS) {
     if (!tableExists(db, table)) return true;

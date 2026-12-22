@@ -5,7 +5,18 @@ import type { RetainedSession } from './provider-indexing.ts';
 import type { SqliteDb } from './sqlite-types.ts';
 
 // Memories have their own lifecycle and are never part of transcript cleanup.
-const TABLES = ['messages', 'tool_calls', 'tool_results', 'sessions', 'summaries', 'subagents', 'workflows', 'workflow_agents'] as const;
+const TABLES = [
+  'messages',
+  'tool_calls',
+  'tool_results',
+  'sessions',
+  'summaries',
+  'subagents',
+  'workflows',
+  'workflow_agents',
+  'usf_sessions',
+  'usf_turns',
+] as const;
 const COPY_BATCH = 200;
 const ROW_BATCH = 256;
 
@@ -27,12 +38,18 @@ export function prepareRetainedSnapshot(db: SqliteDb, retained: readonly Retaine
       // transcripts. Additive fields missing in an old source use that default.
       const columns = db.prepare(`PRAGMA main.table_info(${table})`).all();
       const names = columns.map(column => column.name);
-      const sourceColumns = new Set(source.prepare(`PRAGMA main.table_info(${table})`).all().map(column => column.name));
+      const sourceHasTable = Boolean(
+        source.prepare("SELECT name FROM main.sqlite_master WHERE type='table' AND name=?").get(table),
+      );
+      const sourceColumns = sourceHasTable
+        ? new Set(source.prepare(`PRAGMA main.table_info(${table})`).all().map(column => column.name))
+        : new Set<string>();
       const selection = columns.map(column => sourceColumns.has(column.name)
         ? column.name : `${column.dflt_value ?? 'NULL'} AS ${column.name}`).join(',');
       db.exec(`CREATE TEMP TABLE obelisk_retained_${table} AS SELECT rowid AS obelisk_rowid, * FROM main.${table} WHERE 0`);
       staged.push(table);
       db.exec(`CREATE UNIQUE INDEX temp.obelisk_retained_${table}_rowid ON obelisk_retained_${table}(obelisk_rowid)`);
+      if (!sourceHasTable) continue;
       const insert = db.prepare(`INSERT OR IGNORE INTO temp.obelisk_retained_${table} VALUES (${Array(names.length + 1).fill('?').join(',')})`);
       for (let offset = 0; offset < ids.length; offset += COPY_BATCH) {
         const batch = ids.slice(offset, offset + COPY_BATCH);
@@ -47,6 +64,8 @@ export function prepareRetainedSnapshot(db: SqliteDb, retained: readonly Retaine
           subagents: [`session_id IN (${placeholders}) OR agent_id IN (${placeholders})`, 2],
           workflows: [`session_id IN (${placeholders})`, 1],
           workflow_agents: [`session_id IN (${placeholders})`, 1],
+          usf_sessions: [`session_id IN (${placeholders})`, 1],
+          usf_turns: [`session_id IN (${placeholders})`, 1],
         };
         const [predicate, copies] = predicates[table];
         const bindings = Array.from({ length: copies }, () => batch).flat();
