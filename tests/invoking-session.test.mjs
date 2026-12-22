@@ -26,6 +26,7 @@ import { createQueryApi } from '../packages/core/src/query.ts';
 import { resolveInvokingSessionId, resolveInvokingSessionIdWithWait, RECENT_CLI_INVOKER_MESSAGES_SQL } from '../packages/core/src/core.ts';
 import { acquireWriterLease, writerLockPathFor } from '../packages/core/src/writer-lease.ts';
 import { cliEntry, repoRoot, runCli } from './cli-test-helpers.mjs';
+import { isolateEnv } from './isolated-env.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const require = createRequire(import.meta.url);
@@ -51,13 +52,7 @@ function runCliAsync(args, { home }) {
       ...args,
     ], {
       cwd: repoRoot,
-      env: {
-        ...process.env,
-        HOME: home,
-        USERPROFILE: home,
-        APPDATA: join(home, 'AppData', 'Roaming'),
-        XDG_CONFIG_HOME: join(home, '.config'),
-      },
+      env: isolateEnv({ ...process.env }, home),
       encoding: 'utf8',
     });
     let stdout = '';
@@ -681,11 +676,7 @@ function runCoreScript(home, script, env = {}) {
   ], {
     cwd: repoRoot,
     env: {
-      ...process.env,
-      HOME: home,
-      USERPROFILE: home,
-      APPDATA: join(home, 'AppData', 'Roaming'),
-      XDG_CONFIG_HOME: join(home, '.config'),
+      ...isolateEnv({ ...process.env }, home),
       OBELISK_CORE_URL: coreUrl,
       ...env,
     },

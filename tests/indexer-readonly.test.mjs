@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { cliEntry, repoRoot, runCli } from './cli-test-helpers.mjs';
+import { isolateEnv } from './isolated-env.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 // Real provider output; faults are injected at the index or source boundary.
@@ -151,11 +152,7 @@ function runFaultCli(args, home, mode) {
       },
     }});
   `);
-  const env = { ...process.env, HOME: home, USERPROFILE: home,
-    APPDATA: join(home, 'AppData/Roaming'), XDG_CONFIG_HOME: join(home, '.config') };
-  delete env.CODEX_HOME;
-  delete env.DSH_HOME;
-  delete env.HERMES_HOME;
+  const env = isolateEnv({ ...process.env }, home);
   return spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning',
     '--experimental-test-module-mocks', '--import', pathToFileURL(preload).href, cliEntry, ...args],
   { cwd: repoRoot, env, encoding: 'utf8', timeout: 30000 });

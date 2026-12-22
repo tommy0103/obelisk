@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { piSessionId } from '../packages/core/src/providers/pi.ts';
 import { runCli } from './cli-test-helpers.mjs';
+import { isolateEnv } from './isolated-env.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 test('passive-pull runtime indexes Pi sessions from the default home', () => {
@@ -35,9 +36,7 @@ test('passive-pull runtime indexes Pi sessions from the default home', () => {
     const result = await executeQuery("return sessions({ source: 'pi', limit: 5 });");
     process.stdout.write(JSON.stringify(result));
   `;
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  delete env.PI_CODING_AGENT_DIR;
-  delete env.PI_CODING_AGENT_SESSION_DIR;
+  const env = isolateEnv({ ...process.env }, home);
   const run = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script], {
     cwd: process.cwd(),
     env,
@@ -80,9 +79,7 @@ test('passive-pull runtime honors the same persisted Pi root as the app', () => 
     const result = await executeQuery("return sessions({ source: 'pi', limit: 5 });");
     process.stdout.write(JSON.stringify(result));
   `;
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  delete env.PI_CODING_AGENT_DIR;
-  delete env.PI_CODING_AGENT_SESSION_DIR;
+  const env = isolateEnv({ ...process.env }, home);
   const run = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script], {
     cwd: process.cwd(),
     env,

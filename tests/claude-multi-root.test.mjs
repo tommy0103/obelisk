@@ -32,6 +32,7 @@ import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { persist } from '../packages/core/src/persist.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { runCli } from './cli-test-helpers.mjs';
+import { isolateEnv } from './isolated-env.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const require = createRequire(import.meta.url);
@@ -133,7 +134,7 @@ function runCoreBuild(home, force = false) {
     + `console.log(JSON.stringify(result));\n`
     + `if (result.skip || !result.complete) process.exitCode = 1;`;
   return spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', source], {
-    env: { ...process.env, HOME: home, USERPROFILE: home, OBELISK_HOME: join(home, '.obelisk') },
+    env: { ...isolateEnv({ ...process.env }, home), OBELISK_HOME: join(home, '.obelisk') },
     encoding: 'utf8',
   });
 }
