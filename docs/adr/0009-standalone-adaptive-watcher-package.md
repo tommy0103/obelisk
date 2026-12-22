@@ -179,7 +179,9 @@ dependencies. The contract is deepened as follows:
   optional semilattice burst coalescing (`paths ⊔ rescan = rescan`), sleep with
   zero timers when the observed file set is empty, and enable `hotPolling` by
   default on both `darwin` and `win32` (8-way concurrent `stat`).
-- Single-flight batch scheduling, writer-lease deferral (`canRun` / `deferred`),
-  incomplete-inventory exponential backoff, `watchHints` promotion, and periodic
-  full reconcile live in `@obelisk/core/watch-runner`, shared by Electron
-  Desktop and CLI `obelisk watch`; `app/src/main/indexer-service.ts` is retired.
+- Single-flight batch scheduling, writer-lease deferral driven only by the
+  `runBatch` result's `deferred` flag, incomplete-inventory exponential
+  backoff, `watchHints` promotion, and periodic full reconcile live in
+  `@obelisk/core/watch-runner`; Electron Desktop is the current production
+  caller and CLI `obelisk watch` is the future caller.
+  `app/src/main/indexer-service.ts` is retired.

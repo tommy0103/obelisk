@@ -93,54 +93,59 @@ test('watch runner runs one pending build after an in-flight build finishes', as
   assert.deepEqual(calls, ['first', 'pending']);
 });
 
-test('watch runner carries committed sessions across a deferred retry and supports canRun gate', async () => {
+test('watch runner replays changed paths and carries committed sessions across deferred retries', async () => {
   const timers = manualTimers();
   const calls = [];
   let heartbeats = 0;
-  let allowed = false;
+  let attempt = 0;
   const runner = createWatchRunner({
-    canRun: () => allowed,
     runBatch: async (args) => {
       calls.push(args);
-      return calls.length === 1
-        ? { deferred: true, affectedSessionIds: ['session-a'] }
-        : { deferred: false };
+      attempt += 1;
+      if (attempt === 1) return { deferred: true, affectedSessionIds: ['session-a'] };
+      if (attempt === 2) return { deferred: true, affectedSessionIds: ['session-b'] };
+      return { deferred: false };
     },
     writeHeartbeat: () => { heartbeats += 1; },
     timers,
     stabilityMs: 0,
   });
 
-  // First attempt blocked by canRun() === false: defers without invoking runBatch or writeHeartbeat.
+  // First attempt runs with reason `watch`; its deferred result schedules a retry.
   await runner.runBuildNow('watch', ['project/session.jsonl']);
-  assert.equal(calls.length, 0);
-  assert.equal(heartbeats, 0);
-
-  // Now allow canRun; first runBatch returns deferred: true with affectedSessionIds.
-  allowed = true;
-  timers.flush();
-  await runner.idle();
   assert.equal(calls.length, 1);
   assert.equal(heartbeats, 0);
+  assert.deepEqual(calls[0], {
+    reason: 'watch',
+    batch: { kind: 'paths', paths: ['project/session.jsonl'] },
+    changedPaths: ['project/session.jsonl'],
+  });
 
-  // Second retry succeeds and carries retrySessionIds.
+  // First retry replays the same path and carries the committed session ID.
   timers.flush();
   await runner.idle();
-  assert.deepEqual(calls, [
-    {
-      reason: 'writer-lease',
-      batch: { kind: 'paths', paths: ['project/session.jsonl'] },
-      changedPaths: ['project/session.jsonl'],
-    },
-    {
-      reason: 'writer-lease',
-      batch: { kind: 'paths', paths: ['project/session.jsonl'] },
-      changedPaths: ['project/session.jsonl'],
-      retrySessionIds: ['session-a'],
-    },
-  ]);
-  assert.equal(heartbeats, 1);
+  assert.equal(calls.length, 2);
+  assert.equal(heartbeats, 0);
+  assert.deepEqual(calls[1], {
+    reason: 'writer-lease',
+    batch: { kind: 'paths', paths: ['project/session.jsonl'] },
+    changedPaths: ['project/session.jsonl'],
+    retrySessionIds: ['session-a'],
+  });
 
+  // Second deferred result accumulates; the next retry carries both IDs.
+  timers.flush();
+  await runner.idle();
+  assert.equal(calls.length, 3);
+  assert.equal(heartbeats, 1);
+  assert.deepEqual(calls[2], {
+    reason: 'writer-lease',
+    batch: { kind: 'paths', paths: ['project/session.jsonl'] },
+    changedPaths: ['project/session.jsonl'],
+    retrySessionIds: ['session-a', 'session-b'],
+  });
+
+  // A non-deferred result clears the accumulated session IDs.
   await runner.runBuildNow('manual', ['project/next.jsonl']);
   assert.deepEqual(calls.at(-1), {
     reason: 'manual',
@@ -858,7 +863,7 @@ test('runBuildNow() without paths never drops or downgrades a full build while r
   assert.equal(p2Resolved, true);
 });
 
-test('stop() mid-canRun or mid-runBatch suppresses post-stop runBatch, warnings, and writeHeartbeat (Important #1)', async () => {
+test('stop() mid-runBatch suppresses post-stop warnings, retries, and writeHeartbeat', async () => {
   const timers = manualTimers();
   const warnings = [];
   let heartbeats = 0;
@@ -882,23 +887,7 @@ test('stop() mid-canRun or mid-runBatch suppresses post-stop runBatch, warnings,
   await build;
   assert.equal(heartbeats, 0, 'stopped runner must never write a fresh daemon heartbeat after stop()');
   assert.deepEqual(warnings, [], 'stopped runner must not log post-stop inventory warnings');
-
-  // Also test stop() while async canRun() is in flight.
-  let resolveCanRun = null;
-  let runBatchCalled = false;
-  const gatedRunner = createWatchRunner({
-    canRun: () => new Promise((resolve) => { resolveCanRun = resolve; }),
-    runBatch: () => { runBatchCalled = true; },
-    writeHeartbeat: () => { heartbeats += 1; },
-    timers,
-    stabilityMs: 0,
-  });
-  const gatedBuild = gatedRunner.runBuildNow('startup');
-  assert.ok(await until(() => resolveCanRun !== null));
-  await gatedRunner.stop();
-  resolveCanRun(true);
-  await gatedBuild;
-  assert.equal(runBatchCalled, false, 'runBatch must not start when runner stopped while awaiting canRun()');
+  assert.equal([...timers.delays].length, 0, 'stopped runner must not schedule a deferred retry');
 });
 
 test('updateTargets() from initial empty watchTargets emits rescan full build, and duplicate start() does not leak intervals (Important #6)', async () => {

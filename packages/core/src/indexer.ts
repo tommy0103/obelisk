@@ -69,6 +69,9 @@ interface BuildIndexOptions {
   ignoreDaemonOwnership?: boolean;
   providerRegistry?: ProviderRegistry;
   sessionStorageMode?: SessionStorageMode;
+  // Pass changed-path hints to providers; omitted for force and per-provider
+  // version replay.
+  changedPaths?: string[];
   // 'strict' disables cooperative append: a full-inventory refresh that acts
   // as its caller's reconciliation verifies prefixes instead of trusting
   // append-only growth (RFC #172). Defaults to 'normal'; force builds are
@@ -250,7 +253,7 @@ function ensureReadableSchema(): { ready: boolean; reason?: string } {
   }
 }
 
-function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, sessionStorageMode, readMode = 'normal' }: BuildIndexOptions = {}) {
+function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, sessionStorageMode, changedPaths, readMode = 'normal' }: BuildIndexOptions = {}) {
   const ownership = inspectBuildOwnership({ force, ignoreRecentBuild, ignoreDaemonOwnership });
   if (ownership.skip) return ownership;
   let lease;
@@ -342,6 +345,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
       const providerPlan = createProviderIndexPlan(db, registry, {
         force,
         readMode,
+        changedPaths,
         sessionStorageMode: effectiveStorageMode,
       });
       const incompleteProviders = [...providerPlan.incompleteProviders].sort();
