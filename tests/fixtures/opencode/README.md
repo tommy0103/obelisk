@@ -2,8 +2,15 @@
 
 `real-store-rows.json` is the original PR's sanitized store-row capture. Its V1
 rows describe retained legacy history (the session reports version 1.17.7), not
-all writers shipped in v1.19.3. The regression fixtures below separately verify
-the actual schemas and modern writer used by these pinned official releases:
+all writers shipped in v1.19.3.
+
+`real-v2-prompt.json` is a sanitized structural capture from one real
+OpenCode 2.1.4 store: one session row, one user message carrying `skills` and a
+`text/plain` file attachment, and one assistant message with two tool calls.
+All free text, paths, identifiers, and attachment bytes were replaced with
+placeholders; nesting, field names, data types, and enums are preserved. The
+regression tests separately verify the actual schemas and modern writer used by
+these pinned official releases:
 
 - v1.19.3: `e3c4eb242585dcd77be1a867391b7c25fd47ce52`
 - v2.0.32: `843a6c514e606b436a7fe713422ace0a93ad3d61`

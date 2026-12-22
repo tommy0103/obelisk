@@ -348,6 +348,9 @@ function promptFileText(file: unknown): string | null {
 export function userPromptText(data: Record<string, unknown>): string | null {
   const rawText = str(data.text);
   const parts: string[] = [];
+  // Keep the person's prompt ahead of injected skill/file text so bounded
+  // hot-row storage does not evict the question from search behind a long skill.
+  if (rawText !== null) parts.push(rawText);
   if (Array.isArray(data.skills)) {
     for (const skill of data.skills) {
       if (!isRecord(skill)) continue;
@@ -355,7 +358,6 @@ export function userPromptText(data: Record<string, unknown>): string | null {
       if (skillText !== null) parts.push(skillText);
     }
   }
-  if (rawText !== null) parts.push(rawText);
   if (Array.isArray(data.files)) {
     for (const file of data.files) {
       const fileText = promptFileText(file);
