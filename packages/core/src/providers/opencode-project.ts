@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { normalizeObservedCwd, projectSlugFromPath, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
 import type { IndexUnit, MessageRecord, MessageVisibility, SessionRecord, SubagentRecord, SummaryRecord, TranscriptRecord } from './types.ts';
-import { readSessionEntry, sourceTables, type SessionRow, type SessionMessageRow, type MessageRow, type PartRow } from './opencode-source.ts';
+import { readModernRows, readSessionEntry, sourceTables, type SessionRow, type SessionPartRow, type MessageRow, type PartRow } from './opencode-source.ts';
 import { isRecord, transcriptObject, modernMessageData, legacyMessageData, legacyPartData, str, parseModelRef, completedCompaction } from './opencode-decode.ts';
 import { opencodeSessionId } from './opencode-identity.ts';
 
@@ -34,17 +34,14 @@ function parseRevert(revert: string | null): RevertInfo | null {
 }
 
 export function fingerprintSession(
-  format: 'v1' | 'v2',
   session: SessionRow,
   isSubagent: boolean,
-  v2Messages?: readonly SessionMessageRow[],
-  v1Messages?: readonly MessageRow[],
-  v1Parts?: readonly PartRow[],
+  rows: ReturnType<typeof readModernRows> | { format: 'v1'; messages: MessageRow[]; parts: PartRow[] },
   parentLink: ParentTaskLink | null = null,
 ): string {
   const hash = createHash('sha256');
   hash.update(JSON.stringify([
-    format,
+    rows.format,
     session.id,
     session.parent_id,
     session.directory,
@@ -61,15 +58,18 @@ export function fingerprintSession(
       ? [parentLink.toolCallId, parentLink.durationMs]
       : []),
   ]));
-  if (format === 'v2' && v2Messages) {
-    for (const m of v2Messages) {
+  if (rows.format === 'v2') {
+    for (const m of rows.messages) {
       hash.update(`\nm2${JSON.stringify([m.id, m.type, m.seq, m.time_created, m.time_updated, m.data])}`);
     }
-  } else if (format === 'v1' && v1Messages && v1Parts) {
-    for (const m of v1Messages) {
+    for (const p of rows.parts) {
+      hash.update(`\np2${JSON.stringify([p.message_id, p.session_id, p.ordinal, p.type, p.call_id, p.time_created, p.time_updated, p.data])}`);
+    }
+  } else {
+    for (const m of rows.messages) {
       hash.update(`\nm1${JSON.stringify([m.id, m.time_created, m.time_updated, m.data])}`);
     }
-    for (const p of v1Parts) {
+    for (const p of rows.parts) {
       hash.update(`\np1${JSON.stringify([p.id, p.message_id, p.time_created, p.time_updated, p.data])}`);
     }
   }
@@ -130,6 +130,16 @@ function extractToolStateDurationMs(state: Record<string, unknown>): number | nu
   return Number.isSafeInteger(elapsed) && elapsed >= 0 ? elapsed : null;
 }
 
+function groupModernParts(parts: readonly SessionPartRow[]): Map<string, SessionPartRow[]> {
+  const byMessage = new Map<string, SessionPartRow[]>();
+  for (const part of parts) {
+    const group = byMessage.get(part.message_id);
+    if (group) group.push(part);
+    else byMessage.set(part.message_id, [part]);
+  }
+  return byMessage;
+}
+
 export function resolveParentTaskLink(
   db: SqliteDb,
   dbPath: string,
@@ -157,9 +167,8 @@ export function resolveParentTaskLink(
   let inactiveFallback: ParentTaskLink | null = null;
 
   if (parentEntry.format === 'v2') {
-    const pMessages = db
-      .prepare('SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? ORDER BY seq, time_created, id')
-      .all(parentRawId) as unknown as SessionMessageRow[];
+    const { messages: pMessages, parts: pParts } = readModernRows(db, tables, parentRawId);
+    const partsByMessage = groupModernParts(pParts);
     let activeCutIndex = -1;
     if (parentRevert?.messageID) {
       activeCutIndex = pMessages.findIndex((m) => m.id === parentRevert!.messageID);
@@ -169,7 +178,7 @@ export function resolveParentTaskLink(
       if (m.type !== 'assistant') continue;
       let data: Record<string, unknown>;
       try {
-        data = modernMessageData(m);
+        data = modernMessageData(m, partsByMessage.get(m.id) ?? []);
       } catch {
         continue;
       }
@@ -352,18 +361,18 @@ export function* parseV2(
   meta: { dbPath: string; rawSessionId: string },
   db: SqliteDb,
   session: SessionRow,
+  tables: ReadonlySet<string>,
 ): Generator<TranscriptRecord, string> {
   const sessionId = unit.sessionId;
   const isSubagent = unit.isSubagent === true;
 
-  const messages = db.prepare(
-    'SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? ORDER BY seq, time_created, id',
-  ).all(meta.rawSessionId) as unknown as SessionMessageRow[];
-
+  const rows = readModernRows(db, tables, meta.rawSessionId);
   const parentLink: ParentTaskLink = isSubagent && session.parent_id !== null
     ? resolveParentTaskLink(db, meta.dbPath, session.parent_id, meta.rawSessionId)
     : { toolCallId: null, durationMs: null };
-  const fingerprint = fingerprintSession('v2', session, isSubagent, messages, undefined, undefined, parentLink);
+  const fingerprint = fingerprintSession(session, isSubagent, rows, parentLink);
+  const { messages, parts } = rows;
+  const byMessage = groupModernParts(parts);
   const revert = parseRevert(session.revert);
 
   let activeCutIndex = -1;
@@ -383,7 +392,7 @@ export function* parseV2(
     const isMessageActive = activeCutIndex === -1 || mIdx < activeCutIndex;
     const baseVisibility: MessageVisibility = isMessageActive ? 'visible' : 'inactive';
     const messageTimestamp = timestampOfMs(m.time_created);
-    const data = modernMessageData(m);
+    const data = modernMessageData(m, byMessage.get(m.id) ?? []);
 
     if (isMessageActive && m.time_updated) {
       const updatedTime = timestampOfMs(m.time_updated);
@@ -986,7 +995,7 @@ export function* parseV1(
   const parentLink: ParentTaskLink = isSubagent && session.parent_id !== null
     ? resolveParentTaskLink(db, meta.dbPath, session.parent_id, meta.rawSessionId)
     : { toolCallId: null, durationMs: null };
-  const fingerprint = fingerprintSession('v1', session, isSubagent, undefined, messages, parts, parentLink);
+  const fingerprint = fingerprintSession(session, isSubagent, { format: 'v1', messages, parts }, parentLink);
   const revert = parseRevert(session.revert);
 
   const partsByMessage = new Map<string, PartRow[]>();

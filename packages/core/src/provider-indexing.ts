@@ -321,8 +321,8 @@ export function storedSessionCursor(
     sessionId: typeof session.id === 'string' ? session.id : '',
     jsonlPath: session.jsonl_path,
   });
-  // Both providers verify retained source data even when indexing requires replay.
-  return source === 'claude' || source === 'codex'
+  // These providers verify retained source data even when indexing requires replay.
+  return source === 'claude' || source === 'codex' || source === 'opencode'
     ? storedRawCursor(db, unitKey)
     : storedProviderCursor(db, unitKey);
 }

@@ -28,8 +28,8 @@ import { encodeCursor, decodeCursor, encodeStoreCursor, decodeStoreCursor, store
 import type { StoreObservation, StoreCursorState, PendingSession } from './opencode-manifest.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
 import { parseV1, parseV2, fingerprintSession, resolveParentTaskLink } from './opencode-project.ts';
-import { checkIsSubagent, sourceTables, readSessionEntry, observeSessions, observeSession, transcriptSchema } from './opencode-source.ts';
-import type { SessionMessageRow, MessageRow, PartRow } from './opencode-source.ts';
+import { checkIsSubagent, sourceTables, readModernRows, readSessionEntry, observeSessions, observeSession, transcriptSchema } from './opencode-source.ts';
+import type { MessageRow, PartRow } from './opencode-source.ts';
 import { isRecord, modernMessageData, legacyMessageData, legacyPartData, str, parseModelRef, completedCompaction } from './opencode-decode.ts';
 
 import { decodeOpencodeUnitKey, opencodeSessionId, opencodeUnitKey, opencodeObservationKey, opencodeObservationProofKey } from './opencode-identity.ts';
@@ -48,7 +48,7 @@ import type {
 } from './types.ts';
 
 const name = 'opencode';
-const OPENCODE_CANONICAL_TRANSCRIPT_MARKER = '__opencode_canonical_transcript_v4__';
+const OPENCODE_CANONICAL_TRANSCRIPT_MARKER = '__opencode_canonical_transcript_v6__';
 
 const TOMBSTONE_CURSOR = '0:0:v1:tombstone';
 
@@ -568,7 +568,7 @@ function* parse(
         throw new RetryableSourceReadError(meta.dbPath, `opencode: source changed before parse: ${meta.rawSessionId}`);
       }
       const generator = entry.format === 'v2'
-        ? parseV2(unit, meta, db, entry.row) : parseV1(unit, meta, db, entry.row);
+        ? parseV2(unit, meta, db, entry.row, tables) : parseV1(unit, meta, db, entry.row);
       const records: TranscriptRecord[] = [];
       let step = generator.next();
       while (!step.done) { records.push(step.value); step = generator.next(); }
@@ -625,81 +625,32 @@ function raw(input: RawLookup, opener: OpencodeDatabaseOpener): RawRecord | null
       const { row: sessionRow, format: sessionFormat } = entry;
       const isSubagent = checkIsSubagent(db, sessionRow.parent_id, tables);
 
-      if (input.cursor !== undefined && input.cursor !== null) {
-        const state = decodeCursor(input.cursor);
-        if (state === null) return null;
-        const parentLink = isSubagent && sessionRow.parent_id !== null
-          ? resolveParentTaskLink(db, dbPath, sessionRow.parent_id, rawSessionId)
-          : null;
-        let fingerprint: string;
-        if (sessionFormat === 'v2') {
-          const msgs = db.prepare(
-            'SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? ORDER BY seq, time_created, id',
-          ).all(rawSessionId) as unknown as SessionMessageRow[];
-          fingerprint = fingerprintSession('v2', sessionRow, isSubagent, msgs, undefined, undefined, parentLink);
-        } else {
-          const msgs = db.prepare(
-            'SELECT id, session_id, time_created, time_updated, data FROM message WHERE session_id = ? ORDER BY time_created, id',
-          ).all(rawSessionId) as unknown as MessageRow[];
-          const parts = db.prepare(
-            'SELECT id, message_id, session_id, time_created, time_updated, data FROM part WHERE session_id = ? ORDER BY id',
-          ).all(rawSessionId) as unknown as PartRow[];
-          fingerprint = fingerprintSession('v1', sessionRow, isSubagent, undefined, msgs, parts, parentLink);
-        }
-        if (fingerprint !== state.fingerprint) return null;
-      }
+      const state = input.cursor == null ? null : decodeCursor(input.cursor);
+      if (input.cursor != null && !state) return null;
+      const parentLink = state && isSubagent && sessionRow.parent_id !== null
+        ? resolveParentTaskLink(db, dbPath, sessionRow.parent_id, rawSessionId)
+        : null;
 
       let projection: Record<string, unknown> | null = null;
       let messageText: string | null = null;
 
       if (sessionFormat === 'v2' && tables.has('session_message')) {
-        if (suffix.startsWith('summary:')) {
-          const rawMsgId = decodeURIComponent(suffix.slice(8));
-          const row = db.prepare(
-            'SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? AND id = ?',
-          ).get(rawSessionId, rawMsgId) as unknown as SessionMessageRow | undefined;
-          if (!row || row.type !== 'compaction') return null;
-          const parsedData = modernMessageData(row);
-          if (completedCompaction(parsedData) === null) return null;
-          projection = {
-            format: 'v2',
-            message: {
-              id: row.id,
-              session_id: row.session_id,
-              type: row.type,
-              seq: row.seq,
-              time_created: row.time_created,
-              time_updated: row.time_updated,
-              data: parsedData,
-            },
-          };
+        const match = /^m:(\d{6}):([^:]+)(.*)$/.exec(suffix);
+        if (!match && !suffix.startsWith('summary:')) return null;
+        const id = decodeURIComponent(match ? match[2]! : suffix.slice(8));
+        const rows = readModernRows(db, tables, rawSessionId, state ? undefined : id);
+        if (state && fingerprintSession(sessionRow, isSubagent, rows, parentLink) !== state.fingerprint) return null;
+        const row = rows.messages.find(m => m.id === id);
+        if (!row) return null;
+        const parsedData = modernMessageData(row, rows.parts.filter(p => p.message_id === id));
+        projection = { format: 'v2', message: { ...row, data: parsedData } };
+        if (!match) {
+          if (row.type !== 'compaction') return null;
           messageText = completedCompaction(parsedData);
+          if (messageText === null) return null;
         } else {
-          // Format: m:(\d{6}):([^:]+)(:msg|:c:(\d{4}):(text|think|tool))
-          const match = /^m:(\d{6}):([^:]+)(.*)$/.exec(suffix);
-          if (!match) return null;
-          const seq = Number(match[1]);
-          const rawMsgId = decodeURIComponent(match[2]!);
+          if (row.seq !== Number(match[1])) return null;
           const rest = match[3]!;
-
-          const row = db.prepare(
-            'SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? AND id = ?',
-          ).get(rawSessionId, rawMsgId) as unknown as SessionMessageRow | undefined;
-          if (!row || row.seq !== seq) return null;
-
-          const parsedData = modernMessageData(row);
-          projection = {
-            format: 'v2',
-            message: {
-              id: row.id,
-              session_id: row.session_id,
-              type: row.type,
-              seq: row.seq,
-              time_created: row.time_created,
-              time_updated: row.time_updated,
-              data: parsedData,
-            },
-          };
 
           if (rest === ':msg') {
             if (row.type === 'user') {
@@ -767,6 +718,12 @@ function raw(input: RawLookup, opener: OpencodeDatabaseOpener): RawRecord | null
         const allV1Msgs = db.prepare(
           'SELECT id, session_id, time_created, time_updated, data FROM message WHERE session_id = ? ORDER BY time_created, id',
         ).all(rawSessionId) as unknown as MessageRow[];
+        if (state) {
+          const parts = db.prepare(
+            'SELECT id, message_id, session_id, time_created, time_updated, data FROM part WHERE session_id = ? ORDER BY id',
+          ).all(rawSessionId) as unknown as PartRow[];
+          if (fingerprintSession(sessionRow, isSubagent, { format: 'v1', messages: allV1Msgs, parts }, parentLink) !== state.fingerprint) return null;
+        }
         if (ordinal < 0 || ordinal >= allV1Msgs.length) return null;
         const mRow = allV1Msgs[ordinal]!;
         if (mRow.id !== rawMsgId) return null;

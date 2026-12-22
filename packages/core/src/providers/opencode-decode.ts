@@ -23,19 +23,31 @@ export function transcriptObject(text: unknown, location: string): JsonRecord {
   return value;
 }
 
-export function modernMessageData(message: { id: string; type: string; data: string }): JsonRecord {
+function validAssistantBlock(item: unknown): boolean {
+  return isRecord(item) && typeof item.type === 'string'
+    && ((item.type !== 'text' && item.type !== 'reasoning') || typeof item.text === 'string')
+    && (item.type !== 'tool' || (str(item.id) !== null && str(item.name) !== null
+      && isRecord(item.state) && typeof item.state.status === 'string'));
+}
+
+export function modernMessageData(message: { id: string; type: string; data: string },
+  parts: readonly { ordinal: number; data: string }[]): JsonRecord {
   const data = transcriptObject(message.data, `session_message ${message.id}`);
   if (message.type === 'user' && typeof data.text !== 'string') {
     throw new Error(`opencode: invalid user payload at session_message ${message.id}`);
   }
   if (message.type === 'assistant') {
-    if (!Array.isArray(data.content) || data.content.some(item => !isRecord(item)
-      || typeof item.type !== 'string'
-      || ((item.type === 'text' || item.type === 'reasoning') && typeof item.text !== 'string')
-      || (item.type === 'tool' && (str(item.id) === null || str(item.name) === null
-        || !isRecord(item.state) || typeof item.state.status !== 'string')))) {
+    const split = parts.map(part => {
+      const location = `session_part ${message.id}:${part.ordinal}`;
+      const block = transcriptObject(part.data, location);
+      if (!validAssistantBlock(block)) throw new Error(`opencode: invalid assistant payload at ${location}`);
+      return block;
+    });
+    const inline = split.length > 0 && !Array.isArray(data.content) ? [] : data.content;
+    if (!Array.isArray(inline) || !inline.every(validAssistantBlock)) {
       throw new Error(`opencode: invalid assistant payload at session_message ${message.id}`);
     }
+    if (split.length > 0) data.content = [...split, ...inline];
   }
   // The pre-split writer records callID/output/time, with no status or exit.
   const preSplitShell = data.status === undefined && typeof data.callID === 'string'
