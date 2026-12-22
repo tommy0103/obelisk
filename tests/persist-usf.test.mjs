@@ -17,6 +17,7 @@ import {
   repairOrphanedSessionMetadata,
 } from '../packages/core/src/index-finalize.ts';
 import { buildIndex as buildDesktopIndex } from '../app/src/main/indexer.ts';
+import { registerSessionQueryHandlers } from '../app/src/main/session-queries.ts';
 import { TEXT_LIMIT, withTextLimit } from '../packages/core/src/parsing.ts';
 import { deleteSession } from '../packages/core/src/persist.ts';
 import {
@@ -35,7 +36,7 @@ import { createClaudeProvider } from '../packages/core/src/providers/claude.ts';
 import { createCodexProvider } from '../packages/core/src/providers/codex.ts';
 import { createPiProvider } from '../packages/core/src/providers/pi.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
-import { createQueryApi } from '../packages/core/src/query.ts';
+import { createQueryApi, getSessionStorageMode } from '../packages/core/src/query.ts';
 import { coreSchemaNeedsMigration, migrateCoreSchemaColumns } from '../packages/core/src/schema-migrations.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { prepareRetainedSnapshot } from '../packages/core/src/snapshot.ts';
@@ -1471,6 +1472,183 @@ test('review regressions: retractUsfSession machineId safety, secondary collisio
       writeDb.prepare('SELECT project_path FROM sessions WHERE id = ?').get('posix_item_cwd_ses').project_path,
       '/home/dev/from-item-cwd',
     );
+  } finally {
+    close();
+  }
+});
+
+test('SessionStorageMode enforces strict two-way raw() and Desktop db:getMessageFullText dispatch between self-contained and external sessions', async () => {
+  const { dir, writeDb, openReader, close } = openTestPair('persist-usf-storage-mode-');
+  try {
+    const claudeDir = join(dir, '.claude');
+    const projDir = join(claudeDir, 'projects', '-work-mode');
+    mkdirSync(projDir, { recursive: true });
+    const decoyJsonlPath = join(projDir, 'sc_ses.jsonl');
+    const externalJsonlPath = join(projDir, 'ext_ses.jsonl');
+
+    const longSelfContainedReply = 'SELF_CONTAINED_FULL_' + 'S'.repeat(24000) + '_END';
+    const longSelfContainedThink = 'SELF_CONTAINED_THINK_' + 'T'.repeat(22000) + '_END';
+    const longExternalReply = 'EXTERNAL_DISK_FULL_' + 'E'.repeat(24000) + '_END';
+
+    // Real external Claude session on disk
+    writeFileSync(
+      externalJsonlPath,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'ext_u1',
+          parentUuid: null,
+          sessionId: 'ext_ses',
+          timestamp: '2026-06-10T11:00:00.000Z',
+          cwd: '/work/mode',
+          message: { role: 'user', content: 'external prompt' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'ext_a1',
+          parentUuid: 'ext_u1',
+          sessionId: 'ext_ses',
+          timestamp: '2026-06-10T11:00:01.000Z',
+          cwd: '/work/mode',
+          message: { role: 'assistant', content: longExternalReply },
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const claude = createClaudeProvider({ rootDir: claudeDir, defaultRoot: claudeDir });
+    const registry = createProviderRegistry([claude]);
+
+    // Index external session ext_ses via normal provider plan
+    const txDb = nodeSqliteTransactionAdapter(writeDb);
+    const plan = createProviderIndexPlan(writeDb, registry, { force: false });
+    indexProviderPlan({
+      db: writeDb,
+      plan,
+      runTransaction: (label, work) => runWriteTransaction(txDb, work, { label }),
+      onError: (err) => {
+        throw err;
+      },
+    });
+
+    // Plant a decoy disk JSONL at sc_ses.jsonl to prove self-contained mode NEVER touches disk on miss.
+    writeFileSync(
+      decoyJsonlPath,
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'sc_a1',
+        parentUuid: null,
+        sessionId: 'sc_ses',
+        timestamp: '2026-06-10T10:00:01.000Z',
+        message: { role: 'assistant', content: 'DECOY_DISK_FALLTHROUGH_LEAK' },
+      }) + '\n',
+    );
+
+    // Persist self-contained session sc_ses (turns_stored = 1) pointing source_ref at decoyJsonlPath,
+    // plus a second self-contained session sc_opencode with source='opencode' (store-backed worker source),
+    // and an external-mode USF session ext_usf_ses (storeTurns: false -> turns_stored = 0).
+    const scItems = [
+      { type: 'user', id: 'sc_u1', at: '2026-06-10T10:00:00.000Z', content: 'hi' },
+      {
+        type: 'assistant',
+        id: 'sc_a1',
+        at: '2026-06-10T10:00:01.000Z',
+        content: [
+          { type: 'reasoning', text: longSelfContainedThink },
+          { type: 'text', text: longSelfContainedReply },
+        ],
+      },
+    ];
+    persistUsf(
+      writeDb,
+      {
+        origin: { machine_id: 'imported', source_ref: decoyJsonlPath },
+        session: {
+          usf: USF_VERSION,
+          id: 'sc_ses',
+          harness: { name: 'claude' },
+          turns: [{ id: computeUsfTurnId({ items: scItems }, 'local'), items: scItems }],
+        },
+      },
+      { storeTurns: true },
+    );
+
+    const ocItems = [
+      { type: 'user', id: 'oc_u1', at: '2026-06-10T10:05:00.000Z', content: 'opencode imported' },
+      { type: 'assistant', id: 'oc_a1', at: '2026-06-10T10:05:01.000Z', content: longSelfContainedReply },
+    ];
+    persistUsf(
+      writeDb,
+      {
+        origin: { machine_id: 'imported' },
+        session: {
+          usf: USF_VERSION,
+          id: 'sc_opencode',
+          harness: { name: 'opencode' },
+          turns: [{ id: computeUsfTurnId({ items: ocItems }, 'local'), items: ocItems }],
+        },
+      },
+      { storeTurns: true },
+    );
+
+    const extUsfItems = [{ type: 'user', id: 'eu_1', at: '2026-06-10T10:06:00.000Z', content: 'meta only' }];
+    persistUsf(
+      writeDb,
+      {
+        session: {
+          usf: USF_VERSION,
+          id: 'ext_usf_ses',
+          harness: { name: 'claude' },
+          turns: [{ id: computeUsfTurnId({ items: extUsfItems }, 'local'), items: extUsfItems }],
+        },
+      },
+      { storeTurns: false },
+    );
+
+    // 1. Verify getSessionStorageMode classification
+    assert.equal(getSessionStorageMode(writeDb, 'sc_ses'), 'self-contained');
+    assert.equal(getSessionStorageMode(writeDb, 'sc_opencode'), 'self-contained');
+    assert.equal(getSessionStorageMode(writeDb, 'ext_ses'), 'external');
+    assert.equal(getSessionStorageMode(writeDb, 'ext_usf_ses'), 'external');
+    assert.equal(getSessionStorageMode(writeDb, 'nonexistent'), 'external');
+
+    // 2. Desktop db:getMessageFullText returns full >10k text for self-contained sessions without worker/disk,
+    //    and dispatches external sessions to providerRegistry.raw().
+    const ipcHandlers = new Map();
+    let workerCalled = false;
+    registerSessionQueryHandlers({
+      ipcMain: {
+        handle(channel, handler) {
+          ipcHandlers.set(channel, handler);
+        },
+      },
+      getDb: () => writeDb,
+      getRuntimePaths: () => ({ providerRegistry: registry, providerRoots: {} }),
+      getIndexerWorker: () => {
+        workerCalled = true;
+        throw new Error('Desktop worker must not be invoked for self-contained sessions');
+      },
+      runAppDbWrite: () => true,
+    });
+    const getFullText = ipcHandlers.get('db:getMessageFullText');
+    assert.equal(typeof getFullText, 'function');
+
+    assert.equal(await getFullText(null, 'sc_a1'), longSelfContainedReply);
+    assert.equal(await getFullText(null, 'sc_a1:think'), longSelfContainedThink);
+    assert.equal(await getFullText(null, 'oc_a1'), longSelfContainedReply);
+    assert.equal(workerCalled, false, 'store-backed worker skipped for self-contained imported opencode session');
+    assert.equal(await getFullText(null, 'ext_a1'), longExternalReply);
+
+    // 3. Delete sc_ses turn BLOB to simulate an in-DB miss while keeping turns_stored = 1:
+    //    CLI query.raw() MUST return null and MUST NOT fall through to decoyJsonlPath on disk!
+    writeDb.prepare('DELETE FROM usf_turns WHERE session_id = ?').run('sc_ses');
+    const reader = openReader();
+    try {
+      const query = createQueryApi(reader, { providerRegistry: registry });
+      assert.equal(query.raw('sc_a1'), null, 'self-contained session must never fall through to disk raw()');
+      assert.match(query.raw('ext_a1', { limit: 50000 }).text, /EXTERNAL_DISK_FULL_/);
+    } finally {
+      reader.close();
+    }
   } finally {
     close();
   }

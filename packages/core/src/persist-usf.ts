@@ -1925,3 +1925,261 @@ export function retractUsfSession(
     return false;
   });
 }
+
+// ── Explicit SessionStorageMode ('self-contained' | 'external') & in-DB lossless readers ──
+
+export type SessionStorageMode = 'self-contained' | 'external';
+export type UsfRawLookupKind = 'message' | 'tool' | 'summary';
+
+function plainTextOfUsfContent(content: UsfContent): string {
+  if (typeof content === 'string') return content;
+  return content.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+}
+
+/**
+ * Determine whether an indexed session is `'self-contained'` (lossless turns stored inside
+ * `obelisk.sqlite` `usf_turns`, authoritative without disk dependency) or `'external'`
+ * (raw transcript lives in an external provider file/store).
+ */
+export function getSessionStorageMode(db: SqliteDb, sessionId: string): SessionStorageMode {
+  if (!sessionId) return 'external';
+  const hasUsf = Boolean(
+    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'usf_sessions'").get()
+    && db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'usf_turns'").get(),
+  );
+  if (!hasUsf) return 'external';
+  const meta = db.prepare('SELECT turns_stored FROM usf_sessions WHERE session_id = ?').get(sessionId);
+  return meta && Number(meta.turns_stored) === 1 ? 'self-contained' : 'external';
+}
+
+function scanSelfContainedTurns<T>(
+  db: SqliteDb,
+  sessionId: string,
+  timestamp: string | null,
+  visitor: (turn: UsfTurn) => T | null,
+): T | null {
+  const checkedTurnIds = new Set<string>();
+  const tryRows = (rows: readonly SqliteRow[]): T | null => {
+    for (const row of rows) {
+      const turnId = String(row.turn_id);
+      if (checkedTurnIds.has(turnId)) continue;
+      checkedTurnIds.add(turnId);
+      const turn = decodeUsfTurnPayload(
+        row.payload as Uint8Array,
+        String(row.codec) as UsfCompressionCodec,
+      );
+      const hit = visitor(turn);
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
+
+  if (timestamp !== null) {
+    const narrowed = db.prepare(`
+      SELECT turn_id, codec, payload
+      FROM usf_turns
+      WHERE session_id = ? AND min_at <= ? AND max_at >= ?
+      ORDER BY rowid
+    `).all(sessionId, timestamp, timestamp);
+    const hit = tryRows(narrowed);
+    if (hit !== null) return hit;
+  }
+
+  const remaining = db.prepare(`
+    SELECT turn_id, codec, payload
+    FROM usf_turns
+    WHERE session_id = ?
+    ORDER BY rowid
+  `).all(sessionId);
+  return tryRows(remaining);
+}
+
+function candidateKeysForSession(sessionId: string, lookupId: string): string[] {
+  const prefix = `${sessionId}:`;
+  return lookupId.startsWith(prefix) && lookupId.length > prefix.length
+    ? [lookupId.slice(prefix.length), lookupId]
+    : [lookupId];
+}
+
+function extractUsfRawJsonFromTurn(
+  turn: UsfTurn,
+  kind: UsfRawLookupKind,
+  candidates: readonly string[],
+): string | null {
+  const candidateSet = new Set(candidates);
+  const thinkBases = new Set<string>();
+  const orphanTrBases = new Set<string>();
+  if (kind === 'message') {
+    for (const c of candidates) {
+      if (c.endsWith(':think') && c.length > ':think'.length) {
+        thinkBases.add(c.slice(0, -':think'.length));
+      }
+      if (c.startsWith('tr:') && c.length > 3) {
+        orphanTrBases.add(c.slice(3));
+      }
+    }
+  }
+
+  const searchRun = (run: UsfRun): string | null => {
+    if (run.kind === 'agent') return searchItems(run.items);
+    for (const agent of run.agents) {
+      const hit = searchItems(agent.items);
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
+
+  const searchItems = (items: readonly UsfItem[]): string | null => {
+    for (const item of items) {
+      if (kind === 'message') {
+        if ((item.type === 'user' || item.type === 'assistant' || item.type === 'system') && candidateSet.has(item.id)) {
+          return JSON.stringify(item);
+        }
+        if (item.type === 'assistant' && thinkBases.has(item.id) && Array.isArray(item.content)) {
+          const reasoning = item.content.filter((p) => p.type === 'reasoning');
+          if (reasoning.length > 0) {
+            return JSON.stringify({
+              type: 'reasoning',
+              id: `${item.id}:think`,
+              parent: item.id,
+              ...(item.at ? { at: item.at } : {}),
+              content: reasoning.map((p) => p.text).join('\n\n'),
+            });
+          }
+        }
+        if (item.type === 'tool_result' && orphanTrBases.has(item.id)) {
+          return JSON.stringify(item);
+        }
+      } else if (kind === 'tool') {
+        if (item.type === 'assistant' && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (part.type === 'tool_call' && candidateSet.has(part.id)) {
+              return JSON.stringify(part);
+            }
+          }
+        } else if (item.type === 'tool_result' && candidateSet.has(item.id)) {
+          return JSON.stringify(item);
+        }
+      } else if (kind === 'summary') {
+        if (item.type === 'summary' && candidateSet.has(item.id)) {
+          return JSON.stringify(item);
+        }
+      }
+
+      if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call' && part.runs) {
+            for (const r of part.runs) {
+              const hit = searchRun(r);
+              if (hit !== null) return hit;
+            }
+          }
+        }
+      } else if (item.type === 'run') {
+        const hit = searchRun(item.run);
+        if (hit !== null) return hit;
+      }
+    }
+    return null;
+  };
+
+  return searchItems(turn.items);
+}
+
+function extractUsfMessageTextFromTurn(
+  turn: UsfTurn,
+  candidates: readonly string[],
+): string | null {
+  const candidateSet = new Set(candidates);
+  const thinkBases = new Set<string>();
+  const orphanTrBases = new Set<string>();
+  for (const c of candidates) {
+    if (c.endsWith(':think') && c.length > ':think'.length) {
+      thinkBases.add(c.slice(0, -':think'.length));
+    }
+    if (c.startsWith('tr:') && c.length > 3) {
+      orphanTrBases.add(c.slice(3));
+    }
+  }
+
+  const searchRun = (run: UsfRun): string | null => {
+    if (run.kind === 'agent') return searchItems(run.items);
+    for (const agent of run.agents) {
+      const hit = searchItems(agent.items);
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
+
+  const searchItems = (items: readonly UsfItem[]): string | null => {
+    for (const item of items) {
+      if ((item.type === 'user' || item.type === 'system') && candidateSet.has(item.id)) {
+        return plainTextOfUsfContent(item.content);
+      }
+      if (item.type === 'assistant') {
+        if (thinkBases.has(item.id) && Array.isArray(item.content)) {
+          const reasoning = item.content.filter((p) => p.type === 'reasoning').map((p) => p.text);
+          if (reasoning.length > 0) return reasoning.join('\n\n');
+        }
+        if (candidateSet.has(item.id)) {
+          if (typeof item.content === 'string') return item.content;
+          const textParts = item.content.filter((p) => p.type === 'text').map((p) => p.text);
+          const reasoningParts = item.content.filter((p) => p.type === 'reasoning').map((p) => p.text);
+          const calls = item.content.filter((p) => p.type === 'tool_call');
+          const pureReasoning = reasoningParts.length > 0 && textParts.length === 0 && calls.length === 0;
+          if (pureReasoning) return reasoningParts.join('\n\n');
+          return textParts.length > 0 ? textParts.join('\n') : '';
+        }
+      }
+      if (item.type === 'tool_result' && orphanTrBases.has(item.id)) {
+        return plainTextOfUsfContent(item.content);
+      }
+
+      if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call' && part.runs) {
+            for (const r of part.runs) {
+              const hit = searchRun(r);
+              if (hit !== null) return hit;
+            }
+          }
+        }
+      } else if (item.type === 'run') {
+        const hit = searchRun(item.run);
+        if (hit !== null) return hit;
+      }
+    }
+    return null;
+  };
+
+  return searchItems(turn.items);
+}
+
+/** Read serialized USF item/tool/summary JSON from `usf_turns` for a `'self-contained'` session. */
+export function readSelfContainedRawPayload(
+  db: SqliteDb,
+  sessionId: string,
+  lookupId: string,
+  kind: UsfRawLookupKind,
+  timestamp: string | null = null,
+): string | null {
+  if (getSessionStorageMode(db, sessionId) !== 'self-contained') return null;
+  const candidates = candidateKeysForSession(sessionId, lookupId);
+  return scanSelfContainedTurns(db, sessionId, timestamp, (turn) =>
+    extractUsfRawJsonFromTurn(turn, kind, candidates),
+  );
+}
+
+/** Read untruncated plain message/reasoning text from `usf_turns` for a `'self-contained'` session. */
+export function readSelfContainedMessageText(
+  db: SqliteDb,
+  sessionId: string,
+  messageUuid: string,
+  timestamp: string | null = null,
+): string | null {
+  if (getSessionStorageMode(db, sessionId) !== 'self-contained') return null;
+  const candidates = candidateKeysForSession(sessionId, messageUuid);
+  return scanSelfContainedTurns(db, sessionId, timestamp, (turn) =>
+    extractUsfMessageTextFromTurn(turn, candidates),
+  );
+}

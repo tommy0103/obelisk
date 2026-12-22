@@ -104,12 +104,17 @@ export {
   type UsfWorkspace,
 };
 export {
+  getSessionStorageMode,
   persistUsf,
   projectUsfRecords,
+  readSelfContainedMessageText,
+  readSelfContainedRawPayload,
   retractUsfSession,
   type PersistUsfOptions,
   type PersistUsfResult,
   type ProjectUsfOptions,
+  type SessionStorageMode,
+  type UsfRawLookupKind,
 } from './persist-usf.ts';
 
 export interface UsfAssemblyStats {

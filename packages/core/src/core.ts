@@ -31,12 +31,15 @@ import { runRetryableWriteTransaction } from './write-coordinator.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
 import {
+  getSessionStorageMode,
   persistUsf,
   projectUsfRecords,
+  readSelfContainedMessageText,
   retractUsfSession,
   type PersistUsfOptions,
   type PersistUsfResult,
   type ProjectUsfOptions,
+  type SessionStorageMode,
 } from './persist-usf.ts';
 import {
   detectTraceFormat,
@@ -61,9 +64,11 @@ export {
   detectTraceFormat,
   fromAtif,
   fromHfSts,
+  getSessionStorageMode,
   parseTraceText,
   persistUsf,
   projectUsfRecords,
+  readSelfContainedMessageText,
   retractUsfSession,
   serializeTrace,
   toAtif,
@@ -75,6 +80,7 @@ export {
   type PersistUsfOptions,
   type PersistUsfResult,
   type ProjectUsfOptions,
+  type SessionStorageMode,
   type TraceExportOptions,
   type TraceImportReport,
   type UsfTraceFormat,
