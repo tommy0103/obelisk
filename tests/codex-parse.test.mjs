@@ -8,11 +8,12 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createCodexParseMetrics, createCodexProvider, parse } from '../packages/core/src/providers/codex.ts';
+import { assembleUsf } from '../packages/core/src/usf.ts';
 import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -92,6 +93,46 @@ test('codex parse() yields a deduped, tool-aware record stream with a total sess
   assert.equal(sessions[0].countMode, 'total');
   assert.equal(sessions[0].message_count, 3);
   assert.equal(sessions[0].git_branch, 'main');
+});
+
+test('codex parse() keeps real rollout result event times separate from the call message and omits unknown times', () => {
+  const rows = readFileSync(new URL('./fixtures/codex/real-rollout-structural-sanitized.jsonl', import.meta.url), 'utf8')
+    .split('\n').filter(line => line.length > 0).slice(0, 14).map(line => JSON.parse(line));
+  const base = Date.parse('2026-11-01T10:00:00.000Z');
+  rows.forEach((row, index) => {
+    if ('timestamp' in row) row.timestamp = new Date(base + index * 1000).toISOString();
+    if (row.type === 'session_meta' && row.payload?.timestamp !== undefined) {
+      row.payload.timestamp = new Date(base).toISOString();
+    }
+  });
+  // Preserve the captured structure, varying only the two result timestamps:
+  // the first result separates from its call message; the second is unknown.
+  delete rows[13].timestamp;
+  const dir = makeTempDir('obelisk-codex-real-result-at-');
+  const sessions = join(dir, 'sessions');
+  mkdirSync(sessions);
+  const path = join(sessions, 'rollout.jsonl');
+  writeFileSync(path, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+
+  const { values } = drain(parse({ key: path, sessionId: '' }, null));
+  const toolCalls = values.filter(record => record.kind === 'tool_call');
+  const results = values.filter(record => record.kind === 'tool_result');
+  assert.equal(toolCalls.length, 2);
+  assert.deepEqual(results.map(record => record.timestamp), [
+    '2026-11-01T10:00:12.000Z',
+    null,
+  ]);
+  assert.equal(results[0].message_uuid, toolCalls[0].message_uuid, 'the result still links to the call message');
+  assert.equal(results[1].message_uuid, toolCalls[1].message_uuid);
+
+  const [{ session: usf }] = assembleUsf(values).sessions;
+  const calls = usf.turns.flatMap(turn => turn.items)
+    .filter(item => item.type === 'assistant' && Array.isArray(item.content))
+    .flatMap(item => item.content.filter(part => part.type === 'tool_call'));
+  assert.deepEqual(calls.map(call => call.result?.at), [
+    '2026-11-01T10:00:12.000Z',
+    undefined,
+  ]);
 });
 
 // Real filesystem identities vary by Windows volume. Exercise both contracts

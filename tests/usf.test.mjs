@@ -380,6 +380,31 @@ test('one assistant generation groups text, parallel tool calls, and usage once;
   assert.deepEqual(validateUsf(usf, { verifyTurnIds: true }), []);
 });
 
+test('tool result timestamps are independent of the carrier message and omitted when unknown', () => {
+  const { session: usf } = only([
+    session(),
+    message('ask', 'user', 'run', 1),
+    message('calls', 'assistant', null, 2, { content_type: 'tool_use' }),
+    call('call-known', 'calls'),
+    call('call-unknown', 'calls'),
+    message('back', 'user', null, 3, { content_type: 'tool_result' }),
+    result('call-known', 'back', 'done', { timestamp: at(5) }),
+    result('call-unknown', 'back', 'unknown', { timestamp: null }),
+    result('orphan', '', 'left over', { timestamp: at(4), is_error: 1 }),
+  ]);
+  const assistant = usf.turns[0].items[1];
+  assert.deepEqual(assistant.content[0].result, { at: at(5), content: 'done' });
+  assert.deepEqual(assistant.content[1].result, { content: 'unknown' });
+  assert.deepEqual(usf.turns[0].items.at(-1), {
+    type: 'tool_result',
+    id: 'orphan',
+    at: at(4),
+    error: true,
+    content: 'left over',
+  });
+  assert.deepEqual(validateUsf(usf, { verifyTurnIds: true }), []);
+});
+
 test('shared call_id and antecedent :think/:thinking records fold into one UsfAssistantItem with max-converged usage', () => {
   const { session: usf } = only([
     session(),
