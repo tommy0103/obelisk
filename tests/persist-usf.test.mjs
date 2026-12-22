@@ -1445,6 +1445,32 @@ test('review regressions: retractUsfSession machineId safety, secondary collisio
     } finally {
       verifyBufDb.close();
     }
+
+    // 9. Cross-platform item.cwd inference when workspace.cwd is omitted (Windows path on POSIX host and POSIX path on Windows host)
+    const winItemTurn = makeSimpleTurn(0, { cwd: 'C:\\Users\\dev\\from-item-cwd' });
+    const posixItemTurn = makeSimpleTurn(0, { cwd: '/home/dev/from-item-cwd' });
+    assert.equal(
+      persistUsf(writeDb, {
+        workspace: { project: '-C:-Users-dev-from-item-cwd' },
+        session: { usf: USF_VERSION, id: 'win_item_cwd_ses', harness: { name: 'codex' }, turns: [winItemTurn] },
+      }).ok,
+      true,
+    );
+    assert.equal(
+      persistUsf(writeDb, {
+        workspace: { project: '-home-dev-from-item-cwd' },
+        session: { usf: USF_VERSION, id: 'posix_item_cwd_ses', harness: { name: 'codex' }, turns: [posixItemTurn] },
+      }).ok,
+      true,
+    );
+    assert.equal(
+      writeDb.prepare('SELECT project_path FROM sessions WHERE id = ?').get('win_item_cwd_ses').project_path,
+      'C:\\Users\\dev\\from-item-cwd',
+    );
+    assert.equal(
+      writeDb.prepare('SELECT project_path FROM sessions WHERE id = ?').get('posix_item_cwd_ses').project_path,
+      '/home/dev/from-item-cwd',
+    );
   } finally {
     close();
   }

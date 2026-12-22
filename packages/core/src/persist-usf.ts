@@ -3,7 +3,6 @@
 
 import {
   TEXT_LIMIT,
-  inferProjectPath,
   normalizeTranscriptTimestamp,
   sliceText,
   truncJson,
@@ -27,6 +26,7 @@ import { runWriteTransaction, type WriteTxDb } from './tx.ts';
 import {
   USF_VERSION,
   isUsfTime,
+  normalizeUsfCwd,
   validateUsf,
   type UsfAgentRun,
   type UsfContent,
@@ -1845,8 +1845,20 @@ export function persistUsf(
     const project = envelope.workspace?.project
       ?? (typeof prevSession?.project === 'string' ? prevSession.project : null);
     const cwds = st.sessionCwds.all(storedSessionId).map((r) => String(r.cwd));
-    const projectPath = envelope.workspace?.cwd
-      ?? inferProjectPath(null, cwds)
+    const byPath = new Map<string, { path: string; count: number; first: number }>();
+    for (const rawCwd of cwds) {
+      const normalized = normalizeUsfCwd(rawCwd);
+      if (!normalized) continue;
+      const current = byPath.get(normalized) ?? { path: normalized, count: 0, first: byPath.size };
+      current.count++;
+      byPath.set(normalized, current);
+    }
+    const inferredCwd = [...byPath.values()].sort((a, b) => b.count - a.count || a.first - b.first)[0]?.path ?? null;
+    const explicitWorkspaceCwd = envelope.workspace?.cwd
+      ? (normalizeUsfCwd(envelope.workspace.cwd) ?? envelope.workspace.cwd)
+      : null;
+    const projectPath = explicitWorkspaceCwd
+      ?? inferredCwd
       ?? (typeof prevSession?.project_path === 'string' ? prevSession.project_path : null);
 
     st.upsertSession.run(

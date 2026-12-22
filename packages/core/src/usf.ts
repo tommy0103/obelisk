@@ -7,7 +7,7 @@
 //   3. UsfTurn      (3-field JCS content-addressed interaction cycle)
 //   4. UsfItem/Run  (single-discriminant causal messages, non-causal items, runs)
 
-import { normalizeObservedCwd, projectSlugFromPath } from './parsing.ts';
+import { posix as pathPosix, win32 as pathWin32 } from 'node:path';
 import type {
   HarnessKind,
   MessageRecord,
@@ -564,10 +564,29 @@ function isCausalItem(item: UsfItem): item is UsfUserItem | UsfAssistantItem | U
   return item.type === 'user' || item.type === 'assistant' || item.type === 'system';
 }
 
+export function normalizeUsfCwd(cwd: unknown): string | null {
+  if (typeof cwd !== 'string') return null;
+  const trimmed = cwd.trim();
+  if (!trimmed) return null;
+  if (/^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\]+\\[^\\]+/.test(trimmed)) {
+    return pathWin32.normalize(trimmed);
+  }
+  if (trimmed.startsWith('/')) {
+    return pathPosix.normalize(trimmed);
+  }
+  return null;
+}
+
+function usfProjectSlugFromPath(projectPath: string | null | undefined): string | null {
+  const normalized = normalizeUsfCwd(projectPath);
+  if (!normalized) return null;
+  return '-' + normalized.replace(/^[\\/]+/, '').replace(/[\\/]+/g, '-');
+}
+
 function firstDetectedCwd(records: readonly ListedRecord[]): string | undefined {
   for (const r of records) {
     if (r.kind === 'message' && typeof r.cwd === 'string' && r.cwd.trim()) {
-      return normalizeObservedCwd(r.cwd) ?? r.cwd;
+      return normalizeUsfCwd(r.cwd) ?? r.cwd;
     }
   }
   return undefined;
@@ -603,7 +622,7 @@ function assembleSession(input: SessionRecords): {
   };
 
   const rootCwd = firstDetectedCwd(input.main);
-  const project = input.record?.project ?? (rootCwd ? projectSlugFromPath(rootCwd) : null) ?? undefined;
+  const project = input.record?.project ?? (rootCwd ? usfProjectSlugFromPath(rootCwd) : null) ?? undefined;
   const branch = input.record?.git_branch ?? undefined;
   const workspace: UsfWorkspace | undefined = (project || rootCwd || branch)
     ? {
@@ -796,7 +815,7 @@ function assembleSession(input: SessionRecords): {
 
     const nextSparseCwd = (rawCwd: string | null | undefined): string | undefined => {
       if (typeof rawCwd !== 'string' || !rawCwd.trim()) return undefined;
-      const normalized = normalizeObservedCwd(rawCwd) ?? rawCwd;
+      const normalized = normalizeUsfCwd(rawCwd) ?? rawCwd;
       if (normalized === activeCwd) return undefined;
       activeCwd = normalized;
       return normalized;

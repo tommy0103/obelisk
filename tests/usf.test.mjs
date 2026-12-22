@@ -629,3 +629,23 @@ test('codex: a turn starts at each prompt the person typed and nowhere else', ()
   assert.equal(users.length, typed);
   assert.equal(usf.turns.length, typed);
 });
+
+test('assembleUsf normalizes POSIX and Windows cwd strings by path flavor regardless of host OS', () => {
+  const posixOut = only([
+    session({ project: null }),
+    message('p-1', 'user', 'hi', 1, { cwd: '/work/repo/sub/..' }),
+    message('p-2', 'assistant', 'ok', 2, { cwd: '/work/repo/sub' }),
+  ]);
+  assert.deepEqual(posixOut.workspace, { project: '-work-repo', cwd: '/work/repo', branch: 'main' });
+  assert.equal(posixOut.session.turns[0].items[0].cwd, undefined);
+  assert.equal(posixOut.session.turns[0].items[1].cwd, '/work/repo/sub');
+
+  const winOut = only([
+    session({ project: null }),
+    message('w-1', 'user', 'hi', 1, { cwd: 'C:\\work\\repo\\sub\\..' }),
+    message('w-2', 'assistant', 'ok', 2, { cwd: 'C:/work/repo/sub' }),
+  ]);
+  assert.deepEqual(winOut.workspace, { project: '-C:-work-repo', cwd: 'C:\\work\\repo', branch: 'main' });
+  assert.equal(winOut.session.turns[0].items[0].cwd, undefined);
+  assert.equal(winOut.session.turns[0].items[1].cwd, 'C:\\work\\repo\\sub');
+});
