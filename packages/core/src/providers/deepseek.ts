@@ -80,7 +80,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 
-import { TRANSCRIPT_FILE_FILTER, filePath, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson } from '../parsing.ts';
+import { TRANSCRIPT_FILE_FILTER, filePath, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
 import { createZstdFrameDecoder, scanZstdFrames } from '../vendor/dsh-zstd.ts';
 import {
   canonicalDeepseekAssistantMessageUuid,
@@ -110,7 +110,8 @@ export interface DshFamilyConfig {
 
 // v6 replays stored DSH sessions whose bot relay rows became default-searchable;
 // without the bump the mtime short-circuit leaves those rows hidden (ADR-0014).
-const DEEPSEEK_CANONICAL_TRANSCRIPT_MARKER = '__deepseek_canonical_transcript_v6__';
+// v7 replays usage: cache writes were missing from `input_tokens`.
+const DEEPSEEK_CANONICAL_TRANSCRIPT_MARKER = '__deepseek_canonical_transcript_v7__';
 
 // Upstream canonical artifact basename (DSH session-format/src/filename.ts):
 // v0 is `session.jsonl`, generation N≥1 is `session.vN.jsonl`; the default
@@ -330,9 +331,10 @@ function toolResultIsError(data: Record<string, unknown>, message: Record<string
   return content.some(block => isRecord(block) && block.type === 'tool-result' && block.isError === true) ? 1 : 0;
 }
 
+/** DSH counts uncached input, cache reads and cache writes apart; together they are the input. */
 function totalInputTokens(usage: unknown): number | null {
   if (!isRecord(usage)) return null;
-  const fields = ['inputTokens', 'cacheReadTokens'];
+  const fields = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
   let seen = false;
   let total = 0;
   for (const field of fields) {
@@ -1496,9 +1498,14 @@ function* parse(unit: IndexUnit, cursor: Cursor, sourceName: string): Generator<
           const turn = record.data.turn;
           const step = record.data.step;
           const { reasoningText, visibleText, hasToolCalls } = classifyAssistantContent(message.content);
-          const usage = record.data.usage;
-          const inTokens = totalInputTokens(usage);
-          const outTokens = outputTokens(usage);
+          const usage = isRecord(record.data.usage) ? record.data.usage : {};
+          const stepUsage = usageFieldsOf({
+            input: totalInputTokens(usage),
+            cached: usage.cacheReadTokens,
+            output: outputTokens(usage),
+            reasoning: usage.reasoningTokens,
+            hasThinking: Boolean(reasoningText),
+          });
           const model = isRecord(message.source) && typeof message.source.model === 'string'
             ? message.source.model
             : currentModel;
@@ -1513,8 +1520,7 @@ function* parse(unit: IndexUnit, cursor: Cursor, sourceName: string): Generator<
           // Usage lands on the primary (visible) message for this step: the text
           // message when present, else the tool_use anchor, else the thinking one.
           const tokensUuid = textUuid ?? toolUseAnchor ?? reasoningUuid;
-          const tokensFor = (uuid: string | null) => (uuid !== null && uuid === tokensUuid ? inTokens : null);
-          const tokensOutFor = (uuid: string | null) => (uuid !== null && uuid === tokensUuid ? outTokens : null);
+          const usageFor = (uuid: string): UsageFields => (uuid === tokensUuid ? stepUsage : { input_tokens: null, output_tokens: null });
 
           const base = {
             session_id: sessionId, type: 'assistant', timestamp, role: 'assistant', is_meta: 0,
@@ -1524,14 +1530,14 @@ function* parse(unit: IndexUnit, cursor: Cursor, sourceName: string): Generator<
           if (reasoningUuid !== null) {
             pushMessage({
               kind: 'message', uuid: reasoningUuid, parent_uuid: lastMessageUuid, text: trunc(reasoningText),
-              content_type: 'thinking', input_tokens: tokensFor(reasoningUuid), output_tokens: tokensOutFor(reasoningUuid), ...base,
+              content_type: 'thinking', ...usageFor(reasoningUuid), ...base,
             });
           }
           if (textUuid !== null) {
             pushMessage({
               kind: 'message', uuid: textUuid, parent_uuid: lastMessageUuid, text: trunc(visibleText),
               content_type: visibleText !== null ? 'text' : 'unknown',
-              input_tokens: tokensFor(textUuid), output_tokens: tokensOutFor(textUuid), ...base,
+              ...usageFor(textUuid), ...base,
             });
           }
           if (toolUseAnchor !== null) {
@@ -1539,7 +1545,7 @@ function* parse(unit: IndexUnit, cursor: Cursor, sourceName: string): Generator<
             anchorSteps.add(`${turn}:${step}`);
             pushMessage({
               kind: 'message', uuid: toolUseAnchor, parent_uuid: lastMessageUuid, text: null,
-              content_type: 'tool_use', input_tokens: tokensFor(toolUseAnchor), output_tokens: tokensOutFor(toolUseAnchor), ...base,
+              content_type: 'tool_use', ...usageFor(toolUseAnchor), ...base,
             });
           }
           // tool_call records come from the durable tool/call events, not from

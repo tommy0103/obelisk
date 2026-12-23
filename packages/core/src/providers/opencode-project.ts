@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { createHash } from 'node:crypto';
-import { normalizeObservedCwd, projectSlugFromPath, trunc, truncJson } from '../parsing.ts';
+import { normalizeObservedCwd, projectSlugFromPath, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
 import type { IndexUnit, MessageRecord, MessageVisibility, SessionRecord, SubagentRecord, SummaryRecord, TranscriptRecord } from './types.ts';
 import type { SessionRow, SessionMessageRow, MessageRow, PartRow } from './opencode-source.ts';
@@ -82,29 +82,12 @@ function toolFilePath(toolName: string, input: unknown): string | null {
   return null;
 }
 
-function v2UsageTokens(tokens: unknown): { input: number | null; output: number | null } {
-  if (!isRecord(tokens)) return { input: null, output: null };
-  const rawInput = tokens.input;
-  const rawOutput = tokens.output;
-  const rawReasoning = tokens.reasoning;
-  const cache = isRecord(tokens.cache) ? tokens.cache : {};
-  const cacheRead = typeof cache.read === 'number' && Number.isFinite(cache.read) ? cache.read : 0;
-  const cacheWrite = typeof cache.write === 'number' && Number.isFinite(cache.write) ? cache.write : 0;
-
-  let input: number | null = null;
-  if (typeof rawInput === 'number' && Number.isFinite(rawInput)) {
-    input = rawInput + cacheRead + cacheWrite;
-  }
-  let output: number | null = null;
-  if (typeof rawOutput === 'number' && Number.isFinite(rawOutput)) {
-    const reasoning = typeof rawReasoning === 'number' && Number.isFinite(rawReasoning) ? rawReasoning : 0;
-    output = rawOutput + reasoning;
-  }
-  return { input, output };
+function recordedThinking(records: readonly MessageRecord[]): boolean {
+  return records.some(record => record.content_type === 'thinking');
 }
 
-function v1StepUsageTokens(tokens: unknown): { input: number | null; output: number | null } {
-  if (!isRecord(tokens)) return { input: null, output: null };
+function v2UsageTokens(tokens: unknown, hasThinking = false): UsageFields {
+  if (!isRecord(tokens)) return { input_tokens: null, output_tokens: null };
   const rawInput = tokens.input;
   const rawOutput = tokens.output;
   const rawReasoning = tokens.reasoning;
@@ -121,7 +104,28 @@ function v1StepUsageTokens(tokens: unknown): { input: number | null; output: num
     const reasoning = typeof rawReasoning === 'number' && Number.isFinite(rawReasoning) ? rawReasoning : 0;
     output = rawOutput + reasoning;
   }
-  return { input, output };
+  return usageFieldsOf({ input, cached: cache.read, output, reasoning: rawReasoning, hasThinking });
+}
+
+function v1StepUsageTokens(tokens: unknown, hasThinking = false): UsageFields {
+  if (!isRecord(tokens)) return { input_tokens: null, output_tokens: null };
+  const rawInput = tokens.input;
+  const rawOutput = tokens.output;
+  const rawReasoning = tokens.reasoning;
+  const cache = isRecord(tokens.cache) ? tokens.cache : {};
+  const cacheRead = typeof cache.read === 'number' && Number.isFinite(cache.read) ? cache.read : 0;
+  const cacheWrite = typeof cache.write === 'number' && Number.isFinite(cache.write) ? cache.write : 0;
+
+  let input: number | null = null;
+  if (typeof rawInput === 'number' && Number.isFinite(rawInput)) {
+    input = rawInput + cacheRead + cacheWrite;
+  }
+  let output: number | null = null;
+  if (typeof rawOutput === 'number' && Number.isFinite(rawOutput)) {
+    const reasoning = typeof rawReasoning === 'number' && Number.isFinite(rawReasoning) ? rawReasoning : 0;
+    output = rawOutput + reasoning;
+  }
+  return usageFieldsOf({ input, cached: cache.read, output, reasoning: rawReasoning, hasThinking });
 }
 
 export function* parseV2(
@@ -179,12 +183,11 @@ export function* parseV2(
           source: 'compaction',
           content: trunc(summaryText),
           visibility: baseVisibility,
-          input_tokens: usage.input,
-          output_tokens: usage.output,
+          ...usage,
         } satisfies SummaryRecord);
       } else {
         const usage = v2UsageTokens(data.tokens);
-        if (usage.input !== null || usage.output !== null) {
+        if (usage.input_tokens !== null || usage.output_tokens !== null) {
           const uuid = `${sessionId}:m:${String(m.seq).padStart(6, '0')}:${encodeURIComponent(m.id)}:msg`;
           records.push({
             kind: 'message',
@@ -202,8 +205,7 @@ export function* parseV2(
             model: parseModelRef(session.model) ?? null,
             is_sidechain: isSubagent ? 1 : 0,
             agent_id: isSubagent ? sessionId : null,
-            input_tokens: usage.input,
-            output_tokens: usage.output,
+            ...usage,
             cwd: session.directory ?? null,
             skill: null,
             source: name,
@@ -580,11 +582,8 @@ export function* parseV2(
       }
 
       // Attach token usage to the final assistant message record
-      const usage = v2UsageTokens(data.tokens);
       if (assistantRecords.length > 0) {
-        const lastRecord = assistantRecords.at(-1)!;
-        lastRecord.input_tokens = usage.input;
-        lastRecord.output_tokens = usage.output;
+        Object.assign(assistantRecords.at(-1)!, v2UsageTokens(data.tokens, recordedThinking(assistantRecords)));
       }
       continue;
     }
@@ -649,8 +648,7 @@ export function* parseV2(
         model: parseModelRef(session.model) ?? null,
         is_sidechain: isSubagent ? 1 : 0,
         agent_id: isSubagent ? sessionId : null,
-        input_tokens: usage.input,
-        output_tokens: usage.output,
+        ...usage,
         cwd: session.directory ?? null,
         skill: null,
         source: name,
@@ -1045,13 +1043,11 @@ export function* parseV1(
             });
           }
         } else if (pType === 'step-finish') {
-          const stepUsage = v1StepUsageTokens(pData.tokens);
-          if (stepUsage.input !== null || stepUsage.output !== null) {
+          const stepUsage = v1StepUsageTokens(pData.tokens, recordedThinking(currentStepRecords));
+          if (stepUsage.input_tokens !== null || stepUsage.output_tokens !== null) {
             hasStepTokens = true;
             if (currentStepRecords.length > 0) {
-              const target = currentStepRecords.at(-1)!;
-              target.input_tokens = stepUsage.input;
-              target.output_tokens = stepUsage.output;
+              Object.assign(currentStepRecords.at(-1)!, stepUsage);
             } else {
               const uuid = `${sessionId}:m:${String(mIdx).padStart(6, '0')}:${encodeURIComponent(m.id)}:p:${encodeURIComponent(p.id)}:step`;
               visibleCount += visibility === 'visible' ? 1 : 0;
@@ -1070,8 +1066,7 @@ export function* parseV1(
                 model,
                 is_sidechain: isSubagent ? 1 : 0,
                 agent_id: isSubagent ? sessionId : null,
-                input_tokens: stepUsage.input,
-                output_tokens: stepUsage.output,
+                ...stepUsage,
                 cwd: session.directory ?? null,
                 skill: null,
                 source: name,
@@ -1119,10 +1114,7 @@ export function* parseV1(
 
       // If no step-finish occurred, fallback to assistant.tokens
       if (!hasStepTokens && assistantRecords.length > 0) {
-        const fallbackUsage = v1StepUsageTokens(mData.tokens);
-        const lastRecord = assistantRecords.at(-1)!;
-        lastRecord.input_tokens = fallbackUsage.input;
-        lastRecord.output_tokens = fallbackUsage.output;
+        Object.assign(assistantRecords.at(-1)!, v1StepUsageTokens(mData.tokens, recordedThinking(assistantRecords)));
       }
     }
   }
