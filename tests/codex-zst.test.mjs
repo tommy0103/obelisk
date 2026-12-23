@@ -2332,7 +2332,17 @@ for (const variant of ['unchanged', 'rewritten']) {
       return st;
     };
     const fsMock = t.mock.module('node:fs', {
-      namedExports: { ...fs, statSync: shift(fs.statSync), lstatSync: shift(fs.lstatSync) },
+      namedExports: {
+        closeSync: fs.closeSync,
+        existsSync: fs.existsSync,
+        fstatSync: fs.fstatSync,
+        lstatSync: shift(fs.lstatSync),
+        openSync: fs.openSync,
+        readdirSync: fs.readdirSync,
+        readSync: fs.readSync,
+        realpathSync: fs.realpathSync,
+        statSync: shift(fs.statSync),
+      },
     });
     t.after(() => fsMock.restore());
     const { createCodexProvider: mockProvider } = await import(`../packages/core/src/providers/codex.ts?shift-compressed-${variant}`);
@@ -2399,7 +2409,13 @@ async function deviceShiftIndex(t, tag, rootSet = false) {
   const opened = [];
   const denied = new Set();
   const fsMock = t.mock.module('node:fs', { namedExports: {
-    ...fs,
+    closeSync: fs.closeSync,
+    existsSync: fs.existsSync,
+    fstatSync: fs.fstatSync,
+    lstatSync: fs.lstatSync,
+    readdirSync: fs.readdirSync,
+    readSync: fs.readSync,
+    realpathSync: fs.realpathSync,
     statSync(path, options) {
       const stat = fs.statSync(path, options);
       if (shifted && stat && String(path).startsWith(root)) stat.dev += options?.bigint ? 1n : 1;
@@ -2443,6 +2459,7 @@ async function deviceShiftIndex(t, tag, rootSet = false) {
     texts: () => db.prepare("SELECT text FROM messages WHERE role='user' AND (text LIKE 'original-%' OR text LIKE 'modified-%') ORDER BY text")
       .all().map(row => row.text),
     cursor: path => db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path)?.cursor,
+    setCursor: (path, cursor) => db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(cursor, path),
     path: key => db.prepare('SELECT jsonl_path FROM sessions WHERE id=?').get(`codex:${id(key)}`)?.jsonl_path,
   };
 }
@@ -2620,30 +2637,76 @@ function appendRecordedPrompt(path, prompt) {
   fs.appendFileSync(path, lines.map(line => line.replaceAll(/original-\w/g, prompt)).join('\n') + '\n');
 }
 
-for (const damage of ['truncated', 'rewritten']) {
-  test(`a partial fingerprint witnesses the directory but cannot publish a ${damage} cooperative tail`, async t => {
-    const s = await deviceShiftIndex(t, `tail-${damage}`);
+for (const mode of ['intact', 'appended']) {
+  test(`a partial cooperative-append fingerprint advances a ${mode} compressed rollout after device renumber`, async t => {
+    const s = await deviceShiftIndex(t, `tail-${mode}`);
     const a = s.write('a');
+    const child = s.write('d', 'a');
     s.apply();
-    const initial = readFileSync(a);
     appendRecordedPrompt(a, 'original-tail');
+    appendRecordedPrompt(child, 'original-child-tail');
     s.apply(s.plan({ readMode: 'normal' }));
     s.shift();
-    const old = s.cursor(a);
-    assert.deepEqual(s.texts(), ['original-a', 'original-tail']);
-    const bytes = damage === 'truncated' ? initial
-      : readFileSync(a, 'utf8').replaceAll('original-tail', 'modified-tail');
-    writeFileSync(`${a}.zst`, zstdCompressSync(bytes));
-    unlinkSync(a);
-    const b = s.write('b');
-    for (const options of [{ changedPaths: [b] }, {}]) {
-      const plan = s.apply(s.plan(options));
-      assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-tail']);
-      assert.equal(plan.incompleteProviders.has('codex'), true);
-      assert.equal(s.cursor(a), old);
+    assert.deepEqual(s.texts(), ['original-a', 'original-child-tail', 'original-d', 'original-tail']);
+    if (mode === 'appended') {
+      appendRecordedPrompt(a, 'original-extra');
     }
+    compressAfterShift(a);
+    compressAfterShift(child);
+    const b = s.write('b');
+    const expected = mode === 'appended'
+      ? ['original-a', 'original-b', 'original-child-tail', 'original-d', 'original-extra', 'original-tail']
+      : ['original-a', 'original-b', 'original-child-tail', 'original-d', 'original-tail'];
+    const plan = s.apply(s.plan({ changedPaths: [b] }));
+    assert.deepEqual(plan.inventoryIssues, []);
+    assert.equal(plan.incompleteProviders.has('codex'), false);
+    assert.deepEqual(s.texts(), expected);
+    assert.equal(s.path('a'), `${a}.zst`);
+    assert.ok(s.cursor(`${a}.zst`));
+    assert.ok(s.cursor(`${child}.zst`));
+    assert.equal(s.plan().items.length, 0);
   });
 }
+
+test('a partial fingerprint witnesses the directory but cannot publish a truncated cooperative tail', async t => {
+  const s = await deviceShiftIndex(t, 'tail-truncated');
+  const a = s.write('a');
+  s.apply();
+  const initial = readFileSync(a);
+  appendRecordedPrompt(a, 'original-tail');
+  s.apply(s.plan({ readMode: 'normal' }));
+  s.shift();
+  const old = s.cursor(a);
+  assert.deepEqual(s.texts(), ['original-a', 'original-tail']);
+  writeFileSync(`${a}.zst`, zstdCompressSync(initial));
+  unlinkSync(a);
+  const b = s.write('b');
+  for (const options of [{ changedPaths: [b] }, {}]) {
+    const plan = s.apply(s.plan(options));
+    assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-tail']);
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(s.cursor(a), old);
+  }
+});
+
+test('a shifted checkpoint whose chunk hashes cannot match skips decompressing its archive', async t => {
+  const s = await deviceShiftIndex(t, 'skip-unhashable');
+  const a = s.write('a');
+  s.shift();
+  const old = s.cursor(a);
+  const [base, store] = old.split(':codex-store-v1:');
+  const parts = base.split(':');
+  const state = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+  state.chunkHashes = [];
+  parts[5] = Buffer.from(JSON.stringify(state)).toString('base64url');
+  s.setCursor(a, `${parts.join(':')}:codex-store-v1:${store}`);
+  compressAfterShift(a);
+  s.opened.length = 0;
+  const plan = s.plan();
+  assert.equal(plan.incompleteProviders.has('codex'), true);
+  assert.equal(plan.items.length, 0);
+  assert.deepEqual(s.opened, []);
+});
 
 test('a settled sibling can still switch to an archive while another family is awaiting recovery', async t => {
   const s = await deviceShiftIndex(t, 'settled-archive');
