@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process';
 
 import { createCodexParseMetrics, createCodexProvider, parse } from '../packages/core/src/providers/codex.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
-import { createProviderIndexPlan, indexProviderPlanStrict, writeProviderIndexMarkers } from '../packages/core/src/provider-indexing.ts';
+import { createProviderIndexPlan, indexProviderPlanStrict, readProviderSessionProvenance, writeProviderIndexMarkers } from '../packages/core/src/provider-indexing.ts';
 import { persist } from '../packages/core/src/persist.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import {
@@ -2712,4 +2712,93 @@ test('a guardian cannot switch targets after discovery to retract a retained ses
   s.apply();
   assert.deepEqual(s.texts(), ['original-a', 'original-c']);
   assert.equal(s.cursor(guardian), undefined);
+});
+
+// Append the parent-side spawn event from the App indexer fixture. Codex can
+// publish it before the child has created a rollout of its own.
+function writeParentWithSpawn(s) {
+  const a = s.write('a');
+  fs.appendFileSync(a, JSON.stringify({
+    timestamp: '2026-12-01T00:00:10.000Z',
+    type: 'event_msg',
+    payload: {
+      type: 'collab_agent_spawn_end', call_id: 'call_spawn_1',
+      sender_thread_id: s.id('a'), new_thread_id: s.id('d'),
+      new_agent_nickname: 'Plato', new_agent_role: 'worker',
+      prompt: 'inspect app-side codex indexing', status: 'pending_init',
+    },
+  }) + '\n');
+  return a;
+}
+
+for (const mode of ['plain', 'compressed', 'pending', 'pending during parent compression']) {
+  test(`a spawn link alone permits device recovery with a ${mode} first child rollout`, async t => {
+    const s = await deviceShiftIndex(t, `spawn-${mode}`);
+    const a = writeParentWithSpawn(s);
+    s.shift();
+    const old = s.cursor(a);
+    const parent = mode === 'pending during parent compression' ? `${a}.zst` : a;
+    if (parent !== a) compressAfterShift(a);
+    if (mode.startsWith('pending')) {
+      assert.deepEqual(s.apply().inventoryIssues, []);
+      assert.equal(s.path('a'), parent);
+      assert.ok(s.cursor(parent));
+      assert.notEqual(s.cursor(parent), old);
+    }
+    const d = s.write('d', 'a');
+    if (mode === 'compressed') compressAfterShift(d);
+    const child = mode === 'compressed' ? `${d}.zst` : d;
+    for (const options of [{ changedPaths: [child] }, {}]) {
+      const plan = s.apply(s.plan(options));
+      assert.deepEqual(s.texts(), ['original-a', 'original-d']);
+      assert.deepEqual(plan.inventoryIssues, []);
+      assert.ok(s.cursor(child));
+      assert.notEqual(s.cursor(parent), old);
+    }
+  });
+}
+
+for (const conflict of ['wrong parent', 'previously indexed child']) {
+  test(`a spawn link cannot authorize a ${conflict} at a new path during device recovery`, async t => {
+    const s = await deviceShiftIndex(t, `spawn-${conflict}`);
+    const a = writeParentWithSpawn(s);
+    s.write('c');
+    const previous = conflict === 'previously indexed child' ? s.write('d', 'a') : null;
+    s.shift();
+    const old = s.cursor(a);
+    const before = s.texts();
+    const d = previous ?? s.write('d', 'c');
+    const moved = join(s.root, 'sessions', 'rollout-moved.jsonl');
+    writeFileSync(moved, readFileSync(d, 'utf8').replaceAll('original-', 'modified-'));
+    unlinkSync(d);
+    for (const options of [{ changedPaths: [moved] }, {}]) {
+      assert.equal(s.apply(s.plan(options)).incompleteProviders.has('codex'), true);
+      assert.deepEqual(s.texts(), before);
+      assert.equal(s.cursor(a), old);
+      assert.equal(s.cursor(moved), undefined);
+    }
+  });
+}
+
+test('attached provenance distinguishes pending links from message-only and metric-only children', t => {
+  const db = freshDb();
+  t.after(() => db.close());
+  db.exec(`
+    ATTACH ':memory:' AS previous_obelisk;
+    CREATE TABLE previous_obelisk.sessions AS SELECT * FROM sessions;
+    CREATE TABLE previous_obelisk.subagents AS SELECT * FROM subagents;
+    CREATE TABLE previous_obelisk.messages AS SELECT * FROM messages;
+    INSERT INTO previous_obelisk.sessions(id, source, jsonl_path) VALUES ('p', 'codex', '/rollout.jsonl');
+    INSERT INTO previous_obelisk.subagents(session_id,agent_id,parent_tool_use_id,duration_ms,total_tokens) VALUES
+      ('p','pending','t1',NULL,NULL), ('p','tool','t2',NULL,NULL), ('p','duration','t3',0,NULL),
+      ('p','tokens','t4',NULL,1), ('p','unknown',NULL,NULL,NULL);
+    INSERT INTO previous_obelisk.messages(session_id,agent_id,content_type) VALUES ('p','tool','tool_use');
+  `);
+  const [session] = readProviderSessionProvenance(db, 'previous_obelisk');
+  assert.deepEqual(session.linkOnlyMemberSessionIds, new Set(['pending']));
+  assert.equal(session.memberSessionIds.length, 5);
+  db.exec('DROP TABLE previous_obelisk.messages');
+  const [legacy] = readProviderSessionProvenance(db, 'previous_obelisk');
+  assert.equal(legacy.linkOnlyMemberSessionIds, undefined);
+  assert.equal(legacy.memberSessionIds.length, 5);
 });

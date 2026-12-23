@@ -67,6 +67,8 @@ export interface IndexedSession {
   jsonlPath: string;
   /** Canonical subagent identities previously owned by this session. */
   memberSessionIds?: readonly string[];
+  /** Subset with a parent tool link but no stored messages, duration or tokens. */
+  linkOnlyMemberSessionIds?: ReadonlySet<string>;
 }
 
 /** One source location that prevented a provider from certifying its inventory. */

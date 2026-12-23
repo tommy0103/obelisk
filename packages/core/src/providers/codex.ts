@@ -1718,8 +1718,13 @@ function discoverAtRoot(
       // A file at a new path can claim a known child's ID even when its
       // original disappeared. Require evidence for the member and its owner.
       if (shiftedOwners.size > 0 && !scopeMigration) {
-        const owner = shiftedOwners.get(codexDbId(rawId, rootScope) ?? '');
-        if (owner && (owner !== unitSessionId || (!exactMember && !verifiedDeviceShift))) {
+        const memberId = codexDbId(rawId, rootScope) ?? '';
+        const owner = shiftedOwners.get(memberId);
+        // A parent's spawn event reserves the child ID before its first
+        // rollout exists. It cannot vouch for a reparented or replayed file.
+        const firstChild = parentId !== null && priorCursor === null
+          && indexedBySessionId.get(unitSessionId)?.linkOnlyMemberSessionIds?.has(memberId);
+        if (owner && (owner !== unitSessionId || (!exactMember && !verifiedDeviceShift && !firstChild))) {
           quarantineSession([owner, unitSessionId], {
             path: file.path, error: 'Codex rollout cannot verify its previous contribution',
           });
@@ -1888,6 +1893,7 @@ function discoverAtRoot(
           }
         }
         const missingChild = (session.memberSessionIds ?? []).some(memberId => {
+          if (session.linkOnlyMemberSessionIds?.has(memberId)) return false;
           const rawMemberId = memberId.slice(memberId.lastIndexOf(':') + 1);
           return !presentRaw.has(rawMemberId);
         });
@@ -2143,6 +2149,7 @@ function discoverAtRoot(
         return meta.threadRawId ? [meta.threadRawId] : [];
       }));
       const missingMembers = (previous?.memberSessionIds ?? []).filter(memberId => {
+        if (verifiedShiftPaths.has(root.key) && previous?.linkOnlyMemberSessionIds?.has(memberId)) return false;
         const raw = memberId.slice(memberId.lastIndexOf(':') + 1);
         return !availableIds.has(raw);
       });
