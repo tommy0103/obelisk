@@ -95,19 +95,20 @@
   --diff-del-bg: light-dark(rgba(200, 60, 60, 0.09), rgba(248, 113, 113, 0.1));
   --diff-del-fg: light-dark(#a33a3a, #f5b0b0);
 
-  /* The hero nebula, from rose through violet to sky, and grey for context. Lightness tells
-   * neighbours apart for colour-blind readers. Models and actions take the same five. */
+  /* Pastel tints of the hero nebula, and grey for context: the chart should read as light, not
+   * loud. The dark theme has its own, dimmer steps; nothing in it comes near white. Models and
+   * actions take the same five. */
   --series-1: var(--cat-tool);
   --series-2: var(--cat-prompt);
   --series-3: var(--cat-subagent);
   --series-4: var(--cat-thinking);
   --series-5: var(--cat-reply);
-  --cat-prompt: light-dark(#f4649e, #dc6c98);
-  --cat-reply: light-dark(#6831ab, #8f3dcd);
-  --cat-thinking: light-dark(#d9a0fb, #e6bffb);
-  --cat-tool: light-dark(#6c66ea, #6478f6);
-  --cat-subagent: light-dark(#459fd8, #62b0e6);
-  --cat-context: light-dark(#d3d6e0, #4b5069);
+  --cat-prompt: light-dark(#ee92be, #c56f97);
+  --cat-reply: light-dark(#8f6fd2, #7a4bb0);
+  --cat-thinking: light-dark(#d8bbf7, #ad88dd);
+  --cat-tool: light-dark(#7f92f2, #6379dc);
+  --cat-subagent: light-dark(#8ccaf4, #6aa6d2);
+  --cat-context: light-dark(#dcdee6, #42475e);
   --cat-unknown: light-dark(#8a8fa6, #868ca8);
   --fresh: light-dark(#ab9ce3, #b8a6fa);
   --cached: light-dark(#d9d0f7, #564f80);
