@@ -25,6 +25,15 @@ import {
   type UsfTraceFormat,
 } from '../../core/src/core.ts';
 import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
+import {
+  SHORT_USAGE,
+  TOP_LEVEL_HELP,
+  TRACE_CONVERT_HELP,
+  TRACE_EXPORT_HELP,
+  TRACE_HELP,
+  TRACE_IMPORT_HELP,
+  isHelpFlag,
+} from './cli-help.ts';
 
 function inferFormatFromPath(outPath?: string): UsfTraceFormat {
   if (!outPath) return 'usf';
@@ -113,6 +122,10 @@ function emitSerializedTraces(params: {
 
 function runTraceCommand(subArgs: readonly string[]): void {
   const sub = subArgs[0];
+  if (isHelpFlag(sub)) {
+    process.stdout.write(TRACE_HELP);
+    return;
+  }
   if (sub === 'export') {
     const sessionIds: string[] = [];
     let projectPath: string | undefined;
@@ -128,6 +141,10 @@ function runTraceCommand(subArgs: readonly string[]): void {
 
     for (let i = 1; i < subArgs.length; i++) {
       const arg = subArgs[i];
+      if (isHelpFlag(arg)) {
+        process.stdout.write(TRACE_EXPORT_HELP);
+        return;
+      }
       const nextVal = () => {
         const v = subArgs[++i];
         if (v === undefined) throw new Error(`${arg} requires a value`);
@@ -182,6 +199,10 @@ function runTraceCommand(subArgs: readonly string[]): void {
 
     for (let i = 1; i < subArgs.length; i++) {
       const arg = subArgs[i];
+      if (isHelpFlag(arg)) {
+        process.stdout.write(TRACE_CONVERT_HELP);
+        return;
+      }
       const nextVal = () => {
         const v = subArgs[++i];
         if (v === undefined) throw new Error(`${arg} requires a value`);
@@ -232,6 +253,10 @@ function runTraceCommand(subArgs: readonly string[]): void {
 
     for (let i = 1; i < subArgs.length; i++) {
       const arg = subArgs[i];
+      if (isHelpFlag(arg)) {
+        process.stdout.write(TRACE_IMPORT_HELP);
+        return;
+      }
       const nextVal = () => {
         const v = subArgs[++i];
         if (v === undefined) throw new Error(`${arg} requires a value`);
@@ -280,6 +305,10 @@ async function main() {
     process.stdout.write(JSON.stringify(value, null, 2) + '\n');
   };
 
+  if (isHelpFlag(args[0])) {
+    process.stdout.write(TOP_LEVEL_HELP);
+    return;
+  }
   if (args[0] === '--version' || args[0] === '-v') {
     const packageJson = JSON.parse(
       readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
@@ -288,6 +317,10 @@ async function main() {
     return;
   }
   if (args[0] === '--build') {
+    if (args.slice(1).some(isHelpFlag)) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try {
       const result = buildIndex({ force: true });
       if (!('complete' in result) || result.complete !== true) {
@@ -358,6 +391,10 @@ async function main() {
     return;
   }
   if (args[0] === '--query' && args[1]) {
+    if (isHelpFlag(args[1])) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try {
       const script = readFileSync(resolve(args[1]), 'utf8');
       // Nonce candidates, tried in order: the file path as typed (not
@@ -378,6 +415,10 @@ async function main() {
     return;
   }
   if (args[0] === '--attune' && args[1]) {
+    if (isHelpFlag(args[1])) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try { emit(await executeAttune(readFileSync(resolve(args[1]), 'utf8'))); } catch (error) { fail(error); }
     return;
   }
@@ -406,7 +447,7 @@ async function main() {
     }
     return;
   }
-  process.stderr.write('Usage:\n  obelisk install [skills options]\n  obelisk trace <export | convert | import> [options]\n  obelisk --build\n  obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]\n  obelisk --query <file.js>\n  obelisk --attune <file.js>\n');
+  process.stderr.write(SHORT_USAGE);
   process.exitCode = 1;
 }
 
