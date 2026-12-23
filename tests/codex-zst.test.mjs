@@ -2304,3 +2304,70 @@ async function setupRoundedInodeArchives(t, prefix) {
     },
   };
 }
+
+// A volume that gets a new device number after Codex has compressed the indexed
+// rollouts leaves no file at any recorded path to vouch for the store (#394).
+for (const variant of ['unchanged', 'rewritten']) {
+  test(`device-shifted root whose indexed rollout was compressed: ${variant} content ${variant === 'unchanged' ? 'still discovers new rollouts' : 'stays blocked'}`, async t => {
+    const root = makeTempDir('obelisk-codex-zst-shift-compressed-');
+    const dir = join(root, 'sessions', '2026', '06', '10');
+    mkdirSync(dir, { recursive: true });
+    const idA = '019ed394-0000-7000-8000-00000000000a';
+    const idB = '019ed394-0000-7000-8000-00000000000b';
+    const plainA = join(dir, `rollout-${idA}.jsonl`);
+    const lines = (id, message) => [
+      { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id, cwd: '/proj', cli_version: '1.0' } },
+      { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message } },
+    ];
+    writePlainRollout(plainA, lines(idA, 'alpha'));
+
+    // As in the report, the plain rollout is indexed under the other device
+    // number and every later pass sees the real one.
+    let devOffset = 1n;
+    const shift = real => (p, opts) => {
+      const st = real(p, opts);
+      if (st && devOffset !== 0n && String(p).startsWith(root)) {
+        st.dev += typeof st.dev === 'bigint' ? devOffset : Number(devOffset);
+      }
+      return st;
+    };
+    const fsMock = t.mock.module('node:fs', {
+      namedExports: { ...fs, statSync: shift(fs.statSync), lstatSync: shift(fs.lstatSync) },
+    });
+    t.after(() => fsMock.restore());
+    const { createCodexProvider: mockProvider } = await import(`../packages/core/src/providers/codex.ts?shift-compressed-${variant}`);
+
+    const db = freshDb();
+    const registry = createProviderRegistry([mockProvider({ rootDir: root })]);
+    const index = () => {
+      const plan = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+      db.exec('BEGIN');
+      indexProviderPlanStrict({ db, plan });
+      db.exec('COMMIT');
+      return plan;
+    };
+    const sessionCount = () => db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE source='codex'").get().n;
+    try {
+      index();
+      assert.equal(sessionCount(), 1);
+
+      devOffset = 0n;
+      writeCompressedRollout(`${plainA}.zst`, lines(idA, variant === 'unchanged' ? 'alpha' : 'omega'));
+      unlinkSync(plainA);
+      writeCompressedRollout(join(dir, `rollout-${idB}.jsonl.zst`), lines(idB, 'bravo'));
+
+      for (const pass of ['first', 'second']) {
+        const plan = index();
+        if (variant === 'unchanged') {
+          assert.deepEqual(plan.inventoryIssues, [], `${pass} pass has no warning`);
+          assert.equal(sessionCount(), 2, `${pass} pass finds the new rollout`);
+        } else {
+          assert.equal(plan.incompleteProviders.has('codex'), true, `${pass} pass reports the mismatch`);
+          assert.equal(sessionCount(), 1, `${pass} pass indexes nothing from the root`);
+        }
+      }
+    } finally {
+      db.close();
+    }
+  });
+}
