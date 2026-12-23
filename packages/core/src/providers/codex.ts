@@ -954,25 +954,29 @@ function verifyCodexMemberContinuity(
   return { status: 'device-shifted', stat, identity, rolloutInfo: info };
 }
 
-// Codex compresses a finished rollout in place: `X.jsonl` becomes `X.jsonl.zst`,
-// a new file that no recorded inode can match. After a device renumber, the only
-// evidence left is that the archive still starts with the bytes the plain
-// checkpoint fingerprinted.
-function codexCompressedSuccessorMatches(plainPath: string, cursor: Cursor, rootDir: string): boolean {
+interface CodexArchiveProof {
+  stat: CodexStats;
+  info: ReturnType<typeof readCodexRolloutInfo> & { meta: Record<string, unknown> };
+}
+
+// Codex compresses a finished rollout in place. A new inode has to prove
+// continuity with the old plain checkpoint, even if a sibling proved the
+// directory. Classify and hash in the same bounded streaming read.
+function verifyCodexArchive(plainPath: string, cursor: string, rootDir: string): CodexArchiveProof | null {
   const prior = codexFileIdentity(cursor)?.decodedCursor;
-  if (!prior || !trustedCursorIdentity(prior)) return false;
+  if (!prior || !trustedCursorIdentity(prior) || prior.threadRawId !== codexRawId(prior.meta.id)) return null;
   const priorSourceSize = prior.verifiedPrefix ? (prior.sourceSize ?? prior.size) : (prior.verifiedSourceSize ?? 0);
-  if (priorSourceSize <= 0) return false;
+  if (priorSourceSize <= 0 || inspectCodexPath(plainPath, { noFollow: true }).status !== 'missing') return null;
   const path = `${plainPath}.zst`;
   const inspected = inspectCodexPath(path, { noFollow: true });
-  if (inspected.status !== 'ok') return false;
+  if (inspected.status !== 'ok') return null;
   const stat = inspected.stat;
-  if (!stat.isFile() || !usableSourceIdentity(stat) || stat.nlink !== 1) return false;
-  if (!isWithinCodexTranscriptBoundary(rootDir, path)) return false;
+  if (!stat.isFile() || !usableSourceIdentity(stat) || stat.nlink !== 1) return null;
+  if (!isWithinCodexTranscriptBoundary(rootDir, path)) return null;
   const fingerprint = createCodexFingerprint(priorSourceSize, { ...prior, sourceSize: priorSourceSize });
   let remaining = priorSourceSize;
   try {
-    readZstdLines(path, () => false, {
+    const info = readCodexRolloutInfo(path, {
       verifyFd: (opened) => {
         if (!sameDescriptor(opened, stat)) throw new Error('Archive identity changed during verification');
       },
@@ -982,11 +986,15 @@ function codexCompressedSuccessorMatches(plainPath: string, cursor: Cursor, root
         fingerprint.push(prefix);
       },
     });
+    if (!fingerprint.finish().prefixMatches || !sameStat(stat, codexStatSync(path))
+      || info.guardian !== null || !info.meta || codexRawId(info.meta.id) !== prior.threadRawId
+      || codexParentThreadId(info.meta) !== codexParentThreadId(prior.meta)) return null;
+    // Avoid retaining the full header (instructions, tools, etc.) per archive.
+    return { stat, info: { guardian: null, meta: checkpointMeta(info.meta) } };
   } catch {
-    // An archive that cannot be read cannot vouch for the store.
-    return false;
+    // An archive that cannot be read cannot vouch for the store or the session.
+    return null;
   }
-  return fingerprint.finish().prefixMatches;
 }
 
 interface CodexVerifiedContinuityToken {
@@ -994,6 +1002,7 @@ interface CodexVerifiedContinuityToken {
   readonly inode: string;
   readonly birthtimeNs: string;
   readonly priorCursor: string;
+  readonly archiveStat?: CodexStats;
   readonly rootDir: string;
   readonly expectedSessionId: string | null;
   readonly expectedRootScope: string | null;
@@ -1014,6 +1023,14 @@ function assertCodexContinuityToken(
     || inspected.stat.inoExact !== token.inode
     || inspected.stat.birthtimeNsExact !== token.birthtimeNs) {
     throw new RetryableSourceReadError(filePath, 'Codex rollout changed during device-shift recovery');
+  }
+  if (token.archiveStat) {
+    // Prefix and thread checks belong to this exact version of the archive.
+    const plain = filePath.slice(0, -'.zst'.length);
+    if (!sameStat(token.archiveStat, inspected.stat) || inspectCodexPath(plain, { noFollow: true }).status !== 'missing') {
+      throw new RetryableSourceReadError(filePath, 'Codex archive changed during device-shift recovery');
+    }
+    return;
   }
   if (revalidateFull) {
     const continuity = verifyCodexMemberContinuity(
@@ -1045,6 +1062,7 @@ function discoverAtRoot(
     retainedBareRoots = new Set<string>(),
     confirmedGuardians = new Map<string, { sessionId: string; mtime: number }>(),
     verifiedStoreIdentities = new Set<string>(),
+    checkArchive = verifyCodexArchive,
     dirContinuity = 'exact',
     allowLegacyDeviceShift = false,
     quarantinedSessionIds: initialQuarantinedSessionIds = new Set<string>(),
@@ -1056,6 +1074,7 @@ function discoverAtRoot(
     retainedBareRoots?: ReadonlySet<string>;
     confirmedGuardians?: ReadonlyMap<string, { sessionId: string; mtime: number }>;
     verifiedStoreIdentities?: ReadonlySet<string>;
+    checkArchive?: typeof verifyCodexArchive;
     dirContinuity?: 'exact' | 'device-shifted' | 'mismatch';
     allowLegacyDeviceShift?: boolean;
     quarantinedSessionIds?: ReadonlySet<string>;
@@ -1432,6 +1451,13 @@ function discoverAtRoot(
   const verifiedContinuityByKey = new Map<string, CodexVerifiedContinuityToken>();
   const rawDiscovered: IndexUnit[] = codexTranscriptDirs(rootDir).flatMap((transcriptDir) => (
     discoverCodexJsonlFiles(transcriptDir, reportPass1ReadIssue).flatMap<IndexUnit>((file) => {
+      if (initialQuarantinedSessionIds.size > 0) {
+        const owner = indexedByPath.get(file.path) ?? indexedByPath.get(canonical(file.path));
+        if (owner && initialQuarantinedSessionIds.has(owner)) {
+          pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+          return [];
+        }
+      }
       const fileChanged = changedFiles.has(normalize(file.path));
       const scopeMigration = forcedMigrationPaths.has(canonical(file.path)) || historicalAliasesByPath.has(canonical(file.path));
       if (ctx.changedPaths !== undefined && !sessionIndexChanged && !fileChanged && !scopeMigration
@@ -1448,7 +1474,34 @@ function discoverAtRoot(
       }
       const cursor = ctx.lastCursor(file.path);
       const priorCursor = isCensusPass ? null : (ctx.previousCursor?.(file.path) ?? cursor);
-      const unchangedSource = cursor !== null && !codexCursorSignatureDiffers(cursor, file.path, rootScope);
+      // Compression changes the unit key. Consult the missing plain sibling's
+      // checkpoint for children too: indexedSessions only lists family roots.
+      let archiveProof: CodexArchiveProof | undefined;
+      let archiveCursor: string | null = null;
+      if (!isCensusPass && isCodexCompressedPath(file.path) && dirContinuity === 'device-shifted') {
+        const plain = canonical(file.path);
+        if (priorCursor === null || indexedByPath.has(plain)) {
+          const previous = ctx.previousCursor?.(plain) ?? ctx.lastCursor(plain);
+          const parsed = parseCodexStore(previous);
+          if (previous !== null && parsed.status === 'valid'
+            && codexDirectoryContinuity(parsed.store, liveRootStat) === 'device-shifted') {
+            archiveCursor = previous;
+            const prior = decodeCodexCursor(previous);
+            const owner = indexedByPath.get(plain)
+              ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
+            const proof = checkArchive(plain, previous, rootDir);
+            if (!proof || !owner || !storeMatchesRoot(parsed.store)) {
+              quarantineSession(owner ? [owner] : [], {
+                path: file.path, error: 'Codex archive no longer matches its historical rollout',
+              });
+              pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+              return [];
+            }
+            archiveProof = proof;
+          }
+        }
+      }
+      const unchangedSource = !archiveProof && cursor !== null && !codexCursorSignatureDiffers(cursor, file.path, rootScope);
       const cursorStoreStatus = parseCodexStore(cursor).status;
       const unchangedStore = cursorStoreStatus !== 'invalid'
         && (storeSuffix === undefined || !cursor?.includes(CODEX_STORE_CURSOR_TAG) || cursor.endsWith(storeSuffix));
@@ -1534,7 +1587,7 @@ function discoverAtRoot(
       let identityStat: CodexStats | undefined;
       try {
         if (identityOnly) identityStat = codexStatSync(file.path);
-        const info = readCodexRolloutInfo(file.path);
+        const info = archiveProof?.info ?? readCodexRolloutInfo(file.path);
         if (identityStat !== undefined && (!sameStat(identityStat, codexStatSync(file.path))
           || codexCursorSignatureDiffers(cursor!, file.path, rootScope))) {
           throw new RetryableSourceReadError(file.path, 'Legacy Codex archive changed during identity discovery');
@@ -1566,7 +1619,17 @@ function discoverAtRoot(
       const unitSessionId = guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '';
       let verifiedDeviceShift = false;
       let verifiedContinuity: CodexVerifiedContinuityToken | undefined;
-      if (!isCensusPass && priorCursor !== null && (!unchangedSource || !unchangedStore) && legacyGuardian === undefined) {
+      if (archiveProof && archiveCursor) {
+        const stat = archiveProof.stat;
+        verifiedDeviceShift = true;
+        verifiedShiftPaths.add(file.path);
+        verifiedContinuity = {
+          dev: stat.devExact, inode: stat.inoExact, birthtimeNs: stat.birthtimeNsExact,
+          priorCursor: archiveCursor, archiveStat: stat, rootDir,
+          expectedSessionId: unitSessionId, expectedRootScope: rootScope,
+        };
+        verifiedContinuityByKey.set(file.path, verifiedContinuity);
+      } else if (!isCensusPass && priorCursor !== null && (!unchangedSource || !unchangedStore) && legacyGuardian === undefined) {
         const memberStoreParsed = parseCodexStore(priorCursor);
         if (cursorStoreStatus === 'invalid' || memberStoreParsed.status === 'invalid') {
           quarantineSession([...fallbackSessionIds, ...(unitSessionId ? [unitSessionId] : [])], {
@@ -2637,6 +2700,9 @@ export function* parse(
       : childId !== null && records.some(record =>
         (record.kind === 'subagent' && record.agent_id === childId && record.session_id === unit.sessionId)
         || (record.kind === 'delete-session' && record.sessionId === childId));
+    if (verifiedContinuity?.archiveStat) {
+      assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+    }
     if (step.value === null || !identified) {
       throw new RetryableSourceReadError(unit.key, 'Archive contributor did not produce a complete stable snapshot');
     }
@@ -3964,10 +4030,23 @@ export function createCodexProvider({
         list.push(item);
         itemsByStoreKey.set(key, list);
       }
+      // Both witness selection and session discovery consult this evidence.
+      // A failed read lasts only for this discovery. Never reuse a result
+      // across different target directories or different historical cursors.
+      const archiveChecks = new Map<string, { cursor: string; proof: CodexArchiveProof | null }>();
+      const checkArchive: typeof verifyCodexArchive = (path, cursor, rootDir) => {
+        const key = `${rootDir}\0${path}`;
+        const cached = archiveChecks.get(key);
+        if (cached?.cursor === cursor) return cached.proof;
+        const proof = verifyCodexArchive(path, cursor, rootDir);
+        archiveChecks.set(key, { cursor, proof });
+        return proof;
+      };
+      type StoreMatch = { entry: CodexRootEntry; continuity: 'exact' | 'device-shifted'; liveIdentity: string };
       const matchStoreToEntry = (
         store: CodexStoreCheckpoint,
         storeItems: readonly typeof prior[number][],
-      ): { entry: CodexRootEntry; continuity: 'exact' | 'device-shifted'; liveIdentity: string } | null => {
+      ): StoreMatch | null => {
         for (const entry of entries) {
           const key = codexPathKey(entry.rootDir);
           const stat = knownEntryStats.get(key) ?? null;
@@ -3978,13 +4057,14 @@ export function createCodexProvider({
           }
         }
         const shiftedCandidates: { entry: CodexRootEntry; liveIdentity: string; directRootMatch: boolean }[] = [];
+        const aliases = new Set(storeItems.flatMap(item => item.store!.aliases.map(codexPathKey)));
         for (const entry of entries) {
           const key = codexPathKey(entry.rootDir);
           const stat = knownEntryStats.get(key) ?? null;
           const liveIdentity = knownEntries.get(key) ?? null;
           if (liveIdentity === null) continue;
           if (codexDirectoryContinuity(store, stat) !== 'device-shifted') continue;
-          const hasAliasMatch = store.aliases.some(alias => entry.aliases.some(ea => codexPathKey(ea) === codexPathKey(alias)));
+          const hasAliasMatch = entry.aliases.some(alias => aliases.has(codexPathKey(alias)));
           const hasDirectRootMatch = storeItems.some(item => {
             if (item.root === null) return false;
             const expected = entryForRootPath(item.root);
@@ -4008,7 +4088,9 @@ export function createCodexProvider({
               requireUnshared: true,
             });
             if (continuity.status === 'mismatch' && continuity.reason === 'missing' && !isCodexCompressedPath(candidatePath)) {
-              return codexCompressedSuccessorMatches(candidatePath, item.cursor, entry.rootDir);
+              const proof = checkArchive(candidatePath, item.cursor, entry.rootDir);
+              return proof !== null && codexDbId(codexRawId(proof.info.meta?.id), sessionScope) === item.session.sessionId
+                && !codexParentThreadId(proof.info.meta);
             }
             return continuity.status === 'device-shifted' || continuity.status === 'exact';
           });
@@ -4026,14 +4108,12 @@ export function createCodexProvider({
           for (const alias of entry.aliases) activeAliasIdentity.set(codexPathKey(alias), identity);
         }
       }
-      const matchedStores = new Map<string, { entry: CodexRootEntry; continuity: 'exact' | 'device-shifted'; liveIdentity: string }>();
+      const matchedStores = new Map<string, StoreMatch>();
       const verifiedStoreIdentitiesByRoot = new Map<string, Set<string>>();
       const hasShiftedStoreByRoot = new Set<string>();
-      for (const { store } of prior) {
-        if (store === null) continue;
-        const storeKey = codexStoreKey(store);
-        if (matchedStores.has(storeKey)) continue;
-        const match = matchStoreToEntry(store, itemsByStoreKey.get(storeKey) ?? []);
+      // Visit each store once, including groups with no successful witness.
+      for (const [storeKey, items] of itemsByStoreKey) {
+        const match = matchStoreToEntry(items[0]!.store!, items);
         if (match === null) continue;
         matchedStores.set(storeKey, match);
         const rootKey = codexPathKey(match.entry.rootDir);
@@ -4139,13 +4219,33 @@ export function createCodexProvider({
         }
       }
 
+      // A witness proves its directory, not another group's contents. Only
+      // isolate unwitnessed checkpoints at their original, unambiguous path.
+      // They never contribute witnesses, aliases or default ownership.
+      const isolatedStores = new Set<string>();
+      for (const [key, items] of itemsByStoreKey) {
+        if (matchedStores.has(key)) continue;
+        const { root, store } = items[0]!;
+        if (!root || !store) continue;
+        const rootKey = codexPathKey(root);
+        if (!verifiedStoreIdentitiesByRoot.has(rootKey)
+          || codexDirectoryContinuity(store, knownEntryStats.get(rootKey) ?? null) !== 'device-shifted') continue;
+        const identity = knownEntries.get(rootKey);
+        if (items.every(item => item.root !== null && codexPathKey(item.root) === rootKey
+          && item.store!.aliases.every(alias => {
+            const aliasKey = codexPathKey(alias);
+            return !configuredAliasKeys.has(aliasKey) || activeAliasIdentity.get(aliasKey) === identity;
+          }))) isolatedStores.add(key);
+      }
+
       // Check per-root store continuity & conflicts before evaluating displacements.
       const conflictedLegacyRoots = new Set<string>();
       const confirmedStoreRoots = new Set<string>();
       const confirmedLegacyShiftedRoots = new Set<string>();
       const mismatchedStoreEntries = new Set<string>();
       for (const { store, invalidStore, root } of prior) {
-        if (!invalidStore && (store === null || matchedStores.has(codexStoreKey(store)))) continue;
+        if (!invalidStore && (store === null || matchedStores.has(codexStoreKey(store))
+          || isolatedStores.has(codexStoreKey(store)))) continue;
         if (root !== null) {
           const direct = entryForRootPath(root);
           if (direct !== undefined && knownEntries.get(codexPathKey(direct.rootDir)) != null) {
@@ -4185,6 +4285,20 @@ export function createCodexProvider({
         const effectiveRootIdentity = rootIdentity ?? knownEntries.get(codexPathKey(canonicalRoot));
         const storeMatch = store === null ? undefined : matchedStores.get(codexStoreKey(store));
         const reachedByAlias = storeMatch !== undefined;
+        const isolated = store !== null && isolatedStores.has(codexStoreKey(store));
+        // A vanished member is absent from enumeration. Retain its identity
+        // before the census so a different file cannot claim it.
+        const missing = storeMatch?.continuity === 'device-shifted'
+          && codexPathKey(storeMatch.entry.rootDir) === codexPathKey(root)
+          && inspectCodexPath(session.jsonlPath, { noFollow: true }).status !== 'ok'
+          && (isCodexCompressedPath(session.jsonlPath) || cursor === null
+            || !checkArchive(session.jsonlPath, cursor, storeMatch.entry.rootDir));
+        if (isolated || missing) {
+          unavailable(session, 'Codex rollout no longer matches its historical source after a device change');
+          addQuarantined(codexPathKey(root), session.sessionId);
+          for (const memberId of session.memberSessionIds ?? []) unverifiedMembers.add(memberId);
+          if (isolated) continue;
+        }
         if (missingEntries.some(entry => (
           store !== null ? store.aliases.some(alias => codexPathKey(alias) === codexPathKey(entry.rootDir)) && !reachedByAlias
             : codexPathKey(canonicalCodexRoot(entry.rootDir)) === codexPathKey(canonicalRoot)
@@ -4341,7 +4455,12 @@ export function createCodexProvider({
           : 'exact';
         const allowLegacyDeviceShift = confirmedStoreRoots.has(entryKey) || confirmedLegacyShiftedRoots.has(entryKey);
         const entryStat = knownEntryStats.get(entryKey) ?? null;
-        return discoverAtRoot(entry.rootDir, entry.rootScope, discoveryContext, {
+        // A shift can change every member's unit key. A watcher hint for a
+        // single path cannot certify the contributors to a family snapshot.
+        const context = entryDirContinuity === 'device-shifted' && discoveryContext.changedPaths !== undefined
+          ? { ...discoveryContext, changedPaths: undefined }
+          : discoveryContext;
+        return discoverAtRoot(entry.rootDir, entry.rootScope, context, {
           usesRootSet,
           aliases: entry.aliases,
           homeDir,
@@ -4349,6 +4468,7 @@ export function createCodexProvider({
           retainedBareRoots,
           confirmedGuardians,
           verifiedStoreIdentities,
+          checkArchive,
           dirContinuity: entryDirContinuity,
           allowLegacyDeviceShift,
           quarantinedSessionIds: quarantinedSessionsByRoot.get(entryKey) ?? new Set<string>(),
