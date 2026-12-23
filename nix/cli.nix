@@ -50,6 +50,10 @@ buildNpmPackage {
     test "$("$out/bin/obelisk" --query "$TMPDIR/query.mjs")" = 0
     "$out/bin/obelisk" trace view --export-static "$TMPDIR/viewer" --no-preload
     test -f "$TMPDIR/viewer/index.html"
+    test -w "$TMPDIR/viewer/index.html"
+    echo '{"session":{"usf":1,"id":"nix-check","harness":{"name":"test"},"turns":[]}}' > "$TMPDIR/sample.usf.json"
+    "$out/bin/obelisk" trace view "$TMPDIR/sample.usf.json" --export-static "$TMPDIR/viewer-preload"
+    test -f "$TMPDIR/viewer-preload/trace-preload.json"
     skillDir="$out/share/skills/obelisk/obelisk"
     cmp ${../packaging/skill-package.json} "$skillDir/package.json"
     cmp ${../skill-doc/SKILL.md} "$skillDir/SKILL.md"

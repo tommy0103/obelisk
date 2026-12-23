@@ -48,10 +48,10 @@ function capitalize(text: string): string {
   return text ? text[0].toUpperCase() + text.slice(1) : text;
 }
 
-const SUMMARY_LABELS: Record<string, string> = {
-  compaction: 'Earlier context summarized',
-  recap: 'Recap',
-};
+const SUMMARY_LABELS = new Map<string, string>([
+  ['compaction', 'Earlier context summarized'],
+  ['recap', 'Recap'],
+]);
 
 export function SummaryView({ item }: { item: UsfSummaryItem }) {
   const [open, setOpen] = useState(false);
@@ -59,7 +59,7 @@ export function SummaryView({ item }: { item: UsfSummaryItem }) {
     <div className="divider">
       <div className="divider-line">
         <button type="button" className="row" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-          <span className="row-label">{SUMMARY_LABELS[item.kind] ?? `${capitalize(item.kind)} summary`}</span>
+          <span className="row-label">{SUMMARY_LABELS.get(item.kind) ?? `${capitalize(item.kind)} summary`}</span>
           <ChevronRight className="chev" />
         </button>
       </div>

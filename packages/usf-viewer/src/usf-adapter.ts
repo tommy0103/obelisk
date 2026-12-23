@@ -381,6 +381,15 @@ function buildSpecial(item: SpecialItem, turn: TurnMeta, id: string): ThreadMess
   };
 }
 
+/** True when a user item carries only harness-injected text and no media attachments. */
+function isHarnessOnlyUser(item: UsfUserItem): boolean {
+  if (typeof item.content === 'string') return Boolean(item.content.trim()) && !spokenText(item.content);
+  if (item.content.some((part) => part.type !== 'text')) return false;
+  const hasRawText = item.content.some((part) => part.type === 'text' && part.text.trim() !== '');
+  const hasSpoken = item.content.some((part) => part.type === 'text' && spokenText(part.text).trim() !== '');
+  return hasRawText && !hasSpoken;
+}
+
 /** Projects a list of items (a turn, or the items of a run) onto thread messages. */
 function projectItems(
   all: readonly UsfItem[],
@@ -392,13 +401,19 @@ function projectItems(
   const items = mode === 'reader' ? all.filter((it) => !it.state && it.type !== 'system') : all;
   const out: ThreadMessageLike[] = [];
   let durationPending = durationMs;
-  const nextId = (suffix: string) => `${prefix}:${out.length}:${suffix}`;
+  const usedIds = new Set<string>();
+  const nextId = (suffix: string) => {
+    let id = `${prefix}:${suffix}`;
+    while (usedIds.has(id)) id = `${id}~`;
+    usedIds.add(id);
+    return id;
+  };
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     if (item.type === 'user') {
       // A message the harness wrote on its own says nothing the person did.
-      if (mode === 'reader' && typeof item.content === 'string' && item.content.trim() && !spokenText(item.content)) continue;
+      if (mode === 'reader' && isHarnessOnlyUser(item)) continue;
       out.push(buildUser(item, mode, turn(), nextId(item.id)));
     } else if (item.type === 'assistant') {
       const group: UsfAssistantItem[] = [item];

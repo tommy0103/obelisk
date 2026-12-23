@@ -20,6 +20,8 @@ type Names = Map<string, string>;
 type Found<T> = { readonly value: T; readonly end: number };
 
 const ESCAPES: Record<string, string> = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', v: '\v', '0': '\0', '\n': '' };
+/** Nesting cap for untrusted trace inputs so deep brackets or template holes cannot overflow the stack. */
+const MAX_DEPTH = 64;
 
 const anchored = new Map<string, RegExp>();
 
@@ -32,7 +34,8 @@ function sticky(re: RegExp, source: string, at: number): RegExpExecArray | null 
 }
 
 /** The string literal at `at`. A `${name}` whose value is known is filled in; any other stays as written. */
-function literalAt(source: string, at: number, names: Names): Found<string> | undefined {
+function literalAt(source: string, at: number, names: Names, depth = 0): Found<string> | undefined {
+  if (depth > MAX_DEPTH) return undefined;
   const raw = source.startsWith('String.raw`', at);
   const open = raw ? at + 'String.raw'.length : at;
   const quote = source[open];
@@ -56,7 +59,7 @@ function literalAt(source: string, at: number, names: Names): Found<string> | un
         value += ESCAPES[next] ?? next;
       }
     } else if (quote === '`' && c === '$' && source[i + 1] === '{') {
-      const end = holeEnd(source, i + 2, names);
+      const end = holeEnd(source, i + 2, names, depth + 1);
       if (end === undefined) return undefined;
       const written = source.slice(i, end);
       value += names.get(written.slice(2, -1).trim()) ?? written;
@@ -71,14 +74,15 @@ function literalAt(source: string, at: number, names: Names): Found<string> | un
 }
 
 /** Where the `${…}` whose inside starts at `at` ends. */
-function holeEnd(source: string, at: number, names: Names): number | undefined {
-  let depth = 1;
+function holeEnd(source: string, at: number, names: Names, depth = 0): number | undefined {
+  if (depth > MAX_DEPTH) return undefined;
+  let braces = 1;
   for (let i = at; i < source.length; i++) {
     const c = source[i];
-    if (c === '{') depth++;
-    else if (c === '}' && --depth === 0) return i + 1;
+    if (c === '{') braces++;
+    else if (c === '}' && --braces === 0) return i + 1;
     else if (c === '"' || c === "'" || c === '`') {
-      const inner = literalAt(source, i, names);
+      const inner = literalAt(source, i, names, depth + 1);
       if (!inner) return undefined;
       i = inner.end - 1;
     }
@@ -87,26 +91,36 @@ function holeEnd(source: string, at: number, names: Names): number | undefined {
 }
 
 /** A string, number, boolean, known name or stored value (`load("dir")`). */
-function valueAt(source: string, at: number, names: Names): Found<unknown> | undefined {
-  const text = literalAt(source, at, names);
+function valueAt(source: string, at: number, names: Names, depth = 0): Found<unknown> | undefined {
+  if (depth > MAX_DEPTH) return undefined;
+  const text = literalAt(source, at, names, depth + 1);
   if (text) return text;
-  const plain = sticky(/(?:-?\d[\d_]*(?:\.\d+)?|true|false|null)(?![\w.])/, source, at);
-  if (plain) return { value: JSON.parse(plain[0].replaceAll('_', '')), end: at + plain[0].length };
+  const plain = sticky(/(?:-?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*)?|true|false|null)(?![\w.])/, source, at);
+  if (plain) {
+    try {
+      return { value: JSON.parse(plain[0].replaceAll('_', '')), end: at + plain[0].length };
+    } catch {
+      // Malformed numeric literal (such as `1._0`): treat as unreadable so the program stays as written.
+      return undefined;
+    }
+  }
   const stored = sticky(/load\(\s*["'][\w.-]+["']\s*\)/, source, at);
   if (stored) return { value: `\${${stored[0]}}`, end: at + stored[0].length };
   const name = sticky(/[A-Za-z_$][\w$]*(?![\w$.([])/, source, at);
   const known = name && names.get(name[0]);
-  return name && known !== undefined ? { value: known, end: at + name[0].length } : objectAt(source, at, names) ?? listAt(source, at, names);
+  return name && known !== undefined
+    ? { value: known, end: at + name[0].length }
+    : objectAt(source, at, names, depth + 1) ?? listAt(source, at, names, depth + 1);
 }
 
 const skipSpace = (source: string, at: number): number => at + (sticky(/\s*/, source, at)?.[0].length ?? 0);
 
-function listAt(source: string, at: number, names: Names): Found<unknown[]> | undefined {
-  if (source[at] !== '[') return undefined;
+function listAt(source: string, at: number, names: Names, depth = 0): Found<unknown[]> | undefined {
+  if (depth > MAX_DEPTH || source[at] !== '[') return undefined;
   const value: unknown[] = [];
   let i = skipSpace(source, at + 1);
   while (source[i] !== ']') {
-    const item = valueAt(source, i, names);
+    const item = valueAt(source, i, names, depth + 1);
     if (!item) return undefined;
     value.push(item.value);
     i = skipSpace(source, item.end);
@@ -116,8 +130,8 @@ function listAt(source: string, at: number, names: Names): Found<unknown[]> | un
   return { value, end: i + 1 };
 }
 
-function objectAt(source: string, at: number, names: Names): Found<Record<string, unknown>> | undefined {
-  if (source[at] !== '{') return undefined;
+function objectAt(source: string, at: number, names: Names, depth = 0): Found<Record<string, unknown>> | undefined {
+  if (depth > MAX_DEPTH || source[at] !== '{') return undefined;
   const entries: [string, unknown][] = [];
   let i = skipSpace(source, at + 1);
   while (source[i] !== '}') {
@@ -125,7 +139,7 @@ function objectAt(source: string, at: number, names: Names): Found<Record<string
     if (!key) return undefined;
     const name = key[1] ?? key[2] ?? key[3];
     // `{cmd}` is short for `{cmd: cmd}`.
-    const item = key[4] ? valueAt(source, i + key[0].length, names) : names.has(name) ? { value: names.get(name), end: i + key[0].length } : undefined;
+    const item = key[4] ? valueAt(source, i + key[0].length, names, depth + 1) : names.has(name) ? { value: names.get(name), end: i + key[0].length } : undefined;
     if (!item) return undefined;
     entries.push([name, item.value]);
     i = skipSpace(source, item.end);

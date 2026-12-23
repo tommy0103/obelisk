@@ -5,7 +5,7 @@
 // this computer's browser or written to a directory, with the traces beside it.
 
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
@@ -35,9 +35,19 @@ const SECURITY_HEADERS = {
   'Cache-Control': 'no-store',
 };
 
-function requireViewer(): void {
-  if (!existsSync(join(VIEWER_DIR, 'index.html'))) {
-    throw new Error(`The trace viewer is missing from this CLI build (expected ${join(VIEWER_DIR, 'index.html')})`);
+function requireViewer(viewerDir = VIEWER_DIR): void {
+  if (!existsSync(join(viewerDir, 'index.html'))) {
+    throw new Error(`The trace viewer is missing from this CLI build (expected ${join(viewerDir, 'index.html')})`);
+  }
+}
+
+/** Copies from a read-only store such as Nix inherit 0555/0444; make the copy writable before writing preload or cleaning up. */
+function makeWritable(root: string): void {
+  chmodSync(root, statSync(root).mode | 0o700);
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const full = join(root, entry.name);
+    if (entry.isDirectory()) makeWritable(full);
+    else if (!entry.isSymbolicLink()) chmodSync(full, statSync(full).mode | 0o200);
   }
 }
 
@@ -51,27 +61,44 @@ export function tracePreload(
 }
 
 /** Fails before any session is read when the export could not be written. */
-export function checkStaticTarget(dir: string): void {
-  requireViewer();
+export function checkStaticTarget(dir: string, viewerDir = VIEWER_DIR): void {
+  requireViewer(viewerDir);
   const target = resolve(dir);
-  if (existsSync(target) && readdirSync(target).length > 0) {
-    throw new Error(`--export-static needs a new or empty directory; ${target} is not empty`);
+  let existing: ReturnType<typeof lstatSync> | undefined;
+  try {
+    existing = lstatSync(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (existing) {
+    if (!existing.isDirectory()) {
+      throw new Error(`--export-static needs a new or empty directory; ${target} is not a directory`);
+    }
+    if (readdirSync(target).length > 0) {
+      throw new Error(`--export-static needs a new or empty directory; ${target} is not empty`);
+    }
   }
 }
 
 /** Written beside the target and renamed into place, so an interrupted export leaves no partial site there. */
-export function exportStaticViewer(dir: string, preload: string | null): void {
-  checkStaticTarget(dir);
+export function exportStaticViewer(dir: string, preload: string | null, viewerDir = VIEWER_DIR): void {
+  checkStaticTarget(dir, viewerDir);
   const target = resolve(dir);
   mkdirSync(dirname(target), { recursive: true });
   const staging = mkdtempSync(join(dirname(target), '.obelisk-viewer-'));
   try {
     const site = join(staging, 'site');
-    cpSync(VIEWER_DIR, site, { recursive: true });
+    cpSync(viewerDir, site, { recursive: true });
+    makeWritable(site);
     if (preload !== null) writeFileSync(join(site, PRELOAD_NAME), preload);
     if (existsSync(target)) rmdirSync(target);
     renameSync(site, target);
   } finally {
+    try {
+      if (existsSync(staging)) makeWritable(staging);
+    } catch {
+      // Best effort so rmSync can clean up a partially copied read-only tree.
+    }
     rmSync(staging, { recursive: true, force: true });
   }
 }
@@ -112,11 +139,12 @@ export async function serveViewer(
   { port, open, label }: { readonly port: number; readonly open: boolean; readonly label: string },
 ): Promise<void> {
   const files = servedFiles(preload);
-  let hosts: string[] = [];
+  let bound = 0;
+  let hosts = new Set<string>();
   const server = createServer((req, res) => {
     const refuse = (status: number) => res.writeHead(status, SECURITY_HEADERS).end();
     // Another site can point its own name at 127.0.0.1; only these names are ours.
-    if (!hosts.includes(req.headers.host ?? '')) return refuse(403);
+    if (!hosts.has((req.headers.host ?? '').toLowerCase())) return refuse(403);
     if (req.method !== 'GET' && req.method !== 'HEAD') return refuse(405);
     const file = files.get((req.url ?? '').split('?', 1)[0]);
     if (!file) return refuse(404);
@@ -126,10 +154,16 @@ export async function serveViewer(
 
   await new Promise<void>((done, fail) => {
     server.once('error', fail);
-    server.listen(port, '127.0.0.1', done);
+    server.listen(port, '127.0.0.1', () => {
+      bound = (server.address() as AddressInfo).port;
+      hosts = new Set([
+        `127.0.0.1:${bound}`,
+        `localhost:${bound}`,
+        ...(bound === 80 ? ['127.0.0.1', 'localhost'] : []),
+      ]);
+      done();
+    });
   });
-  const { port: bound } = server.address() as AddressInfo;
-  hosts = [`127.0.0.1:${bound}`, `localhost:${bound}`];
 
   const url = `http://127.0.0.1:${bound}/`;
   process.stdout.write(`Viewing ${label} at ${url}\nPress Ctrl+C to stop\n`);

@@ -7,11 +7,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { exportStaticViewer } from '../packages/cli/src/trace-view.ts';
 import { createConfiguredBuiltinProviderRuntime } from '../packages/core/src/provider-settings.ts';
 import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
 import { SAMPLE_TRACES } from '../packages/usf-viewer/src/samples.ts';
@@ -86,6 +87,7 @@ test('trace view serves a trace file to this computer only, with the viewer arou
     assert.equal((await get(port, path)).status, 404, path);
   }
   assert.equal((await get(port, '/trace-preload.json', { host: `evil.example:${port}` })).status, 403, 'another name for this address');
+  assert.equal((await get(port, '/', { host: `LOCALHOST:${port}` })).status, 200, 'host names are case-insensitive');
   assert.equal((await get(port, '/', { method: 'POST' })).status, 405);
   const head = await get(port, '/', { method: 'HEAD' });
   assert.deepEqual([head.status, head.body], [200, '']);
@@ -224,4 +226,78 @@ test('--export-static writes a site to host, published unless asked, and never o
   assert.ok(existsSync(join(empty, 'index.html')));
   assert.equal(existsSync(join(empty, 'trace-preload.json')), false);
   assert.equal(existsSync(join(dir, '.obelisk')), false, 'the index is not read or created');
+
+  const existingFile = join(dir, 'not-a-dir');
+  writeFileSync(existingFile, 'occupied');
+  const overFile = view(file, '--export-static', existingFile);
+  assert.equal(overFile.status, 1);
+  assert.match(overFile.stderr, /is not a directory/);
+
+  if (process.platform !== 'win32') {
+    const emptyTarget = join(dir, 'real-empty');
+    const linkTarget = join(dir, 'link-to-empty');
+    mkdirSync(emptyTarget);
+    symlinkSync(emptyTarget, linkTarget);
+    const overLink = view(file, '--export-static', linkTarget);
+    assert.equal(overLink.status, 1);
+    assert.match(overLink.stderr, /is not a directory/);
+  }
+});
+
+test('exportStaticViewer succeeds with preload when the source viewer directory is read-only', (t) => {
+  const dir = makeTempDir('obelisk-trace-view-ro-');
+  const roViewer = join(dir, 'nix-viewer');
+  const roAssets = join(roViewer, 'assets');
+  mkdirSync(roAssets, { recursive: true });
+  writeFileSync(join(roViewer, 'index.html'), '<!doctype html><div id="root"></div>');
+  writeFileSync(join(roAssets, 'app.js'), 'console.log(1);');
+  chmodSync(join(roAssets, 'app.js'), 0o444);
+  chmodSync(roAssets, 0o555);
+  chmodSync(join(roViewer, 'index.html'), 0o444);
+  chmodSync(roViewer, 0o555);
+  t.after(() => {
+    chmodSync(roViewer, 0o755);
+    chmodSync(roAssets, 0o755);
+    chmodSync(join(roViewer, 'index.html'), 0o644);
+    chmodSync(join(roAssets, 'app.js'), 0o644);
+  });
+
+  const outParent = join(dir, 'export');
+  const site = join(outParent, 'site');
+  const preload = '{"filename":"demo.usf.json","format":"usf","envelopes":[]}\n';
+  exportStaticViewer(site, preload, roViewer);
+
+  assert.equal(readFileSync(join(site, 'trace-preload.json'), 'utf8'), preload);
+  assert.ok(existsSync(join(site, 'assets', 'app.js')));
+  assert.deepEqual(readdirSync(outParent), ['site'], 'no leftover staging directory');
+  accessSync(site, constants.W_OK);
+  accessSync(join(site, 'index.html'), constants.W_OK);
+});
+
+test('a self-contained session with missing stored turns is skipped when onUnavailable is set', (t) => {
+  const home = makeTempDir('obelisk-trace-view-self-contained-');
+  const file1 = join(home, 'one.usf.json');
+  const file2 = join(home, 'two.usf.json');
+  const parsed = JSON.parse(usfSample.text);
+  writeFileSync(file1, JSON.stringify({ ...parsed, session: { ...parsed.session, id: 'sc-good' } }));
+  writeFileSync(file2, JSON.stringify({ ...parsed, session: { ...parsed.session, id: 'sc-corrupt' } }));
+  assert.equal(runCli(['trace', 'import', file1], { home }).status, 0);
+  assert.equal(runCli(['trace', 'import', file2], { home }).status, 0);
+
+  const rw = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
+  rw.prepare('DELETE FROM usf_turns WHERE session_id = ?').run('sc-corrupt');
+  rw.close();
+
+  const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'), { readOnly: true });
+  t.after(() => db.close());
+  const sessions = selectIndexedSessions(db, { all: true });
+  const skipped = [];
+  const envelopes = exportIndexedSessionsAsUsf(db, sessions, {
+    onUnavailable: (session, reason) => skipped.push([session.id, reason]),
+  });
+  assert.deepEqual(envelopes.map((env) => env.session.id), ['sc-good']);
+  assert.equal(skipped.length, 1);
+  assert.equal(skipped[0][0], 'sc-corrupt');
+  assert.match(skipped[0][1], /missing stored turn/);
+  assert.throws(() => exportIndexedSessionsAsUsf(db, sessions), /missing stored turn/);
 });

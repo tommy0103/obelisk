@@ -30,11 +30,11 @@ import { cleanOutput } from '../packages/usf-viewer/src/tool-output.ts';
 import { diffLines, matchGroups, numberedLines, patchLines } from '../packages/usf-viewer/src/tool-render.ts';
 import { HARNESS_CALLS } from './fixtures/usf-viewer/harness-calls.mjs';
 import { provenance, sessionTitle } from '../packages/usf-viewer/src/components/session-info.ts';
-import { estimateTokens, traceComposition } from '../packages/usf-viewer/src/composition.ts';
+import { estimateTokens, pickCandidates, seriesWeight, traceComposition } from '../packages/usf-viewer/src/composition.ts';
 import { itemLabel } from '../packages/usf-viewer/src/components/viewer-context.ts';
 import { codeParts } from '../packages/usf-viewer/src/code-parts.ts';
 import { spokenText } from '../packages/usf-viewer/src/spoken-text.ts';
-import { liftDiffFile, shortCommand, toolShape } from '../packages/usf-viewer/src/tool-shapes.ts';
+import { liftDiffFile, shortCommand, todoItems, toolShape } from '../packages/usf-viewer/src/tool-shapes.ts';
 import { SAMPLE_TRACES } from '../packages/usf-viewer/src/samples.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -277,6 +277,18 @@ test('a Codex program with anything besides calls stays a program, led by its fi
   }
   assert.equal(toolShape('exec', 'text(await tools.exec_command({cmd:make()}))').lead, undefined, 'a command that is not written out is not guessed');
   assert.equal(toolShape('exec', 'text("tools.exec_command({cmd:1})")').kind, 'code');
+
+  for (const adversarial of [
+    'text(await tools.exec_command({cmd:"ls", timeout: 01}))',
+    'text(await tools.exec_command({cmd:"ls", timeout: -00}))',
+    'text(await tools.exec_command({cmd:"ls", n: 1._0}))',
+    `tools.x(${'['.repeat(20_000)}`,
+    `tools.x(${'{a:'.repeat(20_000)}`,
+    `tools.x(${'`${'.repeat(20_000)}`,
+  ]) {
+    const shape = toolShape('exec', adversarial);
+    assert.equal(shape.kind, 'code');
+  }
 });
 
 test('each call of a Codex program keeps its own output and exit code', () => {
@@ -322,11 +334,14 @@ test('the Reader shows what the person said, the Inspector what was recorded', (
   assert.equal(spokenText('<send_user_message_question_reply>\n[{"question":"Which?","answer":"A"}]\n</send_user_message_question_reply>'), 'Which?\nA');
 
   const session = { usf: 1, id: 's', harness: { name: 'codex' }, turns: [{ id: 't', items: [
-    { type: 'user', id: 'u1', content: context }, { type: 'user', id: 'u2', content: command },
+    { type: 'user', id: 'u1', content: context },
+    { type: 'user', id: 'u1b', content: [{ type: 'text', text: context }] },
+    { type: 'user', id: 'u2', content: command },
+    { type: 'user', id: 'u2img', content: [{ type: 'text', text: context }, { type: 'image', media_type: 'image/png', blob: { sha256: 'a'.repeat(64), bytes: 12 } }] },
   ] }] };
-  const said = (mode) => toThreadMessages(session, mode).map((message) => message.content[0].text);
-  assert.deepEqual(said('reader'), ['/obelisk find it']);
-  assert.deepEqual(said('inspector'), [context, command]);
+  const said = (mode) => toThreadMessages(session, mode).map((message) => message.content[0]?.text ?? '[media]');
+  assert.deepEqual(said('reader'), ['/obelisk find it', '[media]']);
+  assert.deepEqual(said('inspector'), [context, context, command, context]);
   assert.equal(sessionTitle(session), '/obelisk find it');
 });
 
@@ -812,6 +827,70 @@ test('a message that reads the same under another profile stays the same object'
   assert.ok(keepUnchanged(local, toThreadMessages(session, 'inspector')).every((message, i) => message === local[i]));
   const edited = toThreadMessages({ ...session, turns: [session.turns[0], { id: 'x', items: [{ type: 'user', id: 'u2', content: 'other' }] }] }, 'inspector');
   assert.equal(keepUnchanged(local, edited)[2], edited[2], 'a changed message is replaced');
+
+  // Removing a rolled-back draft mid-turn must not shift the ids of messages after it.
+  const withDraft = {
+    usf: 1, id: 's2', harness: { name: 'x' },
+    turns: [{ id: 'lt1_d', items: [
+      { type: 'user', id: 'u1', content: 'hi' },
+      { type: 'assistant', id: 'draft', state: 'inactive', content: 'abandoned' },
+      { type: 'assistant', id: 'a1', content: 'kept one' },
+      { type: 'assistant', id: 'a2', content: 'kept two' },
+    ] }],
+  };
+  const before = toThreadMessages(withDraft, 'inspector');
+  const after = toThreadMessages(projectEnvelope({ session: withDraft }, 'published').session, 'inspector');
+  const reused = keepUnchanged(before, after);
+  assert.deepEqual(reused.map((message) => before.includes(message)), [true, true, true]);
+});
+
+test('overview clicks resolve the item and its neighbours within the same 1-based turn', () => {
+  const usf = SAMPLE_TRACES.find((sample) => sample.filename.endsWith('.usf.json'));
+  const { envelopes: [sample] } = loadTraceText(usf.text, usf.filename, 'sample');
+  const comp = traceComposition(sample.session);
+  assert.equal(comp.firstRolledBack.turnIndex, 2);
+  const candidates = pickCandidates(sample.session.turns, comp.firstRolledBack);
+  assert.equal(candidates[0], 'msg_a2_draft');
+  assert.equal(candidates[1], 'msg_u2', 'falls back to the nearest visible item in turn 2');
+  assert.ok(!candidates.includes('msg_u1'), 'never spills into another turn');
+
+  const { envelopes: [rich] } = loadTraceText(richText, 'demo.usf.json', 'file');
+  const turn1Draft = traceComposition(rich.session).firstRolledBack;
+  assert.equal(turn1Draft.turnIndex, 1);
+  const turn1Candidates = pickCandidates(rich.session.turns, turn1Draft);
+  assert.deepEqual(turn1Candidates.slice(0, 3), ['draft', 'u1', 'sys1']);
+  assert.ok(!turn1Candidates.includes('u2'), 'turn 1 click never jumps to turn 2');
+  assert.deepEqual(pickCandidates(rich.session.turns, { item: turn1Draft.item, turnIndex: 99 }), ['draft']);
+});
+
+test('untrusted names matching Object.prototype properties never corrupt composition, todos or summaries', { timeout: 120_000 }, async () => {
+  const session = {
+    usf: 1, id: 'proto', harness: { name: 'x' },
+    turns: [turn([
+      { type: 'assistant', id: 'a1', model: 'toString', content: 'hello world' },
+      { type: 'assistant', id: 'a2', model: 'constructor', content: 'hello world' },
+      { type: 'assistant', id: 'a3', model: 'claude', content: 'hello world' },
+      { type: 'summary', id: 's1', kind: 'constructor', content: 'recap text' },
+    ])],
+  };
+  const comp = traceComposition(session);
+  const byModel = new Map(comp.dimensions.model.map((s) => [s.label, s]));
+  assert.equal(byModel.get('toString')?.weight, 3);
+  assert.equal(byModel.get('constructor')?.weight, 3);
+  assert.equal(byModel.get('claude')?.weight, 3);
+  assert.equal(seriesWeight(comp.slices[2].by.model, byModel.get('toString')), 0);
+
+  assert.deepEqual(todoItems([{ content: 'check', status: 'constructor' }]), [{ text: 'check', status: 'pending' }]);
+
+  const { renderTrace } = await renderer();
+  const html = renderTrace(JSON.stringify(envelope(session.turns)), 'proto.usf.json', 'inspector');
+  assert.match(html, /Constructor summary/);
+});
+
+test('the active session menu item selector matches aria-checked', () => {
+  const css = readFileSync(join(viewerDir, 'src/styles.css'), 'utf8');
+  assert.match(css, /\.menu-item\[aria-checked='true'\]/);
+  assert.doesNotMatch(css, /\.menu-item\[aria-selected='true'\]/);
 });
 
 test('every corner radius comes from the --radius tokens', () => {

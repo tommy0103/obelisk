@@ -392,7 +392,7 @@ select {
   background: var(--surface-hover);
 }
 
-.menu-item[aria-selected='true'] {
+.menu-item[aria-checked='true'] {
   background: var(--surface-control);
 }
 

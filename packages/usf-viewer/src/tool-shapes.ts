@@ -341,9 +341,15 @@ const fetchUrl: Reader = (args) => {
 
 // ── Plans, questions and other agents ──────────────────────────────────────
 
-const STATUS: Record<string, TodoItem['status']> = {
-  completed: 'done', complete: 'done', done: 'done', inprogress: 'active', active: 'active', cancelled: 'dropped', abandoned: 'dropped',
-};
+const STATUS = new Map<string, TodoItem['status']>([
+  ['completed', 'done'],
+  ['complete', 'done'],
+  ['done', 'done'],
+  ['inprogress', 'active'],
+  ['active', 'active'],
+  ['cancelled', 'dropped'],
+  ['abandoned', 'dropped'],
+]);
 
 /** To-do entries in any harness's form, or `undefined` when they are something else. */
 export function todoItems(list: unknown): TodoItem[] | undefined {
@@ -364,7 +370,7 @@ export function todoItems(list: unknown): TodoItem[] | undefined {
     }
     const text = args.str('content', 'step', 'title', 'text', 'task', 'subject');
     if (!text) return undefined;
-    items.push({ text, status: args.yes('done', 'completed') ? 'done' : STATUS[squash(args.str('status') ?? '')] ?? 'pending' });
+    items.push({ text, status: args.yes('done', 'completed') ? 'done' : STATUS.get(squash(args.str('status') ?? '')) ?? 'pending' });
   }
   return items;
 }

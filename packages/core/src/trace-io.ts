@@ -387,7 +387,12 @@ export function exportIndexedSessionsAsUsf(
 
   for (const row of sessions) {
     if (getSessionStorageMode(db, row.id) === 'self-contained') {
-      outById.set(row.id, exportSelfContainedSession(db, row));
+      try {
+        outById.set(row.id, exportSelfContainedSession(db, row));
+      } catch (err) {
+        if (!options.onUnavailable) throw err;
+        options.onUnavailable(row, err instanceof Error ? err.message : String(err));
+      }
     } else {
       const bucket = externalBySource.get(row.source);
       if (bucket) bucket.push(row);

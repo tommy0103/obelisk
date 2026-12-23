@@ -5,7 +5,7 @@
 // kind of text, the model that wrote it and what its tool calls did, and the
 // tokens each model reported.
 
-import type { UsfContent, UsfItem, UsfRun, UsfSession, UsfUsage } from '@obelisk/core/usf-interop';
+import type { UsfContent, UsfItem, UsfRun, UsfSession, UsfTurn, UsfUsage } from '@obelisk/core/usf-interop';
 import { toolShape, type ToolShape } from './tool-shapes.ts';
 import { assistantParts, contentText, safeStringify } from './usf-adapter.ts';
 
@@ -148,8 +148,19 @@ const BAR_SLICES = 48;
 /** Colours that can be told apart in a chart this small. */
 const MAX_MODELS = 5;
 
+/** Null-prototype map so untrusted model names like `toString` or `constructor` never hit Object.prototype. */
+function emptyBreakdown(): Record<string, number> {
+  return Object.create(null) as Record<string, number>;
+}
+
+function singleBreakdown(key: string, weight: number): Breakdown {
+  const map = emptyBreakdown();
+  map[key] = weight;
+  return map;
+}
+
 function add(a: Breakdown, b: Breakdown): Breakdown {
-  const sum: Record<string, number> = { ...a };
+  const sum = Object.assign(emptyBreakdown(), a);
   for (const [key, weight] of Object.entries(b)) sum[key] = (sum[key] ?? 0) + weight;
   return sum;
 }
@@ -172,11 +183,27 @@ function compositionColumns(slices: readonly CompositionSlice[]): CompositionCol
 }
 
 export function seriesWeight(by: Breakdown, series: Series): number {
-  return series.keys.reduce((n, key) => n + (by[key] ?? 0), 0);
+  return series.keys.reduce((n, key) => n + (Object.hasOwn(by, key) ? by[key] : 0), 0);
 }
 
 function sumOf(totals: Breakdown, keys: readonly string[]): number {
-  return keys.reduce((n, key) => n + (totals[key] ?? 0), 0);
+  return keys.reduce((n, key) => n + (Object.hasOwn(totals, key) ? totals[key] : 0), 0);
+}
+
+/**
+ * Item ids to look for on the page after an overview click, closest first: the
+ * item itself, then its neighbours in the same turn (Reader leaves some out).
+ */
+export function pickCandidates(turns: readonly UsfTurn[], ref: ItemRef): string[] {
+  const items = turns[ref.turnIndex - 1]?.items ?? [];
+  const at = items.findIndex((it) => it.id === ref.item.id);
+  const ids = [ref.item.id];
+  if (at < 0) return ids;
+  for (let d = 1; d < items.length; d += 1) {
+    if (items[at - d]) ids.push(items[at - d].id);
+    if (items[at + d]) ids.push(items[at + d].id);
+  }
+  return ids;
 }
 
 function modelSeries(totals: Breakdown, text: Breakdown): Series[] {
@@ -196,7 +223,7 @@ function modelSeries(totals: Breakdown, text: Breakdown): Series[] {
 export function traceComposition(session: UsfSession): TraceComposition {
   const raw: CompositionSlice[] = [];
   /** What reported thinking adds to the estimates from its text; that text is often a summary, or missing. */
-  let unseen: Record<Dimension, Breakdown> = { kind: {}, model: {}, action: {} };
+  let unseen: Record<Dimension, Breakdown> = { kind: emptyBreakdown(), model: emptyBreakdown(), action: emptyBreakdown() };
   const usage = { input: 0, cached: 0, output: 0 };
   const usageBy = new Map<string, { input: number; output: number; reasoning: number; reported: number; unreported: number }>();
   const tools: { total: number; failed: number; firstFailed?: ItemRef } = { total: 0, failed: 0 };
@@ -225,7 +252,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
     // Thinking text not yet matched to a reported count: some harnesses record it just before the item with the usage.
     let waiting = 0;
     const correct = (weight: number, model: string) => {
-      unseen = addAll(unseen, { kind: { [owner ? 'subagent' : 'thinking']: weight }, model: { [model]: weight }, action: { [NONE]: weight } });
+      unseen = addAll(unseen, { kind: singleBreakdown(owner ? 'subagent' : 'thinking', weight), model: singleBreakdown(model, weight), action: singleBreakdown(NONE, weight) });
     };
     for (const item of list) {
       const top = owner?.item ?? item;
@@ -233,7 +260,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
         const weight = estimateTokens(text);
         if (weight === 0) return;
         const kind = owner ? 'subagent' : category;
-        const by = { kind: { [kind]: weight }, model: { [model]: weight }, action: { [action]: weight } };
+        const by = { kind: singleBreakdown(kind, weight), model: singleBreakdown(model, weight), action: singleBreakdown(action, weight) };
         const last = raw[raw.length - 1];
         if (last && last.item === top && last.category === kind) raw[raw.length - 1] = { ...last, weight: last.weight + weight, by: addAll(last.by, by) };
         else raw.push({ category: kind, weight, by, item: top, turnIndex, rolledBack: Boolean(top.state) });
@@ -323,7 +350,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
   }
 
   const sums = (dimension: Dimension): Breakdown => {
-    const sum: Record<string, number> = {};
+    const sum = emptyBreakdown();
     for (const slice of raw) for (const [key, weight] of Object.entries(slice.by[dimension])) sum[key] = (sum[key] ?? 0) + weight;
     return sum;
   };
@@ -332,7 +359,10 @@ export function traceComposition(session: UsfSession): TraceComposition {
   const totals = Object.fromEntries(KIND_SERIES.map(([key]) => [key, real.kind[key] ?? 0])) as Record<ContentCategory, number>;
   const present = (series: readonly Series[]) => series.filter((s) => s.weight > 0);
   // A model may have reported usage without leaving any text.
-  const everyModel = modelSeries({ ...Object.fromEntries([...usageBy.keys()].map((name) => [name, 0])), ...real.model }, text.model);
+  const modelTotals = emptyBreakdown();
+  for (const name of usageBy.keys()) modelTotals[name] = 0;
+  Object.assign(modelTotals, real.model);
+  const everyModel = modelSeries(modelTotals, text.model);
   const actionSeries = present([
     ...ACTION_SERIES.map((label, i) => ({ label, tone: `series-${i + 1}`, keys: [label], weight: real.action[label] ?? 0, drawn: text.action[label] ?? 0 })),
     { label: 'Not tool calls', tone: 'cat-context', keys: [NONE], weight: real.action[NONE] ?? 0, drawn: text.action[NONE] ?? 0 },

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type WheelEvent } from 'react';
-import type { UsfItem, UsfProfile } from '@obelisk/core/usf-interop';
+import type { UsfProfile, UsfTurn } from '@obelisk/core/usf-interop';
 import { DocHead } from './components/DocHead.tsx';
 import { InspectorPanel } from './components/Inspector.tsx';
 import { StartPage, TraceExtensions } from './components/StartPage.tsx';
@@ -13,7 +13,7 @@ import { CloseIcon } from './icons.tsx';
 import { SAMPLE_TRACES } from './samples.ts';
 import { useTheme } from './theme.ts';
 import { fetchPreload, loadTraceText, type LoadedTrace } from './trace-source.ts';
-import type { ItemRef } from './composition.ts';
+import { pickCandidates, type ItemRef } from './composition.ts';
 import { projectEnvelope, type ViewMode } from './usf-adapter.ts';
 
 const ACCEPT = '.json,.jsonl,application/json,application/x-ndjson,text/plain';
@@ -28,20 +28,22 @@ function errorMessage(err: unknown): string {
 
 /** The overview lies over the page, so where it has nothing to scroll itself the wheel moves the page. */
 function scrollPage(event: WheelEvent<HTMLElement>) {
-  const { currentTarget: pane, target, deltaY, ctrlKey } = event;
+  const { currentTarget: pane, target, deltaY, deltaMode, ctrlKey } = event;
   if (ctrlKey) return; // a pinch, which zooms
-  if (pane.scrollHeight > pane.clientHeight || (target as Element).closest('.code')) return;
-  document.querySelector('.viewport')?.scrollBy({ top: deltaY });
+  if (pane.scrollHeight > pane.clientHeight) return;
+  if (target instanceof Element && target.closest('.code')) return;
+  if (window.matchMedia('(max-width: 980px)').matches) return;
+  const viewport = document.querySelector('.viewport');
+  if (!viewport) return;
+  const step = deltaMode === 1 ? deltaY * 20 : deltaMode === 2 ? deltaY * viewport.clientHeight : deltaY;
+  viewport.scrollBy({ top: step });
 }
 
 /** Where an item is on the page, or the nearest shown item of its turn: reading leaves some out. */
-function shownElement(items: readonly UsfItem[], item: UsfItem): HTMLElement | null {
-  const at = items.findIndex((it) => it.id === item.id);
-  for (let d = 0; d <= items.length; d += 1) {
-    for (const near of d === 0 ? [item] : [items[at - d], items[at + d]]) {
-      const el = near && document.querySelector<HTMLElement>(`[data-usf-items~="${CSS.escape(near.id)}"]`);
-      if (el) return el;
-    }
+function shownElement(turns: readonly UsfTurn[], ref: ItemRef): HTMLElement | null {
+  for (const id of pickCandidates(turns, ref)) {
+    const el = document.querySelector<HTMLElement>(`[data-usf-items~="${CSS.escape(id)}"]`);
+    if (el) return el;
   }
   return null;
 }
@@ -169,7 +171,7 @@ export function App() {
   // The overview brings an item's message into view, and among the raw records opens its record too.
   const pick = useCallback((ref: ItemRef) => {
     if (mode === 'inspector') setTarget(itemTarget(ref.item, ref.turnIndex));
-    const el = view && shownElement(view.session.turns[ref.turnIndex]?.items ?? [], ref.item);
+    const el = view && shownElement(view.session.turns, ref);
     if (!el) return;
     el.scrollIntoView({ block: 'center', behavior: 'smooth' });
     el.classList.remove('is-flash');
