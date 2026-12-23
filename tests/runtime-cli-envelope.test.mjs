@@ -101,6 +101,34 @@ test('--query surfaces a throw as { error, stack } and exits 1', () => {
   assert.equal(typeof payload.stack, 'string');
 });
 
+test('--query --help says the file is JavaScript, return prints the result, and help() lists what a script can call', () => {
+  const { home } = populatedSearchHome();
+  const top = runRuntime(['--help'], { home });
+  assert.equal(top.status, 0, top.stderr || top.stdout);
+  assert.match(top.stdout, /return help\(\)/, 'agents start from --help, so it must lead to help()');
+  assert.match(top.stdout, /obelisk --query --help/);
+
+  const result = runRuntime(['--query', '--help'], { home });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /JavaScript/);
+  assert.match(result.stdout, /return value is printed as JSON/);
+  assert.equal(runRuntime(['--query', '-h'], { home }).stdout, result.stdout);
+
+  // Everything the help tells an agent to write must run as printed.
+  const scripts = result.stdout.match(/^ {2}return .*?;/gm);
+  assert.equal(scripts?.length, 5, 'four help() forms and the example');
+  const scriptPath = join(home, 'from-help.js');
+  const outputs = scripts.map(script => {
+    writeFileSync(scriptPath, script);
+    const run = runRuntime(['--query', scriptPath], { home });
+    assert.equal(run.status, 0, `${script}: ${run.stderr || run.stdout}`);
+    return JSON.parse(run.stdout);
+  });
+  assert.ok(outputs[0].helpers.includes('sql'), 'help() lists the helpers');
+  assert.ok(Array.isArray(outputs.at(-1)), 'the example returns rows');
+});
+
 test('--query rejects a negative helper limit instead of returning unbounded results', () => {
   const home = tempHome();
   const scriptPath = join(home, 'negative-limit.mjs');

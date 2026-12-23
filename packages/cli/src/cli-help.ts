@@ -40,7 +40,29 @@ Retrieval & Index Runtime:
     --nonce <token>        Invocation nonce for self-session detection
     -- <text...>           Treat remaining tokens as literal search text
   --query <file.js>        Execute a read-only Obelisk query script (emits JSON)
+                           "return help()" in the script lists the helpers it can call;
+                           run "obelisk --query --help" for details and an example
   --attune <file.js>       Execute a memory mutation script (remember / forget; emits JSON)
+`;
+
+export const QUERY_HELP = `Usage:
+  obelisk --query <file.js>
+
+Run a JavaScript file against the index. The file is the body of an async
+function, and its return value is printed as JSON. The helpers only read the
+index, but the script runs with your privileges, so run only scripts you trust.
+
+To see what a script can call, run one of these as the script:
+  return help();                  List the helpers
+  return help('search');          Show one helper's signature, options and result
+  return help('tables');          List the public tables
+  return help('table:messages');  Show one table's columns
+
+Example (tools.js, run with "obelisk --query tools.js"):
+  return sql('SELECT name, COUNT(*) AS calls FROM tool_calls GROUP BY name ORDER BY calls DESC LIMIT 3');
+
+Options:
+  --help, -h  Show this help message and exit
 `;
 
 export const TRACE_HELP = `Usage:

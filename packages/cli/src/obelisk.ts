@@ -26,6 +26,7 @@ import {
 } from '../../core/src/core.ts';
 import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
 import {
+  QUERY_HELP,
   SHORT_USAGE,
   TOP_LEVEL_HELP,
   TRACE_CONVERT_HELP,
@@ -392,7 +393,7 @@ async function main() {
   }
   if (args[0] === '--query' && args[1]) {
     if (isHelpFlag(args[1])) {
-      process.stdout.write(TOP_LEVEL_HELP);
+      process.stdout.write(QUERY_HELP);
       return;
     }
     try {

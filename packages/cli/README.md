@@ -18,6 +18,7 @@ the desktop app separately runs on Electron's embedded Node 24 and uses
 npm install --global @obelisk-apps/cli
 obelisk --version
 obelisk install
+obelisk --query --help   # how to write a query script
 obelisk --query /tmp/query.mjs
 ```
 
