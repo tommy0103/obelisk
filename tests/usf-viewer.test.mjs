@@ -16,6 +16,7 @@ import {
   ANSWER,
   PROCESS,
   WORKFLOW_TOOL,
+  keepUnchanged,
   projectEnvelope,
   readUsfMeta,
   runSummary,
@@ -30,6 +31,7 @@ import { HARNESS_CALLS } from './fixtures/usf-viewer/harness-calls.mjs';
 import { provenance, sessionTitle } from '../packages/usf-viewer/src/components/session-info.ts';
 import { estimateTokens, traceComposition } from '../packages/usf-viewer/src/composition.ts';
 import { itemLabel } from '../packages/usf-viewer/src/components/viewer-context.ts';
+import { codeParts } from '../packages/usf-viewer/src/code-parts.ts';
 import { spokenText } from '../packages/usf-viewer/src/spoken-text.ts';
 import { liftDiffFile, shortCommand, toolShape } from '../packages/usf-viewer/src/tool-shapes.ts';
 import { SAMPLE_TRACES } from '../packages/usf-viewer/src/samples.ts';
@@ -511,6 +513,32 @@ test('thinking tokens are summed per model, and an unreported count is not taken
   ]);
 });
 
+test('thinking counts as reported, while the chart draws only the text there is', () => {
+  const think = (text) => ({ type: 'reasoning', text });
+  const say = (id, content, usage) => ({ type: 'assistant', id, model: 'm', content, ...(usage ? { usage } : {}) });
+  const measure = (items) => {
+    const c = traceComposition({ usf: 1, id: 's', harness: { name: 'x' }, turns: [{ id: 't', items }] });
+    for (const series of Object.values(c.dimensions)) assert.equal(series.reduce((n, s) => n + s.weight, 0), c.total);
+    const thinking = c.dimensions.kind.find((s) => s.label === 'Thinking');
+    return [thinking?.weight, thinking?.drawn, c.slices.filter((s) => s.category === 'thinking').reduce((n, s) => n + s.weight, 0)];
+  };
+  const text = 'a short summary of a long thought';
+  const est = estimateTokens(text);
+  const usage = { input: 1000, output: 900, reasoning: 800 };
+
+  assert.deepEqual(measure([say('a', [think(text)], usage)]), [800, est, est], 'text and count on one item');
+  assert.deepEqual(measure([say('a', [think(text)]), say('b', 'done', usage)]), [800, est, est], 'text just before the item with the count');
+  assert.deepEqual(measure([say('a', 'done', usage), say('b', [think(text)], usage)]), [800, est, est], 'one call recorded as two items');
+  assert.deepEqual(measure([say('a', 'done', usage)]), [800, 0, 0], 'a count without any text');
+  assert.deepEqual(measure([say('a', [think(text)], { input: 1000, output: 900 })]), [est, est, est], 'no count: the estimate stands');
+  assert.deepEqual(measure([say('a', [think(text)], { ...usage, reasoning: 0 })]), [est, est, est], 'a zero beside thinking text is not a count');
+  assert.deepEqual(measure([say('a', [think(text)]), { type: 'user', id: 'u', content: 'go on' }, say('b', 'done', usage)]), [800 + est, est, est], 'text from before a prompt belongs to another call');
+
+  const agent = { kind: 'agent', id: 'r', model: 'm', items: [say('c', [think(text)], usage)] };
+  const { totals } = traceComposition({ usf: 1, id: 's', harness: { name: 'x' }, turns: [{ id: 't', items: [{ type: 'run', id: 'x', run: agent }] }] });
+  assert.deepEqual([totals.thinking, totals.subagent], [0, 800], 'a subagent keeps its own thinking');
+});
+
 test('cached tokens the trace does not mention are unknown, not zero', () => {
   const session = (usage) => ({ usf: 1, id: 's', harness: { name: 'x' }, turns: [{ id: 't', items: [{ type: 'assistant', id: 'a', content: 'hi', usage }] }] });
   assert.equal(traceComposition(session({ input: 10, output: 1 })).cacheReported, false);
@@ -720,6 +748,62 @@ test('trace text renders as text: HTML, javascript: links and remote images in a
   assert.match(html, /answer &lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/, 'the answer shows the payload as text');
   assert.match(html, /\[image: tracker\]/);
   assert.match(html, /title &lt;img/);
+});
+
+test('long code is split into parts that together are the whole text', () => {
+  const whole = (parts) => parts.map((part) => part.pieces.join('')).join('\n');
+  const lines = Array.from({ length: 1000 }, (_, i) => `line ${i}`);
+  const wide = 'x'.repeat(3999) + '😀'.repeat(5000);
+  for (const text of ['', 'one', 'a\n\nb', lines.join('\n'), wide, ['{', wide, ...lines, wide, wide, '}'].join('\n'), `${lines.join('\n')}\n`]) {
+    const parts = codeParts(text);
+    assert.equal(whole(parts), text);
+    assert.equal(parts.reduce((n, part) => n + part.lines, 0), text.split('\n').length);
+    for (const piece of parts.flatMap((part) => part.pieces)) {
+      assert.ok(piece.length <= 8000);
+      assert.ok(piece.isWellFormed(), 'no emoji is cut in half');
+    }
+  }
+});
+
+test('a message that reads the same under another profile stays the same object', () => {
+  const session = {
+    usf: 1, id: 's', harness: { name: 'x' },
+    turns: [
+      { id: 'lt1_a', items: [{ type: 'user', id: 'u1', content: 'hi' }, { type: 'assistant', id: 'a1', content: 'hello' }] },
+      { id: 'lt1_b', items: [{ type: 'user', id: 'u2', content: 'more' }, { type: 'assistant', id: 'a2', content: 'sure', cwd: '/home/me' }] },
+    ],
+  };
+  const local = toThreadMessages(session, 'inspector');
+  const { session: shared } = projectEnvelope({ session }, 'published');
+  assert.notEqual(shared.turns[0].id, session.turns[0].id);
+  const next = toThreadMessages(shared, 'inspector');
+  const kept = keepUnchanged(local, next);
+  assert.deepEqual(kept, next, 'it shows the new profile');
+  const same = kept.map((message, i) => message === local[i]);
+  assert.deepEqual(same, [true, true, true, false], 'only the item that lost its cwd is new');
+  assert.ok(keepUnchanged(local, toThreadMessages(session, 'inspector')).every((message, i) => message === local[i]));
+  const edited = toThreadMessages({ ...session, turns: [session.turns[0], { id: 'x', items: [{ type: 'user', id: 'u2', content: 'other' }] }] }, 'inspector');
+  assert.equal(keepUnchanged(local, edited)[2], edited[2], 'a changed message is replaced');
+});
+
+test('every corner radius comes from the --radius tokens', () => {
+  const css = readFileSync(join(viewerDir, 'src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const values = [...css.matchAll(/(?<![\w-])border(?:-\w+)*-radius:\s*([^;}]+)/g)].map((match) => match[1].trim());
+  assert.ok(values.length > 0);
+  const byHand = values.filter((value) => {
+    const rest = value.replace(/calc\(var\(--radius-\w+\) \+ \d+px\)|var\(--radius-\w+\)/g, '');
+    return /[^\s0]/.test(rest);
+  });
+  assert.deepEqual(byHand, []);
+  for (const [, name] of css.matchAll(/var\((--radius-\w+)\)/g)) assert.ok(css.includes(`${name}:`), `${name} is defined`);
+});
+
+test('every margin, padding and gap comes from the --space tokens', () => {
+  const css = readFileSync(join(viewerDir, 'src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const spaces = [...css.matchAll(/(?<![\w-])((?:(?:row|column)-)?gap|(?:margin|padding)(?:-\w+)*):\s*([^;}]+)/g)].map((match) => `${match[1]}: ${match[2].trim()}`);
+  assert.ok(spaces.length > 0);
+  assert.deepEqual(spaces.filter((space) => /\dpx/.test(space)), []);
+  for (const [, name] of css.matchAll(/var\((--space-[\w-]+)\)/g)) assert.ok(css.includes(`${name}:`), `${name} is defined`);
 });
 
 test('the built viewer is a relative-path static bundle with no inline script', () => {

@@ -5,11 +5,12 @@
 // re-serialized as USF, ATIF or HF STS under the Local or Published profile,
 // or one selected node of the trace in full.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { serializeTrace, type UsfProfile, type UsfTraceFormat } from '@obelisk/core/usf-interop';
 import { BackIcon } from '../icons.tsx';
 import { traceComposition, type ItemRef } from '../composition.ts';
 import { formatBytes, type ResolvedEnvelope } from '../usf-adapter.ts';
+import { CodeText } from './CodeText.tsx';
 import { Overview } from './Overview.tsx';
 import type { InspectTarget } from './viewer-context.ts';
 
@@ -72,13 +73,16 @@ export function InspectorPanel({
   const [format, setFormat] = useState<UsfTraceFormat>('usf');
   const [copied, copy] = useCopy();
 
+  // Serializing a long session takes a moment, so the switch itself shows first.
+  // Copy and Export go by `asked`, the choice the shown text was made for.
+  const asked = useDeferredValue(useMemo(() => ({ base, format, profile }), [base, format, profile]));
   const serialized = useMemo((): { text: string; error?: undefined } | { text?: undefined; error: string } => {
     try {
-      return { text: serializeTrace([base], { format, profile, pretty: true }) };
+      return { text: serializeTrace([asked.base], { format: asked.format, profile: asked.profile, pretty: true }) };
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
     }
-  }, [base, format, profile]);
+  }, [asked]);
   const composition = useMemo(() => traceComposition(view.session), [view]);
   const bytes = useMemo(() => (serialized.text ? new TextEncoder().encode(serialized.text).length : 0), [serialized]);
 
@@ -99,13 +103,13 @@ export function InspectorPanel({
               {copied === 'target' ? 'Copied' : 'Copy'}
             </button>
           </div>
-          <pre className="code">{json}</pre>
+          <CodeText text={json} />
         </section>
       </div>
     );
   }
 
-  const ext = FORMATS.find((f) => f.id === format)?.ext ?? '.json';
+  const ext = FORMATS.find((f) => f.id === asked.format)?.ext ?? '.json';
   return (
     <div className="inspector-stack">
       <Overview envelope={view} composition={composition} profile={profile} onProfile={onProfile} onPick={onPick} />
@@ -123,7 +127,7 @@ export function InspectorPanel({
         {serialized.error !== undefined ? (
           <div className="notice is-err">{serialized.error}</div>
         ) : (
-          <pre className="code">{serialized.text}</pre>
+          <CodeText text={serialized.text} />
         )}
         <div className="card-foot">
           <button type="button" className="mini" disabled={!serialized.text} onClick={() => serialized.text && copy('trace', serialized.text)}>
@@ -133,7 +137,7 @@ export function InspectorPanel({
             type="button"
             className="mini"
             disabled={!serialized.text}
-            onClick={() => serialized.text && download(`${safeFilePart(base.session.id)}.${profile}${ext}`, serialized.text)}
+            onClick={() => serialized.text && download(`${safeFilePart(asked.base.session.id)}.${asked.profile}${ext}`, serialized.text)}
           >
             Export
           </button>

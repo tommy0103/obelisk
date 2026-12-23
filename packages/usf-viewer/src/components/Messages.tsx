@@ -7,7 +7,7 @@
 // process into one quiet disclosure and leaves the answer on the page.
 
 import { ActionBarPrimitive, MessagePartPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui/react';
-import { useState, type CSSProperties, type ReactNode } from 'react';
+import { useContext, useState, type CSSProperties, type ReactNode } from 'react';
 import type { UsfItem } from '@obelisk/core/usf-interop';
 import { CheckIcon, CopyIcon, FileIcon, ImageIcon } from '../icons.tsx';
 import { MarkdownPart } from '../markdown.tsx';
@@ -25,7 +25,7 @@ import { Disclosure, InspectChip } from './Disclosure.tsx';
 import { OrphanResultView, SummaryView, SystemView, ThinkingView } from './steps.tsx';
 import { RunCard, isRunPart } from './run-card.tsx';
 import { ToolCallCard } from './tool-card.tsx';
-import { itemLabel, itemTarget, useViewer } from './viewer-context.ts';
+import { TurnsContext, itemLabel, itemTarget, useViewer } from './viewer-context.ts';
 
 function useUsfMeta(): UsfMessageMeta | undefined {
   return useAuiState((s) => readUsfMeta(s.message.metadata));
@@ -48,16 +48,20 @@ function shortHash(id: string): string {
 }
 
 function TurnStrip({ turn }: { turn: TurnMeta }) {
-  const { mode, turns } = useViewer();
-  if (mode !== 'inspector' || !turn.isStart) return null;
-  const payload = turns[turn.index - 1];
-  const models = [...new Set(payload?.items.flatMap((item) => (item.type === 'assistant' && item.model ? [item.model] : [])))];
+  const { mode } = useViewer();
+  return mode === 'inspector' && turn.isStart ? <TurnHeading turn={turn} /> : null;
+}
+
+function TurnHeading({ turn }: { turn: TurnMeta }) {
+  const payload = useContext(TurnsContext)[turn.index - 1];
+  if (!payload) return null;
+  const models = [...new Set(payload.items.flatMap((item) => (item.type === 'assistant' && item.model ? [item.model] : [])))];
   return (
     <div className="turn-strip">
       <span>Turn {turn.index}</span>
       <InspectChip
-        target={{ key: `turn:${turn.index}`, kind: `Turn ${turn.index}`, id: turn.id, payload }}
-        label={shortHash(turn.id)}
+        target={{ key: `turn:${turn.index}`, kind: `Turn ${turn.index}`, id: payload.id, payload }}
+        label={shortHash(payload.id)}
       />
       {models.map((model) => <span key={model}>{model}</span>)}
       {turn.durationMs !== undefined && <span>{formatDuration(turn.durationMs)}</span>}
@@ -261,7 +265,7 @@ function AssistantMessage() {
   if (meta.kind === 'special') {
     const { item, turn } = meta;
     return (
-      <MessagePrimitive.Root className={msgClass('msg msg-special', turn, item.state && 'rolled-back')} data-usf-items={item.id}>
+      <MessagePrimitive.Root className={msgClass(mode === 'inspector' ? 'msg msg-special msg-steps' : 'msg msg-special', turn, item.state && 'rolled-back')} data-usf-items={item.id}>
         <TurnStrip turn={turn} />
         <RolledBackTag state={item.state} />
         {mode === 'inspector' ? (
@@ -276,14 +280,15 @@ function AssistantMessage() {
   }
 
   const state = meta.items.find((it) => it.state)?.state;
+  const stepsOnly = mode === 'inspector' && isStepsOnly(meta.items);
   return (
     <MessagePrimitive.Root
-      className={msgClass('msg msg-assistant', meta.turn, state && 'rolled-back')}
+      className={msgClass(stepsOnly ? 'msg msg-assistant msg-steps' : 'msg msg-assistant', meta.turn, state && 'rolled-back')}
       data-usf-items={meta.items.map((it) => it.id).join(' ')}
     >
       <TurnStrip turn={meta.turn} />
       <RolledBackTag state={state} />
-      {mode === 'inspector' && isStepsOnly(meta.items) ? (
+      {stepsOnly ? (
         <StepsLine items={meta.items} chips={<AssistantChips meta={meta} bare />}>
           <AssistantParts meta={meta} />
         </StepsLine>

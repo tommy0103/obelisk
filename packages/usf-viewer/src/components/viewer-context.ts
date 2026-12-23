@@ -44,21 +44,24 @@ export function itemLabel(id: string, sessionId: string): string {
 /** The open run windows around a component, outermost first; empty in the page's own thread. */
 export const RunPathContext = createContext<readonly { readonly name: string; readonly close: () => void }[]>([]);
 
+/** What every message reads, so it holds only what rarely changes. */
 interface ViewerState {
   readonly mode: ViewMode;
   readonly sessionId: string;
-  readonly turns: readonly UsfTurn[];
-  readonly selectedKey: string | null;
   readonly select: (target: InspectTarget) => void;
 }
 
 export const ViewerContext = createContext<ViewerState>({
   mode: 'reader',
   sessionId: '',
-  turns: [],
-  selectedKey: null,
   select: () => {},
 });
+
+/** The shown session's turns. They change with the profile, and only the turn headings need them. */
+export const TurnsContext = createContext<readonly UsfTurn[]>([]);
+
+/** The node open in the Inspector, for the chips. */
+export const SelectedKeyContext = createContext<string | null>(null);
 
 export function useViewer(): ViewerState {
   return useContext(ViewerContext);

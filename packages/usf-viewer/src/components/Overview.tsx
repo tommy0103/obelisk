@@ -31,7 +31,9 @@ function percent(part: number, whole: number): string {
 function TokenMeter({ composition }: { composition: TraceComposition }) {
   const { usage, models, cacheReported } = composition;
   const whole = usage.input + usage.output;
-  const fills = models.length > 1
+  const several = models.length > 1;
+  const thinks = models.some((model) => model.thinking && model.thinking.tokens > 0);
+  const fills = several
     ? models.map((model) => ({ tone: model.tone, grow: model.input + model.output, title: `${model.label}, ${percent(model.input + model.output, whole)}` }))
     : cacheReported
       ? [
@@ -53,26 +55,35 @@ function TokenMeter({ composition }: { composition: TraceComposition }) {
           {fills.map(({ tone, grow, title }) => grow > 0 && <div key={tone} className={`meter-fill ${tone}`} style={{ flexGrow: grow }} title={title} />)}
         </div>
       )}
-      <ul className="model-list">
-        {models.map((model) => (
-          <li key={model.label}>
-            {models.length > 1 && <i className={`dot ${model.tone}`} aria-hidden="true" />}
-            <span className="model-name" title={model.label}>{model.label}</span>
-            <span className="model-in">{formatTokens(model.input)} in</span>
-            <span className="model-out">{formatTokens(model.output)} out</span>
-            {models.length > 1 && <span className="share">{percent(model.input + model.output, whole)}</span>}
-            {model.thinking && model.thinking.tokens > 0 && (
-              <span
-                className={models.length > 1 ? 'model-thinking has-share' : 'model-thinking'}
-                title={model.thinking.partial ? 'Part of out. Some calls did not report their thinking.' : `${percent(model.thinking.tokens, model.output)} of out`}
-              >
-                {model.thinking.partial && 'at least '}
-                {formatTokens(model.thinking.tokens)} thinking
-              </span>
-            )}
-          </li>
-        ))}
-      </ul>
+      <table className="model-table">
+        <thead>
+          <tr>
+            <th scope="col"><span className="sr-only">Model</span></th>
+            <th scope="col">In</th>
+            <th scope="col">Out</th>
+            {thinks && <th scope="col" className="is-thinking" title="Part of out">Thinking</th>}
+            {several && <th scope="col">Share</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {models.map(({ label, tone, input, output, thinking }) => (
+            <tr key={label}>
+              <th scope="row" className={several ? 'has-dot' : undefined}>
+                {several && <i className={`dot ${tone}`} aria-hidden="true" />}
+                {label}
+              </th>
+              <td>{formatTokens(input)}</td>
+              <td>{formatTokens(output)}</td>
+              {thinks && (
+                <td title={!thinking ? 'Not reported' : thinking.partial ? 'At least this much: some calls did not report it' : `${percent(thinking.tokens, output)} of out`}>
+                  {thinking ? `${thinking.partial ? '≥ ' : ''}${formatTokens(thinking.tokens)}` : '–'}
+                </td>
+              )}
+              {several && <td>{percent(input + output, whole)}</td>}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -162,7 +173,7 @@ function Columns({ columns, dimension, series, hovered, onPick }: ChartProps & {
             key={i}
             type="button"
             className="ov-column"
-            title={`${where}, ≈ ${formatTokens(weight)} tokens, ${what}`}
+            title={`${where}, ≈ ${formatTokens(weight)} tokens of text, ${what}`}
             aria-label={`${where}, ${what}`}
             onClick={() => onPick(heaviest)}
           >
@@ -188,7 +199,7 @@ function Bar({ slices, dimension, series, hovered, onPick }: ChartProps & { slic
             type="button"
             className={slice.rolledBack ? 'ov-slice is-rolled-back' : 'ov-slice'}
             style={{ flexGrow: slice.weight }}
-            title={`${what}, turn ${slice.turnIndex}, ≈ ${formatTokens(slice.weight)} tokens`}
+            title={`${what}, turn ${slice.turnIndex}, ≈ ${formatTokens(slice.weight)} tokens of text`}
             aria-label={`${what} in turn ${slice.turnIndex}`}
             onClick={() => onPick(slice)}
           >
@@ -256,12 +267,13 @@ export function Overview({
       )}
 
       <dl className={dimension === 'model' ? 'ov-legend is-single' : 'ov-legend'}>
-        {series.map(({ label, tone, weight }) => (
+        {series.map(({ label, tone, weight, drawn }) => (
           <div
             key={label}
             className={hovered && hovered !== label ? 'ov-legend-row is-dimmed' : 'ov-legend-row'}
             onPointerEnter={() => setHovered(label)}
             onPointerLeave={() => setHovered(null)}
+            title={weight > drawn ? `Includes thinking the trace does not show. The chart draws the ≈ ${formatTokens(drawn)} it does.` : undefined}
           >
             <dt>
               <i className={`dot ${tone}`} aria-hidden="true" />

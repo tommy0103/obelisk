@@ -39,7 +39,7 @@ function Copyable({ text, className, children }: { text: string; className?: str
 export function ThinkingView({ text }: { text: string }) {
   return (
     <Disclosure label={<span className="thought-label">Thought<span className="thought-preview">{firstLine(text)}</span></span>} railClassName="thinking">
-      <Copyable text={text}>{text}</Copyable>
+      <Copyable text={text}>{text.trimEnd()}</Copyable>
     </Disclosure>
   );
 }

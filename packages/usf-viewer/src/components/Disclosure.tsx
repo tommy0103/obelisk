@@ -3,7 +3,7 @@
 
 import { useContext, useId, useState, type ReactNode } from 'react';
 import { ChevronRight } from '../icons.tsx';
-import { RunPathContext, useViewer, type InspectTarget } from './viewer-context.ts';
+import { RunPathContext, SelectedKeyContext, useViewer, type InspectTarget } from './viewer-context.ts';
 
 /**
  * The one disclosure grammar used for process, thinking, tool calls, runs,
@@ -65,7 +65,8 @@ export function Disclosure({
 
 /** Inspector-only chip that shows a node of the trace in the side panel. */
 export function InspectChip({ target, label, facts }: { target: InspectTarget; label: ReactNode; facts?: string }) {
-  const { selectedKey, select } = useViewer();
+  const { select } = useViewer();
+  const selectedKey = useContext(SelectedKeyContext);
   const windows = useContext(RunPathContext);
   return (
     <button

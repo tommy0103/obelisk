@@ -4,13 +4,14 @@
 import {
   AssistantRuntimeProvider,
   ThreadPrimitive,
+  unstable_useThreadMessageIds,
   useExternalStoreRuntime,
   type ThreadMessageLike,
 } from '@assistant-ui/react';
-import { useMemo, type ReactNode } from 'react';
-import { toThreadMessages, type ResolvedEnvelope, type ViewMode } from '../usf-adapter.ts';
+import { memo, useMemo, useRef, type ReactNode } from 'react';
+import { keepUnchanged, toThreadMessages, type ResolvedEnvelope, type ViewMode } from '../usf-adapter.ts';
 import { messageComponents } from './Messages.tsx';
-import { ViewerContext, type InspectTarget } from './viewer-context.ts';
+import { SelectedKeyContext, TurnsContext, ViewerContext, type InspectTarget } from './viewer-context.ts';
 
 const passThrough = (message: ThreadMessageLike) => message;
 
@@ -19,8 +20,18 @@ const rejectNew = async () => {
   throw new Error('Trace viewer is read-only');
 };
 
+/**
+ * The thread's messages by id, not by position: Published leaves out what was
+ * rolled back, and that must not redraw every message after it.
+ */
+function Messages() {
+  return unstable_useThreadMessageIds().map((id) => (
+    <ThreadPrimitive.Unstable_MessageById key={id} messageId={id} components={messageComponents} />
+  ));
+}
+
 /** One session as an assistant-ui thread, driven by an external store that never runs. */
-export function ThreadView({
+export const ThreadView = memo(function ThreadView({
   envelope,
   mode,
   header,
@@ -33,43 +44,49 @@ export function ThreadView({
   selectedKey: string | null;
   onSelect: (target: InspectTarget) => void;
 }) {
-  const messages = useMemo(() => toThreadMessages(envelope.session, mode), [envelope, mode]);
+  const shown = useRef<ThreadMessageLike[]>([]);
+  const messages = useMemo(() => {
+    shown.current = keepUnchanged(shown.current, toThreadMessages(envelope.session, mode));
+    return shown.current;
+  }, [envelope, mode]);
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
     messages,
     convertMessage: passThrough,
     isRunning: false,
     onNew: rejectNew,
   });
-  const viewer = useMemo(
-    () => ({ mode, sessionId: envelope.session.id, turns: envelope.session.turns, selectedKey, select: onSelect }),
-    [mode, envelope, selectedKey, onSelect],
-  );
+  const sessionId = envelope.session.id;
+  const viewer = useMemo(() => ({ mode, sessionId, select: onSelect }), [mode, sessionId, onSelect]);
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ViewerContext.Provider value={viewer}>
-        <ThreadPrimitive.Root className="thread-root">
-          <ThreadPrimitive.Viewport
-            className="viewport"
-            autoScroll={false}
-            scrollToBottomOnInitialize={false}
-            scrollToBottomOnThreadSwitch={false}
-            scrollToBottomOnRunStart={false}
-          >
-            <div className="aurora" aria-hidden="true" />
-            <article className="column">
-              {header}
-              {messages.length === 0 ? (
-                <p className="doc-empty">This session has no messages to show.</p>
-              ) : (
-                <div className="stream">
-                  <ThreadPrimitive.Messages components={messageComponents} />
-                </div>
-              )}
-            </article>
-          </ThreadPrimitive.Viewport>
-        </ThreadPrimitive.Root>
+        <TurnsContext.Provider value={envelope.session.turns}>
+          <SelectedKeyContext.Provider value={selectedKey}>
+            <ThreadPrimitive.Root className="thread-root">
+              <ThreadPrimitive.Viewport
+                className="viewport"
+                autoScroll={false}
+                scrollToBottomOnInitialize={false}
+                scrollToBottomOnThreadSwitch={false}
+                scrollToBottomOnRunStart={false}
+              >
+                <div className="aurora" aria-hidden="true" />
+                <article className="column">
+                  {header}
+                  {messages.length === 0 ? (
+                    <p className="doc-empty">This session has no messages to show.</p>
+                  ) : (
+                    <div className="stream">
+                      <Messages />
+                    </div>
+                  )}
+                </article>
+              </ThreadPrimitive.Viewport>
+            </ThreadPrimitive.Root>
+          </SelectedKeyContext.Provider>
+        </TurnsContext.Provider>
       </ViewerContext.Provider>
     </AssistantRuntimeProvider>
   );
-}
+});

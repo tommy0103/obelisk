@@ -44,9 +44,7 @@ export interface ResolvedEnvelope {
 export interface TurnMeta {
   /** 1-based position of the turn in the projected session. */
   readonly index: number;
-  readonly id: string;
   readonly durationMs?: number;
-  readonly itemCount: number;
   /** True on the first message projected from this turn. */
   readonly isStart: boolean;
 }
@@ -117,9 +115,13 @@ export function isResolvedEnvelope(envelope: UsfEnvelope): envelope is ResolvedE
   return envelope.session.turns.every((turn) => 'items' in turn);
 }
 
+const published = new WeakMap<ResolvedEnvelope, ResolvedEnvelope>();
+
 /** The envelope as it would be shared: `publishedUsf()` session, no origin, no cwd. */
 export function projectEnvelope(envelope: ResolvedEnvelope, profile: UsfProfile): ResolvedEnvelope {
   if (profile === 'local') return envelope;
+  const known = published.get(envelope);
+  if (known) return known;
   const ws = envelope.workspace;
   const workspace: UsfWorkspace | undefined = ws && (ws.project || ws.repo || ws.branch)
     ? {
@@ -128,7 +130,9 @@ export function projectEnvelope(envelope: ResolvedEnvelope, profile: UsfProfile)
         ...(ws.branch ? { branch: ws.branch } : {}),
       }
     : undefined;
-  return { ...(workspace ? { workspace } : {}), session: publishedUsf(envelope.session) };
+  const projected = { ...(workspace ? { workspace } : {}), session: publishedUsf(envelope.session) };
+  published.set(envelope, projected);
+  return projected;
 }
 
 export function contentText(content: UsfContent): string {
@@ -220,7 +224,7 @@ function toThread(likes: readonly ThreadMessageLike[], prefix: string): ThreadMe
 
 /** A run's items as the nested thread of the part that carries it. */
 function nestedThread(items: readonly UsfItem[], mode: ViewMode, turn: TurnMeta, prefix: string): ThreadMessage[] {
-  const nestedTurn = (): TurnMeta => ({ index: turn.index, id: turn.id, itemCount: items.length, isStart: false });
+  const nestedTurn = (): TurnMeta => ({ index: turn.index, isStart: false });
   return toThread(projectItems(items, mode, nestedTurn, undefined, prefix), prefix);
 }
 
@@ -420,9 +424,7 @@ export function toThreadMessages(session: UsfSession, mode: ViewMode): ThreadMes
     const meta = (): TurnMeta => {
       const m: TurnMeta = {
         index: i + 1,
-        id: turn.id,
         ...(turn.duration_ms !== undefined ? { durationMs: turn.duration_ms } : {}),
-        itemCount: turn.items.length,
         isStart: first,
       };
       first = false;
@@ -431,6 +433,28 @@ export function toThreadMessages(session: UsfSession, mode: ViewMode): ThreadMes
     out.push(...projectItems(turn.items, mode, meta, turn.duration_ms, `t${i + 1}`));
   });
   return out;
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) => Object.hasOwn(right, key) && sameValue(left[key], right[key]));
+}
+
+/**
+ * `next`, with every message that says the same as before as the same object:
+ * the thread renders only messages whose object changed.
+ */
+export function keepUnchanged(previous: readonly ThreadMessageLike[], next: ThreadMessageLike[]): ThreadMessageLike[] {
+  const known = new Map(previous.map((message) => [message.id, message]));
+  return next.map((message) => {
+    const old = known.get(message.id);
+    return old && sameValue(old, message) ? old : message;
+  });
 }
 
 export function readUsfMeta(metadata: { readonly custom?: Record<string, unknown> } | undefined): UsfMessageMeta | undefined {

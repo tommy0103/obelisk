@@ -23,7 +23,10 @@ export interface Series {
   /** CSS class that sets the colour. */
   readonly tone: string;
   readonly keys: readonly string[];
+  /** Tokens, counting thinking as the harness reported it where it did. */
   readonly weight: number;
+  /** Estimated tokens of the text the trace holds: what the chart draws. */
+  readonly drawn: number;
 }
 
 /** A top-level item and the turn it sits in: enough to open it and scroll to it. */
@@ -172,15 +175,19 @@ export function seriesWeight(by: Breakdown, series: Series): number {
   return series.keys.reduce((n, key) => n + (by[key] ?? 0), 0);
 }
 
-function modelSeries(totals: Breakdown): Series[] {
+function sumOf(totals: Breakdown, keys: readonly string[]): number {
+  return keys.reduce((n, key) => n + (totals[key] ?? 0), 0);
+}
+
+function modelSeries(totals: Breakdown, text: Breakdown): Series[] {
   const named = Object.keys(totals).filter((key) => key !== NONE && key !== UNKNOWN_MODEL).sort((a, b) => totals[b] - totals[a]);
   const alone = named.length > MAX_MODELS ? named.slice(0, MAX_MODELS - 1) : named;
   const rest = named.slice(alone.length);
-  const make = (label: string, tone: string, keys: readonly string[]): Series => ({ label, tone, keys, weight: keys.reduce((n, key) => n + (totals[key] ?? 0), 0) });
+  const make = (label: string, tone: string, keys: readonly string[]): Series => ({ label, tone, keys, weight: sumOf(totals, keys), drawn: sumOf(text, keys) });
   return [
     ...alone.map((name, i) => make(name, `series-${i + 1}`, [name])),
     ...(rest.length ? [make(`${rest.length} other models`, `series-${MAX_MODELS}`, rest)] : []),
-    make('Model not recorded', 'cat-thinking', [UNKNOWN_MODEL]),
+    make('Model not recorded', 'cat-unknown', [UNKNOWN_MODEL]),
     make('Prompts and context', 'cat-context', [NONE]),
   ];
 }
@@ -188,7 +195,8 @@ function modelSeries(totals: Breakdown): Series[] {
 /** Where the text of a session goes, in timeline order, plus usage and tool outcomes. */
 export function traceComposition(session: UsfSession): TraceComposition {
   const raw: CompositionSlice[] = [];
-  const totals: Record<ContentCategory, number> = { prompt: 0, reply: 0, thinking: 0, tool: 0, subagent: 0, context: 0 };
+  /** What reported thinking adds to the estimates from its text; that text is often a summary, or missing. */
+  let unseen: Record<Dimension, Breakdown> = { kind: {}, model: {}, action: {} };
   const usage = { input: 0, cached: 0, output: 0 };
   const usageBy = new Map<string, { input: number; output: number; reasoning: number; reported: number; unreported: number }>();
   const tools: { total: number; failed: number; firstFailed?: ItemRef } = { total: 0, failed: 0 };
@@ -214,13 +222,17 @@ export function traceComposition(session: UsfSession): TraceComposition {
   /** Adds one list of items: a turn's, or those of a run started by `owner`. */
   const visit = (list: readonly UsfItem[], turnIndex: number, owner?: { readonly item: UsfItem; readonly model?: string }) => {
     let counted: UsfUsage | undefined;
+    // Thinking text not yet matched to a reported count: some harnesses record it just before the item with the usage.
+    let waiting = 0;
+    const correct = (weight: number, model: string) => {
+      unseen = addAll(unseen, { kind: { [owner ? 'subagent' : 'thinking']: weight }, model: { [model]: weight }, action: { [NONE]: weight } });
+    };
     for (const item of list) {
       const top = owner?.item ?? item;
       const push = (category: ContentCategory, text: string, model = NONE, action: string = NONE) => {
         const weight = estimateTokens(text);
         if (weight === 0) return;
         const kind = owner ? 'subagent' : category;
-        totals[kind] += weight;
         const by = { kind: { [kind]: weight }, model: { [model]: weight }, action: { [action]: weight } };
         const last = raw[raw.length - 1];
         if (last && last.item === top && last.category === kind) raw[raw.length - 1] = { ...last, weight: last.weight + weight, by: addAll(last.by, by) };
@@ -242,20 +254,29 @@ export function traceComposition(session: UsfSession): TraceComposition {
         // Some harnesses record one model call as several items, each with the whole call's usage.
         const { input, cached, output, reasoning } = item.usage;
         if (!counted || counted.input !== input || counted.cached !== cached || counted.output !== output || counted.reasoning !== reasoning) {
-          count(item.usage, modelName(('model' in item ? item.model : undefined) ?? owner?.model));
+          const model = modelName(('model' in item ? item.model : undefined) ?? owner?.model);
+          count(item.usage, model);
+          // The count replaces the estimate. A zero next to thinking text is not a count.
+          if (reasoning) correct(reasoning - waiting, model);
+          waiting = 0;
         }
         counted = item.usage;
       }
       switch (item.type) {
         case 'user':
           counted = undefined;
+          waiting = 0;
           pushText('prompt', item.content);
           break;
         case 'assistant': {
           const model = modelName(item.model ?? owner?.model);
           for (const part of assistantParts(item.content)) {
             if (part.type === 'text') push('reply', part.text, model);
-            else if (part.type === 'reasoning') push('thinking', part.text, model);
+            else if (part.type === 'reasoning') {
+              push('thinking', part.text, model);
+              if (!item.usage) waiting += estimateTokens(part.text);
+              else if (item.usage.reasoning) correct(-estimateTokens(part.text), model);
+            }
             else {
               outcome(part.result?.error === true);
               push('tool', `${safeStringify(part.input)}\n${part.result ? contentText(part.result.content) : ''}`, model, actionOf(part.name, part.input));
@@ -301,21 +322,22 @@ export function traceComposition(session: UsfSession): TraceComposition {
     }
   }
 
-  const total = Object.values(totals).reduce((a, b) => a + b, 0);
   const sums = (dimension: Dimension): Breakdown => {
     const sum: Record<string, number> = {};
     for (const slice of raw) for (const [key, weight] of Object.entries(slice.by[dimension])) sum[key] = (sum[key] ?? 0) + weight;
     return sum;
   };
-  const drawn = (series: readonly Series[]) => series.filter((s) => s.weight > 0);
+  const text = { kind: sums('kind'), model: sums('model'), action: sums('action') };
+  const real = addAll(text, unseen);
+  const totals = Object.fromEntries(KIND_SERIES.map(([key]) => [key, real.kind[key] ?? 0])) as Record<ContentCategory, number>;
+  const present = (series: readonly Series[]) => series.filter((s) => s.weight > 0);
   // A model may have reported usage without leaving any text.
-  const everyModel = modelSeries({ ...Object.fromEntries([...usageBy.keys()].map((name) => [name, 0])), ...sums('model') });
-  const byAction = sums('action');
-  const actionSeries = drawn([
-    ...ACTION_SERIES.map((label, i) => ({ label, tone: `series-${i + 1}`, keys: [label], weight: byAction[label] ?? 0 })),
-    { label: 'Not tool calls', tone: 'cat-context', keys: [NONE], weight: byAction[NONE] ?? 0 },
+  const everyModel = modelSeries({ ...Object.fromEntries([...usageBy.keys()].map((name) => [name, 0])), ...real.model }, text.model);
+  const actionSeries = present([
+    ...ACTION_SERIES.map((label, i) => ({ label, tone: `series-${i + 1}`, keys: [label], weight: real.action[label] ?? 0, drawn: text.action[label] ?? 0 })),
+    { label: 'Not tool calls', tone: 'cat-context', keys: [NONE], weight: real.action[NONE] ?? 0, drawn: text.action[NONE] ?? 0 },
   ]);
-  const shown = drawn(everyModel);
+  const shown = present(everyModel);
   const colours = (series: readonly Series[]) => series.filter((s) => s.tone.startsWith('series-')).length;
 
   const models = everyModel
@@ -336,12 +358,12 @@ export function traceComposition(session: UsfSession): TraceComposition {
     slices,
     ...(slices.length > BAR_SLICES ? { columns: compositionColumns(raw) } : {}),
     dimensions: {
-      kind: drawn(KIND_SERIES.map(([key, label]) => ({ label, tone: `cat-${key}`, keys: [key], weight: totals[key] }))),
+      kind: present(KIND_SERIES.map(([key, label]) => ({ label, tone: `cat-${key}`, keys: [key], weight: totals[key], drawn: text.kind[key] ?? 0 }))),
       ...(colours(shown) > 1 ? { model: shown } : {}),
       ...(colours(actionSeries) > 1 ? { action: actionSeries } : {}),
     },
     totals,
-    total,
+    total: sumOf(totals, Object.keys(totals)),
     usage,
     models,
     cacheReported,

@@ -1,7 +1,7 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { UsfProfile } from '@obelisk/core/usf-interop';
 import { InspectorPanel } from './components/Inspector.tsx';
 import { ThreadView } from './components/ThreadView.tsx';
@@ -125,9 +125,12 @@ export function App() {
 
   const loaded = traces.find((t) => t.key === selection?.traceKey);
   const base = selection ? loaded?.envelopes[selection.index] : undefined;
+  // The controls and the panel follow a click at once; a long conversation catches up right after.
+  const shownMode = useDeferredValue(mode);
+  const shownProfile = useDeferredValue(profile);
   const view = useMemo(
-    () => (base ? (mode === 'inspector' ? projectEnvelope(base, profile) : base) : undefined),
-    [base, mode, profile],
+    () => (base ? (shownMode === 'inspector' ? projectEnvelope(base, shownProfile) : base) : undefined),
+    [base, shownMode, shownProfile],
   );
 
   // The overview opens an item and brings its message into view.
@@ -151,7 +154,9 @@ export function App() {
     setTarget(null);
   };
 
-  const header = view && (
+  const clearTarget = useCallback(() => setTarget(null), []);
+
+  const header = useMemo(() => view && (
     <header className="doc-head">
       <h1 className="doc-title">{sessionTitle(view.session)}</h1>
       <div className="doc-meta">
@@ -165,7 +170,7 @@ export function App() {
         ))}
       </div>
     </header>
-  );
+  ), [view]);
 
   return (
     <div className="shell">
@@ -197,7 +202,7 @@ export function App() {
             <ThreadView
               key={`${selection.traceKey}:${selection.index}`}
               envelope={view}
-              mode={mode}
+              mode={shownMode}
               header={header}
               selectedKey={target?.key ?? null}
               onSelect={setTarget}
@@ -210,7 +215,7 @@ export function App() {
                   profile={profile}
                   onProfile={changeProfile}
                   target={target}
-                  onClearTarget={() => setTarget(null)}
+                  onClearTarget={clearTarget}
                   onPick={pick}
                 />
               </aside>
