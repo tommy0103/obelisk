@@ -49,9 +49,6 @@ export interface CompositionColumn {
   readonly heaviest: CompositionSlice;
 }
 
-/** `reasoning` is the part of `output` spent on thinking, when the harness reports it. */
-type ReportedUsage = UsfUsage & { readonly reasoning?: number };
-
 /** Tokens reported for one model, its subagents included. */
 export interface ModelUsage {
   readonly label: string;
@@ -200,7 +197,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
   let rolledBack = 0;
   let firstRolledBack: ItemRef | undefined;
 
-  const count = (reported: ReportedUsage, model: string) => {
+  const count = (reported: UsfUsage, model: string) => {
     usage.input += reported.input ?? 0;
     usage.cached += reported.cached ?? 0;
     usage.output += reported.output ?? 0;
@@ -216,7 +213,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
 
   /** Adds one list of items: a turn's, or those of a run started by `owner`. */
   const visit = (list: readonly UsfItem[], turnIndex: number, owner?: { readonly item: UsfItem; readonly model?: string }) => {
-    let counted: ReportedUsage | undefined;
+    let counted: UsfUsage | undefined;
     for (const item of list) {
       const top = owner?.item ?? item;
       const push = (category: ContentCategory, text: string, model = NONE, action: string = NONE) => {
@@ -243,12 +240,11 @@ export function traceComposition(session: UsfSession): TraceComposition {
 
       if ('usage' in item && item.usage) {
         // Some harnesses record one model call as several items, each with the whole call's usage.
-        const reported: ReportedUsage = item.usage;
-        const { input, cached, output, reasoning } = reported;
+        const { input, cached, output, reasoning } = item.usage;
         if (!counted || counted.input !== input || counted.cached !== cached || counted.output !== output || counted.reasoning !== reasoning) {
-          count(reported, modelName(('model' in item ? item.model : undefined) ?? owner?.model));
+          count(item.usage, modelName(('model' in item ? item.model : undefined) ?? owner?.model));
         }
-        counted = reported;
+        counted = item.usage;
       }
       switch (item.type) {
         case 'user':
