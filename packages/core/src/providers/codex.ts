@@ -956,7 +956,7 @@ function verifyCodexMemberContinuity(
 
 interface CodexArchiveProof {
   stat: CodexStats;
-  coversHistory: boolean;
+  preservesIndexedLength: boolean;
   info: ReturnType<typeof readCodexRolloutInfo> & { meta: Record<string, unknown> };
 }
 
@@ -975,13 +975,16 @@ function verifyCodexArchive(plainPath: string, cursor: string, rootDir: string):
   if (!stat.isFile() || !usableSourceIdentity(stat) || stat.nlink !== 1) return null;
   if (!isWithinCodexTranscriptBoundary(rootDir, path)) return null;
   const fingerprint = createCodexFingerprint(priorSourceSize, { ...prior, sourceSize: priorSourceSize });
+  if (!fingerprint.matchesSoFar()) return null;
   let remaining = priorSourceSize;
+  let decodedBytes = 0;
   try {
     const info = readCodexRolloutInfo(path, {
       verifyFd: (opened) => {
         if (!sameDescriptor(opened, stat)) throw new Error('Archive identity changed during verification');
       },
       onDecodedChunk: (chunk) => {
+        decodedBytes += chunk.length;
         const prefix = chunk.subarray(0, remaining);
         remaining -= prefix.length;
         fingerprint.push(prefix);
@@ -991,11 +994,11 @@ function verifyCodexArchive(plainPath: string, cursor: string, rootDir: string):
       || info.guardian !== null || !info.meta || codexRawId(info.meta.id) !== prior.threadRawId
       || codexParentThreadId(info.meta) !== codexParentThreadId(prior.meta)) return null;
     // Avoid retaining the full header (instructions, tools, etc.) per archive.
-    // A cooperative append can commit lines beyond the last fingerprint.
-    // That prefix still identifies the directory, but cannot authorize the
-    // archive to replace any of those later lines.
-    const coversHistory = priorSourceSize >= Math.max(prior.size, prior.completeLineOffset ?? 0);
-    return { stat, coversHistory, info: { guardian: null, meta: checkpointMeta(info.meta) } };
+    // A cooperative append leaves later lines outside the prefix fingerprint.
+    // Once directory continuity, the verified prefix, and thread/parent match,
+    // allow advancing unless the archive was truncated below the indexed offset.
+    const preservesIndexedLength = decodedBytes >= Math.max(prior.size, prior.completeLineOffset ?? 0);
+    return { stat, preservesIndexedLength, info: { guardian: null, meta: checkpointMeta(info.meta) } };
   } catch {
     // An archive that cannot be read cannot vouch for the store or the session.
     return null;
@@ -1501,11 +1504,11 @@ function discoverAtRoot(
               ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
             const proof = checkArchive(plain, previous, rootDir);
             const priorOwner = prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, prior.rootScope);
-            if (!proof?.coversHistory || !owner || (indexedByPath.has(plain) && owner !== priorOwner)
+            if (!proof?.preservesIndexedLength || !owner || (indexedByPath.has(plain) && owner !== priorOwner)
               || !storeMatchesRoot(parsed.store)) {
               quarantineSession(owner ? [owner] : [], {
-                path: file.path, error: proof && !proof.coversHistory
-                  ? 'Codex archive fingerprint does not cover all indexed lines'
+                path: file.path, error: proof && !proof.preservesIndexedLength
+                  ? 'Codex archive is shorter than its previously indexed rollout'
                   : 'Codex archive no longer matches its historical rollout',
               });
               pass1Evaluated.set(file.path, { unit: null, readFailed: true });
@@ -4640,13 +4643,13 @@ export function createCodexProvider({
           : replaySet.has(unit) ? 1
             : 2
       );
-      return protectRetained([...filtered, ...mergedReplays]).sort((a, b) => {
+      return protectRetained([...filtered, ...mergedReplays].sort((a, b) => {
         const rankDiff = sortRank(a) - sortRank(b);
         if (rankDiff !== 0) return rankDiff;
         const aIsChild = (a.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
         const bIsChild = (b.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
         return aIsChild - bIsChild;
-      });
+      }));
     },
     *parse(unit, cursor, metrics?: CodexParseMetrics, testHooks?: CodexParseTestHooks) {
       if (parseCodexStore(cursor).status === 'invalid') {
