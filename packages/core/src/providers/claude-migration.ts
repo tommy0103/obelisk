@@ -191,8 +191,9 @@ export function planLegacyClaudeRootIdentityMigration(
     : priorIndexState.has(key);
   // A durable v7 marker records that bare-ID identities were already handled.
   // Its cursor is normally NULL, so cursor value cannot distinguish the row
-  // from an absent marker. The v8 marker has the same row-presence contract.
+  // from an absent marker. Subsequent v8+ markers share that row-presence contract.
   if (hasIndexState('__claude_canonical_transcript_v7__')
+    || hasIndexState('__claude_canonical_transcript_v8__')
     || hasIndexState(CLAUDE_CANONICAL_TRANSCRIPT_MARKER)) return [];
   if (!priorSessions.some(session => session.source === 'claude' && !session.sessionId.includes(':'))) return [];
   const readCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?');

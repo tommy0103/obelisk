@@ -756,20 +756,104 @@ function parseCodexJsonInput(value: JsonValue): JsonValue {
 
 interface CodexUsage {
   inputTokens: number | null;
+  cachedTokens: number | null;
   outputTokens: number | null;
+  reasoningTokens: number | null;
+  totalInputTokens: number | null;
+  totalOutputTokens: number | null;
+  totalSignature: string | null;
+}
+
+function finiteNonNegToken(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 function codexUsage(payload: JsonRecord): CodexUsage {
-  const usage = payload?.info?.last_token_usage || payload?.info?.total_token_usage || payload?.last_token_usage || null;
-  if (!usage) return { inputTokens: null, outputTokens: null };
+  const info = isPlainRecord(payload?.info) ? payload.info : null;
+  const includesReasoning = info?.last_usage_includes_reasoning !== false;
+  const total = isPlainRecord(info?.total_token_usage)
+    ? info!.total_token_usage
+    : isPlainRecord(payload?.total_token_usage)
+      ? payload.total_token_usage
+      : null;
+  const usage = isPlainRecord(info?.last_token_usage)
+    ? info!.last_token_usage
+    : isPlainRecord(payload?.last_token_usage)
+      ? payload.last_token_usage
+      : total;
+
+  const totalRawOut = finiteNonNegToken(total?.output_tokens);
+  const totalRawRea = finiteNonNegToken(total?.reasoning_output_tokens ?? total?.reasoning_tokens);
+  const totalInputTokens = finiteNonNegToken(total?.input_tokens);
+  const totalOutputTokens = totalRawOut !== null
+    ? (!includesReasoning && totalRawRea !== null ? totalRawOut + totalRawRea : totalRawOut)
+    : null;
+  const totalSignature = total && (
+    total.input_tokens !== undefined
+    || total.output_tokens !== undefined
+    || total.total_tokens !== undefined
+  )
+    ? `${String(total.input_tokens ?? '')}:${String(total.cached_input_tokens ?? '')}:${String(total.output_tokens ?? '')}:${String(total.reasoning_output_tokens ?? '')}:${String(total.total_tokens ?? '')}`
+    : null;
+
+  if (!usage) {
+    return {
+      inputTokens: null,
+      cachedTokens: null,
+      outputTokens: null,
+      reasoningTokens: null,
+      totalInputTokens,
+      totalOutputTokens,
+      totalSignature,
+    };
+  }
+  const rawInput = finiteNonNegToken(usage.input_tokens);
+  const rawCached = finiteNonNegToken(usage.cached_input_tokens ?? usage.cached_tokens);
+  const inputTokens = rawInput ?? rawCached;
+  const cachedTokens = rawCached !== null && inputTokens !== null ? Math.min(rawCached, inputTokens) : rawCached;
+
+  const rawOutput = finiteNonNegToken(usage.output_tokens);
+  const rawReasoning = finiteNonNegToken(usage.reasoning_output_tokens ?? usage.reasoning_tokens);
+  const outputTokens = rawOutput !== null
+    ? (!includesReasoning && rawReasoning !== null ? rawOutput + rawReasoning : rawOutput)
+    : rawReasoning;
+  const reasoningTokens = rawReasoning !== null && outputTokens !== null
+    ? Math.min(rawReasoning, outputTokens)
+    : rawReasoning;
+
   return {
-    inputTokens: typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens)
-      ? usage.input_tokens
-      : null,
-    outputTokens: typeof usage.output_tokens === 'number' && Number.isFinite(usage.output_tokens)
-      ? usage.output_tokens
-      : null,
+    inputTokens,
+    cachedTokens,
+    outputTokens,
+    reasoningTokens,
+    totalInputTokens,
+    totalOutputTokens,
+    totalSignature,
   };
+}
+
+function isPlainRecord(value: unknown): value is JsonRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function codexReasoningText(payload: JsonRecord): string | null {
+  const extractBlocks = (blocks: unknown): string[] => {
+    if (!Array.isArray(blocks)) return [];
+    const out: string[] = [];
+    for (const item of blocks) {
+      const text = typeof item === 'string'
+        ? item
+        : isPlainRecord(item) && typeof item.text === 'string'
+          ? item.text
+          : null;
+      if (text !== null && text.trim().length > 0) out.push(text);
+    }
+    return out;
+  };
+  const contentParts = extractBlocks(payload?.content);
+  if (contentParts.length > 0) return contentParts.join('\n\n');
+  const summaryParts = extractBlocks(payload?.summary);
+  return summaryParts.length > 0 ? summaryParts.join('\n\n') : null;
 }
 
 function codexEventText(payload: JsonRecord): string | null {
@@ -835,5 +919,5 @@ export {
   discoverJsonlFiles, discoverCodexJsonlFiles, sourceInventoryIssue, normalizeTranscriptTimestamp,
   codexDbId, codexRawId, codexLineUuid, codexCallId, codexParentThreadId, codexIsGuardianThread,
   readCodexRolloutInfo, codexAgentNickname, codexAgentRole,
-  codexUsage, codexEventText, codexMessagePayloadText, codexVisibleMessageKey, codexToolInput, codexToolOutput,
+  codexUsage, codexReasoningText, codexEventText, codexMessagePayloadText, codexVisibleMessageKey, codexToolInput, codexToolOutput,
 };

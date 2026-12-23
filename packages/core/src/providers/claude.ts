@@ -59,9 +59,12 @@ function cursorSignatureDiffers(cursor: string, filePath: string): boolean {
 }
 
 export const name = 'claude';
-// v8 adds Claude's human-authored mid-turn queued commands to the canonical
-// transcript. Existing installs must replay once to index those attachments.
-export const CLAUDE_CANONICAL_TRANSCRIPT_MARKER = '__claude_canonical_transcript_v8__';
+// v9 deduplicates per-`message.id` usage across split assistant JSONL lines
+// (fixing multi-line SQLite/subagent token inflation) and records `call_id`,
+// `cached_tokens`, and `reasoning_tokens`. v8 added human-authored mid-turn
+// queued commands to the canonical transcript.
+export const CLAUDE_CANONICAL_TRANSCRIPT_MARKER = '__claude_canonical_transcript_v9__';
+const CLAUDE_V8_CANONICAL_TRANSCRIPT_MARKER = '__claude_canonical_transcript_v8__';
 const CLAUDE_V7_CANONICAL_TRANSCRIPT_MARKER = '__claude_canonical_transcript_v7__';
 
 function isWindowsStylePath(value: string): boolean {
@@ -345,8 +348,9 @@ function resolveIndexedRoots(
   ctx: DiscoverContext,
 ) {
   // Keep v7 identity upgrades distinguishable from older bare-ID indexes after
-  // v8 becomes the current replay marker.
+  // v8/v9 become the current replay markers.
   const preV7 = (ctx.previousCursor?.(CLAUDE_CANONICAL_TRANSCRIPT_MARKER) ?? null) === null
+    && (ctx.previousCursor?.(CLAUDE_V8_CANONICAL_TRANSCRIPT_MARKER) ?? null) === null
     && (ctx.previousCursor?.(CLAUDE_V7_CANONICAL_TRANSCRIPT_MARKER) ?? null) === null;
   const canonicalTags = new Map(roots.map(root => [root, rootTagFor(root, defaultRoot)]));
   const legacyBareIds = new Set<string>();
@@ -568,6 +572,13 @@ interface ClaudeAliasTransition {
   readonly signature: string;
 }
 
+interface ClaudeNormalizedUsage {
+  input: number | null;
+  cached: number | null;
+  output: number | null;
+  reasoning: number | null;
+}
+
 function totalInputTokens(usage: Record<string, unknown>): number | null {
   const fields = [
     'input_tokens',
@@ -583,6 +594,57 @@ function totalInputTokens(usage: Record<string, unknown>): number | null {
     total += value;
   }
   return seen ? total : null;
+}
+
+function extractClaudeUsage(usage: Record<string, unknown>): ClaudeNormalizedUsage {
+  const rawInput = totalInputTokens(usage);
+  const rawCached = usage.cache_read_input_tokens;
+  const cachedVal = typeof rawCached === 'number' && Number.isFinite(rawCached) && rawCached >= 0
+    ? rawCached
+    : null;
+  const input = rawInput ?? cachedVal;
+  const cached = cachedVal !== null && input !== null ? Math.min(cachedVal, input) : cachedVal;
+
+  const rawOut = usage.output_tokens;
+  const outVal = typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut >= 0
+    ? rawOut
+    : null;
+
+  const details = typeof usage.output_tokens_details === 'object' && usage.output_tokens_details !== null
+    ? usage.output_tokens_details as Record<string, unknown>
+    : null;
+  const rawThink = details?.thinking_tokens ?? usage.thinking_tokens;
+  const reasoningVal = typeof rawThink === 'number' && Number.isFinite(rawThink) && rawThink >= 0
+    ? rawThink
+    : null;
+  const output = outVal ?? reasoningVal;
+  const reasoning = reasoningVal !== null && output !== null
+    ? Math.min(reasoningVal, output)
+    : reasoningVal;
+
+  return { input, cached, output, reasoning };
+}
+
+function mergeMaxClaudeUsage(a: ClaudeNormalizedUsage, b: ClaudeNormalizedUsage): ClaudeNormalizedUsage {
+  const maxNullable = (x: number | null, y: number | null): number | null =>
+    x === null ? y : y === null ? x : Math.max(x, y);
+  const input = maxNullable(a.input, b.input);
+  const rawCached = maxNullable(a.cached, b.cached);
+  const output = maxNullable(a.output, b.output);
+  const rawReasoning = maxNullable(a.reasoning, b.reasoning);
+  return {
+    input,
+    cached: rawCached !== null && input !== null ? Math.min(rawCached, input) : rawCached,
+    output,
+    reasoning: rawReasoning !== null && output !== null ? Math.min(rawReasoning, output) : rawReasoning,
+  };
+}
+
+function sameClaudeUsage(a: ClaudeNormalizedUsage, b: ClaudeNormalizedUsage): boolean {
+  return a.input === b.input
+    && a.cached === b.cached
+    && a.output === b.output
+    && a.reasoning === b.reasoning;
 }
 
 function workflowMainSignature(mainTranscriptPath: string): string {
@@ -1021,6 +1083,62 @@ function* parseUnit(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord
     endedAt: null as string | null,
     totalTokens: 0,
   };
+  const subagentCallTokens = new Map<string, { input: number; output: number }>();
+  let subagentUnkeyedTokens = 0;
+
+  interface CallUsageOwnerState {
+    skippedOwnerObj: any | null;
+    skippedOwnerTs: string | null;
+    skippedUsage: ClaudeNormalizedUsage | null;
+    fullUsage: ClaudeNormalizedUsage;
+    emittedOwnerRecord: Extract<TranscriptRecord, { kind: 'message' }> | null;
+  }
+  const callUsageOwners = new Map<string, CallUsageOwnerState>();
+
+  const buildAssistantOrUserMessage = (
+    obj: any,
+    sid: string,
+    ts: string | null,
+    callId: string | null,
+    assignedUsage: ClaudeNormalizedUsage,
+  ): Extract<TranscriptRecord, { kind: 'message' }> => {
+    const msg = obj.message || {};
+    const fullText = extractText(msg.content, Infinity);
+    const text = trunc(fullText);
+    // Preserve canonical classification independently of the caller's output budget.
+    const classificationText = trunc(fullText, TEXT_LIMIT);
+    const rawContentType = extractContentType(msg.content);
+    const harnessKind = extractHarnessKind(obj, classificationText);
+    const contentType = harnessKind === 'skill' ? 'skill_instructions' : rawContentType;
+    const rawAid = isSubagent ? (unit.agentId ?? null) : (obj.agentId || null);
+    const aid = rawAid ? scopedId(sid, rawAid) : null;
+    const msgUuid = messageUuid(sid, obj.uuid);
+    return {
+      kind: 'message',
+      uuid: msgUuid,
+      session_id: sid,
+      type: obj.type,
+      parent_uuid: obj.parentUuid ? parentMessageUuid(sid, obj.parentUuid, queuedAttachmentUuids) : null,
+      timestamp: ts,
+      role: msg.role || obj.type,
+      text,
+      content_type: contentType,
+      is_meta: harnessKind === null ? 0 : 1,
+      harness_kind: harnessKind,
+      visibility: 'visible',
+      model: msg.model || null,
+      is_sidechain: obj.isSidechain ? 1 : 0,
+      agent_id: aid,
+      input_tokens: assignedUsage.input,
+      ...(assignedUsage.cached !== null ? { cached_tokens: assignedUsage.cached } : {}),
+      output_tokens: assignedUsage.output,
+      ...(assignedUsage.reasoning !== null ? { reasoning_tokens: assignedUsage.reasoning } : {}),
+      cwd: obj.cwd || null,
+      skill: obj.attributionSkill || null,
+      source: 'claude',
+      ...(callId !== null ? { call_id: callId } : {}),
+    };
+  };
 
   let lineNum = 0;
   // Lines the cursor may safely skip on the next parse. A line only counts
@@ -1038,7 +1156,10 @@ function* parseUnit(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord
     const sid = unit.sessionId;
     const ts = normalizeTranscriptTimestamp(obj.timestamp);
     const msg = obj.message || {};
-    const usage = msg.usage || {};
+    const usage = (typeof msg.usage === 'object' && msg.usage !== null ? msg.usage : {}) as Record<string, unknown>;
+    const callId = obj.type === 'assistant' && typeof msg.id === 'string' && msg.id.length > 0
+      ? msg.id
+      : null;
     const queuedContent = isSubagent ? null : humanQueuedContent(obj);
     if (queuedContent !== null) queuedAttachmentUuids.add(obj.uuid);
 
@@ -1058,9 +1179,41 @@ function* parseUnit(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord
     if (isSubagent && (obj.type === 'user' || obj.type === 'assistant')) {
       if (ts && (!subagentStats.startedAt || ts < subagentStats.startedAt)) subagentStats.startedAt = ts;
       if (ts && (!subagentStats.endedAt || ts > subagentStats.endedAt)) subagentStats.endedAt = ts;
-      subagentStats.totalTokens += (totalInputTokens(usage) ?? 0) + (usage.output_tokens ?? 0);
+      const subUsage = extractClaudeUsage(usage);
+      const inTok = subUsage.input ?? 0;
+      const outTok = subUsage.output ?? 0;
+      if (callId !== null) {
+        const prev = subagentCallTokens.get(callId);
+        if (prev) {
+          prev.input = Math.max(prev.input, inTok);
+          prev.output = Math.max(prev.output, outTok);
+        } else {
+          subagentCallTokens.set(callId, { input: inTok, output: outTok });
+        }
+      } else {
+        subagentUnkeyedTokens += inTok + outTok;
+      }
     }
-    if (lineNum <= skip) return;
+    if (lineNum <= skip) {
+      if (obj.type === 'assistant' && obj.uuid && callId !== null) {
+        const lineUsage = extractClaudeUsage(usage);
+        const existing = callUsageOwners.get(callId);
+        if (!existing) {
+          callUsageOwners.set(callId, {
+            skippedOwnerObj: obj,
+            skippedOwnerTs: ts,
+            skippedUsage: lineUsage,
+            fullUsage: lineUsage,
+            emittedOwnerRecord: null,
+          });
+        } else {
+          const merged = mergeMaxClaudeUsage(existing.fullUsage, lineUsage);
+          existing.skippedUsage = existing.skippedUsage ? mergeMaxClaudeUsage(existing.skippedUsage, lineUsage) : merged;
+          existing.fullUsage = merged;
+        }
+      }
+      return;
+    }
 
     if (obj.type === 'system' && obj.subtype === 'away_summary' && obj.content) {
       records.push({ kind: 'summary', id: scopedId(sid, obj.uuid || `${bareSessionId(sid)}-away-${ts}`), session_id: sid, timestamp: ts, source: 'away_summary', content: obj.content, visibility: 'visible' });
@@ -1095,28 +1248,35 @@ function* parseUnit(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord
     if (obj.version) sm.version = obj.version;
     sm.n++;
 
-    const fullText = extractText(msg.content, Infinity);
-    const text = trunc(fullText);
-    // Preserve canonical classification independently of the caller's output budget.
-    const classificationText = trunc(fullText, TEXT_LIMIT);
-    const rawContentType = extractContentType(msg.content);
-    const harnessKind = extractHarnessKind(obj, classificationText);
-    const contentType = harnessKind === 'skill' ? 'skill_instructions' : rawContentType;
-    const rawAid = isSubagent ? (unit.agentId ?? null) : (obj.agentId || null);
-    const aid = rawAid ? scopedId(sid, rawAid) : null;
-
     const msgUuid = messageUuid(sid, obj.uuid);
     if (obj.uuid) {
-      records.push({
-        kind: 'message', uuid: msgUuid, session_id: sid, type: obj.type,
-        parent_uuid: obj.parentUuid ? parentMessageUuid(sid, obj.parentUuid, queuedAttachmentUuids) : null,
-        timestamp: ts, role: msg.role || obj.type,
-        text, content_type: contentType, is_meta: harnessKind === null ? 0 : 1, harness_kind: harnessKind, visibility: 'visible',
-        model: msg.model || null,
-        is_sidechain: obj.isSidechain ? 1 : 0, agent_id: aid,
-        input_tokens: totalInputTokens(usage), output_tokens: usage.output_tokens || null,
-        cwd: obj.cwd || null, skill: obj.attributionSkill || null, source: 'claude',
-      });
+      const lineUsage = extractClaudeUsage(usage);
+      const emptyUsage: ClaudeNormalizedUsage = { input: null, cached: null, output: null, reasoning: null };
+      if (callId !== null) {
+        const existing = callUsageOwners.get(callId);
+        if (!existing) {
+          const ownerRec = buildAssistantOrUserMessage(obj, sid, ts, callId, lineUsage);
+          callUsageOwners.set(callId, {
+            skippedOwnerObj: null,
+            skippedOwnerTs: null,
+            skippedUsage: null,
+            fullUsage: lineUsage,
+            emittedOwnerRecord: ownerRec,
+          });
+          records.push(ownerRec);
+        } else {
+          existing.fullUsage = mergeMaxClaudeUsage(existing.fullUsage, lineUsage);
+          if (existing.emittedOwnerRecord !== null) {
+            existing.emittedOwnerRecord.input_tokens = existing.fullUsage.input;
+            existing.emittedOwnerRecord.output_tokens = existing.fullUsage.output;
+            if (existing.fullUsage.cached !== null) existing.emittedOwnerRecord.cached_tokens = existing.fullUsage.cached;
+            if (existing.fullUsage.reasoning !== null) existing.emittedOwnerRecord.reasoning_tokens = existing.fullUsage.reasoning;
+          }
+          records.push(buildAssistantOrUserMessage(obj, sid, ts, callId, emptyUsage));
+        }
+      } else {
+        records.push(buildAssistantOrUserMessage(obj, sid, ts, null, lineUsage));
+      }
     }
 
     if (obj.type === 'assistant' && Array.isArray(msg.content)) {
@@ -1135,6 +1295,25 @@ function* parseUnit(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord
       }
     }
   });
+
+  if (isSubagent) {
+    let callSum = 0;
+    for (const v of subagentCallTokens.values()) callSum += v.input + v.output;
+    subagentStats.totalTokens = subagentUnkeyedTokens + callSum;
+  }
+
+  for (const [callId, state] of callUsageOwners) {
+    if (
+      state.emittedOwnerRecord === null
+      && state.skippedOwnerObj !== null
+      && state.skippedUsage !== null
+      && !sameClaudeUsage(state.skippedUsage, state.fullUsage)
+    ) {
+      records.unshift(
+        buildAssistantOrUserMessage(state.skippedOwnerObj, unit.sessionId, state.skippedOwnerTs, callId, state.fullUsage),
+      );
+    }
+  }
 
   if (isSubagent && unit.agentId) {
     const metaPath = unit.key.replace(/\.jsonl$/, '.meta.json');
