@@ -651,7 +651,10 @@ test('assembleUsf normalizes POSIX and Windows cwd strings by path flavor regard
 });
 
 test('UsfUsage carries cached and reasoning token subsets across assembleUsf, projectUsfRecords, and validateUsf', async () => {
-  const { projectUsfRecords } = await import('../packages/core/src/persist-usf.ts');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { installSchema } = await import('../packages/core/src/db.ts');
+  const { persistUsf, projectUsfRecords } = await import('../packages/core/src/persist-usf.ts');
+  const { assembleSessionDetail } = await import('../packages/core/src/session-detail.ts');
 
   const assembled = only([
     session(),
@@ -706,17 +709,37 @@ test('UsfUsage carries cached and reasoning token subsets across assembleUsf, pr
   assert.deepEqual(sys.usage, { input: 500, cached: 400, output: 40, reasoning: 25 });
   assert.deepEqual(sum.usage, { input: 2000, cached: 1500, output: 180, reasoning: 60 });
 
-  // Round-trip through projectUsfRecords -> assembleUsf preserves all 4 usage fields
+  // Round-trip through projectUsfRecords -> assembleUsf preserves all 4 usage fields and JCS turn IDs
   const projected = projectUsfRecords({ session: assembled.session, workspace: assembled.workspace });
   const roundTripped = assembleUsf(projected).sessions[0].session;
+  assert.equal(roundTripped.turns[0].id, assembled.session.turns[0].id, 'JCS turn digest stays invariant across projectUsfRecords round-trip');
   assert.deepEqual(roundTripped.turns[0].items.find((it) => it.type === 'assistant').usage, asst.usage);
   assert.deepEqual(roundTripped.turns[0].items.find((it) => it.type === 'system').usage, sys.usage);
   assert.deepEqual(roundTripped.turns[0].items.find((it) => it.type === 'summary').usage, sum.usage);
 
-  // Subset invariants: 0 <= cached <= input and 0 <= reasoning <= output
+  // ADR-0007 / ADR-0019 session-detail parity holds even when SummaryRecord carries cached_tokens & reasoning_tokens
+  const db = new DatabaseSync(':memory:');
+  installSchema(db);
+  persistUsf(db, { session: assembled.session, workspace: assembled.workspace });
+  const persistedDetail = assembleSessionDetail({
+    session: db.prepare('SELECT * FROM sessions WHERE id = ?').get(SESSION),
+    messages: db.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid').all(SESSION),
+    toolCalls: db.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(SESSION),
+    toolResults: db.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(SESSION),
+    subagents: db.prepare('SELECT * FROM subagents WHERE session_id = ? ORDER BY rowid').all(SESSION),
+    workflows: [],
+    summaries: db.prepare('SELECT * FROM summaries WHERE session_id = ? ORDER BY rowid').all(SESSION),
+  });
+  assert.deepEqual(assembleSessionDetail(projected), persistedDetail);
+  db.close();
+
+  // Subset invariants: 0 <= cached <= input and 0 <= reasoning <= output (and subset requires superset)
   for (const badUsage of [
     { input: 100, cached: 101, output: 50 },
     { input: 100, output: 50, reasoning: 51 },
+    { cached: 50, output: 10 },
+    { input: 100, reasoning: 25 },
+    { reasoning: 0 },
     { output: 50, reasoning: -1 },
     { output: 50, reasoning: 12.5 },
   ]) {

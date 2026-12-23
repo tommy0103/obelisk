@@ -411,12 +411,14 @@ function clampSubsetUsage(
   if (input === undefined && cached === undefined && output === undefined && reasoning === undefined) {
     return undefined;
   }
-  const normCached = cached !== undefined && input !== undefined ? Math.min(cached, input) : cached;
-  const normReasoning = reasoning !== undefined && output !== undefined ? Math.min(reasoning, output) : reasoning;
+  const effInput = input ?? cached;
+  const effOutput = output ?? reasoning;
+  const normCached = cached !== undefined && effInput !== undefined ? Math.min(cached, effInput) : cached;
+  const normReasoning = reasoning !== undefined && effOutput !== undefined ? Math.min(reasoning, effOutput) : reasoning;
   return {
-    ...(input !== undefined ? { input } : {}),
+    ...(effInput !== undefined ? { input: effInput } : {}),
     ...(normCached !== undefined ? { cached: normCached } : {}),
-    ...(output !== undefined ? { output } : {}),
+    ...(effOutput !== undefined ? { output: effOutput } : {}),
     ...(normReasoning !== undefined ? { reasoning: normReasoning } : {}),
   };
 }
@@ -867,7 +869,16 @@ function assembleSession(input: SessionRecords): {
           const callId = typeof record.call_id === 'string' && record.call_id.length > 0 ? record.call_id : null;
           if (callId !== null) {
             while (idx + 1 < records.length) {
-              const nextRec = records[idx + 1];
+              let probe = idx + 1;
+              while (
+                probe < records.length
+                && records[probe].kind === 'tool_call'
+                && messages.has((records[probe] as ToolCallRecord).message_uuid)
+              ) {
+                probe++;
+              }
+              if (probe >= records.length) break;
+              const nextRec = records[probe];
               if (
                 nextRec.kind === 'message'
                 && !foldedThinkingUuids.has(nextRec.uuid)
@@ -876,7 +887,7 @@ function assembleSession(input: SessionRecords): {
                 && nextRec.visibility === record.visibility
               ) {
                 group.push(nextRec);
-                idx++;
+                idx = probe;
               } else {
                 break;
               }
@@ -912,6 +923,8 @@ function assembleSession(input: SessionRecords): {
 
           const partsOut: UsfAssistantPart[] = [];
           let hasToolOrReasoning = false;
+          const groupHasNonEmptySibling = group.length > 1
+            && group.some((other) => other.content_type !== 'thinking' || Boolean(other.text) || (callsOf.get(other.uuid)?.length ?? 0) > 0);
           for (const g of group) {
             const antecedentThinking = antecedentThinkingOf.get(g.uuid) ?? [];
             for (const th of antecedentThinking) {
@@ -920,6 +933,9 @@ function assembleSession(input: SessionRecords): {
             }
             const gCalls = callsOf.get(g.uuid) ?? [];
             if (g.content_type === 'thinking') {
+              if (!g.text && gCalls.length === 0 && antecedentThinking.length === 0 && groupHasNonEmptySibling) {
+                continue;
+              }
               hasToolOrReasoning = true;
               if (g.text == null && gCalls.length === 0 && antecedentThinking.length === 0) stats.emptyContent++;
               partsOut.push({ type: 'reasoning', text: g.text ?? '' });

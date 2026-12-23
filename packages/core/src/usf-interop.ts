@@ -348,13 +348,17 @@ function sanitizeUsage(value: unknown, warnings?: string[]): UsfUsage | undefine
   if (input === undefined && cached === undefined && output === undefined && reasoning === undefined) {
     return undefined;
   }
-  if (input !== undefined && cached !== undefined && cached > input) {
+  if (input === undefined && cached !== undefined) {
+    input = cached;
+  } else if (input !== undefined && cached !== undefined && cached > input) {
     warnings?.push(
       `Normalized split input usage (input=${input} + cached=${cached} -> input=${input + cached}) to satisfy USF subset invariant`,
     );
     input += cached;
   }
-  if (output !== undefined && reasoning !== undefined && reasoning > output) {
+  if (output === undefined && reasoning !== undefined) {
+    output = reasoning;
+  } else if (output !== undefined && reasoning !== undefined && reasoning > output) {
     warnings?.push(
       `Normalized split output usage (output=${output} + reasoning=${reasoning} -> output=${output + reasoning}) to satisfy USF subset invariant`,
     );

@@ -172,7 +172,7 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 - `{ type: 'text', text: string }`
 - `{ type: 'image' | 'file', media_type: string, blob: { sha256: string, bytes: number } }`
 
-用量 `UsfUsage` 为 `{ input?: number; cached?: number; output?: number; reasoning?: number }`（均为非负安全整数，严格满足两个对称子集不变量：`input` 为含缓存在内的总输入 token，`cached` 为其中命中缓存的子集 `0 <= cached <= input`；`output` 为含内部思考/推理在内的总生成输出 token，`reasoning` 为其中用于内部推理的子集 `0 <= reasoning <= output`）。同一模型调用拆分出的多条流式记录或附属 `:think` 记录在归并进单个 `UsfAssistantItem` 时，各计费字段取非空最大值（`max`），彻底消除重复累计。
+用量 `UsfUsage` 为 `{ input?: number; cached?: number; output?: number; reasoning?: number }`（均为非负安全整数，严格满足两个对称子集不变量：`input` 为含缓存在内的总输入 token，携带 `cached` 时必须同时提供 `input` 且满足 `0 <= cached <= input`；`output` 为含内部思考/推理在内的总生成输出 token，携带 `reasoning` 时必须同时提供 `output` 且满足 `0 <= reasoning <= output`）。同一模型调用拆分出的多条流式记录或附属 `:think` 记录在归并进单个 `UsfAssistantItem` 时，各计费字段取非空最大值（`max`），彻底消除重复累计。
 
 ## 3. RFC 8785 JCS 确定性哈希与两种形态（`local` / `published`）
 

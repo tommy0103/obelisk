@@ -509,21 +509,29 @@ export function validateUsf(
         bad(where, `"${key}" (${String(count)}) is not a nonnegative integer`);
       }
     }
-    if (
-      Number.isSafeInteger(fields.input)
-      && (fields.input as number) >= 0
-      && Number.isSafeInteger(fields.cached)
-      && (fields.cached as number) > (fields.input as number)
-    ) {
-      bad(where, `"cached" (${String(fields.cached)}) exceeds "input" (${String(fields.input)})`);
+    if (Object.hasOwn(fields, 'cached')) {
+      if (!Object.hasOwn(fields, 'input')) {
+        bad(where, '"cached" requires "input"');
+      } else if (
+        Number.isSafeInteger(fields.input)
+        && (fields.input as number) >= 0
+        && Number.isSafeInteger(fields.cached)
+        && (fields.cached as number) > (fields.input as number)
+      ) {
+        bad(where, `"cached" (${String(fields.cached)}) exceeds "input" (${String(fields.input)})`);
+      }
     }
-    if (
-      Number.isSafeInteger(fields.output)
-      && (fields.output as number) >= 0
-      && Number.isSafeInteger(fields.reasoning)
-      && (fields.reasoning as number) > (fields.output as number)
-    ) {
-      bad(where, `"reasoning" (${String(fields.reasoning)}) exceeds "output" (${String(fields.output)})`);
+    if (Object.hasOwn(fields, 'reasoning')) {
+      if (!Object.hasOwn(fields, 'output')) {
+        bad(where, '"reasoning" requires "output"');
+      } else if (
+        Number.isSafeInteger(fields.output)
+        && (fields.output as number) >= 0
+        && Number.isSafeInteger(fields.reasoning)
+        && (fields.reasoning as number) > (fields.output as number)
+      ) {
+        bad(where, `"reasoning" (${String(fields.reasoning)}) exceeds "output" (${String(fields.output)})`);
+      }
     }
   };
 
