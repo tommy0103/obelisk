@@ -1673,8 +1673,20 @@ select {
 
 .model-list li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 2px 8px;
+}
+
+/* Its own line, under the output it is part of. */
+.model-thinking {
+  flex: 0 0 100%;
+  text-align: right;
+}
+
+/* The share column and its gap. */
+.model-thinking.has-share {
+  padding-right: 42px;
 }
 
 .model-in,

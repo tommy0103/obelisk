@@ -495,6 +495,22 @@ test('a session of one model offers no breakdown by model, and one of many folds
   assert.equal(many.models.reduce((n, m) => n + m.input, 0), many.usage.input);
 });
 
+test('thinking tokens are summed per model, and an unreported count is not taken for zero', () => {
+  const say = (id, model, usage) => ({ type: 'assistant', id, model, content: id, usage });
+  const { models } = traceComposition({ usf: 1, id: 's', harness: { name: 'x' }, turns: [{ id: 't', items: [
+    say('a', 'full', { input: 900, output: 50, reasoning: 30 }),
+    say('b', 'full', { input: 900, output: 40, reasoning: 0 }),
+    say('c', 'some', { input: 90, output: 50, reasoning: 20 }),
+    say('d', 'some', { input: 90, output: 60 }),
+    say('e', 'none', { input: 9, output: 5 }),
+  ] }] });
+  assert.deepEqual(models.map((m) => [m.label, m.thinking]), [
+    ['full', { tokens: 30, partial: false }],
+    ['some', { tokens: 20, partial: true }],
+    ['none', undefined],
+  ]);
+});
+
 test('cached tokens the trace does not mention are unknown, not zero', () => {
   const session = (usage) => ({ usf: 1, id: 's', harness: { name: 'x' }, turns: [{ id: 't', items: [{ type: 'assistant', id: 'a', content: 'hi', usage }] }] });
   assert.equal(traceComposition(session({ input: 10, output: 1 })).cacheReported, false);

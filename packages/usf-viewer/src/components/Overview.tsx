@@ -61,6 +61,15 @@ function TokenMeter({ composition }: { composition: TraceComposition }) {
             <span className="model-in">{formatTokens(model.input)} in</span>
             <span className="model-out">{formatTokens(model.output)} out</span>
             {models.length > 1 && <span className="share">{percent(model.input + model.output, whole)}</span>}
+            {model.thinking && model.thinking.tokens > 0 && (
+              <span
+                className={models.length > 1 ? 'model-thinking has-share' : 'model-thinking'}
+                title={model.thinking.partial ? 'Part of out. Some calls did not report their thinking.' : `${percent(model.thinking.tokens, model.output)} of out`}
+              >
+                {model.thinking.partial && 'at least '}
+                {formatTokens(model.thinking.tokens)} thinking
+              </span>
+            )}
           </li>
         ))}
       </ul>

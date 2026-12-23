@@ -49,12 +49,21 @@ export interface CompositionColumn {
   readonly heaviest: CompositionSlice;
 }
 
+/** `reasoning` is the part of `output` spent on thinking, when the harness reports it. */
+type ReportedUsage = UsfUsage & { readonly reasoning?: number };
+
 /** Tokens reported for one model, its subagents included. */
 export interface ModelUsage {
   readonly label: string;
   readonly tone: string;
   readonly input: number;
   readonly output: number;
+  /** Absent when no call reported it: unknown, not zero. */
+  readonly thinking?: {
+    readonly tokens: number;
+    /** Some calls did not report it, so the true count may be higher. */
+    readonly partial: boolean;
+  };
 }
 
 export interface TraceComposition {
@@ -184,25 +193,30 @@ export function traceComposition(session: UsfSession): TraceComposition {
   const raw: CompositionSlice[] = [];
   const totals: Record<ContentCategory, number> = { prompt: 0, reply: 0, thinking: 0, tool: 0, subagent: 0, context: 0 };
   const usage = { input: 0, cached: 0, output: 0 };
-  const usageBy = new Map<string, { input: number; output: number }>();
+  const usageBy = new Map<string, { input: number; output: number; reasoning: number; reported: number; unreported: number }>();
   const tools: { total: number; failed: number; firstFailed?: ItemRef } = { total: 0, failed: 0 };
   let cacheReported = false;
   let items = 0;
   let rolledBack = 0;
   let firstRolledBack: ItemRef | undefined;
 
-  const count = (reported: UsfUsage, model: string) => {
+  const count = (reported: ReportedUsage, model: string) => {
     usage.input += reported.input ?? 0;
     usage.cached += reported.cached ?? 0;
     usage.output += reported.output ?? 0;
     cacheReported ||= reported.cached !== undefined;
-    const own = usageBy.get(model) ?? { input: 0, output: 0 };
-    usageBy.set(model, { input: own.input + (reported.input ?? 0), output: own.output + (reported.output ?? 0) });
+    const own = usageBy.get(model) ?? { input: 0, output: 0, reasoning: 0, reported: 0, unreported: 0 };
+    own.input += reported.input ?? 0;
+    own.output += reported.output ?? 0;
+    own.reasoning += reported.reasoning ?? 0;
+    if (reported.reasoning !== undefined) own.reported++;
+    else if (reported.output) own.unreported++;
+    usageBy.set(model, own);
   };
 
   /** Adds one list of items: a turn's, or those of a run started by `owner`. */
   const visit = (list: readonly UsfItem[], turnIndex: number, owner?: { readonly item: UsfItem; readonly model?: string }) => {
-    let counted: UsfUsage | undefined;
+    let counted: ReportedUsage | undefined;
     for (const item of list) {
       const top = owner?.item ?? item;
       const push = (category: ContentCategory, text: string, model = NONE, action: string = NONE) => {
@@ -229,11 +243,12 @@ export function traceComposition(session: UsfSession): TraceComposition {
 
       if ('usage' in item && item.usage) {
         // Some harnesses record one model call as several items, each with the whole call's usage.
-        const { input, cached, output } = item.usage;
-        if (!counted || counted.input !== input || counted.cached !== cached || counted.output !== output) {
-          count(item.usage, modelName(('model' in item ? item.model : undefined) ?? owner?.model));
+        const reported: ReportedUsage = item.usage;
+        const { input, cached, output, reasoning } = reported;
+        if (!counted || counted.input !== input || counted.cached !== cached || counted.output !== output || counted.reasoning !== reasoning) {
+          count(reported, modelName(('model' in item ? item.model : undefined) ?? owner?.model));
         }
-        counted = item.usage;
+        counted = reported;
       }
       switch (item.type) {
         case 'user':
@@ -308,12 +323,16 @@ export function traceComposition(session: UsfSession): TraceComposition {
   const colours = (series: readonly Series[]) => series.filter((s) => s.tone.startsWith('series-')).length;
 
   const models = everyModel
-    .map(({ label, tone, keys }) => ({
-      label,
-      tone,
-      input: keys.reduce((n, key) => n + (usageBy.get(key)?.input ?? 0), 0),
-      output: keys.reduce((n, key) => n + (usageBy.get(key)?.output ?? 0), 0),
-    }))
+    .map(({ label, tone, keys }) => {
+      const sum = (field: 'input' | 'output' | 'reasoning' | 'reported' | 'unreported') => keys.reduce((n, key) => n + (usageBy.get(key)?.[field] ?? 0), 0);
+      return {
+        label,
+        tone,
+        input: sum('input'),
+        output: sum('output'),
+        ...(sum('reported') > 0 ? { thinking: { tokens: sum('reasoning'), partial: sum('unreported') > 0 } } : {}),
+      };
+    })
     .filter((model) => model.input + model.output > 0)
     .sort((a, b) => b.input + b.output - a.input - a.output);
 
