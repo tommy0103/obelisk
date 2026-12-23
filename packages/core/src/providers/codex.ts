@@ -954,6 +954,41 @@ function verifyCodexMemberContinuity(
   return { status: 'device-shifted', stat, identity, rolloutInfo: info };
 }
 
+// Codex compresses a finished rollout in place: `X.jsonl` becomes `X.jsonl.zst`,
+// a new file that no recorded inode can match. After a device renumber, the only
+// evidence left is that the archive still starts with the bytes the plain
+// checkpoint fingerprinted.
+function codexCompressedSuccessorMatches(plainPath: string, cursor: Cursor, rootDir: string): boolean {
+  const prior = codexFileIdentity(cursor)?.decodedCursor;
+  if (!prior || !trustedCursorIdentity(prior)) return false;
+  const priorSourceSize = prior.verifiedPrefix ? (prior.sourceSize ?? prior.size) : (prior.verifiedSourceSize ?? 0);
+  if (priorSourceSize <= 0) return false;
+  const path = `${plainPath}.zst`;
+  const inspected = inspectCodexPath(path, { noFollow: true });
+  if (inspected.status !== 'ok') return false;
+  const stat = inspected.stat;
+  if (!stat.isFile() || !usableSourceIdentity(stat) || stat.nlink !== 1) return false;
+  if (!isWithinCodexTranscriptBoundary(rootDir, path)) return false;
+  const fingerprint = createCodexFingerprint(priorSourceSize, { ...prior, sourceSize: priorSourceSize });
+  let remaining = priorSourceSize;
+  try {
+    readZstdLines(path, () => false, {
+      verifyFd: (opened) => {
+        if (!sameDescriptor(opened, stat)) throw new Error('Archive identity changed during verification');
+      },
+      onDecodedChunk: (chunk) => {
+        const prefix = chunk.subarray(0, remaining);
+        remaining -= prefix.length;
+        fingerprint.push(prefix);
+      },
+    });
+  } catch {
+    // An archive that cannot be read cannot vouch for the store.
+    return false;
+  }
+  return fingerprint.finish().prefixMatches;
+}
+
 interface CodexVerifiedContinuityToken {
   readonly dev: string;
   readonly inode: string;
@@ -3972,6 +4007,9 @@ export function createCodexProvider({
               allowDeviceShift: true,
               requireUnshared: true,
             });
+            if (continuity.status === 'mismatch' && continuity.reason === 'missing' && !isCodexCompressedPath(candidatePath)) {
+              return codexCompressedSuccessorMatches(candidatePath, item.cursor, entry.rootDir);
+            }
             return continuity.status === 'device-shifted' || continuity.status === 'exact';
           });
           if (hasWitness) {
