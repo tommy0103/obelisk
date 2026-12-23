@@ -15,7 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { createClaudeProvider, parse } from '../packages/core/src/providers/claude.ts';
 import { discoverJsonlFiles } from '../packages/core/src/parsing.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
-import { assembleUsf } from '../packages/core/src/usf.ts';
+import { assembleUsf, validateUsf } from '../packages/core/src/usf.ts';
+import { persistUsf, projectUsfRecords } from '../packages/core/src/persist-usf.ts';
 import { persist } from '../packages/core/src/persist.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
@@ -902,4 +903,352 @@ test('claude parse() says what each message the harness wrote is', () => {
     session.turns.flatMap(turn => turn.items).map(item => item.type === 'system' ? item.kind : item.type),
     ['context', 'user', 'command', 'command', 'context', 'event', 'context', 'event', 'event', 'assistant'],
   );
+});
+
+test('claude parse() extracts cached and thinking_tokens, groups split message.id records without 4x usage inflation, and backfills from v8', () => {
+  const root = makeTempDir('obelisk-claude-reasoning-usage-');
+  const projectDir = join(root, 'projects', '-proj-demo');
+  const subDir = join(projectDir, '50f7b29f-0000-4000-8000-000000000001', 'subagents');
+  mkdirSync(subDir, { recursive: true });
+
+  const sessionId = '50f7b29f-0000-4000-8000-000000000001';
+  const mainPath = join(projectDir, `${sessionId}.jsonl`);
+  const subPath = join(subDir, 'agent-a1.jsonl');
+  const subMetaPath = join(subDir, 'agent-a1.meta.json');
+
+  const mkUsage = (outTok, thinkTok) => ({
+    input_tokens: 3,
+    cache_creation_input_tokens: 2552,
+    cache_read_input_tokens: 357270,
+    output_tokens: outTok,
+    output_tokens_details: { thinking_tokens: thinkTok },
+  });
+
+  // Real Claude Code adaptive-thinking wire shape: one API message.id split into
+  // thinking (empty string + signature), text, and two tool_use lines.
+  const mainLines = [
+    {
+      uuid: 'u-prompt',
+      type: 'user',
+      timestamp: '2026-06-10T10:00:00.000Z',
+      cwd: '/proj',
+      message: { role: 'user', content: 'analyze token counts' },
+    },
+    {
+      uuid: 'a-think',
+      parentUuid: 'u-prompt',
+      type: 'assistant',
+      timestamp: '2026-06-10T10:00:01.000Z',
+      cwd: '/proj',
+      message: {
+        id: 'msg_011Ci0001',
+        role: 'assistant',
+        model: 'claude-opus-4-7',
+        content: [{ type: 'thinking', thinking: '', signature: 'sig_adaptive' }],
+        usage: mkUsage(120, 35),
+      },
+    },
+    {
+      uuid: 'a-text',
+      parentUuid: 'a-think',
+      type: 'assistant',
+      timestamp: '2026-06-10T10:00:01.200Z',
+      cwd: '/proj',
+      message: {
+        id: 'msg_011Ci0001',
+        role: 'assistant',
+        model: 'claude-opus-4-7',
+        content: [{ type: 'text', text: 'Checking two files.' }],
+        usage: mkUsage(854, 35),
+      },
+    },
+    {
+      uuid: 'a-tool-1',
+      parentUuid: 'a-text',
+      type: 'assistant',
+      timestamp: '2026-06-10T10:00:01.400Z',
+      cwd: '/proj',
+      message: {
+        id: 'msg_011Ci0001',
+        role: 'assistant',
+        model: 'claude-opus-4-7',
+        content: [{ type: 'tool_use', id: 'toolu_01', name: 'Read', input: { file_path: '/proj/a.ts' } }],
+        usage: mkUsage(854, 35),
+      },
+    },
+    {
+      uuid: 'a-tool-2',
+      parentUuid: 'a-tool-1',
+      type: 'assistant',
+      timestamp: '2026-06-10T10:00:01.600Z',
+      cwd: '/proj',
+      message: {
+        id: 'msg_011Ci0001',
+        role: 'assistant',
+        model: 'claude-opus-4-7',
+        content: [{ type: 'tool_use', id: 'toolu_02', name: 'Task', input: { prompt: 'sub check' } }],
+        usage: mkUsage(854, 35),
+      },
+    },
+    {
+      uuid: 'u-results',
+      parentUuid: 'a-tool-2',
+      type: 'user',
+      timestamp: '2026-06-10T10:00:03.000Z',
+      cwd: '/proj',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'toolu_01', content: 'export const x = 1;' },
+          { type: 'tool_result', tool_use_id: 'toolu_02', content: 'subagent done' },
+        ],
+      },
+    },
+  ];
+
+  const subLines = [
+    {
+      uuid: 'sub-u1',
+      type: 'user',
+      timestamp: '2026-06-10T10:00:01.700Z',
+      message: { role: 'user', content: 'sub check' },
+    },
+    {
+      uuid: 'sub-a1',
+      parentUuid: 'sub-u1',
+      type: 'assistant',
+      timestamp: '2026-06-10T10:00:02.000Z',
+      message: {
+        id: 'msg_sub_01',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [{ type: 'thinking', thinking: 'sub thought' }],
+        usage: { input_tokens: 100, cache_read_input_tokens: 400, output_tokens: 50, output_tokens_details: { thinking_tokens: 20 } },
+      },
+    },
+    {
+      uuid: 'sub-a2',
+      parentUuid: 'sub-a1',
+      type: 'assistant',
+      timestamp: '2026-06-10T10:00:02.200Z',
+      message: {
+        id: 'msg_sub_01',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [{ type: 'text', text: 'subagent done' }],
+        usage: { input_tokens: 100, cache_read_input_tokens: 400, output_tokens: 50, output_tokens_details: { thinking_tokens: 20 } },
+      },
+    },
+  ];
+
+  writeFileSync(mainPath, mainLines.map(l => JSON.stringify(l)).join('\n') + '\n');
+  writeFileSync(subPath, subLines.map(l => JSON.stringify(l)).join('\n') + '\n');
+  writeFileSync(subMetaPath, JSON.stringify({ agentType: 'Explore', description: 'sub check', toolUseId: 'toolu_02' }));
+
+  const provider = createClaudeProvider({ rootDir: root });
+  const units = provider.discover({ lastCursor: () => null });
+  const allRecords = units.flatMap(u => drain(provider.parse(u, null)).values);
+  assertHarnessConformance(allRecords);
+
+  // 1. USF folds the 4 split main assistant records sharing msg_011Ci0001 into 1 UsfAssistantItem with exact usage
+  const [{ session: usf }] = assembleUsf(allRecords).sessions;
+  const assistantItems = usf.turns[0].items.filter(it => it.type === 'assistant');
+  assert.equal(assistantItems.length, 1, 'split records of one API call collapse into a single UsfAssistantItem');
+  assert.deepEqual(assistantItems[0].usage, {
+    input: 359825,
+    cached: 357270,
+    output: 854,
+    reasoning: 35,
+  });
+  const subRun = assistantItems[0].content.find(p => p.type === 'tool_call' && p.name === 'Task').runs[0];
+  assert.equal(subRun.tokens, 550, 'subagent total_tokens counts msg_sub_01 once (500 in + 50 out), not twice');
+  const subAsst = subRun.items.filter(it => it.type === 'assistant');
+  assert.equal(subAsst.length, 1);
+  assert.deepEqual(subAsst[0].usage, { input: 500, cached: 400, output: 50, reasoning: 20 });
+
+  // 2. Full snapshot vs line-by-line incremental append produce identical SQLite rows without 4x inflation
+  const dbFull = new DatabaseSync(':memory:');
+  dbFull.exec(SCHEMA);
+  for (const u of units) persist(dbFull, u, provider.parse(u, null));
+
+  const mainSums = dbFull.prepare(
+    'SELECT SUM(COALESCE(input_tokens, 0)) AS in_sum, SUM(COALESCE(output_tokens, 0)) AS out_sum FROM messages WHERE session_id = ? AND agent_id IS NULL',
+  ).get(sessionId);
+  assert.deepEqual({ ...mainSums }, { in_sum: 359825, out_sum: 854 });
+  const subRow = dbFull.prepare('SELECT total_tokens FROM subagents WHERE session_id = ?').get(sessionId);
+  assert.equal(subRow.total_tokens, 550);
+
+  // ADR-0007 canonical transcript parity
+  const mainUnit = units.find(u => !u.isSubagent);
+  const mainOnlyRecords = drain(provider.parse(mainUnit, null)).values;
+  const dbMainOnly = new DatabaseSync(':memory:');
+  dbMainOnly.exec(SCHEMA);
+  persist(dbMainOnly, mainUnit, provider.parse(mainUnit, null));
+  assert.deepEqual(
+    assembleSessionDetail(mainOnlyRecords),
+    assembleSessionDetail({
+      session: dbMainOnly.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId),
+      messages: dbMainOnly.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid').all(sessionId),
+      toolCalls: dbMainOnly.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(sessionId),
+      toolResults: dbMainOnly.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(sessionId),
+      subagents: [],
+      workflows: [],
+      summaries: [],
+    }),
+  );
+
+  // Line-by-line incremental append equivalence (including output_tokens growing 120 -> 854 and thinking_tokens 35 across lines)
+  const incDir = makeTempDir('obelisk-claude-inc-usage-');
+  const incPath = join(incDir, `${sessionId}.jsonl`);
+  writeFileSync(incPath, '');
+  const dbInc = new DatabaseSync(':memory:');
+  dbInc.exec(SCHEMA);
+  let incCursor = null;
+  const incUnit = { key: incPath, sessionId, project: '-proj-demo' };
+  const incMessagesByUuid = new Map();
+  for (let i = 0; i < mainLines.length; i++) {
+    appendFileSync(incPath, JSON.stringify(mainLines[i]) + '\n');
+    const st = statSync(incPath);
+    utimesSync(incPath, new Date(st.atimeMs), new Date(st.mtimeMs + (i + 1) * 1000));
+    const directStep = drain(parse(incUnit, incCursor));
+    for (const r of directStep.values) {
+      if (r.kind === 'message') incMessagesByUuid.set(r.uuid, r);
+    }
+    incCursor = persist(dbInc, incUnit, parse(incUnit, incCursor));
+  }
+  const fullMainMessages = mainOnlyRecords.filter(r => r.kind === 'message');
+  assert.deepEqual(
+    fullMainMessages.map(m => incMessagesByUuid.get(m.uuid)),
+    fullMainMessages,
+    'incremental parse() converges cached_tokens, reasoning_tokens, input_tokens, and output_tokens on the skipped call_id owner',
+  );
+  assert.deepEqual(
+    dbInc.prepare('SELECT uuid, input_tokens, output_tokens FROM messages ORDER BY rowid').all(),
+    dbMainOnly.prepare('SELECT uuid, input_tokens, output_tokens FROM messages ORDER BY rowid').all(),
+  );
+
+  // 3. Backfill from literal __claude_canonical_transcript_v8__ repairs 4x inflated rows and converges
+  const dbMigrated = new DatabaseSync(':memory:');
+  dbMigrated.exec(SCHEMA);
+  const registry = createProviderRegistry([provider]);
+  for (const u of units) {
+    const cur = persist(dbMigrated, u, provider.parse(u, null));
+    dbMigrated.prepare('INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, 0, 0, ?)').run(u.key, cur);
+  }
+  // Simulate pre-v9 4x duplicated usage on every assistant row + 2x subagent total_tokens under literal v8 marker
+  dbMigrated.prepare("UPDATE messages SET input_tokens = 359825, output_tokens = 854 WHERE role = 'assistant' AND agent_id IS NULL").run();
+  dbMigrated.prepare('UPDATE subagents SET total_tokens = 1100').run();
+  dbMigrated.prepare("INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__claude_canonical_transcript_v8__', 0, 0)").run();
+
+  const plan = createProviderIndexPlan(dbMigrated, registry);
+  assert.ok(plan.items.length > 0, 'v9 marker schedules unchanged v8 transcripts for usage repair');
+  const res = indexProviderPlanStrict({ db: dbMigrated, plan });
+  writeProviderIndexMarkers(dbMigrated, plan, res);
+
+  assert.deepEqual(
+    dbMigrated.prepare('SELECT uuid, input_tokens, output_tokens FROM messages ORDER BY uuid').all(),
+    dbFull.prepare('SELECT uuid, input_tokens, output_tokens FROM messages ORDER BY uuid').all(),
+  );
+  assert.equal(dbMigrated.prepare('SELECT total_tokens FROM subagents WHERE session_id = ?').get(sessionId).total_tokens, 550);
+  assert.equal(createProviderIndexPlan(dbMigrated, registry).items.length, 0, 'converges to 0 items after marker write');
+});
+
+test('claude parse() preserves zero output_tokens with thinking_tokens: 0, promotes missing superset fields, and clamps negative subagent output_tokens', () => {
+  const dir = makeTempDir('obelisk-claude-zero-usage-');
+  const sid = 'claude-zero-usage-sid';
+  const mainPath = join(dir, `${sid}.jsonl`);
+  const subPath = join(dir, 'agent-neg.jsonl');
+  const mainLines = [
+    {
+      uuid: 'u-zero',
+      type: 'user',
+      timestamp: '2026-06-10T10:00:00.000Z',
+      cwd: '/proj',
+      message: { role: 'user', content: 'zero output probe' },
+    },
+    {
+      uuid: 'a-zero',
+      parentUuid: 'u-zero',
+      type: 'assistant',
+      timestamp: '2026-06-10T10:00:01.000Z',
+      cwd: '/proj',
+      message: {
+        id: 'msg_zero_01',
+        role: 'assistant',
+        model: 'claude-opus-4-7',
+        content: [{ type: 'text', text: '' }],
+        usage: {
+          input_tokens: 120,
+          cache_read_input_tokens: 0,
+          output_tokens: 0,
+          output_tokens_details: { thinking_tokens: 0 },
+        },
+      },
+    },
+    {
+      uuid: 'a-subset-only',
+      parentUuid: 'a-zero',
+      type: 'assistant',
+      timestamp: '2026-06-10T10:00:02.000Z',
+      cwd: '/proj',
+      message: {
+        id: 'msg_subset_02',
+        role: 'assistant',
+        model: 'claude-opus-4-7',
+        content: [{ type: 'text', text: 'subset only' }],
+        usage: {
+          output_tokens_details: { thinking_tokens: 0 },
+        },
+      },
+    },
+  ];
+  writeFileSync(mainPath, mainLines.map(l => JSON.stringify(l)).join('\n') + '\n');
+
+  const records = drain(parse({ key: mainPath, sessionId: sid, project: '-proj' }, null)).values;
+  assertHarnessConformance(records);
+
+  const aZero = records.find(r => r.kind === 'message' && r.uuid === 'a-zero');
+  assert.equal(aZero.input_tokens, 120);
+  assert.equal(aZero.cached_tokens, 0);
+  assert.equal(aZero.output_tokens, 0, 'output_tokens: 0 must remain 0 rather than becoming null');
+  assert.equal(aZero.reasoning_tokens, 0);
+
+  const aSubset = records.find(r => r.kind === 'message' && r.uuid === 'a-subset-only');
+  assert.equal(aSubset.output_tokens, 0, 'missing output_tokens promotes from thinking_tokens: 0');
+  assert.equal(aSubset.reasoning_tokens, 0);
+
+  // USF validation + JCS turn.id stability across persistUsf -> projectUsfRecords -> assembleUsf
+  const [assembled] = assembleUsf(records).sessions;
+  const usf1 = assembled.session;
+  assert.deepEqual(validateUsf(usf1), []);
+  const envelope = {
+    session: usf1,
+    ...(assembled.workspace ? { workspace: assembled.workspace } : {}),
+  };
+  assert.deepEqual(
+    usf1.turns[0].items.filter(it => it.type === 'assistant').map(it => it.usage),
+    [
+      { input: 120, cached: 0, output: 0, reasoning: 0 },
+      { output: 0, reasoning: 0 },
+    ],
+  );
+  const projected = projectUsfRecords(envelope);
+  const [{ session: usf2 }] = assembleUsf(projected).sessions;
+  assert.equal(usf2.turns[0].id, usf1.turns[0].id, 'JCS turn ID stays stable across round-trip with output: 0, reasoning: 0');
+  assert.deepEqual(usf2.turns[0].items, usf1.turns[0].items);
+
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  persistUsf(db, envelope);
+  assert.equal(db.prepare('SELECT turn_id FROM usf_turns WHERE session_id = ?').get(sid).turn_id, usf1.turns[0].id);
+
+  // Subagent negative output_tokens cannot subtract from total_tokens
+  writeFileSync(join(dir, 'agent-neg.meta.json'), JSON.stringify({ agentType: 'Explore', description: 'neg' }));
+  writeFileSync(subPath, [
+    { uuid: 'su1', type: 'user', timestamp: '2026-06-10T10:00:00Z', message: { role: 'user', content: 'go' } },
+    { uuid: 'sa1', type: 'assistant', timestamp: '2026-06-10T10:00:01Z', message: { role: 'assistant', content: 'ok', usage: { input_tokens: 100, output_tokens: -25 } } },
+  ].map(l => JSON.stringify(l)).join('\n') + '\n');
+  const subRecords = drain(parse({ key: subPath, sessionId: sid, project: '-proj', isSubagent: true, agentId: 'agent-neg' }, null)).values;
+  const subRec = subRecords.find(r => r.kind === 'subagent');
+  assert.equal(subRec.total_tokens, 100, 'negative output_tokens must not subtract from subagent total_tokens');
 });
