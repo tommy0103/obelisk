@@ -2628,6 +2628,7 @@ export function* parse(
     rootScope?: string | null;
     verifiedDeviceShift?: boolean;
     verifiedContinuity?: CodexVerifiedContinuityToken;
+    protectedThreadIds?: ReadonlySet<string>;
     historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
     duplicateEvidence?: { paths: string[]; digest: string; stats: CodexStats[] };
     duplicateRoot?: boolean;
@@ -3425,8 +3426,12 @@ export function* parse(
         yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name: 'Agent', presentation: 'default', input_json: truncJson(input) as string, file_path: null };
         callMessageUuids.set(toolId, uuid);
         rememberOpenCall(toolId, uuid);
+        // The tool call belongs to this transcript, but its derived link
+        // must not transfer a retained child's ownership to another parent.
+        const childId = codexDbId(payload.new_thread_id, rootScope) as string;
+        if (sourceMeta?.protectedThreadIds?.has(childId)) return;
         if (metrics && countDuringProcess) metrics.emittedRecords++;
-        yield { kind: 'subagent', agent_id: codexDbId(payload.new_thread_id, rootScope) as string, session_id: sessionId, parent_tool_use_id: toolId, agent_type: payload.new_agent_role || null, description };
+        yield { kind: 'subagent', agent_id: childId, session_id: sessionId, parent_tool_use_id: toolId, agent_type: payload.new_agent_role || null, description };
         return;
       }
       if (payload.type === 'task_complete') {
@@ -4567,7 +4572,8 @@ export function createCodexProvider({
             }
           }
         }
-        return units.filter(unit => unit.sessionId !== '' || !protectedIds.has(threadId(unit) ?? ''));
+        return units.filter(unit => unit.sessionId !== '' || !protectedIds.has(threadId(unit) ?? ''))
+          .map(unit => ({ ...unit, meta: { ...(unit.meta as object), protectedThreadIds: protectedIds } }));
       };
       // A scope migration can retract an old sessionId (e.g. bare `codex:<id>`)
       // that is simultaneously claimed by another configured root in the same pass
