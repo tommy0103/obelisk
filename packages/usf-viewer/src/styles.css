@@ -432,19 +432,34 @@ select {
   grid-template-columns: minmax(0, 1fr);
 }
 
-/* The conversation and the Inspector are one page, centred together: the same margin outside
- * both, one gap between. Each pane still reaches its window edge, so it scrolls from the margin. */
+/* The conversation and the overview are one page, centred together: the same margin outside
+ * both, one gap between. The conversation scrolls the whole window, so its scrollbar is at the
+ * window's edge; the overview stays in place over it. */
 .body.with-inspector {
   --side: clamp(340px, 26vw, 400px);
   --edge: max(var(--space-6), calc((100vw - var(--column) - var(--space-14) - var(--side)) / 2));
-  grid-template-columns: minmax(0, 1fr) calc(var(--side) + var(--edge));
 }
 
 @media (min-width: 981px) {
+  .body.with-inspector {
+    position: relative;
+  }
+
   .body.with-inspector .column {
-    --gap: calc(var(--space-14) - var(--space-2)); /* the scrollbar is the rest */
-    width: min(100% - var(--edge) - var(--gap), var(--column));
-    margin-right: var(--gap);
+    width: min(100vw - 2 * var(--edge) - var(--space-14) - var(--side), var(--column));
+    margin-left: var(--edge);
+  }
+
+  /* As tall as the window: the JSON takes what is left and scrolls in its box. A window too short
+   * for the rest still scrolls it, but without a second bar beside the page's. The padding is
+   * room for a row's hover. */
+  .body.with-inspector > .inspector {
+    position: absolute;
+    inset: 0 calc(var(--edge) - var(--space-2)) 0 auto;
+    width: calc(var(--side) + 2 * var(--space-2));
+    padding-inline: var(--space-2);
+    scrollbar-width: none;
+    scrollbar-gutter: auto;
   }
 }
 
@@ -495,20 +510,23 @@ select {
   width: 8px;
 }
 
-/* Shown in the pane being used: a bar standing between the panes would divide them. The colour
- * comes from the pane, because a scrollbar is not repainted when the pointer leaves it. */
+/* Shown only where the pointer is, so there is one at a time. The colour comes from the element,
+ * because a scrollbar is not repainted when the pointer leaves it. */
 .viewport,
-.inspector {
+.inspector,
+.code {
   --thumb: transparent;
 }
 
 .viewport:hover,
-.inspector:hover {
+.inspector:hover,
+.code:hover {
   --thumb: var(--scrollbar);
 }
 
 .viewport::-webkit-scrollbar-thumb,
-.inspector::-webkit-scrollbar-thumb {
+.inspector::-webkit-scrollbar-thumb,
+.code::-webkit-scrollbar-thumb {
   background: var(--thumb);
   border-radius: var(--radius-full);
   border: 2px solid transparent;
@@ -1085,7 +1103,7 @@ select {
   position: relative;
 }
 
-/* The scrollbar lives inside the right gap, so the gaps stay equal with or without it. */
+/* The scrollbar lives inside the right gap, so the text stays put with or without it. */
 @supports selector(::-webkit-scrollbar) {
   .inspector {
     padding-right: calc(var(--edge) - var(--space-2));
@@ -1154,13 +1172,6 @@ select {
 .code::-webkit-scrollbar {
   width: 8px;
   height: 8px;
-}
-
-.code::-webkit-scrollbar-thumb {
-  background: var(--scrollbar);
-  border-radius: var(--radius-full);
-  border: 2px solid transparent;
-  background-clip: content-box;
 }
 
 /* Clear of the rounded corners. */
@@ -1400,11 +1411,97 @@ select {
   cursor: default;
 }
 
-.empty {
-  display: grid;
-  place-items: center;
+.start {
+  width: min(100% - 40px, 34rem);
+  margin: auto;
+  padding: var(--space-10) 0 calc(2 * var(--space-10));
+}
+
+.start .doc-head {
+  margin-bottom: var(--space-6);
+}
+
+.start-open {
+  margin-top: var(--space-5);
+  padding-right: var(--space-10); /* the obelisk */
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+}
+
+.start-formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-half) var(--space-3);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
   color: var(--text-3);
-  font-size: 14px;
+}
+
+.btn-primary {
+  height: 32px;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--accent);
+  color: var(--bg);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.btn-primary:hover {
+  background: var(--accent-text);
+}
+
+.start-label {
+  margin: 0 0 var(--space-2);
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+
+/* Its text stands on the page's edge; only the hover reaches past it. */
+.start-sample {
+  width: calc(100% + 2 * var(--space-2));
+  margin: 0 calc(-1 * var(--space-2));
+  padding: var(--space-2);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 13.5px;
+  text-align: left;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.start-sample:hover {
+  background: var(--surface-hover);
+}
+
+.start-sample svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.start-sample-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+}
+
+.start-sample-format {
+  font-size: 11.5px;
 }
 
 .doc-meta-item {
@@ -1520,7 +1617,7 @@ select {
 
 /* Fills what is left of the pane; in a short window the pane scrolls instead of crushing it. */
 .part-fill {
-  flex: 1 0 300px;
+  flex: 1 0 180px;
   min-height: 0;
 }
 

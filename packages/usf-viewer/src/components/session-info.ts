@@ -17,6 +17,8 @@ function firstUserText(session: UsfSession): string {
   return '';
 }
 
+export const FORMAT_NAMES = { usf: 'USF', atif: 'ATIF', sts: 'HF STS' } as const;
+
 /** The session's title, else its first prompt, else its id. */
 export function sessionTitle(session: UsfSession): string {
   // Some harnesses record the whole first prompt as the title.

@@ -10,6 +10,7 @@ import { DocHead } from '../../../packages/usf-viewer/src/components/DocHead.tsx
 import { InspectorPanel } from '../../../packages/usf-viewer/src/components/Inspector.tsx';
 import { RunBody } from '../../../packages/usf-viewer/src/components/run-card.tsx';
 import { ToolBody } from '../../../packages/usf-viewer/src/components/tool-card.tsx';
+import { StartPage } from '../../../packages/usf-viewer/src/components/StartPage.tsx';
 import { ThreadView } from '../../../packages/usf-viewer/src/components/ThreadView.tsx';
 import { loadTraceText } from '../../../packages/usf-viewer/src/trace-source.ts';
 import { cleanOutput } from '../../../packages/usf-viewer/src/tool-output.ts';
@@ -34,6 +35,11 @@ export function renderTrace(text: string, filename: string, mode: ViewMode, prof
 export function renderHead(text: string, filename: string, profile: 'local' | 'published', records: boolean): string {
   const base = loadTraceText(text, filename, 'file').envelopes[0];
   return renderToStaticMarkup(<DocHead envelope={projectEnvelope(base, profile)} records={records} onRecords={() => {}} />);
+}
+
+export function renderStart(files: readonly { text: string; filename: string }[]): string {
+  const samples = files.map((file) => loadTraceText(file.text, file.filename, 'sample'));
+  return renderToStaticMarkup(<StartPage samples={samples} onOpen={() => {}} onSample={() => {}} />);
 }
 
 export function renderInspector(text: string, filename: string, profile: 'local' | 'published'): string {

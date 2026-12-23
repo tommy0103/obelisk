@@ -5,14 +5,12 @@ import { useEffect, useRef, useState } from 'react';
 import { BrandMark, ChevronDown, MoonIcon, OpenIcon, PanelIcon, SunIcon } from '../icons.tsx';
 import type { LoadedTrace } from '../trace-source.ts';
 import type { Theme } from '../theme.ts';
-import { sessionTitle } from './session-info.ts';
+import { FORMAT_NAMES, sessionTitle } from './session-info.ts';
 
 export interface Selection {
   readonly traceKey: string;
   readonly index: number;
 }
-
-const FORMAT_NAMES = { usf: 'USF', atif: 'ATIF', sts: 'HF STS' } as const;
 
 /** The session title is the menu: switch sessions or open another trace. */
 function SessionMenu({
@@ -142,16 +140,14 @@ export function TopBar({
           <BrandMark />
           <span>Obelisk</span>
         </span>
-        <span className="bar-slash" aria-hidden="true">/</span>
-        {selection ? (
-          <SessionMenu traces={traces} selection={selection} onSelect={onSelect} onOpen={onOpen} />
-        ) : (
-          <button type="button" className="btn" onClick={onOpen}>
-            <OpenIcon />
-            <span>Open trace file</span>
-          </button>
+        {selection && (
+          <>
+            <span className="bar-slash" aria-hidden="true">/</span>
+            <SessionMenu traces={traces} selection={selection} onSelect={onSelect} onOpen={onOpen} />
+          </>
         )}
       </div>
+      {/* Beside the conversation the overview is always there; only a narrow window has to call it up. */}
       <div className="bar-group">
         <button
           type="button"
@@ -162,17 +158,18 @@ export function TopBar({
         >
           {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
         </button>
-        {/* Beside the conversation the overview is always there; only a narrow window has to call it up. */}
-        <button
-          type="button"
-          className="btn btn-icon btn-toggle only-stacked"
-          aria-pressed={sideOpen}
-          aria-label="Overview"
-          title="Overview"
-          onClick={() => onSideOpen(!sideOpen)}
-        >
-          <PanelIcon />
-        </button>
+        {selection && (
+          <button
+            type="button"
+            className="btn btn-icon btn-toggle only-stacked"
+            aria-pressed={sideOpen}
+            aria-label="Overview"
+            title="Overview"
+            onClick={() => onSideOpen(!sideOpen)}
+          >
+            <PanelIcon />
+          </button>
+        )}
       </div>
     </header>
   );

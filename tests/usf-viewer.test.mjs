@@ -732,6 +732,15 @@ test('the head tells machine and working directory only while they exist, and th
   assert.match(published, /pt1_/);
 });
 
+test('the start page says how to open a trace and offers every sample as a sample', { timeout: 120_000 }, async () => {
+  const { renderStart } = await renderer();
+  const html = renderStart(SAMPLE_TRACES);
+  assert.match(html, /Drop a trace/);
+  assert.match(html, /Open file/);
+  assert.match(html, /Or look at a sample/);
+  assert.equal(html.match(/class="start-sample"/g)?.length, SAMPLE_TRACES.length);
+});
+
 test('every built-in harness shows its own mark, but for the two that have none', { timeout: 120_000 }, async () => {
   const { renderHead } = await renderer();
   const unmarked = createBuiltinProviderRegistry({}, { homeDir: makeTempDir('obelisk-usf-viewer-home-') }).list()

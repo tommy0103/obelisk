@@ -1,10 +1,11 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type WheelEvent } from 'react';
 import type { UsfItem, UsfProfile } from '@obelisk/core/usf-interop';
 import { DocHead } from './components/DocHead.tsx';
 import { InspectorPanel } from './components/Inspector.tsx';
+import { StartPage, TraceExtensions } from './components/StartPage.tsx';
 import { ThreadView } from './components/ThreadView.tsx';
 import { TopBar, type Selection } from './components/TopBar.tsx';
 import { itemTarget, type InspectTarget } from './components/viewer-context.ts';
@@ -25,6 +26,14 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** The overview lies over the page, so where it has nothing to scroll itself the wheel moves the page. */
+function scrollPage(event: WheelEvent<HTMLElement>) {
+  const { currentTarget: pane, target, deltaY, ctrlKey } = event;
+  if (ctrlKey) return; // a pinch, which zooms
+  if (pane.scrollHeight > pane.clientHeight || (target as Element).closest('.code')) return;
+  document.querySelector('.viewport')?.scrollBy({ top: deltaY });
+}
+
 /** Where an item is on the page, or the nearest shown item of its turn: reading leaves some out. */
 function shownElement(items: readonly UsfItem[], item: UsfItem): HTMLElement | null {
   const at = items.findIndex((it) => it.id === item.id);
@@ -43,8 +52,11 @@ interface Toast {
 }
 
 export function App() {
-  const [traces, setTraces] = useState<LoadedTrace[]>(loadSamples);
-  const [selection, setSelection] = useState<Selection | null>(() => (traces[0] ? { traceKey: traces[0].key, index: 0 } : null));
+  const [traces, setTraces] = useState<LoadedTrace[]>([]);
+  const [samples] = useState(loadSamples);
+  // Until it is known whether a trace came with the page, neither it nor the start page shows.
+  const [ready, setReady] = useState(false);
+  const [selection, setSelection] = useState<Selection | null>(null);
   const [mode, setMode] = useState<ViewMode>('reader');
   const [sideOpen, setSideOpen] = useState(false);
   const [profile, setProfile] = useState<UsfProfile>('local');
@@ -74,7 +86,9 @@ export function App() {
       (err: unknown) => {
         if (!cancelled) setToast({ title: 'Could not load the preloaded trace', detail: errorMessage(err) });
       },
-    );
+    ).finally(() => {
+      if (!cancelled) setReady(true);
+    });
     return () => {
       cancelled = true;
     };
@@ -88,6 +102,7 @@ export function App() {
 
   const openFiles = useCallback(async (files: readonly File[]) => {
     const loaded: LoadedTrace[] = [];
+    if (files.length > 0) setToast(null);
     for (const file of files) {
       try {
         loaded.push(loadTraceText(await file.text(), file.name, 'file'));
@@ -172,6 +187,13 @@ export function App() {
     setTarget(null);
   };
 
+  const openPicker = () => fileInput.current?.click();
+
+  const openSample = (key: string) => {
+    setTraces(samples);
+    select({ traceKey: key, index: 0 });
+  };
+
   const clearTarget = useCallback(() => setTarget(null), []);
 
   const header = useMemo(
@@ -185,7 +207,7 @@ export function App() {
         traces={traces}
         selection={selection}
         onSelect={select}
-        onOpen={() => fileInput.current?.click()}
+        onOpen={openPicker}
         sideOpen={sideOpen}
         onSideOpen={setSideOpen}
         theme={theme}
@@ -214,7 +236,7 @@ export function App() {
               selectedKey={target?.key ?? null}
               onSelect={inspect}
             />
-            <aside className="inspector" aria-label="Overview">
+            <aside className="inspector" aria-label="Overview" onWheel={scrollPage}>
               <InspectorPanel
                 base={base}
                 view={view}
@@ -226,10 +248,8 @@ export function App() {
               />
             </aside>
           </>
-        ) : (
-          <div className="empty">
-            <p>Drop a trace anywhere, or use Open.</p>
-          </div>
+        ) : ready && (
+          <StartPage samples={samples} onOpen={openPicker} onSample={openSample} />
         )}
       </main>
       {dragging && (
@@ -237,9 +257,7 @@ export function App() {
           <div className="drop-card">
             <strong>Drop to open</strong>
             <span className="drop-formats">
-              {['.usf.json', '.usf.jsonl', '.atif.json', '.sts.jsonl'].map((ext) => (
-                <code key={ext}>{ext}</code>
-              ))}
+              <TraceExtensions />
             </span>
           </div>
         </div>
