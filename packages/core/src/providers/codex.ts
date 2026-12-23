@@ -3234,6 +3234,9 @@ export function* parse(
   const meta = checkpointMeta(rawMeta);
   const threadRawId = codexRawId(rawMeta.id) as string;
   if (codexIsGuardianThread(meta, sawAutoReviewModel ? [{ lineNum: 0, obj: { model: 'codex-auto-review' } }] : [])) {
+    if (sourceMeta?.threadRawId !== undefined && (sourceMeta.threadRawId !== threadRawId || sourceMeta.guardian === false)) {
+      throw new RetryableSourceReadError(unit.key, 'Codex guardian target changed after discovery');
+    }
     // Guardian children previously contributed rows to their parent projection.
     // `delete-session` is intentionally keyed by the child db id: persist()
     // deletes rows where that value is `agent_id`, while preserving the shared
@@ -4016,7 +4019,15 @@ export function createCodexProvider({
       ...codexTranscriptDirs(root).map((dir) => ({ kind: 'tree' as const, path: dir, filter: TRANSCRIPT_FILE_FILTER })),
       { kind: 'file' as const, path: join(root, 'session_index.jsonl') },
     ]),
-    discover: (ctx) => {
+    discover: (input) => {
+      const retained = new Set<string>();
+      const ctx: DiscoverContext = {
+        ...input,
+        retainSession(id) {
+          retained.add(id);
+          input.retainSession?.(id);
+        },
+      };
       let entries = resolvedRootEntries();
       const configuredAliasKeys = new Set(entries.flatMap(entry => entry.aliases.map(codexPathKey)));
       const defaultRoot = lexicalCodexRoot(join(homeDir, '.codex'));
@@ -4520,11 +4531,29 @@ export function createCodexProvider({
       const discovered = entries.flatMap(entry => discoverEntry(entry, ctx));
       if (unverifiedMembers.size > 0) {
         for (const unit of discovered) {
+          if (!unit.sessionId) continue;
           const meta = unit.meta as { threadRawId?: string; rootScope?: string | null };
           const memberId = codexDbId(meta.threadRawId, meta.rootScope);
           if (memberId !== null && unverifiedMembers.has(memberId)) ctx.retainSession?.(unit.sessionId);
         }
       }
+      // A guardian has no projection sessionId. Its streamed delete targets
+      // the scoped thread itself, which may be a retained parent's child.
+      // Check after all roots have reported retention, including census passes.
+      const protectRetained = (units: IndexUnit[]): IndexUnit[] => {
+        if (retained.size === 0) return units;
+        const protectedIds = new Set(retained);
+        for (const { session } of prior) {
+          if (!retained.has(session.sessionId)) continue;
+          for (const child of session.memberSessionIds ?? []) protectedIds.add(child);
+        }
+        return units.filter(unit => {
+          const meta = unit.meta as { guardian?: boolean; threadRawId?: string; rootScope?: string | null };
+          if (!meta.guardian) return true;
+          const target = codexDbId(meta.threadRawId, meta.rootScope);
+          return target === null || !protectedIds.has(target);
+        });
+      };
       // A scope migration can retract an old sessionId (e.g. bare `codex:<id>`)
       // that is simultaneously claimed by another configured root in the same pass
       // (e.g. default `~/.codex` with an identical copied thread ID). Bind the
@@ -4533,7 +4562,7 @@ export function createCodexProvider({
       // publish or roll back together in a single transaction.
       const migrationUnits = discovered.filter((unit) => (unit.retractSessionIds?.length ?? 0) > 0);
       const bareRoots = entries.filter((entry) => entry.rootScope === null);
-      if (migrationUnits.length === 0) return discovered;
+      if (migrationUnits.length === 0) return protectRetained(discovered);
 
       const migrationGroupByRetractedId = new Map<string, string>();
       const migrationGroupKeys = new Set<string>();
@@ -4590,7 +4619,7 @@ export function createCodexProvider({
           : replaySet.has(unit) ? 1
             : 2
       );
-      return [...filtered, ...mergedReplays].sort((a, b) => {
+      return protectRetained([...filtered, ...mergedReplays]).sort((a, b) => {
         const rankDiff = sortRank(a) - sortRank(b);
         if (rankDiff !== 0) return rankDiff;
         const aIsChild = (a.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
