@@ -70,6 +70,24 @@ test('OMP provider defaults to the OMP session root and rejects relative overrid
   assert.deepEqual(unresolved.discover({ lastCursor: () => null }), []);
 });
 
+test('OMP reads its own name for the reasoning count', () => {
+  const root = makeTempDir('obelisk-omp-reasoning-');
+  writeFixture(root, FIXTURE.trim().split('\n').map((line) => {
+    const record = JSON.parse(line);
+    if (record.message?.role === 'assistant') {
+      record.message.usage = { input: 10, output: 50, cacheRead: 30, cacheWrite: 5, totalTokens: 95, reasoningTokens: 40 };
+    }
+    return JSON.stringify(record);
+  }).join('\n') + '\n');
+  const provider = createOmpProvider({ rootDir: root });
+  const [unit] = provider.discover({ lastCursor: () => null });
+  const billed = drain(provider.parse(unit, null)).values.filter(record => record.kind === 'message' && record.output_tokens !== null);
+  assert.ok(billed.length > 0);
+  for (const { input_tokens, cached_tokens, output_tokens, reasoning_tokens } of billed) {
+    assert.deepEqual({ input_tokens, cached_tokens, output_tokens, reasoning_tokens }, { input_tokens: 45, cached_tokens: 30, output_tokens: 50, reasoning_tokens: 40 });
+  }
+});
+
 test('OMP provider projects title-prefixed sessions with independent provenance', () => {
   const root = makeTempDir('obelisk-omp-parse-');
   const path = writeFixture(root);

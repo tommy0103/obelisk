@@ -768,6 +768,38 @@ function finiteNonNegToken(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+/** The usage columns of a message or summary record. */
+export interface UsageFields {
+  input_tokens: number | null;
+  cached_tokens?: number;
+  output_tokens: number | null;
+  reasoning_tokens?: number;
+}
+
+/**
+ * Usage columns from totals the provider has already normalized, plus the raw
+ * counts of what is inside them: `cached` of the input, `reasoning` of the
+ * output. A count the source does not carry stays absent, which means unknown.
+ * Several harnesses write 0 when the model reported no reasoning count, so a 0
+ * beside recorded thinking is unknown too.
+ */
+export function usageFieldsOf({ input, cached, output, reasoning, hasThinking }: {
+  input: number | null;
+  cached: unknown;
+  output: number | null;
+  reasoning: unknown;
+  hasThinking: boolean;
+}): UsageFields {
+  const cachedTokens = input === null ? null : finiteNonNegToken(cached);
+  const reasoningTokens = output === null || (reasoning === 0 && hasThinking) ? null : finiteNonNegToken(reasoning);
+  return {
+    input_tokens: input,
+    ...(cachedTokens === null ? {} : { cached_tokens: Math.min(cachedTokens, input!) }),
+    output_tokens: output,
+    ...(reasoningTokens === null ? {} : { reasoning_tokens: Math.min(reasoningTokens, output!) }),
+  };
+}
+
 function codexUsage(payload: JsonRecord): CodexUsage {
   const info = isPlainRecord(payload?.info) ? payload.info : null;
   const includesReasoning = info?.last_usage_includes_reasoning !== false;

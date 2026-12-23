@@ -90,6 +90,7 @@ interface Usage {
 
 interface MessageOptions extends Partial<Usage> {
   harnessKind?: HarnessKind | null;
+  model?: string | null;
 }
 
 type SummariesReadResult =
@@ -479,14 +480,14 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
     body: string | null,
     contentType: string,
     timestamp: string | null,
-    { harnessKind = null, inputTokens = null, outputTokens = null }: MessageOptions = {},
+    { harnessKind = null, model = null, inputTokens = null, outputTokens = null }: MessageOptions = {},
   ): void => {
     const isMeta: 0 | 1 = harnessKind === null || (role === 'user' && harnessKind === 'task') ? 0 : 1;
     const message: MessageRecord = {
       kind: 'message', uuid, session_id: id, type: role, parent_uuid: parent,
       timestamp, role, text: body === null ? null : trunc(escapeNul(body)), content_type: contentType,
       is_meta: isMeta, harness_kind: harnessKind, visibility: 'visible',
-      model: null, is_sidechain: 0, agent_id: null, input_tokens: inputTokens, output_tokens: outputTokens,
+      model, is_sidechain: 0, agent_id: null, input_tokens: inputTokens, output_tokens: outputTokens,
       cwd, skill: null, source,
     };
     out.push(message);
@@ -519,10 +520,11 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
     if (type === 'PLANNER_RESPONSE') {
       // Suffixes sort in the order the parts are emitted.
       let usage: Usage = usageOf(step);
-      const takeUsage = (): Usage => {
+      const model = text(step.model) || null;
+      const takeUsage = (): MessageOptions => {
         const current = usage;
         usage = { inputTokens: null, outputTokens: null };
-        return current;
+        return { model, ...current };
       };
       const thinking = text(step.thinking);
       if (thinking) addMessage(`${base}:1-thinking`, 'assistant', thinking, 'thinking', at, takeUsage());
