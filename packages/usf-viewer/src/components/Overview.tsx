@@ -232,6 +232,8 @@ export function Overview({
   const series = dimensions[dimension] ?? dimensions.kind;
   const choices = DIMENSIONS.filter(([id]) => dimensions[id]);
   const turns = envelope.session.turns.length;
+  const firstTurn = slices[0]?.turnIndex;
+  const lastTurn = slices.at(-1)?.turnIndex;
 
   return (
     <section className="card overview" aria-label="Session overview">
@@ -256,6 +258,12 @@ export function Overview({
           {columns
             ? <Columns columns={columns} dimension={dimension} series={series} hovered={hovered} onPick={onPick} />
             : <Bar slices={slices} dimension={dimension} series={series} hovered={hovered} onPick={onPick} />}
+          {firstTurn !== lastTurn && (
+            <div className="ov-ends">
+              <span>Turn {firstTurn}</span>
+              <span>Turn {lastTurn}</span>
+            </div>
+          )}
           {choices.length > 1 && (
             <div className="ov-tabs" role="group" aria-label="Colour by">
               {choices.map(([id, label]) => (
@@ -266,7 +274,7 @@ export function Overview({
         </div>
       )}
 
-      <dl className={dimension === 'model' ? 'ov-legend is-single' : 'ov-legend'}>
+      <dl className={dimension === 'kind' ? 'ov-legend' : 'ov-legend is-single'}>
         {series.map(({ label, tone, weight, drawn }) => (
           <div
             key={label}
