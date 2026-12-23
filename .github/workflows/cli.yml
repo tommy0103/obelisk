@@ -40,13 +40,15 @@ jobs:
       - name: Verify CLI package and runtime contract
         run: node --experimental-test-module-mocks --test tests/cli-package.test.mjs tests/runtime-cli-envelope.test.mjs tests/runtime.test.mjs tests/codex-index.test.mjs
 
+      # One command per step: PowerShell, the default shell on Windows, reports
+      # only the last command's exit code for a multi-line run block.
+      - run: npm run build:core
+      - run: npm run build --workspace @obelisk/dsh-obelisk-plugin
+      - run: npm pack --workspace @obelisk/dsh-obelisk-plugin --dry-run --json
+      - name: Verify DSH plugin installs with npm and pnpm
+        run: npm run smoke:install --workspace @obelisk/dsh-obelisk-plugin
       - name: Verify DSH plugin package
-        run: |
-          npm run build:core
-          npm run build --workspace @obelisk/dsh-obelisk-plugin
-          npm pack --workspace @obelisk/dsh-obelisk-plugin --dry-run --json
-          npm run smoke:install --workspace @obelisk/dsh-obelisk-plugin
-          node --experimental-test-module-mocks --test tests/dsh-plugin.test.mjs tests/dsh-context-window-plugin.test.mjs
+        run: node --experimental-test-module-mocks --test tests/dsh-plugin.test.mjs tests/dsh-context-window-plugin.test.mjs
 
       - name: Verify Electron main schema asset
         run: node --test app/tests/electron-vite-schema-asset.mjs
@@ -57,10 +59,9 @@ jobs:
       - name: Verify shared persistence idempotency
         run: node --experimental-strip-types --experimental-sqlite --experimental-test-module-mocks --test tests/persist-idempotency.test.mjs tests/persist-replay-probes.test.mjs tests/persist.test.mjs tests/indexer-upsert-drift.test.mjs tests/usf.test.mjs tests/persist-usf.test.mjs
 
+      - run: npm run build --workspace @obelisk/adaptive-watcher
       - name: Verify adaptive watcher package
-        run: |
-          npm run build --workspace @obelisk/adaptive-watcher
-          node --experimental-strip-types --experimental-sqlite --experimental-test-module-mocks --test tests/adaptive-watcher.test.mjs tests/core-package-build.test.mjs tests/provider-registry.test.mjs tests/core-watch-hints.test.mjs tests/antigravity-provider.test.mjs tests/antigravity-cli-provider.test.mjs tests/app-antigravity-index.test.mjs tests/claude-parse.test.mjs tests/codex-parse.test.mjs tests/codex-discover.test.mjs tests/codex-convergence.test.mjs tests/codex-multi-root.test.mjs tests/app-codex-multi-root.test.mjs tests/provider-settings.test.mjs tests/copilot-provider.test.mjs tests/hermes-provider.test.mjs tests/opencode-provider.test.mjs tests/kimi-parse.test.mjs tests/kimi-manifest.test.mjs tests/app-kimi-index.test.mjs tests/app-indexer.test.mjs tests/app-indexer-watcher.test.mjs tests/app-indexer-service.test.mjs tests/app-main-settings.test.mjs tests/app-indexer-watcher-filter.test.mjs tests/deepseek-tree.test.mjs tests/dsbot-provider.test.mjs tests/app-provider-retention.test.mjs tests/app-zcode-index.test.mjs tests/app-devin-index.test.mjs tests/minimax-provider.test.mjs tests/index-finalize.test.mjs
+        run: node --experimental-strip-types --experimental-sqlite --experimental-test-module-mocks --test tests/adaptive-watcher.test.mjs tests/core-package-build.test.mjs tests/provider-registry.test.mjs tests/core-watch-hints.test.mjs tests/antigravity-provider.test.mjs tests/antigravity-cli-provider.test.mjs tests/app-antigravity-index.test.mjs tests/claude-parse.test.mjs tests/codex-parse.test.mjs tests/codex-discover.test.mjs tests/codex-convergence.test.mjs tests/codex-multi-root.test.mjs tests/app-codex-multi-root.test.mjs tests/provider-settings.test.mjs tests/copilot-provider.test.mjs tests/hermes-provider.test.mjs tests/opencode-provider.test.mjs tests/kimi-parse.test.mjs tests/kimi-manifest.test.mjs tests/app-kimi-index.test.mjs tests/app-indexer.test.mjs tests/app-indexer-watcher.test.mjs tests/app-indexer-service.test.mjs tests/app-main-settings.test.mjs tests/app-indexer-watcher-filter.test.mjs tests/deepseek-tree.test.mjs tests/dsbot-provider.test.mjs tests/app-provider-retention.test.mjs tests/app-zcode-index.test.mjs tests/app-devin-index.test.mjs tests/minimax-provider.test.mjs tests/index-finalize.test.mjs
 
       - name: Verify query sandbox read-only contract
         run: node --experimental-strip-types --experimental-sqlite --experimental-test-module-mocks --test tests/query.test.mjs tests/messages.test.mjs tests/contract-helper-shapes.test.mjs

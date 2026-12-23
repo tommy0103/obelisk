@@ -9,11 +9,16 @@ import { fileURLToPath } from 'node:url'
 
 const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = resolve(pluginRoot, '../..')
+// Windows cannot start npm.cmd without a shell, and a shell would split temp
+// paths that contain spaces. Run the npm that started this script through Node.
+const npmCli = process.env.npm_execpath
+if (!npmCli) {
+  throw new Error('npm_execpath is not set; run npm run smoke:install --workspace @obelisk/dsh-obelisk-plugin')
+}
 const root = mkdtempSync(join(tmpdir(), 'obelisk-dsh-install-'))
-const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 
-function run(command, args, cwd) {
-  execFileSync(command, args, {
+function runNpm(args, cwd) {
+  execFileSync(process.execPath, [npmCli, ...args], {
     cwd,
     stdio: 'inherit',
     env: { ...process.env, npm_config_cache: join(root, 'npm-cache') },
@@ -25,7 +30,7 @@ function initProject(path) {
 }
 
 try {
-  run(npm, ['pack', '--workspace', '@obelisk/dsh-obelisk-plugin', '--pack-destination', root], repoRoot)
+  runNpm(['pack', '--workspace', '@obelisk/dsh-obelisk-plugin', '--pack-destination', root], repoRoot)
   const tarball = join(root, readdirSync(root).find(file => file.endsWith('.tgz')) ?? '')
   if (!tarball.endsWith('.tgz')) throw new Error('DSH plugin pack did not produce a tarball')
 
@@ -44,8 +49,8 @@ try {
     mkdirSync(project)
     initProject(project)
   }
-  run(npm, ['install', '--ignore-scripts', '--no-audit', '--no-fund', tarball], npmProject)
-  run(npm, [
+  runNpm(['install', '--ignore-scripts', '--no-audit', '--no-fund', tarball], npmProject)
+  runNpm([
     'exec', '--yes', '--package=pnpm@11.1.2', '--',
     'pnpm', 'add', '--ignore-scripts', '--store-dir', join(root, 'pnpm-store'), tarball,
   ], pnpmProject)
