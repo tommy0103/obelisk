@@ -2436,6 +2436,8 @@ async function deviceShiftIndex(t, tag, rootSet = false) {
   };
   return {
     root, write, opened, denied, plan, apply, id,
+    owner: key => db.prepare('SELECT session_id FROM subagents WHERE agent_id=?').get(`codex:${id(key)}`)?.session_id,
+    spawns: key => db.prepare("SELECT COUNT(*) AS n FROM tool_calls WHERE session_id=? AND name='Agent'").get(`codex:${id(key)}`).n,
     title: key => db.prepare('SELECT title FROM sessions WHERE id=?').get(`codex:${id(key)}`)?.title,
     shift() { assert.deepEqual(apply().inventoryIssues, []); shifted = false; },
     texts: () => db.prepare("SELECT text FROM messages WHERE role='user' AND (text LIKE 'original-%' OR text LIKE 'modified-%') ORDER BY text")
@@ -2716,19 +2718,19 @@ test('a guardian cannot switch targets after discovery to retract a retained ses
 
 // Append the parent-side spawn event from the App indexer fixture. Codex can
 // publish it before the child has created a rollout of its own.
-function writeParentWithSpawn(s) {
-  const a = s.write('a');
-  fs.appendFileSync(a, JSON.stringify({
+function writeParentWithSpawn(s, parent = 'a') {
+  const file = s.write(parent);
+  fs.appendFileSync(file, JSON.stringify({
     timestamp: '2026-12-01T00:00:10.000Z',
     type: 'event_msg',
     payload: {
       type: 'collab_agent_spawn_end', call_id: 'call_spawn_1',
-      sender_thread_id: s.id('a'), new_thread_id: s.id('d'),
+      sender_thread_id: s.id(parent), new_thread_id: s.id('d'),
       new_agent_nickname: 'Plato', new_agent_role: 'worker',
       prompt: 'inspect app-side codex indexing', status: 'pending_init',
     },
   }) + '\n');
-  return a;
+  return file;
 }
 
 for (const mode of ['plain', 'compressed', 'pending', 'pending during parent compression']) {
@@ -2853,3 +2855,25 @@ for (const before of ['guardian', 'ordinary rollout', 'child']) {
     assert.equal(s.cursor(file), undefined);
   });
 }
+
+test('a conflicting spawn event remains visible without reassigning a retained child', async t => {
+  const s = await deviceShiftIndex(t, 'retained-spawn', true);
+  const a = writeParentWithSpawn(s);
+  const d = s.write('d', 'a');
+  s.write('c');
+  s.shift();
+  unlinkSync(a);
+  unlinkSync(d);
+  s.apply();
+  const b = writeParentWithSpawn(s, 'b');
+  s.apply(s.plan({ changedPaths: [b] }));
+  assert.equal(s.owner('d'), `codex:${s.id('a')}`);
+  assert.equal(s.spawns('b'), 1);
+  const guardian = writeGuardianAtNewPath(s, 'd');
+  for (const options of [{ changedPaths: [guardian] }, {}]) {
+    assert.equal(s.apply(s.plan(options)).incompleteProviders.has('codex'), true);
+    assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d']);
+    assert.equal(s.cursor(guardian), undefined);
+    assert.equal(s.owner('d'), `codex:${s.id('a')}`);
+  }
+});
