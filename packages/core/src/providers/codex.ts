@@ -30,6 +30,7 @@ import {
 } from '../parsing.ts';
 
 import { RetryableSourceReadError } from './source-read-error.ts';
+import { loadCodexPageInventory, projectionPathKey, readCodexPageProjections, type CodexPageInventory } from './codex-page-projection.ts';
 
 import type {
   Cursor,
@@ -1231,6 +1232,7 @@ function discoverAtRoot(
     isCensusPass = false,
     storeSuffix,
     censusTargetSessionIds,
+    pageInventory = null,
   }: {
     usesRootSet?: boolean; aliases?: readonly string[]; homeDir?: string; recoveredRoots?: ReadonlyMap<string, string>;
     retainedBareRoots?: ReadonlySet<string>;
@@ -1244,9 +1246,23 @@ function discoverAtRoot(
     isCensusPass?: boolean;
     storeSuffix?: string;
     censusTargetSessionIds?: ReadonlySet<string>;
+    pageInventory?: CodexPageInventory | null;
   } = {},
 ): IndexUnit[] {
   const [sessionsDir, archivedSessionsDir] = codexTranscriptDirs(rootDir);
+  const isProjected = (path: string) => pageInventory?.projections.has(projectionPathKey(path)) ?? false;
+  const storeForPath = (path: string) => isProjected(path) ? undefined : storeSuffix;
+  const discoverTranscripts = (directory: string, reportIssue: (issue: { path: string; error: string }) => void) => {
+    const files = discoverCodexJsonlFiles(directory, reportIssue);
+    if (pageInventory === null) return files;
+    const discoverable = files.filter(file => !pageInventory.inputs.has(projectionPathKey(file.path)));
+    if (directory === sessionsDir) {
+      for (const entry of pageInventory.projections.values()) {
+        discoverable.push({ path: entry.projection.path, source: 'codex' });
+      }
+    }
+    return discoverable;
+  };
   const indexedList = ctx.indexedSessions?.() ?? [];
   const indexedBySessionId = new Map(indexedList.map(session => [session.sessionId, session]));
   const canonical = (p: string) => normalize(p).replace(/\.zst$/, '');
@@ -1516,7 +1532,7 @@ function discoverAtRoot(
         agentRole,
         agentNickname,
         rootScope,
-        storeSuffix,
+        storeSuffix: storeForPath(filePath),
         legacyGuardian: undefined,
         indexedTitle: indexedEntry?.title,
         indexedUpdatedAt: indexedEntry?.updatedAt,
@@ -1527,7 +1543,7 @@ function discoverAtRoot(
   };
 
   const allTranscriptFiles = codexTranscriptDirs(rootDir).flatMap((transcriptDir) =>
-    discoverCodexJsonlFiles(transcriptDir, reportPass1ReadIssue),
+    discoverTranscripts(transcriptDir, reportPass1ReadIssue),
   );
   const presentDiskPaths = new Set<string>(allTranscriptFiles.map((f) => normalize(f.path)));
 
@@ -1795,7 +1811,7 @@ function discoverAtRoot(
         parentThreadId: null,
         threadRawId: rootMeta.threadRawId,
         rootScope,
-        storeSuffix,
+        storeSuffix: storeForPath(rootUnit.key),
         indexedTitle: rootMeta.indexedTitle,
         indexedUpdatedAt: rootMeta.indexedUpdatedAt,
         sessionIndexChanged: Boolean(rootMeta.sessionIndexChanged),
@@ -1833,7 +1849,8 @@ function discoverAtRoot(
   ): IndexUnit[] => {
     const candidates: IndexUnit[] = [];
     for (const transcriptDir of codexTranscriptDirs(rootDir)) {
-      for (const file of discoverCodexJsonlFiles(transcriptDir, reportIssue)) {
+      for (const file of discoverTranscripts(transcriptDir, reportIssue)) {
+        const storeSuffix = storeForPath(file.path);
         const cached = pass1Evaluated.get(file.path);
         if (cached !== undefined) {
           if (cached.unit !== null) {
@@ -1985,10 +2002,13 @@ function discoverAtRoot(
       }
     }
     const normFilePath = normalize(file.path);
+    const projected = isProjected(file.path);
+    const memberStoreSuffix = storeForPath(file.path);
+    const memberRoot = projected ? deriveCodexRootFromSessionPath(file.path) ?? rootDir : rootDir;
     const fileChanged = changedFiles.has(normFilePath);
     const scopeMigration = forcedMigrationPaths.has(canonical(file.path)) || historicalAliasesByPath.has(canonical(file.path));
     const needsTreeUpgrade = rootsNeedingTreeUpgrade.has(normFilePath);
-    if (!fullInventory && !sessionIndexChanged && !fileChanged && !scopeMigration && !needsTreeUpgrade
+    if (!fullInventory && !projected && !sessionIndexChanged && !fileChanged && !scopeMigration && !needsTreeUpgrade
       && unmigratedSessionsInRoot.length === 0) {
       const cursor = effectiveLastCursor(file.path);
       const meta = decodeCodexZstMeta(cursor);
@@ -2240,7 +2260,7 @@ function discoverAtRoot(
           indexedSessionId ?? (immediateSessionId || null),
           priorExpectedScope,
           {
-            rootDir,
+            rootDir: memberRoot,
             allowDeviceShift: memberAllowDeviceShift,
             rolloutInfo: { guardian, meta },
           },
@@ -2254,7 +2274,7 @@ function discoverAtRoot(
             inode: continuity.stat.inoExact,
             birthtimeNs: continuity.stat.birthtimeNsExact,
             priorCursor,
-            rootDir,
+            rootDir: memberRoot,
             expectedSessionId: indexedSessionId ?? (immediateSessionId || null),
             expectedRootScope: priorExpectedScope,
           };
@@ -2301,7 +2321,7 @@ function discoverAtRoot(
         scopeMigration,
         needsTreeUpgrade,
         rootScope,
-        storeSuffix,
+        storeSuffix: memberStoreSuffix,
         ...(verifiedDeviceShift ? { verifiedDeviceShift: true, verifiedContinuity } : {}),
         legacyGuardian,
         indexedTitle: indexed?.title,
@@ -6769,18 +6789,27 @@ function codexThreadBelongsToRootSession(
 function rawCodex(
   rootEntries: readonly CodexRootEntry[],
   input: RawLookup,
+  projections: ReturnType<typeof readCodexPageProjections>,
 ): RawRecord | null {
   const parsed = parseCodexMessageUuid(input.messageUuid);
   if (parsed === null) return null;
   const sessionPath = typeof input.session?.jsonl_path === 'string' ? input.session.jsonl_path : null;
-  const derivedRoot = sessionPath === null ? null : deriveCodexRootFromSessionPath(sessionPath);
+  const sourceRoot = sessionPath === null ? null : (input.agentId === null ? null : projections.find(entry =>
+    projectionPathKey(entry.projection.path) === projectionPathKey(sessionPath))?.sourceRoot)
+    ?? deriveCodexRootFromSessionPath(sessionPath);
+  const projectedChild = input.agentId !== null && sourceRoot !== null && parsed.rootScope === null
+    ? projections.find(entry => entry.threadId === parsed.threadRawId
+      && projectionPathKey(entry.sourceRoot) === projectionPathKey(sourceRoot))?.projection.path ?? null : null;
+  const derivedRoot = projectedChild === null ? sourceRoot : deriveCodexRootFromSessionPath(projectedChild);
   const physicalRoot = derivedRoot === null ? null : tryRealpath(derivedRoot);
   const rootTree = extractCodexTreeState(input.cursor ?? null);
   let resolvedPath: string | null = null;
   if (input.agentId === null && sessionPath !== null) {
     resolvedPath = existingCodexRepresentation(sessionPath);
   } else {
-    if (rootTree !== null) {
+    if (projectedChild !== null) {
+      resolvedPath = projectedChild;
+    } else if (rootTree !== null) {
       for (const [mp, mCur] of Object.entries(rootTree.treeMembers)) {
         const info = extractCachedCodexMemberInfo(mp, mCur);
         if (info?.rawId === parsed.threadRawId) {
@@ -6790,7 +6819,7 @@ function rawCodex(
       }
     }
     if (resolvedPath === null) {
-      resolvedPath = (derivedRoot === null ? rootEntries.filter(entry => entry.rootScope === parsed.rootScope).map(entry => entry.rootDir) : [derivedRoot])
+      resolvedPath = (sourceRoot === null ? rootEntries.filter(entry => entry.rootScope === parsed.rootScope).map(entry => entry.rootDir) : [sourceRoot])
         .map(root => findCodexFile(root, parsed.threadRawId)).find(path => path !== null) ?? null;
     }
   }
@@ -6812,7 +6841,8 @@ function rawCodex(
     const liveRootStat = rootInspected.status === 'ok' && rootInspected.stat.isDirectory() && usableSourceIdentity(rootInspected.stat)
       ? rootInspected.stat
       : null;
-    const parentStoreParsed = parseCodexStore(input.cursor ?? null);
+    // A projected child has its own materialized source and checkpoint.
+    const parentStoreParsed = parseCodexStore(projectedChild === null ? input.cursor ?? null : null);
     if (parentStoreParsed.status === 'invalid') return null;
     const store = parentStoreParsed.status === 'valid' ? parentStoreParsed.store : null;
     const parentStoreContinuity = store === null ? null : codexDirectoryContinuity(store, liveRootStat);
@@ -7295,6 +7325,8 @@ export function createCodexProvider({
         },
       };
       let entries = resolvedRootEntries();
+      const pageInventory = !usesRootSet && entries.length === 1 && entries[0].rootScope === null
+        ? loadCodexPageInventory(readCodexPageProjections(homeDir), entries[0].rootDir, ctx) : null;
       const configuredAliasKeys = new Set(entries.flatMap(entry => entry.aliases.map(codexPathKey)));
       const defaultRoot = lexicalCodexRoot(join(homeDir, '.codex'));
       const entryStatuses = new Map(entries.map(entry => [codexPathKey(entry.rootDir), checkDirStatus(entry.rootDir)]));
@@ -7318,7 +7350,10 @@ export function createCodexProvider({
           return ek === rk || ek === ck;
         });
       };
-      const prior = (ctx.indexedSessions?.() ?? []).map(session => {
+      const prior = (ctx.indexedSessions?.() ?? []).filter(session => {
+        const projected = pageInventory?.projections.get(projectionPathKey(session.jsonlPath));
+        return projected === undefined || `codex:${projected.threadId}` !== session.sessionId;
+      }).map(session => {
         const cursor = ctx.previousCursor?.(session.jsonlPath) ?? ctx.lastCursor(session.jsonlPath);
         const storeParsed = parseCodexStore(cursor);
         const store = storeParsed.status === 'valid' ? storeParsed.store : null;
@@ -7783,6 +7818,7 @@ export function createCodexProvider({
           quarantinedSessionIds: quarantinedSessionsByRoot.get(entryKey) ?? new Set<string>(),
           isCensusPass,
           censusTargetSessionIds,
+          pageInventory: entry.rootScope === null ? pageInventory : null,
           storeSuffix: codexStoreSuffix(
             identity,
             [...aliases],
@@ -7987,7 +8023,7 @@ export function createCodexProvider({
       rememberRootTreeCursor(unit.key, withStore);
       return withStore;
     },
-    raw: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => rawCodex(resolvedRootEntries(), input)),
+    raw: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => rawCodex(resolvedRootEntries(), input, usesRootSet ? [] : readCodexPageProjections(homeDir))),
   };
 }
 
