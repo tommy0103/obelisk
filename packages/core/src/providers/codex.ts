@@ -956,6 +956,7 @@ function verifyCodexMemberContinuity(
 
 interface CodexArchiveProof {
   stat: CodexStats;
+  coversHistory: boolean;
   info: ReturnType<typeof readCodexRolloutInfo> & { meta: Record<string, unknown> };
 }
 
@@ -990,7 +991,11 @@ function verifyCodexArchive(plainPath: string, cursor: string, rootDir: string):
       || info.guardian !== null || !info.meta || codexRawId(info.meta.id) !== prior.threadRawId
       || codexParentThreadId(info.meta) !== codexParentThreadId(prior.meta)) return null;
     // Avoid retaining the full header (instructions, tools, etc.) per archive.
-    return { stat, info: { guardian: null, meta: checkpointMeta(info.meta) } };
+    // A cooperative append can commit lines beyond the last fingerprint.
+    // That prefix still identifies the directory, but cannot authorize the
+    // archive to replace any of those later lines.
+    const coversHistory = priorSourceSize >= Math.max(prior.size, prior.completeLineOffset ?? 0);
+    return { stat, coversHistory, info: { guardian: null, meta: checkpointMeta(info.meta) } };
   } catch {
     // An archive that cannot be read cannot vouch for the store or the session.
     return null;
@@ -1063,6 +1068,7 @@ function discoverAtRoot(
     confirmedGuardians = new Map<string, { sessionId: string; mtime: number }>(),
     verifiedStoreIdentities = new Set<string>(),
     checkArchive = verifyCodexArchive,
+    shiftedOwners = new Map<string, string>(),
     dirContinuity = 'exact',
     allowLegacyDeviceShift = false,
     quarantinedSessionIds: initialQuarantinedSessionIds = new Set<string>(),
@@ -1075,6 +1081,7 @@ function discoverAtRoot(
     confirmedGuardians?: ReadonlyMap<string, { sessionId: string; mtime: number }>;
     verifiedStoreIdentities?: ReadonlySet<string>;
     checkArchive?: typeof verifyCodexArchive;
+    shiftedOwners?: ReadonlyMap<string, string>;
     dirContinuity?: 'exact' | 'device-shifted' | 'mismatch';
     allowLegacyDeviceShift?: boolean;
     quarantinedSessionIds?: ReadonlySet<string>;
@@ -1448,15 +1455,6 @@ function discoverAtRoot(
   // A shift can change every member's unit key. Widen the census while
   // keeping watcher hints (notably session_index.jsonl title invalidations).
   const fullInventory = ctx.changedPaths === undefined || dirContinuity === 'device-shifted';
-  const shiftedOwners = new Map<string, string>();
-  if (dirContinuity === 'device-shifted') {
-    for (const session of indexedList) {
-      const source = deriveCodexRootFromSessionPath(session.jsonlPath);
-      if (source === null || codexPathKey(source) !== codexPathKey(rootDir)) continue;
-      shiftedOwners.set(session.sessionId, session.sessionId);
-      for (const member of session.memberSessionIds ?? []) shiftedOwners.set(member, session.sessionId);
-    }
-  }
   const verifiedShiftPaths = new Set<string>();
   const unchangedInventory: { path: string; cursor: Cursor }[] = [];
   const openedPaths = new Set<string>();
@@ -1503,9 +1501,12 @@ function discoverAtRoot(
               ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
             const proof = checkArchive(plain, previous, rootDir);
             const priorOwner = prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, prior.rootScope);
-            if (!proof || !owner || (indexedByPath.has(plain) && owner !== priorOwner) || !storeMatchesRoot(parsed.store)) {
+            if (!proof?.coversHistory || !owner || (indexedByPath.has(plain) && owner !== priorOwner)
+              || !storeMatchesRoot(parsed.store)) {
               quarantineSession(owner ? [owner] : [], {
-                path: file.path, error: 'Codex archive no longer matches its historical rollout',
+                path: file.path, error: proof && !proof.coversHistory
+                  ? 'Codex archive fingerprint does not cover all indexed lines'
+                  : 'Codex archive no longer matches its historical rollout',
               });
               pass1Evaluated.set(file.path, { unit: null, readFailed: true });
               return [];
@@ -4139,7 +4140,7 @@ export function createCodexProvider({
       }
       const matchedStores = new Map<string, StoreMatch>();
       const verifiedStoreIdentitiesByRoot = new Map<string, Set<string>>();
-      const hasShiftedStoreByRoot = new Set<string>();
+      const shiftedOwnersByRoot = new Map<string, Map<string, string>>();
       // Visit each store once, including groups with no successful witness.
       for (const [storeKey, items] of itemsByStoreKey) {
         const match = matchStoreToEntry(items[0]!.store!, items);
@@ -4149,7 +4150,16 @@ export function createCodexProvider({
         const set = verifiedStoreIdentitiesByRoot.get(rootKey) ?? new Set<string>();
         set.add(storeKey);
         verifiedStoreIdentitiesByRoot.set(rootKey, set);
-        if (match.continuity === 'device-shifted') hasShiftedStoreByRoot.add(rootKey);
+        if (match.continuity === 'device-shifted') {
+          // Settled siblings under the same directory keep their normal
+          // compression and replacement rules.
+          const owners = shiftedOwnersByRoot.get(rootKey) ?? new Map<string, string>();
+          for (const { session } of items) {
+            owners.set(session.sessionId, session.sessionId);
+            for (const member of session.memberSessionIds ?? []) owners.set(member, session.sessionId);
+          }
+          shiftedOwnersByRoot.set(rootKey, owners);
+        }
       }
       const prunedAliasesByIdentity = new Map<string, Set<string>>();
       if (ctx.force === true) {
@@ -4479,7 +4489,7 @@ export function createCodexProvider({
           ...(identity == null ? [] : [...aliasesByIdentity.get(identity) ?? []].filter(alias => !pruned?.has(codexPathKey(alias)))),
         ]);
         const verifiedStoreIdentities = verifiedStoreIdentitiesByRoot.get(entryKey) ?? new Set<string>();
-        const entryDirContinuity = hasShiftedStoreByRoot.has(entryKey) || confirmedLegacyShiftedRoots.has(entryKey)
+        const entryDirContinuity = shiftedOwnersByRoot.has(entryKey) || confirmedLegacyShiftedRoots.has(entryKey)
           ? 'device-shifted'
           : 'exact';
         const allowLegacyDeviceShift = confirmedStoreRoots.has(entryKey) || confirmedLegacyShiftedRoots.has(entryKey);
@@ -4493,6 +4503,7 @@ export function createCodexProvider({
           confirmedGuardians,
           verifiedStoreIdentities,
           checkArchive,
+          shiftedOwners: shiftedOwnersByRoot.get(entryKey),
           dirContinuity: entryDirContinuity,
           allowLegacyDeviceShift,
           quarantinedSessionIds: quarantinedSessionsByRoot.get(entryKey) ?? new Set<string>(),

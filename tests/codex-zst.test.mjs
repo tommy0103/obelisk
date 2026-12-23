@@ -2612,3 +2612,51 @@ test('a moved child with no proof cannot replace the original family during devi
     assert.equal(s.cursor(a), old);
   }
 });
+
+function appendRecordedPrompt(path, prompt) {
+  const lines = readFileSync(path, 'utf8').split('\n').slice(5, 7);
+  fs.appendFileSync(path, lines.map(line => line.replaceAll(/original-\w/g, prompt)).join('\n') + '\n');
+}
+
+for (const damage of ['truncated', 'rewritten']) {
+  test(`a partial fingerprint witnesses the directory but cannot publish a ${damage} cooperative tail`, async t => {
+    const s = await deviceShiftIndex(t, `tail-${damage}`);
+    const a = s.write('a');
+    s.apply();
+    const initial = readFileSync(a);
+    appendRecordedPrompt(a, 'original-tail');
+    s.apply(s.plan({ readMode: 'normal' }));
+    s.shift();
+    const old = s.cursor(a);
+    assert.deepEqual(s.texts(), ['original-a', 'original-tail']);
+    const bytes = damage === 'truncated' ? initial
+      : readFileSync(a, 'utf8').replaceAll('original-tail', 'modified-tail');
+    writeFileSync(`${a}.zst`, zstdCompressSync(bytes));
+    unlinkSync(a);
+    const b = s.write('b');
+    for (const options of [{ changedPaths: [b] }, {}]) {
+      const plan = s.apply(s.plan(options));
+      assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-tail']);
+      assert.equal(plan.incompleteProviders.has('codex'), true);
+      assert.equal(s.cursor(a), old);
+    }
+  });
+}
+
+test('a settled sibling can still switch to an archive while another family is awaiting recovery', async t => {
+  const s = await deviceShiftIndex(t, 'settled-archive');
+  s.write('a');
+  const child = s.write('d', 'a');
+  const c = s.write('c');
+  s.shift();
+  unlinkSync(child);
+  assert.equal(s.apply().incompleteProviders.has('codex'), true);
+  appendRecordedPrompt(c, 'original-later');
+  compressAfterShift(c);
+  const b = s.write('b');
+  for (const options of [{ changedPaths: [`${c}.zst`, b] }, {}]) {
+    assert.equal(s.apply(s.plan(options)).incompleteProviders.has('codex'), true);
+    assert.equal(s.path('c'), `${c}.zst`);
+    assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d', 'original-later']);
+  }
+});
