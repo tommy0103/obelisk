@@ -1445,6 +1445,18 @@ function discoverAtRoot(
   }
   const pass1Evaluated = new Map<string, { unit: IndexUnit | null; readFailed: boolean }>();
   let opaqueIdentityIncomplete = false;
+  // A shift can change every member's unit key. Widen the census while
+  // keeping watcher hints (notably session_index.jsonl title invalidations).
+  const fullInventory = ctx.changedPaths === undefined || dirContinuity === 'device-shifted';
+  const shiftedOwners = new Map<string, string>();
+  if (dirContinuity === 'device-shifted') {
+    for (const session of indexedList) {
+      const source = deriveCodexRootFromSessionPath(session.jsonlPath);
+      if (source === null || codexPathKey(source) !== codexPathKey(rootDir)) continue;
+      shiftedOwners.set(session.sessionId, session.sessionId);
+      for (const member of session.memberSessionIds ?? []) shiftedOwners.set(member, session.sessionId);
+    }
+  }
   const verifiedShiftPaths = new Set<string>();
   const unchangedInventory: { path: string; cursor: Cursor }[] = [];
   const openedPaths = new Set<string>();
@@ -1460,7 +1472,7 @@ function discoverAtRoot(
       }
       const fileChanged = changedFiles.has(normalize(file.path));
       const scopeMigration = forcedMigrationPaths.has(canonical(file.path)) || historicalAliasesByPath.has(canonical(file.path));
-      if (ctx.changedPaths !== undefined && !sessionIndexChanged && !fileChanged && !scopeMigration
+      if (!fullInventory && !sessionIndexChanged && !fileChanged && !scopeMigration
         && unmigratedSessionsInRoot.length === 0) {
         const cursor = ctx.lastCursor(file.path);
         const meta = decodeCodexZstMeta(cursor);
@@ -1490,7 +1502,8 @@ function discoverAtRoot(
             const owner = indexedByPath.get(plain)
               ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
             const proof = checkArchive(plain, previous, rootDir);
-            if (!proof || !owner || !storeMatchesRoot(parsed.store)) {
+            const priorOwner = prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, prior.rootScope);
+            if (!proof || !owner || (indexedByPath.has(plain) && owner !== priorOwner) || !storeMatchesRoot(parsed.store)) {
               quarantineSession(owner ? [owner] : [], {
                 path: file.path, error: 'Codex archive no longer matches its historical rollout',
               });
@@ -1512,7 +1525,7 @@ function discoverAtRoot(
       if (unchangedSource && !identityOnly && !scopeMigration && !sessionIndexChanged && !fileChanged && indexedSessionId !== undefined
         && storeSuffix !== undefined && cursorStoreStatus === 'absent'
         && cursorIdentifiesCodexFile(cursor, file.path, { unshared: true })) {
-        if (!isCensusPass && ctx.changedPaths === undefined) unchangedInventory.push({ path: file.path, cursor });
+        if (!isCensusPass && fullInventory) unchangedInventory.push({ path: file.path, cursor });
         return [{ key: file.path, sessionId: indexedSessionId, meta: { rootScope, storeSuffix, storeOnly: true } }];
       }
       // A session-index-only refresh must update the aggregate, but a
@@ -1546,7 +1559,10 @@ function discoverAtRoot(
         if (isCodexCompressedPath(file.path)) {
           const zstMeta = decodeCodexZstMeta(cursor);
           if (zstMeta !== null) {
-            if (zstMeta.kind !== 'root') return [];
+            if (zstMeta.kind !== 'root') {
+              if (fullInventory && zstMeta.kind === 'child') unchangedInventory.push({ path: file.path, cursor });
+              return [];
+            }
             const indexed = sessionIndex.get(zstMeta.threadRawId);
             return [{
               key: file.path,
@@ -1570,7 +1586,7 @@ function discoverAtRoot(
       // guardian session rows; the v3 marker bump forces one full replay that
       // retracts them.
       if (!sessionIndexChanged && !fileChanged && !scopeMigration && unchangedSource && unchangedStore && !identityOnly) {
-        if (!isCensusPass && ctx.changedPaths === undefined) unchangedInventory.push({ path: file.path, cursor });
+        if (!isCensusPass && fullInventory) unchangedInventory.push({ path: file.path, cursor });
         return [];
       }
       const priorDecoded = priorCursor === null ? null : decodeCodexCursor(priorCursor);
@@ -1617,6 +1633,7 @@ function discoverAtRoot(
       const indexed = rawId ? sessionIndex.get(rawId) : undefined;
       const legacyGuardian = guardian !== null && rootScope !== null ? confirmedGuardians.get(file.path) : undefined;
       const unitSessionId = guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '';
+      let exactMember = unchangedSource;
       let verifiedDeviceShift = false;
       let verifiedContinuity: CodexVerifiedContinuityToken | undefined;
       if (archiveProof && archiveCursor) {
@@ -1663,6 +1680,7 @@ function discoverAtRoot(
               rolloutInfo: { guardian, meta },
             },
           );
+          exactMember = continuity.status === 'exact';
           if (continuity.status === 'device-shifted') {
             verifiedDeviceShift = true;
             verifiedShiftPaths.add(file.path);
@@ -1694,6 +1712,17 @@ function discoverAtRoot(
               return [];
             }
           }
+        }
+      }
+      // A file at a new path can claim a known child's ID even when its
+      // original disappeared. Require evidence for the member and its owner.
+      if (shiftedOwners.size > 0 && !scopeMigration) {
+        const owner = shiftedOwners.get(codexDbId(rawId, rootScope) ?? '');
+        if (owner && (owner !== unitSessionId || (!exactMember && !verifiedDeviceShift))) {
+          quarantineSession([owner, unitSessionId], {
+            path: file.path, error: 'Codex rollout cannot verify its previous contribution',
+          });
+          return [];
         }
       }
       return [{
@@ -1800,7 +1829,7 @@ function discoverAtRoot(
         const meta = unit.meta as { parentThreadId?: string | null; storeOnly?: boolean };
         return !meta.storeOnly && meta.parentThreadId ? [{ sessionId: unit.sessionId, parentId: meta.parentThreadId }] : [];
       }),
-      ...(ctx.changedPaths === undefined && (dirContinuity === 'device-shifted' || verifiedShiftPaths.size > 0)
+      ...(fullInventory && (dirContinuity === 'device-shifted' || verifiedShiftPaths.size > 0)
         ? [...unchangedMembersBySession.entries()].flatMap(([sessionId, entries]) =>
           entries.filter(e => e.parentId !== null).map(e => ({ sessionId, parentId: e.parentId })))
         : []),
@@ -1817,7 +1846,7 @@ function discoverAtRoot(
       }
     }
     // Missing or unreadable historical child after device shift when full root is scanned: retain family.
-    if (ctx.changedPaths === undefined && (dirContinuity === 'device-shifted' || verifiedShiftPaths.size > 0)) {
+    if (fullInventory && (dirContinuity === 'device-shifted' || verifiedShiftPaths.size > 0)) {
       for (const path of unchangedOpaquePaths) {
         try {
           const info = readCodexRolloutInfo(path);
@@ -4455,12 +4484,7 @@ export function createCodexProvider({
           : 'exact';
         const allowLegacyDeviceShift = confirmedStoreRoots.has(entryKey) || confirmedLegacyShiftedRoots.has(entryKey);
         const entryStat = knownEntryStats.get(entryKey) ?? null;
-        // A shift can change every member's unit key. A watcher hint for a
-        // single path cannot certify the contributors to a family snapshot.
-        const context = entryDirContinuity === 'device-shifted' && discoveryContext.changedPaths !== undefined
-          ? { ...discoveryContext, changedPaths: undefined }
-          : discoveryContext;
-        return discoverAtRoot(entry.rootDir, entry.rootScope, context, {
+        return discoverAtRoot(entry.rootDir, entry.rootScope, discoveryContext, {
           usesRootSet,
           aliases: entry.aliases,
           homeDir,

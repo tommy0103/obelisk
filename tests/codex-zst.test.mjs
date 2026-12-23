@@ -2435,7 +2435,8 @@ async function deviceShiftIndex(t, tag, rootSet = false) {
     }
   };
   return {
-    root, write, opened, denied, plan, apply,
+    root, write, opened, denied, plan, apply, id,
+    title: key => db.prepare('SELECT title FROM sessions WHERE id=?').get(`codex:${id(key)}`)?.title,
     shift() { assert.deepEqual(apply().inventoryIssues, []); shifted = false; },
     texts: () => db.prepare("SELECT text FROM messages WHERE role='user' AND (text LIKE 'original-%' OR text LIKE 'modified-%') ORDER BY text")
       .all().map(row => row.text),
@@ -2574,4 +2575,40 @@ test('a new directory with the same path and matching archived bytes still block
   assert.equal(plan.incompleteProviders.has('codex'), true);
   assert.equal(plan.items.length, 0);
   assert.deepEqual(s.texts(), ['original-a']);
+});
+
+test('session index title changes still reach a settled sibling during device recovery', async t => {
+  const s = await deviceShiftIndex(t, 'title');
+  s.write('a');
+  const child = s.write('d', 'a');
+  s.write('c');
+  s.shift();
+  unlinkSync(child);
+  assert.equal(s.apply().incompleteProviders.has('codex'), true);
+  const index = join(s.root, 'session_index.jsonl');
+  writeFileSync(index, JSON.stringify({ id: s.id('c'), thread_name: 'Updated title' }) + '\n');
+  s.apply(s.plan({ changedPaths: [index] }));
+  assert.equal(s.title('c'), 'Updated title');
+  assert.deepEqual(s.texts(), ['original-a', 'original-c', 'original-d']);
+});
+
+test('a moved child with no proof cannot replace the original family during device recovery', async t => {
+  const s = await deviceShiftIndex(t, 'moved-child');
+  const a = s.write('a');
+  const child = s.write('d', 'a');
+  s.write('c');
+  s.shift();
+  const old = s.cursor(a);
+  compressAfterShift(a);
+  compressAfterShift(child, true);
+  const archiveDir = join(s.root, 'archived_sessions');
+  mkdirSync(archiveDir);
+  fs.renameSync(`${child}.zst`, join(archiveDir, 'rollout-moved.jsonl.zst'));
+  const b = s.write('b');
+  for (const options of [{ changedPaths: [b] }, {}]) {
+    const plan = s.apply(s.plan(options));
+    assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d']);
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(s.cursor(a), old);
+  }
 });
