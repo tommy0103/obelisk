@@ -315,16 +315,56 @@ function nonNegSafeInt(value: unknown): number | undefined {
   return undefined;
 }
 
-function sanitizeUsage(value: unknown): UsfUsage | undefined {
+function sanitizeUsage(value: unknown, warnings?: string[]): UsfUsage | undefined {
   if (!isPlainObject(value)) return undefined;
-  const input = nonNegSafeInt(value.input ?? value.prompt_tokens);
-  const cached = nonNegSafeInt(value.cached ?? value.cached_tokens);
-  const output = nonNegSafeInt(value.output ?? value.completion_tokens);
-  if (input === undefined && cached === undefined && output === undefined) return undefined;
+  const promptDetails = isPlainObject(value.prompt_tokens_details)
+    ? value.prompt_tokens_details
+    : isPlainObject(value.input_tokens_details)
+      ? value.input_tokens_details
+      : undefined;
+  const completionDetails = isPlainObject(value.completion_tokens_details)
+    ? value.completion_tokens_details
+    : isPlainObject(value.output_tokens_details)
+      ? value.output_tokens_details
+      : undefined;
+
+  let input = nonNegSafeInt(value.input ?? value.prompt_tokens ?? value.input_tokens);
+  const cached = nonNegSafeInt(
+    value.cached
+      ?? value.cached_tokens
+      ?? value.cache_read_input_tokens
+      ?? promptDetails?.cached_tokens,
+  );
+  let output = nonNegSafeInt(value.output ?? value.completion_tokens ?? value.output_tokens);
+  const reasoning = nonNegSafeInt(
+    value.reasoning
+      ?? value.reasoning_tokens
+      ?? value.reasoning_output_tokens
+      ?? value.thinking_tokens
+      ?? completionDetails?.reasoning_tokens
+      ?? completionDetails?.thinking_tokens,
+  );
+
+  if (input === undefined && cached === undefined && output === undefined && reasoning === undefined) {
+    return undefined;
+  }
+  if (input !== undefined && cached !== undefined && cached > input) {
+    warnings?.push(
+      `Normalized split input usage (input=${input} + cached=${cached} -> input=${input + cached}) to satisfy USF subset invariant`,
+    );
+    input += cached;
+  }
+  if (output !== undefined && reasoning !== undefined && reasoning > output) {
+    warnings?.push(
+      `Normalized split output usage (output=${output} + reasoning=${reasoning} -> output=${output + reasoning}) to satisfy USF subset invariant`,
+    );
+    output += reasoning;
+  }
   return {
     ...(input !== undefined ? { input } : {}),
     ...(cached !== undefined ? { cached } : {}),
     ...(output !== undefined ? { output } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
   };
 }
 
@@ -696,6 +736,8 @@ function buildAtifTrajectoryFromItems(params: {
   let hasCachedTokens = false;
   let totalCompletionTokens = 0;
   let hasCompletionTokens = false;
+  let totalReasoningTokens = 0;
+  let hasReasoningTokens = false;
 
   const exportAgentRun = (agentRun: UsfAgentRun): string | null => {
     const trajId = allocateUniqueId(agentRun.id, params.usedTrajectoryIds, 'subagent');
@@ -881,11 +923,22 @@ function buildAtifTrajectoryFromItems(params: {
             totalCompletionTokens += item.usage.output;
             hasCompletionTokens = true;
           }
-          metrics = {
-            ...(item.usage.input !== undefined ? { prompt_tokens: item.usage.input } : {}),
-            ...(item.usage.cached !== undefined ? { cached_tokens: item.usage.cached } : {}),
-            ...(item.usage.output !== undefined ? { completion_tokens: item.usage.output } : {}),
-          };
+          if (item.usage.reasoning !== undefined) {
+            totalReasoningTokens += item.usage.reasoning;
+            hasReasoningTokens = true;
+            baseExtra.reasoning_tokens = item.usage.reasoning;
+          }
+          if (
+            item.usage.input !== undefined
+            || item.usage.cached !== undefined
+            || item.usage.output !== undefined
+          ) {
+            metrics = {
+              ...(item.usage.input !== undefined ? { prompt_tokens: item.usage.input } : {}),
+              ...(item.usage.cached !== undefined ? { cached_tokens: item.usage.cached } : {}),
+              ...(item.usage.output !== undefined ? { completion_tokens: item.usage.output } : {}),
+            };
+          }
         }
 
         steps.push({
@@ -995,6 +1048,11 @@ function buildAtifTrajectoryFromItems(params: {
   const allItems = params.turns.flatMap((t) => t.items);
   const primaryModel = params.explicitModel ?? firstAssistantModel(allItems);
 
+  const mergedRootExtra: Record<string, unknown> = {
+    ...(params.rootExtra ?? {}),
+    ...(hasReasoningTokens ? { total_reasoning_tokens: totalReasoningTokens } : {}),
+  };
+
   return {
     schema_version: 'ATIF-v1.8',
     session_id: params.sessionId,
@@ -1014,7 +1072,7 @@ function buildAtifTrajectoryFromItems(params: {
       ...(hasCompletionTokens ? { total_completion_tokens: totalCompletionTokens } : {}),
       total_steps: steps.length,
     },
-    ...(params.rootExtra && Object.keys(params.rootExtra).length > 0 ? { extra: params.rootExtra } : {}),
+    ...(Object.keys(mergedRootExtra).length > 0 ? { extra: mergedRootExtra } : {}),
   };
 }
 
@@ -1058,16 +1116,21 @@ const KNOWN_ATIF_AGENT_KEYS = new Set(['name', 'version', 'model_name', 'extra']
 const KNOWN_ATIF_FINAL_METRICS_KEYS = new Set([
   'total_prompt_tokens', 'total_completion_tokens', 'total_cached_tokens', 'total_steps',
 ]);
-const KNOWN_ATIF_ROOT_EXTRA_KEYS = new Set(['title', 'started_by', 'workspace', 'origin', 'usf_agent_run']);
+const KNOWN_ATIF_ROOT_EXTRA_KEYS = new Set([
+  'title', 'started_by', 'workspace', 'origin', 'usf_agent_run', 'total_reasoning_tokens',
+]);
 const KNOWN_ATIF_STEP_KEYS = new Set([
   'step_id', 'timestamp', 'source', 'model_name', 'message', 'reasoning_content',
   'tool_calls', 'observation', 'metrics', 'extra',
 ]);
-const KNOWN_ATIF_STEP_METRICS_KEYS = new Set(['prompt_tokens', 'cached_tokens', 'completion_tokens']);
+const KNOWN_ATIF_STEP_METRICS_KEYS = new Set([
+  'prompt_tokens', 'cached_tokens', 'completion_tokens', 'reasoning_tokens',
+]);
 const KNOWN_ATIF_STEP_EXTRA_KEYS = new Set([
   'item_id', 'turn', 'usf_state', 'parent', 'usf_cwd', 'skill', 'tool_meta',
   'tool_results', 'workflows', 'empty_subagents', 'run_order', 'system_kind',
   'meta', 'model', 'usage', 'context_management', 'orphan_result', 'detached_run',
+  'reasoning_tokens',
 ]);
 
 function restoreEmptyAgentMeta(raw: unknown): UsfAgentRun {
@@ -1401,7 +1464,7 @@ function parseAtifTrajectoryItems(
     // 3. Summary step
     if (isPlainObject(extra.context_management) && extra.context_management.type === 'summary') {
       const cm = extra.context_management;
-      const usage = sanitizeUsage(cm.usage);
+      const usage = sanitizeUsage(cm.usage, warnings);
       const sumItem: UsfSummaryItem = {
         type: 'summary',
         id: itemId,
@@ -1444,7 +1507,7 @@ function parseAtifTrajectoryItems(
       const sysKind: UsfSystemKind = (USF_SYSTEM_KINDS as readonly unknown[]).includes(rawKind)
         ? (rawKind as UsfSystemKind)
         : 'context';
-      const usage = sanitizeUsage(extra.usage);
+      const usage = sanitizeUsage(extra.usage, warnings);
       const sysItem: UsfSystemItem = {
         type: 'system',
         id: itemId,
@@ -1607,7 +1670,15 @@ function parseAtifTrajectoryItems(
         }
       }
 
-      const usage = sanitizeUsage(rawStep.metrics);
+      const rawStepUsageSource = isPlainObject(rawStep.metrics) || extra.reasoning_tokens !== undefined
+        ? {
+            ...(isPlainObject(rawStep.metrics) ? rawStep.metrics : {}),
+            ...(extra.reasoning_tokens !== undefined && (!isPlainObject(rawStep.metrics) || rawStep.metrics.reasoning_tokens === undefined)
+              ? { reasoning_tokens: extra.reasoning_tokens }
+              : {}),
+          }
+        : undefined;
+      const usage = sanitizeUsage(rawStepUsageSource, warnings);
       const model = typeof rawStep.model_name === 'string' && rawStep.model_name ? rawStep.model_name : undefined;
       const content: string | readonly UsfAssistantPart[] = hasComplexParts
         ? (parts.length > 0 ? parts : '')
@@ -2198,7 +2269,7 @@ function stsMessagesToUsfItems(
         parts.push(partObj);
       }
 
-      const usage = sanitizeUsage(m.usage);
+      const usage = sanitizeUsage(m.usage, warnings);
       const asstContent: string | readonly UsfAssistantPart[] =
         reasoning.length > 0 || rawToolCalls.length > 0
           ? (parts.length > 0 ? parts : '')
@@ -2241,7 +2312,7 @@ function stsMessagesToUsfItems(
       }
     } else if (role === 'system') {
       const nameStr = typeof m.name === 'string' ? m.name : '';
-      const usage = sanitizeUsage(m.usage);
+      const usage = sanitizeUsage(m.usage, warnings);
       if (meta.itemType === 'summary' || nameStr.startsWith('summary:')) {
         const sumKind = typeof meta.summaryKind === 'string' && meta.summaryKind
           ? meta.summaryKind

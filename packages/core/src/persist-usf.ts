@@ -404,9 +404,21 @@ function inputTokensOf(usage: UsfUsage | undefined): number | null {
   return null;
 }
 
+function cachedTokensOf(usage: UsfUsage | undefined): number | null {
+  if (!usage || typeof usage.cached !== 'number') return null;
+  return usage.cached;
+}
+
 function outputTokensOf(usage: UsfUsage | undefined): number | null {
-  if (!usage || typeof usage.output !== 'number') return null;
-  return usage.output;
+  if (!usage) return null;
+  if (typeof usage.output === 'number') return usage.output;
+  if (typeof usage.reasoning === 'number') return usage.reasoning;
+  return null;
+}
+
+function reasoningTokensOf(usage: UsfUsage | undefined): number | null {
+  if (!usage || typeof usage.reasoning !== 'number') return null;
+  return usage.reasoning;
 }
 
 function minStr(a: string | null, b: string | null): string | null {
@@ -835,7 +847,9 @@ function combineUsfState(
         if (item.cwd) currentCwd = item.cwd;
         const parentUuid = resolveParent(item.parent);
         const inputTokens = inputTokensOf(item.usage);
+        const cachedTokens = cachedTokensOf(item.usage);
         const outputTokens = outputTokensOf(item.usage);
+        const reasoningTokens = reasoningTokensOf(item.usage);
 
         if (typeof item.content === 'string') {
           const uuid = scoper.scopeMsg(item.id);
@@ -855,7 +869,9 @@ function combineUsfState(
             is_sidechain: isSidechain,
             agent_id: agentId,
             input_tokens: inputTokens,
+            ...(cachedTokens !== null ? { cached_tokens: cachedTokens } : {}),
             output_tokens: outputTokens,
+            ...(reasoningTokens !== null ? { reasoning_tokens: reasoningTokens } : {}),
             cwd: currentCwd,
             skill: item.skill ?? null,
             turn_duration_ms: null,
@@ -906,7 +922,9 @@ function combineUsfState(
             is_sidechain: isSidechain,
             agent_id: agentId,
             input_tokens: inputTokens,
+            ...(cachedTokens !== null ? { cached_tokens: cachedTokens } : {}),
             output_tokens: outputTokens,
+            ...(reasoningTokens !== null ? { reasoning_tokens: reasoningTokens } : {}),
             cwd: currentCwd,
             skill: item.skill ?? null,
             turn_duration_ms: null,
@@ -1016,7 +1034,9 @@ function combineUsfState(
           is_sidechain: isSidechain,
           agent_id: agentId,
           input_tokens: inputTokensOf(item.usage),
+          ...(cachedTokensOf(item.usage) !== null ? { cached_tokens: cachedTokensOf(item.usage) } : {}),
           output_tokens: outputTokensOf(item.usage),
+          ...(reasoningTokensOf(item.usage) !== null ? { reasoning_tokens: reasoningTokensOf(item.usage) } : {}),
           cwd: currentCwd,
           skill: item.skill && item.skill.length > 0 ? item.skill : null,
           turn_duration_ms: null,
@@ -1037,7 +1057,9 @@ function combineUsfState(
           content: flattenContentString(item.content, textLimit),
           visibility,
           input_tokens: inputTokensOf(item.usage),
+          ...(cachedTokensOf(item.usage) !== null ? { cached_tokens: cachedTokensOf(item.usage) } : {}),
           output_tokens: outputTokensOf(item.usage),
+          ...(reasoningTokensOf(item.usage) !== null ? { reasoning_tokens: reasoningTokensOf(item.usage) } : {}),
         });
       } else if (item.type === 'tool_result') {
         const tcId = scoper.scopeTool(item.id);

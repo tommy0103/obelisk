@@ -172,7 +172,7 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 - `{ type: 'text', text: string }`
 - `{ type: 'image' | 'file', media_type: string, blob: { sha256: string, bytes: number } }`
 
-用量 `UsfUsage` 为 `{ input?: number; cached?: number; output?: number }`（均为非负安全整数；`input` 为含缓存在内的总输入 token，`cached` 为其中命中缓存的子集）。同一模型调用拆分出的多条流式记录或附属 `:think` 记录在归并进单个 `UsfAssistantItem` 时，各计费字段取非空最大值（`max`），彻底消除重复累计。
+用量 `UsfUsage` 为 `{ input?: number; cached?: number; output?: number; reasoning?: number }`（均为非负安全整数，严格满足两个对称子集不变量：`input` 为含缓存在内的总输入 token，`cached` 为其中命中缓存的子集 `0 <= cached <= input`；`output` 为含内部思考/推理在内的总生成输出 token，`reasoning` 为其中用于内部推理的子集 `0 <= reasoning <= output`）。同一模型调用拆分出的多条流式记录或附属 `:think` 记录在归并进单个 `UsfAssistantItem` 时，各计费字段取非空最大值（`max`），彻底消除重复累计。
 
 ## 3. RFC 8785 JCS 确定性哈希与两种形态（`local` / `published`）
 
@@ -214,7 +214,7 @@ USF v1 将 `UsfAssistantItem` 建模为“一次模型生成调用”后，与�
 | --- | --- |
 | `UsfEnvelope` / `UsfSession`（默认 `publishedUsf`） | 根对象：`schema_version: "ATIF-v1.8"`、`session_id: session.id`、`agent: { name: harness.name, version?, model_name? }`、`final_metrics: { total_prompt_tokens?, total_cached_tokens?, total_completion_tokens?, total_steps }`；`title`、`started_by`、过滤后的 `workspace`（及 `local` 形态下的 `origin`）写入根 `extra`。0 步骤空会话在 `toAtif()` 中按 ATIF 非空步骤不变量严格报错 |
 | `UsfUserItem` | `source: "user"` 的 `step`，`message` 为文本或多模态 `ContentPart[]`（`image` / `audio` 以 `sha256:<hex>?bytes=<n>` 承载摘要，非音频 `file` 以可逆 `[usf-file:...]` 标记保留） |
-| `UsfAssistantItem` | **单个** `source: "agent"` 的 `step`：`reasoning` 部分拼入 `reasoning_content`；`text` 部分拼入 `message`；`tool_call` 部分映射为 `tool_calls[]`（`tool_call_id`、`function_name`、`arguments`；非普通对象或 `raw: true` 未闭合 JSON 包装为 `{ _usf_raw_input, _usf_unparsed? }`），配对 `result` 与子轨迹引用映射为同一 step 的 `observation.results[]`（`source_call_id`、`content`、`subagent_trajectory_ref`）；`model` → `model_name`，`usage` → `metrics: { prompt_tokens, cached_tokens, completion_tokens }` |
+| `UsfAssistantItem` | **单个** `source: "agent"` 的 `step`：`reasoning` 部分拼入 `reasoning_content`；`text` 部分拼入 `message`；`tool_call` 部分映射为 `tool_calls[]`（`tool_call_id`、`function_name`、`arguments`；非普通对象或 `raw: true` 未闭合 JSON 包装为 `{ _usf_raw_input, _usf_unparsed? }`），配对 `result` 与子轨迹引用映射为同一 step 的 `observation.results[]`（`source_call_id`、`content`、`subagent_trajectory_ref`）；`model` → `model_name`，`usage` → `metrics: { prompt_tokens, cached_tokens, completion_tokens }`，可选 `usage.reasoning` 无损写入 `step.extra.reasoning_tokens`（根 `extra.total_reasoning_tokens` 汇总，且 `fromAtif` 同时兼容外部 `step.metrics.reasoning_tokens`） |
 | `UsfSystemItem` | `source: "system"` 的 `step`，`message` 为内容，`extra.system_kind = item.kind`（遵守 ATIF 仅允许 `agent` step 顶层携带 `model_name`/`metrics` 的约束，可选 `skill`/`meta`/`model`/`usage` 置于 `extra`） |
 | `UsfSummaryItem` | `source: "system"` 的 `step`，`message` 为摘要正文，`extra.context_management = { type: "summary", kind: item.kind, usage? }` |
 | `UsfOrphanToolResultItem` | `source: "system"` 的 `step`，`message: ""`，`observation.results: [{ source_call_id: item.id, content }]`，`extra.orphan_result` 记录 `error` / `file` |

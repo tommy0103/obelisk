@@ -856,3 +856,134 @@ test('review regressions: headless STS full-turn ID synthesis, ATIF flat grandch
     /turn reference|ref/i,
   );
 });
+
+test('UsfUsage.reasoning round-trips through ATIF 1.8 and HF STS and normalizes external usage variants', () => {
+  const items = [
+    { type: 'user', id: 'u1', at: '2026-06-01T00:00:00.000Z', content: 'prove theorem' },
+    {
+      type: 'assistant',
+      id: 'a1',
+      at: '2026-06-01T00:00:05.000Z',
+      model: 'gpt-5-codex',
+      usage: { input: 160000, cached: 158000, output: 1200, reasoning: 750 },
+      content: [
+        { type: 'reasoning', text: '**Checking lemma**' },
+        { type: 'text', text: 'Q.E.D.' },
+      ],
+    },
+    {
+      type: 'summary',
+      id: 's1',
+      at: '2026-06-01T00:00:06.000Z',
+      kind: 'compaction',
+      usage: { input: 161200, cached: 158000, output: 400, reasoning: 120 },
+      content: 'Compacted proof state',
+    },
+  ];
+  const session = {
+    usf: USF_VERSION,
+    id: 'reasoning-interop-1',
+    harness: { name: 'codex', version: '0.42.0' },
+    turns: [{ id: computeUsfTurnId({ items }, 'local'), items }],
+  };
+  assert.deepEqual(validateUsf(session, { profile: 'local', verifyTurnIds: true }), []);
+
+  // 1. ATIF 1.8 round-trip preserves reasoning tokens without polluting strict ATIF metrics keys
+  const atif = toAtif(session);
+  checkAtifInvariants(atif);
+  const agentStep = atif.steps[1];
+  assert.deepEqual(Object.keys(agentStep.metrics).sort(), ['cached_tokens', 'completion_tokens', 'prompt_tokens']);
+  assert.equal(agentStep.extra.reasoning_tokens, 750);
+  assert.equal(atif.extra.total_reasoning_tokens, 750);
+  const fromAtifRes = fromAtif(atif);
+  assert.deepEqual(fromAtifRes.report.droppedFields, []);
+  assert.deepEqual(
+    fromAtifRes.envelope.session.turns[0].items[1].usage,
+    { input: 160000, cached: 158000, output: 1200, reasoning: 750 },
+  );
+  assert.deepEqual(
+    fromAtifRes.envelope.session.turns[0].items[2].usage,
+    { input: 161200, cached: 158000, output: 400, reasoning: 120 },
+  );
+
+  // External ATIF carrying `metrics.reasoning_tokens` directly is also imported without dropping
+  const extAtif = {
+    schema_version: 'ATIF-v1.8',
+    session_id: 'ext-atif-reason',
+    agent: { name: 'codex' },
+    steps: [
+      { step_id: 1, source: 'user', message: 'hi' },
+      {
+        step_id: 2,
+        source: 'agent',
+        message: 'hello',
+        metrics: { prompt_tokens: 500, cached_tokens: 400, completion_tokens: 200, reasoning_tokens: 140 },
+      },
+    ],
+    final_metrics: { total_prompt_tokens: 500, total_cached_tokens: 400, total_completion_tokens: 200, total_steps: 2 },
+  };
+  const extAtifRes = fromAtif(extAtif);
+  assert.deepEqual(extAtifRes.report.droppedFields, []);
+  assert.deepEqual(extAtifRes.envelope.session.turns[0].items[1].usage, {
+    input: 500,
+    cached: 400,
+    output: 200,
+    reasoning: 140,
+  });
+
+  // 2. HF STS round-trip + external OpenAI/Anthropic/split-usage normalization
+  const stsText = toHfSts(session);
+  const fromStsRes = fromHfSts(stsText);
+  assert.deepEqual(
+    fromStsRes.envelopes[0].session.turns[0].items[1].usage,
+    { input: 160000, cached: 158000, output: 1200, reasoning: 750 },
+  );
+
+  const extStsLines = [
+    { type: 'session', harness: 'external-agent', id: 'ext-sts-1' },
+    { type: 'message', message: { id: 'm1', role: 'user', content: 'q1' } },
+    {
+      type: 'message',
+      message: {
+        id: 'm2',
+        role: 'assistant',
+        content: 'a1',
+        usage: {
+          prompt_tokens: 1000,
+          prompt_tokens_details: { cached_tokens: 800 },
+          completion_tokens: 300,
+          completion_tokens_details: { reasoning_tokens: 180 },
+        },
+      },
+    },
+    {
+      // External split convention where uncached input (50) < cached (200) and visible output (40) < thinking (120)
+      type: 'message',
+      message: {
+        id: 'm3',
+        role: 'assistant',
+        content: 'a2',
+        usage: {
+          input_tokens: 50,
+          cached_tokens: 200,
+          output_tokens: 40,
+          output_tokens_details: { thinking_tokens: 120 },
+        },
+      },
+    },
+  ];
+  const extStsRes = fromHfSts(extStsLines);
+  assert.deepEqual(extStsRes.envelopes[0].session.turns[0].items[1].usage, {
+    input: 1000,
+    cached: 800,
+    output: 300,
+    reasoning: 180,
+  });
+  assert.deepEqual(extStsRes.envelopes[0].session.turns[0].items[2].usage, {
+    input: 250,
+    cached: 200,
+    output: 160,
+    reasoning: 120,
+  });
+  assert.ok(extStsRes.report.warnings.length >= 1, 'additive external usage normalization records a warning');
+});

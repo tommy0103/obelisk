@@ -34,7 +34,9 @@ two-table lossless turn store inside `obelisk.sqlite`:
      optional `duration_ms`, and `items`).
    - `UsfItem` uses a single `type` discriminant (`user | assistant | system | summary | run | tool_result`).
      `UsfAssistantItem` elevates one model generation call to a first-class unit
-     carrying `model` and `usage` once over ordered `text`, `reasoning`, and
+     carrying `model` and `usage` (`{ input?, cached?, output?, reasoning? }`,
+     with symmetric subset invariants `0 <= cached <= input` and
+     `0 <= reasoning <= output`) once over ordered `text`, `reasoning`, and
      `tool_call` parts (with `raw: true` preserving interrupted malformed tool
      JSON injectively, inline `result`, and 1..N child `runs`). Provider
      `harness_kind` values map deterministically into five orthogonal

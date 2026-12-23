@@ -40,6 +40,7 @@ export interface UsfUsage {
   readonly input?: number;
   readonly cached?: number;
   readonly output?: number;
+  readonly reasoning?: number;
 }
 
 // ── Layer 1: Outer Envelope (provenance, workspace, turn delta refs) ──
@@ -501,11 +502,28 @@ export function validateUsf(
 
   const checkUsage = (where: string, v: unknown) => {
     if (v === undefined) return;
-    only(where, v, [], ['input', 'cached', 'output']);
-    for (const [key, count] of Object.entries(object(v))) {
+    only(where, v, [], ['input', 'cached', 'output', 'reasoning']);
+    const fields = object(v);
+    for (const [key, count] of Object.entries(fields)) {
       if (!Number.isSafeInteger(count) || (count as number) < 0) {
         bad(where, `"${key}" (${String(count)}) is not a nonnegative integer`);
       }
+    }
+    if (
+      Number.isSafeInteger(fields.input)
+      && (fields.input as number) >= 0
+      && Number.isSafeInteger(fields.cached)
+      && (fields.cached as number) > (fields.input as number)
+    ) {
+      bad(where, `"cached" (${String(fields.cached)}) exceeds "input" (${String(fields.input)})`);
+    }
+    if (
+      Number.isSafeInteger(fields.output)
+      && (fields.output as number) >= 0
+      && Number.isSafeInteger(fields.reasoning)
+      && (fields.reasoning as number) > (fields.output as number)
+    ) {
+      bad(where, `"reasoning" (${String(fields.reasoning)}) exceeds "output" (${String(fields.output)})`);
     }
   };
 

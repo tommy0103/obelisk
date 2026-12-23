@@ -391,30 +391,61 @@ function groupRecords(records: Iterable<TranscriptRecord>) {
   return { sessions, duplicateMessages, notCarried };
 }
 
-function usageOf(record: { input_tokens?: number | null; output_tokens?: number | null }): UsfUsage | undefined {
-  if (record.input_tokens == null && record.output_tokens == null) return undefined;
+interface RecordUsageFields {
+  readonly input_tokens?: number | null;
+  readonly cached_tokens?: number | null;
+  readonly output_tokens?: number | null;
+  readonly reasoning_tokens?: number | null;
+}
+
+function nonNegSafeToken(value: number | null | undefined): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function clampSubsetUsage(
+  input: number | undefined,
+  cached: number | undefined,
+  output: number | undefined,
+  reasoning: number | undefined,
+): UsfUsage | undefined {
+  if (input === undefined && cached === undefined && output === undefined && reasoning === undefined) {
+    return undefined;
+  }
+  const normCached = cached !== undefined && input !== undefined ? Math.min(cached, input) : cached;
+  const normReasoning = reasoning !== undefined && output !== undefined ? Math.min(reasoning, output) : reasoning;
   return {
-    ...(record.input_tokens != null ? { input: record.input_tokens } : {}),
-    ...(record.output_tokens != null ? { output: record.output_tokens } : {}),
+    ...(input !== undefined ? { input } : {}),
+    ...(normCached !== undefined ? { cached: normCached } : {}),
+    ...(output !== undefined ? { output } : {}),
+    ...(normReasoning !== undefined ? { reasoning: normReasoning } : {}),
   };
 }
 
-function mergeMaxUsage(records: readonly { input_tokens?: number | null; output_tokens?: number | null }[]): UsfUsage | undefined {
+function usageOf(record: RecordUsageFields): UsfUsage | undefined {
+  return clampSubsetUsage(
+    nonNegSafeToken(record.input_tokens),
+    nonNegSafeToken(record.cached_tokens),
+    nonNegSafeToken(record.output_tokens),
+    nonNegSafeToken(record.reasoning_tokens),
+  );
+}
+
+function mergeMaxUsage(records: readonly RecordUsageFields[]): UsfUsage | undefined {
   let input: number | undefined;
+  let cached: number | undefined;
   let output: number | undefined;
+  let reasoning: number | undefined;
   for (const r of records) {
-    if (typeof r.input_tokens === 'number' && Number.isSafeInteger(r.input_tokens)) {
-      input = input === undefined ? r.input_tokens : Math.max(input, r.input_tokens);
-    }
-    if (typeof r.output_tokens === 'number' && Number.isSafeInteger(r.output_tokens)) {
-      output = output === undefined ? r.output_tokens : Math.max(output, r.output_tokens);
-    }
+    const inTok = nonNegSafeToken(r.input_tokens);
+    const cacheTok = nonNegSafeToken(r.cached_tokens);
+    const outTok = nonNegSafeToken(r.output_tokens);
+    const reasonTok = nonNegSafeToken(r.reasoning_tokens);
+    if (inTok !== undefined) input = input === undefined ? inTok : Math.max(input, inTok);
+    if (cacheTok !== undefined) cached = cached === undefined ? cacheTok : Math.max(cached, cacheTok);
+    if (outTok !== undefined) output = output === undefined ? outTok : Math.max(output, outTok);
+    if (reasonTok !== undefined) reasoning = reasoning === undefined ? reasonTok : Math.max(reasoning, reasonTok);
   }
-  if (input === undefined && output === undefined) return undefined;
-  return {
-    ...(input !== undefined ? { input } : {}),
-    ...(output !== undefined ? { output } : {}),
-  };
+  return clampSubsetUsage(input, cached, output, reasoning);
 }
 
 function stateOf(visibility: string | null | undefined): { state?: UsfState } {
