@@ -3240,10 +3240,16 @@ export function* parse(
   const rawMeta = capturedMeta.obj.payload as Record<string, any>;
   const meta = checkpointMeta(rawMeta);
   const threadRawId = codexRawId(rawMeta.id) as string;
-  if (codexIsGuardianThread(meta, sawAutoReviewModel ? [{ lineNum: 0, obj: { model: 'codex-auto-review' } }] : [])) {
-    if (sourceMeta?.threadRawId !== undefined && (sourceMeta.threadRawId !== threadRawId || sourceMeta.guardian === false)) {
-      throw new RetryableSourceReadError(unit.key, 'Codex guardian target changed after discovery');
-    }
+  const guardian = codexIsGuardianThread(meta, sawAutoReviewModel ? [{ lineNum: 0, obj: { model: 'codex-auto-review' } }] : []);
+  const parentRawId = codexParentThreadId(meta);
+  // Both message UUIDs and retractions depend on the discovered thread.
+  // Recheck its owner and classification before emitting any records.
+  if (sourceMeta?.threadRawId !== undefined && (sourceMeta.threadRawId !== threadRawId
+    || (sourceMeta.parentThreadId !== undefined && sourceMeta.parentThreadId !== parentRawId)
+    || (sourceMeta.guardian !== undefined && sourceMeta.guardian !== guardian))) {
+    throw new RetryableSourceReadError(unit.key, 'Codex rollout target changed after discovery');
+  }
+  if (guardian) {
     // Guardian children previously contributed rows to their parent projection.
     // `delete-session` is intentionally keyed by the child db id: persist()
     // deletes rows where that value is `agent_id`, while preserving the shared
@@ -3273,7 +3279,6 @@ export function* parse(
     scanTokenTimeline.length = 0;
   }
 
-  const parentRawId = codexParentThreadId(meta);
   const sessionId = codexDbId(parentRawId || threadRawId, rootScope) as string;
   const agentId = (parentRawId ? codexDbId(threadRawId, rootScope) : null) as string | null;
   const isSidechain: 0 | 1 = agentId ? 1 : 0;
@@ -4218,7 +4223,6 @@ export function createCodexProvider({
         blockedRoots.add(codexPathKey(rootPath));
         blockedRoots.add(codexPathKey(canonicalCodexRoot(rootPath)));
       };
-      const unverifiedMembers = new Set<string>();
       const quarantinedSessionsByRoot = new Map<string, Set<string>>();
       const addQuarantined = (rootKey: string, sessionId: string): void => {
         const set = quarantinedSessionsByRoot.get(rootKey) ?? new Set<string>();
@@ -4353,7 +4357,6 @@ export function createCodexProvider({
         if (isolated || missing) {
           unavailable(session, 'Codex rollout no longer matches its historical source after a device change');
           addQuarantined(codexPathKey(root), session.sessionId);
-          for (const memberId of session.memberSessionIds ?? []) unverifiedMembers.add(memberId);
           if (isolated) continue;
         }
         if (missingEntries.some(entry => (
@@ -4466,11 +4469,9 @@ export function createCodexProvider({
             if (!rootConfirmedElsewhere || invalidStore || store !== null) {
               blockedRoots.add(codexPathKey(canonicalRoot));
             } else {
-              for (const memberId of session.memberSessionIds ?? []) unverifiedMembers.add(memberId);
               if (directKey !== null) addQuarantined(directKey, session.sessionId);
             }
           } else {
-            for (const memberId of session.memberSessionIds ?? []) unverifiedMembers.add(memberId);
             if (directKey !== null && rootConfirmedElsewhere) addQuarantined(directKey, session.sessionId);
           }
         }
@@ -4536,30 +4537,37 @@ export function createCodexProvider({
         });
       };
       const discovered = entries.flatMap(entry => discoverEntry(entry, ctx));
-      if (unverifiedMembers.size > 0) {
-        for (const unit of discovered) {
-          if (!unit.sessionId) continue;
-          const meta = unit.meta as { threadRawId?: string; rootScope?: string | null };
-          const memberId = codexDbId(meta.threadRawId, meta.rootScope);
-          if (memberId !== null && unverifiedMembers.has(memberId)) ctx.retainSession?.(unit.sessionId);
-        }
-      }
-      // A guardian has no projection sessionId. Its streamed delete targets
-      // the scoped thread itself, which may be a retained parent's child.
-      // Check after all roots have reported retention, including census passes.
+      // A child writes message UUIDs keyed by its own thread, even though
+      // its projection belongs to the parent. A guardian deletes by thread
+      // without a projection sessionId at all. Protect both after all roots
+      // have reported retention, including any migration census.
       const protectRetained = (units: IndexUnit[]): IndexUnit[] => {
         if (retained.size === 0) return units;
-        const protectedIds = new Set(retained);
-        for (const { session } of prior) {
-          if (!retained.has(session.sessionId)) continue;
-          for (const child of session.memberSessionIds ?? []) protectedIds.add(child);
+        const members = new Map(prior.map(({ session }) => [session.sessionId, session.memberSessionIds]));
+        const claimants = new Map<string, string[]>();
+        const threadId = (unit: IndexUnit): string | null => {
+          const meta = unit.meta as { threadRawId?: string; rootScope?: string | null };
+          return codexDbId(meta.threadRawId, meta.rootScope);
+        };
+        for (const unit of units) {
+          const id = threadId(unit);
+          if (!unit.sessionId || !id) continue;
+          const owners = claimants.get(id) ?? [];
+          owners.push(unit.sessionId);
+          claimants.set(id, owners);
         }
-        return units.filter(unit => {
-          const meta = unit.meta as { guardian?: boolean; threadRawId?: string; rootScope?: string | null };
-          if (!meta.guardian) return true;
-          const target = codexDbId(meta.threadRawId, meta.rootScope);
-          return target === null || !protectedIds.has(target);
-        });
+        const protectedIds = new Set<string>();
+        // Set iteration also visits newly retained owners. Withhold the
+        // complete family if it would reassign a protected thread.
+        for (const owner of retained) {
+          for (const id of [owner, ...(members.get(owner) ?? [])]) {
+            protectedIds.add(id);
+            for (const claimant of claimants.get(id) ?? []) {
+              if (!retained.has(claimant)) ctx.retainSession?.(claimant);
+            }
+          }
+        }
+        return units.filter(unit => unit.sessionId !== '' || !protectedIds.has(threadId(unit) ?? ''));
       };
       // A scope migration can retract an old sessionId (e.g. bare `codex:<id>`)
       // that is simultaneously claimed by another configured root in the same pass

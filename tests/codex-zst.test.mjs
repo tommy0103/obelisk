@@ -2708,7 +2708,7 @@ test('a guardian cannot switch targets after discovery to retract a retained ses
   const guardian = writeGuardianAtNewPath(s, 'e');
   const plan = s.plan();
   writeFileSync(guardian, readFileSync(guardian, 'utf8').replaceAll(s.id('e'), s.id('a')));
-  assert.throws(() => s.apply(plan), /guardian target changed/i);
+  assert.throws(() => s.apply(plan), /rollout target changed/i);
   s.apply();
   assert.deepEqual(s.texts(), ['original-a', 'original-c']);
   assert.equal(s.cursor(guardian), undefined);
@@ -2732,7 +2732,7 @@ function writeParentWithSpawn(s) {
 }
 
 for (const mode of ['plain', 'compressed', 'pending', 'pending during parent compression']) {
-  test(`a spawn link alone permits device recovery with a ${mode} first child rollout`, async t => {
+  test(`a spawn link alone permits device recovery (first child rollout: ${mode})`, async t => {
     const s = await deviceShiftIndex(t, `spawn-${mode}`);
     const a = writeParentWithSpawn(s);
     s.shift();
@@ -2802,3 +2802,54 @@ test('attached provenance distinguishes pending links from message-only and metr
   assert.equal(legacy.linkOnlyMemberSessionIds, undefined);
   assert.equal(legacy.memberSessionIds.length, 5);
 });
+
+for (const role of ['parent', 'child']) {
+  test(`a new path cannot reassign an isolated ${role}'s message IDs`, async t => {
+    const s = await deviceShiftIndex(t, `isolated-${role}-reassigned`, true);
+    const a = s.write('a');
+    const d = s.write('d', 'a');
+    s.write('c');
+    s.shift();
+    const old = [s.cursor(a), s.cursor(d)];
+    unlinkSync(a);
+    unlinkSync(d);
+    s.apply();
+    const moved = join(s.root, 'sessions', 'rollout-moved.jsonl');
+    const src = role === 'parent' ? s.write('a', 'c') : s.write('d');
+    writeFileSync(moved, readFileSync(src, 'utf8').replaceAll('original-', 'modified-'));
+    unlinkSync(src);
+    const b = s.write('b');
+    for (const options of [{ changedPaths: [moved, b] }, {}]) {
+      assert.equal(s.apply(s.plan(options)).incompleteProviders.has('codex'), true);
+      assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d']);
+      assert.deepEqual([s.cursor(a), s.cursor(d)], old);
+      assert.equal(s.path('d'), undefined);
+      assert.equal(s.cursor(moved), undefined);
+    }
+  });
+}
+
+for (const before of ['guardian', 'ordinary rollout', 'child']) {
+  test(`${before} cannot switch to a retained owner between discovery and parsing`, async t => {
+    const s = await deviceShiftIndex(t, `retarget-${before}`, true);
+    const a = s.write('a');
+    s.write('c');
+    s.shift();
+    unlinkSync(a);
+    s.apply();
+    const file = before === 'guardian' ? writeGuardianAtNewPath(s, 'e')
+      : s.write('e', before === 'child' ? 'c' : undefined);
+    const plan = s.plan({ changedPaths: [file] });
+    if (before === 'child') {
+      writeFileSync(file, readFileSync(file, 'utf8').replaceAll(s.id('c'), s.id('a')));
+    } else {
+      writeFileSync(file, readFileSync(s.write('a'), 'utf8').replaceAll('original-', 'modified-'));
+      unlinkSync(a);
+    }
+    assert.throws(() => s.apply(plan), /target changed/i);
+    s.apply();
+    assert.deepEqual(s.texts(), ['original-a', 'original-c']);
+    assert.equal(s.path('a'), a);
+    assert.equal(s.cursor(file), undefined);
+  });
+}
