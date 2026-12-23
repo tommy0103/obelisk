@@ -301,3 +301,51 @@ test('a self-contained session with missing stored turns is skipped when onUnava
   assert.match(skipped[0][1], /missing stored turn/);
   assert.throws(() => exportIndexedSessionsAsUsf(db, sessions), /missing stored turn/);
 });
+
+test('trace view --help and trace --help document view options on stdout with exit 0 and start no server or DB', () => {
+  const home = makeTempDir('obelisk-trace-view-help-');
+
+  const cases = [
+    {
+      args: ['--help'],
+      tokens: ['obelisk trace <export | convert | import | view>'],
+    },
+    {
+      args: ['trace', '--help'],
+      tokens: ['export', 'convert', 'import', 'view'],
+    },
+    {
+      args: ['trace', 'view', '--help'],
+      tokens: [
+        'obelisk trace view',
+        '--session-id',
+        '--project-path',
+        '--source',
+        '--after',
+        '--before',
+        '--limit',
+        '--format',
+        '--profile',
+        '--port',
+        '--no-open',
+        '--export-static',
+        '--no-preload',
+      ],
+    },
+    {
+      args: ['trace', 'view', '--no-open', '-h'],
+      tokens: ['obelisk trace view', '--export-static'],
+    },
+  ];
+
+  for (const { args, tokens } of cases) {
+    const res = runCli(args, { home });
+    assert.equal(res.status, 0, `${args.join(' ')} exited ${res.status}: ${res.stderr}`);
+    assert.equal(res.stderr, '', `${args.join(' ')} must not write to stderr`);
+    for (const token of tokens) {
+      assert.ok(res.stdout.includes(token), `${args.join(' ')} stdout missing "${token}"`);
+    }
+  }
+
+  assert.equal(existsSync(join(home, '.obelisk')), false, 'trace view --help must not touch ~/.obelisk');
+});

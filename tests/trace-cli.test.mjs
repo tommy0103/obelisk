@@ -407,3 +407,41 @@ test('review regressions: title backfill on import, atomic multi-session rollbac
   const safeEmoji = sanitizeTraceFilenameBase(emojiId, used);
   assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(safeEmoji), false);
 });
+
+test('obelisk --help and obelisk trace [subcommand] --help document options on stdout with exit 0 and zero DB side effects', () => {
+  const home = makeTempDir('obelisk-cli-help-');
+
+  const cases = [
+    { args: ['--help'], tokens: ['Usage:', 'obelisk trace', '--build', '--search', '--query', '--attune'] },
+    { args: ['-h'], tokens: ['Usage:', 'obelisk trace'] },
+    { args: ['--build', '--help'], tokens: ['Usage:', '--build'] },
+    { args: ['--query', '--help'], tokens: ['Usage:', '--query'] },
+    { args: ['--attune', '--help'], tokens: ['Usage:', '--attune'] },
+    { args: ['trace', '--help'], tokens: ['Usage:', 'export', 'convert', 'import', 'usf', 'atif', 'sts'] },
+    { args: ['trace', '-h'], tokens: ['Usage:', 'export', 'convert', 'import'] },
+    { args: ['trace', 'export', '--help'], tokens: ['obelisk trace export', '--session-id', '--project-path', '--source', '--after', '--before', '--limit', '--all', '--format', '--profile', '--out', '--out-dir'] },
+    { args: ['trace', 'export', '--format', 'atif', '-h'], tokens: ['obelisk trace export', '--profile'] },
+    { args: ['trace', 'convert', '--help'], tokens: ['obelisk trace convert', '--to', '--from', '--profile', '--out', '--out-dir'] },
+    { args: ['trace', 'convert', '-h'], tokens: ['obelisk trace convert', '--to'] },
+    { args: ['trace', 'import', '--help'], tokens: ['obelisk trace import', '--from', '--machine-id', '--machine-name'] },
+    { args: ['trace', 'import', '-h'], tokens: ['obelisk trace import', '--machine-id'] },
+  ];
+
+  for (const { args, tokens } of cases) {
+    const res = runCli(args, { home });
+    assert.equal(res.status, 0, `${args.join(' ')} exited ${res.status}: ${res.stderr}`);
+    assert.equal(res.stderr, '', `${args.join(' ')} must not write to stderr`);
+    for (const token of tokens) {
+      assert.ok(res.stdout.includes(token), `${args.join(' ')} stdout missing "${token}"`);
+    }
+  }
+
+  assert.equal(existsSync(join(home, '.obelisk')), false, '--help must never create or rebuild ~/.obelisk');
+
+  for (const badArgs of [['trace'], ['trace', 'bogus'], ['trace', 'export', '--bogus']]) {
+    const bad = runCli(badArgs, { home });
+    assert.equal(bad.status, 1, `${badArgs.join(' ')} must exit 1`);
+    assert.equal(bad.stdout, '', `${badArgs.join(' ')} must leave stdout empty on error`);
+    assert.notEqual(bad.stderr, '');
+  }
+});

@@ -27,6 +27,16 @@ import {
 import type { TraceSessionFilter } from '../../core/src/trace-io.ts';
 import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
 import { checkStaticTarget, exportStaticViewer, serveViewer, tracePreload } from './trace-view.ts';
+import {
+  SHORT_USAGE,
+  TOP_LEVEL_HELP,
+  TRACE_CONVERT_HELP,
+  TRACE_EXPORT_HELP,
+  TRACE_HELP,
+  TRACE_IMPORT_HELP,
+  TRACE_VIEW_HELP,
+  isHelpFlag,
+} from './cli-help.ts';
 
 type SessionFilter = { -readonly [K in keyof TraceSessionFilter]: TraceSessionFilter[K] };
 
@@ -181,6 +191,10 @@ async function runTraceView(args: readonly string[]): Promise<void> {
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (isHelpFlag(arg)) {
+      process.stdout.write(TRACE_VIEW_HELP);
+      return;
+    }
     const nextVal = () => {
       const v = args[++i];
       if (v === undefined) throw new Error(`${arg} requires a value`);
@@ -232,6 +246,10 @@ async function runTraceView(args: readonly string[]): Promise<void> {
 
 async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
   const sub = subArgs[0];
+  if (isHelpFlag(sub)) {
+    process.stdout.write(TRACE_HELP);
+    return;
+  }
   if (sub === 'export') {
     const filter: SessionFilter = {};
     let formatFlag: UsfTraceFormat | undefined;
@@ -241,6 +259,10 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
 
     for (let i = 1; i < subArgs.length; i++) {
       const arg = subArgs[i];
+      if (isHelpFlag(arg)) {
+        process.stdout.write(TRACE_EXPORT_HELP);
+        return;
+      }
       const nextVal = () => {
         const v = subArgs[++i];
         if (v === undefined) throw new Error(`${arg} requires a value`);
@@ -279,6 +301,10 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
 
     for (let i = 1; i < subArgs.length; i++) {
       const arg = subArgs[i];
+      if (isHelpFlag(arg)) {
+        process.stdout.write(TRACE_CONVERT_HELP);
+        return;
+      }
       const nextVal = () => {
         const v = subArgs[++i];
         if (v === undefined) throw new Error(`${arg} requires a value`);
@@ -329,6 +355,10 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
 
     for (let i = 1; i < subArgs.length; i++) {
       const arg = subArgs[i];
+      if (isHelpFlag(arg)) {
+        process.stdout.write(TRACE_IMPORT_HELP);
+        return;
+      }
       const nextVal = () => {
         const v = subArgs[++i];
         if (v === undefined) throw new Error(`${arg} requires a value`);
@@ -379,6 +409,10 @@ async function main() {
     process.stdout.write(JSON.stringify(value, null, 2) + '\n');
   };
 
+  if (isHelpFlag(args[0])) {
+    process.stdout.write(TOP_LEVEL_HELP);
+    return;
+  }
   if (args[0] === '--version' || args[0] === '-v') {
     const packageJson = JSON.parse(
       readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
@@ -387,6 +421,10 @@ async function main() {
     return;
   }
   if (args[0] === '--build') {
+    if (args.slice(1).some(isHelpFlag)) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try {
       const result = buildIndex({ force: true });
       if (!('complete' in result) || result.complete !== true) {
@@ -457,6 +495,10 @@ async function main() {
     return;
   }
   if (args[0] === '--query' && args[1]) {
+    if (isHelpFlag(args[1])) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try {
       const script = readFileSync(resolve(args[1]), 'utf8');
       // Nonce candidates, tried in order: the file path as typed (not
@@ -477,6 +519,10 @@ async function main() {
     return;
   }
   if (args[0] === '--attune' && args[1]) {
+    if (isHelpFlag(args[1])) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try { emit(await executeAttune(readFileSync(resolve(args[1]), 'utf8'))); } catch (error) { fail(error); }
     return;
   }
@@ -505,7 +551,7 @@ async function main() {
     }
     return;
   }
-  process.stderr.write('Usage:\n  obelisk install [skills options]\n  obelisk trace <export | convert | import | view> [options]\n  obelisk --build\n  obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]\n  obelisk --query <file.js>\n  obelisk --attune <file.js>\n');
+  process.stderr.write(SHORT_USAGE);
   process.exitCode = 1;
 }
 
