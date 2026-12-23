@@ -1,14 +1,15 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import type { UsfSession } from '@obelisk/core/usf-interop';
+import type { UsfSession, UsfWorkspace } from '@obelisk/core/usf-interop';
+import { spokenText } from '../spoken-text.ts';
 import { contentText, type ResolvedEnvelope } from '../usf-adapter.ts';
 
 function firstUserText(session: UsfSession): string {
   for (const turn of session.turns) {
     for (const item of turn.items) {
       if (item.type === 'user' && !item.state) {
-        const text = contentText(item.content).trim();
+        const text = spokenText(contentText(item.content)).trim();
         if (text) return text;
       }
     }
@@ -18,11 +19,24 @@ function firstUserText(session: UsfSession): string {
 
 /** The session's title, else its first prompt, else its id. */
 export function sessionTitle(session: UsfSession): string {
-  const title = session.title?.trim();
-  if (title) return title;
-  const prompt = firstUserText(session).split('\n')[0];
-  if (prompt) return prompt.length > 90 ? `${prompt.slice(0, 89)}…` : prompt;
-  return session.id;
+  // Some harnesses record the whole first prompt as the title.
+  const line = (session.title?.trim() || firstUserText(session)).split('\n')[0];
+  const chars = [...line];
+  if (chars.length > 80) return `${chars.slice(0, 79).join('').trimEnd()}…`;
+  return line || session.id;
+}
+
+/**
+ * The project's folder name. Several harnesses name a project after its path
+ * with dashes for slashes, which cannot be undone; the working directory
+ * settles it when it is the same path, otherwise the home folder is left out.
+ */
+function projectName(workspace: UsfWorkspace | undefined): string | undefined {
+  const project = workspace?.project;
+  if (!project?.startsWith('-')) return project;
+  const cwd = workspace?.cwd?.replace(/\/+$/, '');
+  if (cwd && cwd.replace(/[^a-zA-Z0-9]/g, '-') === project) return cwd.slice(cwd.lastIndexOf('/') + 1);
+  return project.replace(/^-(?:Users|home)-[^-]+-/, '').replace(/^-/, '');
 }
 
 function firstTimestamp(session: UsfSession): string | undefined {
@@ -42,11 +56,13 @@ export interface ProvenancePart {
 /** One quiet provenance line: harness, project, branch, date. */
 export function provenance(envelope: ResolvedEnvelope): ProvenancePart[] {
   const { session, workspace } = envelope;
+  const project = projectName(workspace);
   const at = firstTimestamp(session);
   const parts: (ProvenancePart | null)[] = [
     { kind: 'harness', text: session.harness.name },
-    workspace?.project ? { kind: 'project', text: workspace.project } : null,
-    workspace?.branch ? { kind: 'branch', text: workspace.branch } : null,
+    project ? { kind: 'project', text: project } : null,
+    // A detached checkout is on no branch.
+    workspace?.branch && workspace.branch !== 'HEAD' ? { kind: 'branch', text: workspace.branch } : null,
     at ? { kind: 'date', text: new Date(at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) } : null,
   ];
   return parts.filter((part): part is ProvenancePart => part !== null && part.text.length > 0);

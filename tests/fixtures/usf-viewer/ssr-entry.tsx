@@ -7,8 +7,12 @@
 
 import { renderToStaticMarkup } from 'react-dom/server';
 import { InspectorPanel } from '../../../packages/usf-viewer/src/components/Inspector.tsx';
+import { RunBody } from '../../../packages/usf-viewer/src/components/run-card.tsx';
+import { ToolBody } from '../../../packages/usf-viewer/src/components/tool-card.tsx';
 import { ThreadView } from '../../../packages/usf-viewer/src/components/ThreadView.tsx';
 import { loadTraceText } from '../../../packages/usf-viewer/src/trace-source.ts';
+import { cleanOutput } from '../../../packages/usf-viewer/src/tool-output.ts';
+import { liftDiffFile, toolShape } from '../../../packages/usf-viewer/src/tool-shapes.ts';
 import { projectEnvelope, type ViewMode } from '../../../packages/usf-viewer/src/usf-adapter.ts';
 
 export function renderTrace(text: string, filename: string, mode: ViewMode, profile: 'local' | 'published' = 'local'): string {
@@ -39,4 +43,13 @@ export function renderInspector(text: string, filename: string, profile: 'local'
       onPick={() => {}}
     />,
   );
+}
+
+/** The body of an opened tool card, which starts closed in a rendered thread. */
+export function renderToolBody(name: string, input: unknown, output?: string, failed = false): string {
+  return renderToStaticMarkup(<ToolBody shape={liftDiffFile(toolShape(name, input))} input={input} output={output === undefined ? undefined : cleanOutput(output)} failed={failed} />);
+}
+
+export function renderRunBody(props: Omit<Parameters<typeof RunBody>[0], 'nested'>): string {
+  return renderToStaticMarkup(<RunBody {...props} nested="NESTED-THREAD" />);
 }

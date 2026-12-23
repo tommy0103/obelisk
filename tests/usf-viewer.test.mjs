@@ -12,15 +12,26 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { computeUsfTurnId } from '../packages/core/src/usf-hash.ts';
 import {
+  AGENT_TOOL,
   ANSWER,
   PROCESS,
-  estimateTokens,
+  WORKFLOW_TOOL,
   projectEnvelope,
   readUsfMeta,
+  runSummary,
+  formatDuration,
+  formatTokens,
   toThreadMessages,
-  traceComposition,
 } from '../packages/usf-viewer/src/usf-adapter.ts';
 import { fetchPreload, loadTraceText } from '../packages/usf-viewer/src/trace-source.ts';
+import { cleanOutput } from '../packages/usf-viewer/src/tool-output.ts';
+import { diffLines, matchGroups, numberedLines, patchLines } from '../packages/usf-viewer/src/tool-render.ts';
+import { HARNESS_CALLS } from './fixtures/usf-viewer/harness-calls.mjs';
+import { provenance, sessionTitle } from '../packages/usf-viewer/src/components/session-info.ts';
+import { estimateTokens, traceComposition } from '../packages/usf-viewer/src/composition.ts';
+import { itemLabel } from '../packages/usf-viewer/src/components/viewer-context.ts';
+import { spokenText } from '../packages/usf-viewer/src/spoken-text.ts';
+import { liftDiffFile, shortCommand, toolShape } from '../packages/usf-viewer/src/tool-shapes.ts';
 import { SAMPLE_TRACES } from '../packages/usf-viewer/src/samples.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -113,6 +124,225 @@ test("Reader mode folds a turn's thoughts, tool calls and narration into one pro
 
   const inspector = toThreadMessages(env.session, 'inspector').filter((m) => m.role === 'assistant');
   assert.equal(inspector.length, 6, 'one message per assistant, system and draft item');
+});
+
+function textOf(message) {
+  return message.content.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+}
+
+test('a subagent opens onto its whole conversation: the tool call carries the run as a nested thread', () => {
+  const { envelopes: [env] } = loadTraceText(richText, 'demo.usf.json', 'file');
+  const [, assistant] = toThreadMessages(env.session, 'reader');
+  const task = assistant.content.find((p) => p.type === 'tool-call' && p.toolCallId === 'c2');
+  assert.equal(task.messages.length, 1);
+  assert.equal(task.messages[0].role, 'assistant');
+  assert.equal(textOf(task.messages[0]), 'Commit abc broke it.');
+  assert.equal(readUsfMeta(task.messages[0].metadata).kind, 'assistant', 'nested messages keep their USF metadata');
+  const plain = assistant.content.find((p) => p.type === 'tool-call' && p.toolCallId === 'c1');
+  assert.equal(plain.messages, undefined, 'a tool call without runs has no nested thread');
+});
+
+test('a workflow nests one message per agent and names each phase once', () => {
+  const agent = (id, phase, text) => ({ kind: 'agent', id, name: id, phase, items: [{ type: 'assistant', id: `${id}m`, content: text }] });
+  const doc = envelope([turn([
+    { type: 'user', id: 'u', content: 'verify' },
+    {
+      type: 'assistant', id: 'a',
+      content: [{
+        type: 'tool_call', id: 'wf', name: 'run_workflow', input: {},
+        runs: [{ kind: 'workflow', id: 'w', name: 'Verify', agents: [agent('g1', 'Graph', 'one'), agent('g2', 'Graph', 'two'), agent('r1', 'Round-trip', 'three')] }],
+        result: { content: 'done' },
+      }],
+    },
+    { type: 'run', id: 'loose', run: agent('solo', undefined, 'alone') },
+  ])]);
+  const { envelopes: [env] } = loadTraceText(JSON.stringify(doc), 'wf.usf.json', 'file');
+  const [, assistant, loose] = toThreadMessages(env.session, 'reader');
+  const wf = assistant.content.find((p) => p.toolCallId === 'wf');
+  const agents = wf.messages.map((m) => m.content[0]);
+  assert.deepEqual(agents.map((p) => [p.toolName, p.args.name, p.args.phaseStart ?? false]), [
+    [AGENT_TOOL, 'g1', true],
+    [AGENT_TOOL, 'g2', false],
+    [AGENT_TOOL, 'r1', true],
+  ]);
+  assert.equal(readUsfMeta(wf.messages[1].metadata).runs[agents[1].toolCallId].id, 'g2', 'every agent card can show its own JSON');
+  assert.equal(textOf(agents[2].messages[0]), 'three', 'each agent carries its own conversation');
+  assert.equal(loose.content[0].toolName, AGENT_TOOL, 'a run item outside any tool call still opens');
+  assert.equal(textOf(loose.content[0].messages[0]), 'alone');
+  assert.notEqual(WORKFLOW_TOOL, AGENT_TOOL);
+});
+
+test('tool inputs are recognized as commands, reads, edits, searches and patches', () => {
+  assert.deepEqual(toolShape('Bash', { command: 'npm test' }), { kind: 'shell', command: 'npm test' });
+  assert.deepEqual(toolShape('exec_command', { cmd: ['git', 'status'] }), { kind: 'shell', command: 'git status' });
+  assert.deepEqual(toolShape('Read', { file_path: 'a.ts', offset: 10, limit: 5 }), { kind: 'read', path: 'a.ts', range: 'lines 10–14' });
+  assert.deepEqual(toolShape('Grep', { pattern: 'TODO', path: 'src' }), { kind: 'search', pattern: 'TODO', scope: 'src' });
+  assert.deepEqual(toolShape('Write', { file_path: 'b.ts', content: 'x' }), { kind: 'write', path: 'b.ts', content: 'x' });
+  assert.deepEqual(toolShape('Edit', { file_path: 'c.ts', old_string: 'a\nb\nc', new_string: 'a\nB\nc' }), {
+    kind: 'edit', path: 'c.ts',
+    diff: [{ sign: ' ', text: 'a' }, { sign: '-', text: 'b' }, { sign: '+', text: 'B' }, { sign: ' ', text: 'c' }],
+  });
+  assert.deepEqual(
+    toolShape('apply_patch', '*** Begin Patch\n*** Update File: d.ts\n@@\n-old\n+new\n keep\n*** End Patch'),
+    { kind: 'edit', diff: [{ sign: '@', text: 'Update File: d.ts' }, { sign: '@', text: '@@' }, { sign: '-', text: 'old' }, { sign: '+', text: 'new' }, { sign: ' ', text: 'keep' }] },
+  );
+  assert.deepEqual(toolShape('mystery', { a: 1 }), { kind: 'generic' });
+  assert.equal(diffLines('same', 'same').every((l) => l.sign === ' '), true);
+  assert.deepEqual(patchLines('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-1\n+2'), [
+    { sign: '@', text: 'x' }, { sign: '@', text: '@@ -1 +1 @@' }, { sign: '-', text: '1' }, { sign: '+', text: '2' },
+  ]);
+});
+
+test('a tool input is never shown as less than it is', () => {
+  assert.deepEqual(
+    toolShape('str_replace_editor', { command: 'str_replace', path: 'a.ts', old_str: 'x', new_str: 'y' }),
+    { kind: 'edit', path: 'a.ts', diff: [{ sign: '-', text: 'x' }, { sign: '+', text: 'y' }] },
+    'an editor action named `command` is not a shell command',
+  );
+  assert.deepEqual(toolShape('str_replace_editor', { command: 'view', path: 'a.ts', view_range: [1, 9] }), { kind: 'read', path: 'a.ts', range: 'lines 1–9' });
+  assert.deepEqual(toolShape('mcp__fs__chmod', { path: 'a.ts', mode: '755' }), { kind: 'generic' }, 'arguments a path would hide keep the card generic');
+  assert.deepEqual(toolShape('WebFetch', { url: 'https://a.dev', prompt: 'Summarize' }), { kind: 'fetch', url: 'https://a.dev', prompt: 'Summarize' });
+
+  assert.deepEqual(patchLines('--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1 @@\n--- old comment\n select 1;'), [
+    { sign: '@', text: 'q.sql' }, { sign: '@', text: '@@ -1,2 +1 @@' }, { sign: '-', text: '-- old comment' }, { sign: ' ', text: 'select 1;' },
+  ], 'a removed SQL comment is a change, not a file header');
+  assert.equal(liftDiffFile(toolShape('apply_patch', '*** Begin Patch\n*** Update File: d.ts\n@@\n-a\n+b\n*** End Patch')).path, 'd.ts');
+  const two = toolShape('apply_patch', '*** Begin Patch\n*** Update File: a.ts\n@@\n-a\n*** Update File: b.ts\n@@\n-b\n*** End Patch');
+  assert.deepEqual(liftDiffFile(two), two, 'a patch over several files keeps every file name in its diff');
+});
+
+for (const [harness, { calls }] of Object.entries(HARNESS_CALLS)) {
+  test(`the basic tools of ${harness} are drawn as what they do, without its output wrapping`, () => {
+    for (const [name, input, shape, output, clean] of calls) {
+      const at = `${name} ${JSON.stringify(input)}`;
+      const got = liftDiffFile(toolShape(name, input));
+      assert.deepEqual(got, shape, at);
+      if (output === undefined) continue;
+      const { text, ...facts } = cleanOutput(output);
+      if (clean) assert.deepEqual({ text, ...facts }, clean, at);
+      if (got.kind === 'read' && text !== '[image]') assert.equal(numberedLines(text)?.[1].text, clean?.text.endsWith('2: ') ? '' : 'b', at);
+      if (got.kind === 'search') {
+        const group = matchGroups(text)?.find((g) => g.path);
+        assert.deepEqual([group?.path, group?.lines.at(-1).no], ['src/a.ts', 3], at);
+      }
+    }
+  });
+}
+
+test('every indexed harness has its tools in the table', async () => {
+  const { createBuiltinProviderRegistry } = await import('../packages/core/src/providers/builtins.ts');
+  // These record the same tools as the harness they belong to.
+  const same = { 'antigravity-cli': 'antigravity', dsbot: 'deepseek' };
+  const ids = createBuiltinProviderRegistry({}, { homeDir: '/nowhere', cwd: '/nowhere' }).list().map((provider) => provider.descriptor.id);
+  assert.ok(ids.length >= 17);
+  assert.deepEqual(ids.filter((id) => !HARNESS_CALLS[same[id] ?? id]), []);
+});
+
+test('an output in no known wrapping comes back as it was', () => {
+  for (const text of ['Output:\nx', '[{"type":"text","text":"hi"}]', '{"output":"x"}', '{"content":"x"}', 'Created by hand']) {
+    assert.deepEqual(cleanOutput(text), { text });
+  }
+  const cut = '[{"type":"input_text","text":"Script completed\\nWall time 1 seconds\\nOutput:\\n"},{"type":"input_text","text":"half a li';
+  assert.equal(cleanOutput(cut).text, 'half a li', 'a list cut off in storage still opens');
+});
+
+test('a Codex program that only calls tools is read as those calls, with its variables filled in', () => {
+  const calls = (source) => toolShape('exec', source).calls?.map((call) => [call.kind, call.name, call.command ?? call.path ?? call.about, call.cwd]);
+  assert.deepEqual(calls('const w="/repo",d=load("dir");\ntext(await tools.exec_command({cmd:`ls ${w} ${d}\\n${x}`,workdir:w}));text(await tools.write_stdin({session_id:7,chars:""}))'), [
+    ['shell', 'exec_command', 'ls /repo ${load("dir")}\n${x}', '/repo'],
+    ['note', 'write_stdin', '7', undefined],
+  ]);
+  assert.deepEqual(calls('const rs=await Promise.allSettled([tools.exec_command({cmd:"a \\"b\\" \\u4e2d"}),tools.exec_command({cmd:\'c\'})]);\nfor(const r of rs) text(r.value?.output ?? r.reason);'), [
+    ['shell', 'exec_command', 'a "b" 中', undefined],
+    ['shell', 'exec_command', 'c', undefined],
+  ]);
+  assert.equal(toolShape('exec', 'text(await tools.exec_command({cmd:String.raw`rg "\\d+"`}))').command, 'rg "\\d+"');
+});
+
+test('a Codex program with anything besides calls stays a program, led by its first command', () => {
+  for (const source of [
+    'store("k", 1)\ntext(await tools.exec_command({cmd:"cd /a && ls"}))',
+    'const r = await tools.exec_command({cmd:"ls"}); if (r.exit_code) text(r.output)',
+    '// why this matters\ntext(await tools.exec_command({cmd:"ls"}))',
+    'text((await tools.exec_command({cmd:"ls"})).output.slice(0, 9))',
+    'text(await tools.exec_command({cmd:"ls"})); text("done")',
+  ]) {
+    const shape = toolShape('exec', source);
+    assert.equal(shape.kind, 'code', source);
+    assert.equal(shape.code, source);
+    assert.equal(shape.lead, 'ls', source);
+  }
+  assert.equal(toolShape('exec', 'text(await tools.exec_command({cmd:make()}))').lead, undefined, 'a command that is not written out is not guessed');
+  assert.equal(toolShape('exec', 'text("tools.exec_command({cmd:1})")').kind, 'code');
+});
+
+test('each call of a Codex program keeps its own output and exit code', () => {
+  const result = (output, extra = { exit_code: 0 }) => ({ chunk_id: 'c', output, ...extra });
+  const block = (...texts) => JSON.stringify(['Script completed\nWall time 1 seconds\nOutput:\n', ...texts].map((text) => ({ type: 'input_text', text })));
+  assert.deepEqual(cleanOutput(block(JSON.stringify(result('one')), JSON.stringify(result('two', { exit_code: 3 })))), {
+    text: 'one\ntwo', exitCode: 3, parts: [{ text: 'one', exitCode: 0 }, { text: 'two', exitCode: 3 }],
+  });
+  assert.deepEqual(cleanOutput(block(JSON.stringify([{ status: 'fulfilled', value: result('one', { session_id: 4 }) }, { status: 'rejected', reason: 'no' }]))).parts, [
+    { text: 'one', running: true }, { text: 'no' },
+  ]);
+  assert.deepEqual(cleanOutput(block('[{"a":1}]')), { text: '[{"a":1}]' }, 'a list of anything else is what the program printed');
+});
+
+test('an Antigravity command sent to the background shows its log, not its paperwork', () => {
+  const stamp = 'Created At: 2026-12-02T09:09:49-08:00\n';
+  assert.deepEqual(
+    cleanOutput(`${stamp}Tool is running as a background task with task id: a/task-3\nTask Description: npm test\nTask logs are available at: file:///a.log\nLog output:\nok 1`),
+    { text: 'ok 1', running: true },
+  );
+});
+
+test('a long run is timed in hours or days', () => {
+  assert.deepEqual([90_000, 3_600_000, 5_400_000, 654_934_000].map(formatDuration), ['1m 30s', '1h', '1h 30m', '7d 13h']);
+});
+
+test('a command is named by what it does, not by where it starts', () => {
+  assert.equal(shortCommand('cd /a/b && npm test'), 'npm test');
+  assert.equal(shortCommand('S=/tmp/x; B="a b"\nrg -n foo $S'), 'rg -n foo $S');
+  assert.equal(shortCommand('cd /a'), 'cd /a');
+  assert.equal(shortCommand('PATH=/n/bin:$PATH CI=1 npm test'), 'npm test');
+  assert.equal(shortCommand('A=1'), 'A=1');
+  assert.equal(shortCommand('N=$(date); echo $N'), 'N=$(date); echo $N', 'a variable that runs something is part of the command');
+});
+
+test('the Reader shows what the person said, the Inspector what was recorded', () => {
+  const command = '<command-message>obelisk</command-message>\n<command-name>/obelisk</command-name>\n<command-args>find it</command-args>';
+  const context = '# AGENTS.md instructions for /a\n\n<INSTRUCTIONS>\nBe kind.\n</INSTRUCTIONS>\n<environment_context>\n  <cwd>/a</cwd>\n</environment_context>';
+  assert.equal(spokenText(command), '/obelisk find it');
+  assert.equal(spokenText(context), '');
+  assert.equal(spokenText(`${context}\n\nFix the bug`), 'Fix the bug');
+  assert.equal(spokenText('What does <system-reminder>x</system-reminder> mean?'), 'What does <system-reminder>x</system-reminder> mean?');
+  assert.equal(spokenText('<send_user_message_question_reply>\n[{"question":"Which?","answer":"A"}]\n</send_user_message_question_reply>'), 'Which?\nA');
+
+  const session = { usf: 1, id: 's', harness: { name: 'codex' }, turns: [{ id: 't', items: [
+    { type: 'user', id: 'u1', content: context }, { type: 'user', id: 'u2', content: command },
+  ] }] };
+  const said = (mode) => toThreadMessages(session, mode).map((message) => message.content[0].text);
+  assert.deepEqual(said('reader'), ['/obelisk find it']);
+  assert.deepEqual(said('inspector'), [context, command]);
+  assert.equal(sessionTitle(session), '/obelisk find it');
+});
+
+test('the header names the session, its project and its branch in a few words', () => {
+  const header = (workspace) => provenance({ workspace, session: { harness: { name: 'pi' }, turns: [] } }).slice(1).map((part) => part.text);
+  assert.deepEqual(header({ project: '-Users-ann-Code-live-test', cwd: '/Users/ann/Code/live-test', branch: 'HEAD' }), ['live-test']);
+  assert.deepEqual(header({ project: '-Users-ann-Code-papers', cwd: '/tmp/scratch', branch: 'main' }), ['Code-papers', 'main']);
+  assert.deepEqual(header({ project: 'django' }), ['django']);
+  assert.equal(sessionTitle({ title: `${'书'.repeat(200)}\n\nmore`, turns: [] }), `${'书'.repeat(79)}…`);
+});
+
+test('line numbers and grep matches are taken from the output, never made up', () => {
+  assert.deepEqual(numberedLines('     9\ta\n    10\t\n\n<note>'), [{ no: 9, text: 'a' }, { no: 10, text: '' }, { text: '' }, { text: '<note>' }]);
+  assert.equal(numberedLines('import a\n2\tb'), undefined);
+  assert.deepEqual(matchGroups('a.ts:3:x: y\na.ts:8:z\nb.ts:1:w'), [
+    { path: 'a.ts', lines: [{ no: 3, text: 'x: y' }, { no: 8, text: 'z' }] },
+    { path: 'b.ts', lines: [{ no: 1, text: 'w' }] },
+  ]);
+  assert.equal(matchGroups('a.ts:3:x\nFound 1 file'), undefined, 'one unrecognized line leaves the output as text');
 });
 
 test('the process summary counts steps and subagents and carries the turn duration once', () => {
@@ -211,6 +441,81 @@ test('a long run of the same kind folds into one slice so the bar stays legible'
   assert.equal(c.tools.total, 120);
 });
 
+test('a session with too many slices for the bar is drawn as a fixed number of columns over the same text', () => {
+  const items = Array.from({ length: 300 }, (_, i) => (i % 2
+    ? { type: 'assistant', id: `a${i}`, content: i === 151 ? 'x'.repeat(4000) : 'done' }
+    : { type: 'user', id: `u${i}`, content: 'next' }));
+  const { columns, total } = traceComposition({ usf: 1, id: 's', harness: { name: 'x' }, turns: [{ id: 't1', items: items.slice(0, 200) }, { id: 't2', items: items.slice(200) }] });
+  assert.equal(columns.length, 48);
+  assert.equal(columns.reduce((n, column) => n + column.weight, 0), total, 'no text is left out');
+  for (const dimension of ['kind', 'model', 'action']) {
+    assert.ok(columns.every((column) => column.weight === Object.values(column.by[dimension]).reduce((n, weight) => n + weight, 0)), dimension);
+  }
+  const tallest = columns.reduce((x, y) => (y.weight > x.weight ? y : x));
+  assert.equal(tallest.heaviest.item.id, 'a151', 'a column jumps to its heaviest message');
+  assert.deepEqual([columns[0].firstTurn, columns.at(-1).lastTurn], [1, 2]);
+
+  const { envelopes: [short] } = loadTraceText(richText, 'demo.usf.json', 'file');
+  assert.equal(traceComposition(short.session).columns, undefined, 'a short session keeps its bar');
+});
+
+test('a session breaks down by the model that wrote it and by what its tools did, subagents included', () => {
+  const call = (id, name, input, extra = {}) => ({ type: 'tool_call', id, name, input, result: { content: 'x'.repeat(400) }, ...extra });
+  const say = (id, model, content, usage) => ({ type: 'assistant', id, model, content, ...(usage ? { usage } : {}) });
+  const agent = { kind: 'agent', id: 'r', model: 'small', items: [
+    { type: 'user', id: 'r1', content: 'look' },
+    { type: 'assistant', id: 'r2', content: [call('rc', 'Grep', { pattern: 'x' })], usage: { input: 300, output: 3 } },
+  ] };
+  const c = traceComposition({ usf: 1, id: 's', harness: { name: 'x' }, turns: [
+    { id: 't1', items: [
+      { type: 'user', id: 'u1', content: 'go' },
+      // One model call recorded as two items, each with the usage of the whole call.
+      say('a1', 'big', [{ type: 'reasoning', text: 'hm' }], { input: 1000, output: 10 }),
+      say('a2', 'big', [call('c1', 'Bash', { command: 'ls' }), call('c2', 'Agent', { prompt: 'look' }, { runs: [agent] })], { input: 1000, output: 10 }),
+    ] },
+    { id: 't2', items: [{ type: 'user', id: 'u2', content: 'go on' }, say('a3', 'vendor/other', 'done', { input: 2000, output: 20 }), say('a4', '<synthetic>', 'cut off')] },
+  ] });
+  assert.deepEqual(c.usage, { input: 3300, cached: 0, output: 33 }, 'a call counts once, and so does a subagent');
+  assert.deepEqual(c.models.map((m) => [m.label, m.input, m.output]), [['other', 2000, 20], ['big', 1000, 10], ['small', 300, 3]]);
+  assert.deepEqual(c.dimensions.model.map((s) => s.label), ['big', 'small', 'other', 'Model not recorded', 'Prompts and context']);
+  assert.deepEqual(c.dimensions.action.map((s) => s.label), ['Commands', 'Search and web', 'Other tools', 'Not tool calls']);
+  for (const [dimension, series] of Object.entries(c.dimensions)) {
+    assert.equal(series.reduce((n, s) => n + s.weight, 0), c.total, `${dimension} accounts for all text`);
+  }
+  assert.equal(c.models.find((m) => m.label === 'small').tone, c.dimensions.model.find((s) => s.label === 'small').tone, 'a model has one colour');
+});
+
+test('a session of one model offers no breakdown by model, and one of many folds the smallest', () => {
+  const session = (models) => ({ usf: 1, id: 's', harness: { name: 'x' }, turns: [{ id: 't', items: models.map((model, i) => ({ type: 'assistant', id: `a${i}`, model, content: 'x'.repeat(400 - i * 40), usage: { input: 100 - i, output: 1 } })) }] });
+  const one = traceComposition(session(['m', 'm']));
+  assert.equal(one.dimensions.model, undefined);
+  assert.equal(one.models.length, 1);
+  const many = traceComposition(session(['a', 'b', 'c', 'd', 'e', 'f', 'g']));
+  assert.deepEqual(many.dimensions.model.map((s) => s.label), ['a', 'b', 'c', 'd', '3 other models']);
+  assert.equal(many.models.reduce((n, m) => n + m.input, 0), many.usage.input);
+});
+
+test('cached tokens the trace does not mention are unknown, not zero', () => {
+  const session = (usage) => ({ usf: 1, id: 's', harness: { name: 'x' }, turns: [{ id: 't', items: [{ type: 'assistant', id: 'a', content: 'hi', usage }] }] });
+  assert.equal(traceComposition(session({ input: 10, output: 1 })).cacheReported, false);
+  assert.equal(traceComposition(session({ input: 10, cached: 0, output: 1 })).cacheReported, true);
+});
+
+test('token counts stay short at every size', () => {
+  assert.deepEqual([950, 53_600, 700_400, 999_600, 16_183_000, 127_792_007].map(formatTokens), ['950', '53.6k', '700k', '1.0M', '16.2M', '128M']);
+});
+
+test('an item is labelled by the part of its id that differs from the next one', () => {
+  const uuid = '33fae353-7c75-49bf-a37e-62dd9230a382';
+  const config = `config-${'0772'.repeat(16)}:${uuid}`;
+  assert.equal(itemLabel(`codex:${uuid}:000018`, `codex:${uuid}`), '000018');
+  assert.equal(itemLabel(`${config}:d47c444d-ef57-46c9-81ff-9aa6bec62cd2`, config), 'd47c444d');
+  assert.equal(itemLabel(`agy:${uuid}:L000003:3-tools`, `agy:${uuid}`), 'L000003:3');
+  assert.equal(itemLabel(`pi:${uuid}:entry:000003:message:block:0001`, `pi:${uuid}`), '000003:0001');
+  assert.equal(itemLabel('u1', 's'), 'u1');
+  assert.ok(itemLabel('x'.repeat(180), 's').length <= 20, 'no id can stretch the page');
+});
+
 test('opening an empty or unreadable file fails with a message naming the file', () => {
   assert.throws(() => loadTraceText('  \n', 'empty.usf.json', 'file'), /empty\.usf\.json is empty/);
   assert.throws(() => loadTraceText('{"schema_version":"ATIF-v1.8",', 'broken.atif.json', 'file'), /ATIF|JSON/);
@@ -288,6 +593,72 @@ test('every message and every code block offers one-click copy', { timeout: 120_
   const atif = SAMPLE_TRACES.find((t) => t.filename.endsWith('.atif.json'));
   const html = renderTrace(atif.text, atif.filename, 'reader');
   assert.match(html, /<div class="code-head"><span>python<\/span><button[^>]*aria-label="Copy code"/);
+});
+
+test('an opened tool card separates input from output and says each thing once', { timeout: 120_000 }, async () => {
+  const { renderToolBody } = await renderer();
+  const shell = renderToolBody('Bash', { command: 'npm test' }, 'ok 1');
+  assert.match(shell, /band-in.*npm test.*band-out.*ok 1/s);
+  assert.equal(shell.match(/aria-label="Copy (input|output)"/g).length, 2);
+
+  const read = renderToolBody('Read', { file_path: 'src/a.ts' }, '1\tconst a = 1;');
+  assert.doesNotMatch(read, /src\/a\.ts|band-in/, 'the header already names the file');
+  assert.match(read, /const a = 1;/);
+
+  assert.match(renderToolBody('Bash', { command: 'x' }, 'boom', true), /band-err.*boom/s);
+  assert.match(renderToolBody('mystery', { a: 1 }, 'done'), /band-label">Input<.*band-label">Output</s);
+
+  const long = renderToolBody('Bash', { command: 'x' }, Array.from({ length: 90 }, (_, i) => `line-${i}`).join('\n'));
+  assert.match(long, /Show all 90 lines/);
+  assert.doesNotMatch(long, /line-89/);
+
+  const hostile = '<img src=x onerror=alert(1)>';
+  for (const [name, input] of [['Bash', { command: hostile }], ['Edit', { file_path: 'a', old_string: 'b', new_string: hostile }], ['mystery', { a: hostile }]]) {
+    assert.doesNotMatch(renderToolBody(name, input, hostile), /<img/, `${name} renders trace text as text`);
+  }
+});
+
+test('plans, questions, programs and leftover arguments each have their own rendering', { timeout: 120_000 }, async () => {
+  const { renderToolBody } = await renderer();
+  const text = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+  const plan = renderToolBody('update_plan', { plan: [{ step: 'Map', status: 'completed' }, { step: 'Build', status: 'in_progress' }] }, 'OK');
+  assert.match(plan, /aria-label="Done".*Map.*aria-label="In progress".*Build/s);
+  assert.doesNotMatch(text(plan), /OK/, 'a bare OK adds nothing to the plan above it');
+  assert.match(text(renderToolBody('update_plan', { plan: [{ step: 'Map' }] }, 'OK', true)), /OK/, 'a failed call keeps every word');
+  assert.match(text(renderToolBody('todo', { action: 'toggle', id: 1 }, '{"todos":[{"id":1,"text":"Map","done":true}]}')), /Map/);
+  assert.match(text(renderToolBody('question', { questions: [{ question: 'Which?', options: [{ label: 'A', description: 'First' }] }] })), /Which\? A First/);
+  assert.match(text(renderToolBody('Bash', { command: 'ls', cwd: '/a', sandbox: 'off' })), /ls in \/a sandbox: off/);
+  const two = renderToolBody('exec', 'text(await tools.exec_command({cmd:"one"}));text(await tools.exec_command({cmd:"two"}))',
+    JSON.stringify([{ type: 'input_text', text: 'Script completed\nWall time 1 seconds\nOutput:\n' }, { type: 'input_text', text: 'first' }, { type: 'input_text', text: 'second' }]));
+  assert.match(text(two), /\$ one first.*\$ two second/, 'each output follows its own command');
+  assert.match(text(renderToolBody('call_mcp_tool', { ServerName: 's', ToolName: 't', Arguments: { alpha: 1 } })), /&quot;alpha&quot; : 1/);
+});
+
+test('an opened subagent reads as a conversation and does not repeat its closing words', { timeout: 120_000 }, async () => {
+  const { renderRunBody } = await renderer();
+  const run = { kind: 'agent', id: 'r', items: [{ type: 'assistant', id: 'm', content: [{ type: 'text', text: 'All clear.' }] }] };
+  const same = renderRunBody({ run, task: 'Audit it', result: 'All clear.\n', failed: false });
+  assert.match(same, /bubble.*Audit it.*NESTED-THREAD/s);
+  assert.doesNotMatch(same, /Returned/);
+  assert.match(renderRunBody({ run, task: 'Audit it', result: 'Keep it.', failed: false }), /Returned.*Keep it\./s);
+});
+
+test('a run shows a summary in the thread and keeps its conversation for the window', { timeout: 120_000 }, async () => {
+  const agent = (content) => ({ kind: 'agent', id: 'solo', name: 'Auditor', items: [{ type: 'assistant', id: 'm', content }] });
+  const chatty = agent([
+    { type: 'text', text: 'NESTED-NARRATION' },
+    { type: 'tool_call', id: 'n1', name: 'Bash', input: { command: 'nested-command' }, result: { content: 'ok' } },
+    { type: 'text', text: 'All **clear** in `src`.' },
+  ]);
+  const { renderTrace } = await renderer();
+  const html = renderTrace(JSON.stringify(envelope([turn([{ type: 'user', id: 'u', content: 'go' }, { type: 'run', id: 'r', run: chatty }])])), 'run.usf.json', 'reader');
+  assert.match(html, /aria-haspopup="dialog".*Auditor.*All clear in src\./s);
+  assert.doesNotMatch(html, /NESTED-NARRATION|nested-command|<dialog/);
+
+  assert.equal(runSummary(chatty, 'Returned text', 'Task'), 'Returned text');
+  assert.equal(runSummary(chatty, '{"ok":true}', 'Task'), 'All clear in src.', 'structured output gives way to the last reply');
+  assert.equal(runSummary(agent([]), undefined, 'Task'), 'Task');
+  assert.equal(runSummary(agent([]), '  ', undefined), undefined);
 });
 
 test('the page separates facts with space and commas, never a middle dot', { timeout: 120_000 }, async () => {

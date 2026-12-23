@@ -7,82 +7,64 @@
 
 import { useState, type ReactNode } from 'react';
 import type { UsfProfile } from '@obelisk/core/usf-interop';
-import {
-  CONTENT_CATEGORIES,
-  formatTokens,
-  type ContentCategory,
-  type ItemRef,
-  type ResolvedEnvelope,
-  type TraceComposition,
-} from '../usf-adapter.ts';
+import { seriesWeight, type CompositionColumn, type CompositionSlice, type Dimension, type ItemRef, type Series, type TraceComposition } from '../composition.ts';
+import { formatTokens, type ResolvedEnvelope } from '../usf-adapter.ts';
 import { useCopyText } from '../copy.tsx';
 import { ChevronRight, FolderIcon, HashIcon, LaptopIcon } from '../icons.tsx';
 
-const CATEGORY_LABELS: Record<ContentCategory, string> = {
-  prompt: 'Prompts',
-  reply: 'Replies',
-  thinking: 'Thinking',
-  tool: 'Tool calls',
-  subagent: 'Subagents',
-  context: 'Context',
-};
+const DIMENSIONS: readonly (readonly [Dimension, string])[] = [
+  ['kind', 'Kind'],
+  ['model', 'Model'],
+  ['action', 'Action'],
+];
 
-function percent(part: number, whole: number): number {
-  return whole > 0 ? Math.round((part / whole) * 100) : 0;
+function percent(part: number, whole: number): string {
+  const share = whole > 0 ? (part / whole) * 100 : 0;
+  return share > 0 && share < 1 ? '<1%' : `${Math.round(share)}%`;
 }
 
-function Meter({
-  label,
-  value,
-  aside,
-  foot,
-  children,
-}: {
-  label: string;
-  value: ReactNode;
-  aside?: ReactNode;
-  foot?: ReactNode;
-  children: ReactNode;
-}) {
+/**
+ * Tokens the models reported. The input dwarfs the output in every session, so
+ * a bar of the two says nothing: the bar shows what can differ, which is how
+ * much each model took, or with one model how much came from the cache.
+ */
+function TokenMeter({ composition }: { composition: TraceComposition }) {
+  const { usage, models, cacheReported } = composition;
+  const whole = usage.input + usage.output;
+  const fills = models.length > 1
+    ? models.map((model) => ({ tone: model.tone, grow: model.input + model.output, title: `${model.label}, ${percent(model.input + model.output, whole)}` }))
+    : cacheReported
+      ? [
+          { tone: 'tone-cached', grow: usage.cached, title: `${formatTokens(usage.cached)} from the cache` },
+          { tone: 'tone-fresh', grow: usage.input - usage.cached, title: `${formatTokens(usage.input - usage.cached)} not from the cache` },
+        ]
+      : [];
   return (
     <div className="meter">
       <div className="meter-head">
         <span className="meter-label">
-          {label}
-          <b>{value}</b>
+          Model tokens
+          <b>{formatTokens(whole)}</b>
         </span>
-        {aside}
+        {cacheReported && <span className="meter-aside">{percent(usage.cached, usage.input)} of input cached</span>}
       </div>
-      <div className="meter-track">{children}</div>
-      {foot}
-    </div>
-  );
-}
-
-function Fill({ grow, tone }: { grow: number; tone: string }) {
-  return grow > 0 ? <div className={`meter-fill ${tone}`} style={{ flexGrow: grow }} /> : null;
-}
-
-/** Model-reported tokens: cached input, fresh input and output side by side. */
-function TokenMeter({ input, cached, output }: { input: number; cached: number; output: number }) {
-  const fresh = Math.max(0, input - cached);
-  return (
-    <Meter
-      label="Model tokens"
-      value={formatTokens(input + output)}
-      aside={<span className="meter-aside">{percent(cached, input)}% cached</span>}
-      foot={
-        <div className="meter-key">
-          {cached > 0 && <span><i className="dot tone-cached" />{formatTokens(cached)} cached</span>}
-          {fresh > 0 && <span><i className="dot tone-fresh" />{formatTokens(fresh)} fresh</span>}
-          {output > 0 && <span><i className="dot tone-output" />{formatTokens(output)} out</span>}
+      {fills.length > 0 && (
+        <div className="meter-track">
+          {fills.map(({ tone, grow, title }) => grow > 0 && <div key={tone} className={`meter-fill ${tone}`} style={{ flexGrow: grow }} title={title} />)}
         </div>
-      }
-    >
-      <Fill grow={cached} tone="tone-cached" />
-      <Fill grow={fresh} tone="tone-fresh" />
-      <Fill grow={output} tone="tone-output" />
-    </Meter>
+      )}
+      <ul className="model-list">
+        {models.map((model) => (
+          <li key={model.label}>
+            {models.length > 1 && <i className={`dot ${model.tone}`} aria-hidden="true" />}
+            <span className="model-name" title={model.label}>{model.label}</span>
+            <span className="model-in">{formatTokens(model.input)} in</span>
+            <span className="model-out">{formatTokens(model.output)} out</span>
+            {models.length > 1 && <span className="share">{percent(model.input + model.output, whole)}</span>}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -122,13 +104,89 @@ function Identity({ envelope }: { envelope: ResolvedEnvelope }) {
       {workspace?.cwd && (
         <span className="id-item" title={workspace.cwd}>
           <FolderIcon />
-          {shortPath(workspace.cwd)}
+          <span className="id-path">{shortPath(workspace.cwd)}</span>
         </span>
       )}
       <button type="button" className="id-item id-copy" title={`Copy ${session.id}`} onClick={copyId}>
         <HashIcon />
         <span className="id-mono">{copied ? 'Copied' : shortId(session.id)}</span>
       </button>
+    </div>
+  );
+}
+
+/** The largest part of a stretch, for its tooltip. */
+function mostly(by: Readonly<Record<string, number>>, series: readonly Series[]): string {
+  return series.reduce((a, b) => (seriesWeight(by, b) > seriesWeight(by, a) ? b : a)).label;
+}
+
+interface ChartProps {
+  readonly dimension: Dimension;
+  readonly series: readonly Series[];
+  readonly hovered: string | null;
+  readonly onPick: (ref: ItemRef) => void;
+}
+
+/** The parts of one mark, in the order of the legend. */
+function Parts({ by, series, hovered }: { by: Readonly<Record<string, number>>; series: readonly Series[]; hovered: string | null }) {
+  return series.map((s) => {
+    const weight = seriesWeight(by, s);
+    return weight > 0 && <span key={s.label} className={hovered && hovered !== s.label ? `${s.tone} is-dimmed` : s.tone} style={{ flexGrow: weight }} />;
+  });
+}
+
+/**
+ * A long session's timeline as columns of equal stretches: height is how much
+ * text a stretch holds, colour what it is. Heights grow with the square root,
+ * so one huge tool output does not flatten the rest.
+ */
+function Columns({ columns, dimension, series, hovered, onPick }: ChartProps & { columns: readonly CompositionColumn[] }) {
+  const most = Math.max(...columns.map((column) => column.weight));
+  return (
+    <div className="ov-columns">
+      {columns.map((column, i) => {
+        const { firstTurn, lastTurn, heaviest, weight } = column;
+        const where = firstTurn === lastTurn ? `Turn ${firstTurn}` : `Turns ${firstTurn} to ${lastTurn}`;
+        const what = `mostly ${mostly(column.by[dimension], series)}`;
+        return (
+          <button
+            key={i}
+            type="button"
+            className="ov-column"
+            title={`${where}, ≈ ${formatTokens(weight)} tokens, ${what}`}
+            aria-label={`${where}, ${what}`}
+            onClick={() => onPick(heaviest)}
+          >
+            <span className="ov-stack" style={{ height: `${Math.round(100 * Math.sqrt(weight / most))}%` }}>
+              <Parts by={column.by[dimension]} series={series} hovered={hovered} />
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** A short session's timeline as one slice per piece of text, as wide as it is long. */
+function Bar({ slices, dimension, series, hovered, onPick }: ChartProps & { slices: readonly CompositionSlice[] }) {
+  return (
+    <div className={slices.length > 32 ? 'ov-bar is-dense' : 'ov-bar'}>
+      {slices.map((slice, i) => {
+        const what = mostly(slice.by[dimension], series);
+        return (
+          <button
+            key={`${slice.item.id}:${slice.category}:${i}`}
+            type="button"
+            className={slice.rolledBack ? 'ov-slice is-rolled-back' : 'ov-slice'}
+            style={{ flexGrow: slice.weight }}
+            title={`${what}, turn ${slice.turnIndex}, ≈ ${formatTokens(slice.weight)} tokens`}
+            aria-label={`${what} in turn ${slice.turnIndex}`}
+            onClick={() => onPick(slice)}
+          >
+            <Parts by={slice.by[dimension]} series={series} hovered={hovered} />
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -146,18 +204,22 @@ export function Overview({
   onProfile: (profile: UsfProfile) => void;
   onPick: (ref: ItemRef) => void;
 }) {
-  const [hovered, setHovered] = useState<ContentCategory | null>(null);
-  const { slices, totals, total, usage, tools, rolledBack, firstRolledBack } = composition;
-  const present = CONTENT_CATEGORIES.filter((c) => totals[c] > 0);
+  const [chosen, setDimension] = useState<Dimension>('kind');
+  const [hovered, setHovered] = useState<string | null>(null);
+  const { slices, columns, dimensions, total, usage, tools, rolledBack, firstRolledBack } = composition;
+  // Another profile or session may not have the dimension that was chosen.
+  const dimension = dimensions[chosen] ? chosen : 'kind';
+  const series = dimensions[dimension] ?? dimensions.kind;
+  const choices = DIMENSIONS.filter(([id]) => dimensions[id]);
   const turns = envelope.session.turns.length;
 
   return (
     <section className="card overview" aria-label="Session overview">
       <div className="ov-head">
         <div className="ov-figure">
-          <span className="ov-caption">Content</span>
+          <span className="ov-caption">Content tokens</span>
           <span className="ov-number">≈ {formatTokens(total)}</span>
-          <span className="ov-unit">tokens in {turns === 1 ? '1 turn' : `${turns} turns`}</span>
+          <span className="ov-unit">in {turns === 1 ? '1 turn' : `${turns} turns`}</span>
         </div>
         <div className="seg" role="group" aria-label="Profile">
           <button type="button" aria-pressed={profile === 'local'} onClick={() => onProfile('local')}>
@@ -170,43 +232,36 @@ export function Overview({
       </div>
 
       {slices.length > 0 && (
-        <div className={slices.length > 48 ? 'ov-bar is-dense' : 'ov-bar'} onPointerLeave={() => setHovered(null)}>
-          {slices.map((slice, i) => (
-            <button
-              key={`${slice.item.id}:${slice.category}:${i}`}
-              type="button"
-              className={[
-                'ov-slice',
-                `cat-${slice.category}`,
-                slice.rolledBack ? 'is-rolled-back' : '',
-                hovered && hovered !== slice.category ? 'is-dimmed' : '',
-                hovered === slice.category ? 'is-lit' : '',
-              ].filter(Boolean).join(' ')}
-              style={{ flexGrow: slice.weight }}
-              title={`${CATEGORY_LABELS[slice.category]}, turn ${slice.turnIndex}, ≈ ${formatTokens(slice.weight)} tokens`}
-              aria-label={`${CATEGORY_LABELS[slice.category]} in turn ${slice.turnIndex}`}
-              onPointerEnter={() => setHovered(slice.category)}
-              onFocus={() => setHovered(slice.category)}
-              onBlur={() => setHovered(null)}
-              onClick={() => onPick(slice)}
-            />
-          ))}
+        <div className="ov-chart">
+          {columns
+            ? <Columns columns={columns} dimension={dimension} series={series} hovered={hovered} onPick={onPick} />
+            : <Bar slices={slices} dimension={dimension} series={series} hovered={hovered} onPick={onPick} />}
+          {choices.length > 1 && (
+            <div className="ov-tabs" role="group" aria-label="Colour by">
+              {choices.map(([id, label]) => (
+                <button key={id} type="button" aria-pressed={dimension === id} onClick={() => setDimension(id)}>{label}</button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
-      <dl className="ov-legend">
-        {present.map((category) => (
+      <dl className={dimension === 'model' ? 'ov-legend is-single' : 'ov-legend'}>
+        {series.map(({ label, tone, weight }) => (
           <div
-            key={category}
-            className={hovered && hovered !== category ? 'ov-legend-row is-dimmed' : 'ov-legend-row'}
-            onPointerEnter={() => setHovered(category)}
+            key={label}
+            className={hovered && hovered !== label ? 'ov-legend-row is-dimmed' : 'ov-legend-row'}
+            onPointerEnter={() => setHovered(label)}
             onPointerLeave={() => setHovered(null)}
           >
             <dt>
-              <i className={`dot cat-${category}`} aria-hidden="true" />
-              {CATEGORY_LABELS[category]}
+              <i className={`dot ${tone}`} aria-hidden="true" />
+              <span>{label}</span>
             </dt>
-            <dd>{formatTokens(totals[category])}</dd>
+            <dd>
+              {formatTokens(weight)}
+              <span className="share">{percent(weight, total)}</span>
+            </dd>
           </div>
         ))}
       </dl>
@@ -226,9 +281,9 @@ export function Overview({
         </div>
       )}
 
-      {usage.input > 0 && (
+      {usage.input + usage.output > 0 && (
         <div className="ov-meters">
-          <TokenMeter input={usage.input} cached={usage.cached} output={usage.output} />
+          <TokenMeter composition={composition} />
         </div>
       )}
 

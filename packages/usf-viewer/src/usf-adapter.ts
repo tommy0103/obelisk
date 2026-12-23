@@ -10,9 +10,10 @@
 // message per USF item, including rolled-back and system items, so every
 // message maps back to exactly one item of the source trace.
 
-import type { ThreadMessageLike } from '@assistant-ui/react';
+import { fromThreadMessageLike, type ThreadMessage, type ThreadMessageLike } from '@assistant-ui/react';
 import {
   publishedUsf,
+  type UsfAgentRun,
   type UsfAssistantPart,
   type UsfContent,
   type UsfEnvelope,
@@ -26,10 +27,10 @@ import {
   type UsfSummaryItem,
   type UsfSystemItem,
   type UsfToolCallPart,
-  type UsfTurn,
   type UsfUserItem,
   type UsfWorkspace,
 } from '@obelisk/core/usf-interop';
+import { spokenText } from './spoken-text.ts';
 
 export type ViewMode = 'reader' | 'inspector';
 
@@ -66,19 +67,44 @@ export interface ProcessSummary {
   readonly thoughts: number;
 }
 
-export type SpecialItem = UsfSummaryItem | UsfSystemItem | UsfRunItem | UsfOrphanToolResultItem;
+export type SpecialItem = UsfSummaryItem | UsfSystemItem | UsfOrphanToolResultItem;
 
 export type UsfMessageMeta =
   | { readonly kind: 'user'; readonly turn: TurnMeta; readonly item: UsfUserItem; readonly media: readonly MediaRef[] }
   | {
       readonly kind: 'assistant';
       readonly turn: TurnMeta;
-      /** Source items merged into this message (one in Inspector mode). */
+      /** Source items merged into this message (one in Inspector mode, none for a workflow's agent). */
       readonly items: readonly UsfItem[];
       readonly calls: Readonly<Record<string, UsfToolCallPart>>;
+      /** Runs behind this message's synthetic parts, by `toolCallId`. */
+      readonly runs?: Readonly<Record<string, UsfRun>>;
       readonly process: ProcessSummary;
     }
   | { readonly kind: 'special'; readonly turn: TurnMeta; readonly item: SpecialItem };
+
+/**
+ * Tool names of the synthetic tool-call parts that carry a run on its own: an
+ * agent of a workflow, or a run item that is not attached to a tool call.
+ * Their nested conversation travels in the part's `messages`, which
+ * assistant-ui renders with `MessagePartPrimitive.Messages`.
+ */
+export const AGENT_TOOL = 'usf.agent';
+export const WORKFLOW_TOOL = 'usf.workflow';
+
+/** Facts about a run carried in a synthetic part's `args`. */
+export interface RunArgs {
+  readonly name: string;
+  readonly model?: string;
+  readonly status?: string;
+  readonly durationMs?: number;
+  readonly toolCalls?: number;
+  readonly agents?: number;
+  readonly description?: string;
+  readonly phase?: string;
+  /** First agent of its phase within a workflow. */
+  readonly phaseStart?: boolean;
+}
 
 /** `parentId` values marking which side of the process/answer split a part is on. */
 export const PROCESS = 'process';
@@ -124,6 +150,11 @@ export function formatDuration(ms: number | undefined): string {
   const s = ms / 1000;
   if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)}s`;
   const m = Math.floor(s / 60);
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    const [big, small] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
+    return small ? `${big} ${small}` : big;
+  }
   const rest = Math.round(s - m * 60);
   return rest ? `${m}m ${rest}s` : `${m}m`;
 }
@@ -131,7 +162,8 @@ export function formatDuration(ms: number | undefined): string {
 export function formatTokens(n: number | undefined): string {
   if (!n) return '0';
   if (n < 1000) return String(n);
-  return n < 100_000 ? `${(n / 1000).toFixed(1)}k` : `${Math.round(n / 1000)}k`;
+  if (n < 999_500) return n < 100_000 ? `${(n / 1000).toFixed(1)}k` : `${Math.round(n / 1000)}k`;
+  return n < 100_000_000 ? `${(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1e6)}M`;
 }
 
 function toDate(at: string | undefined): Date | undefined {
@@ -146,7 +178,7 @@ function toolArgs(input: unknown): Record<string, unknown> {
     : { input };
 }
 
-function safeStringify(value: unknown): string {
+export function safeStringify(value: unknown): string {
   try {
     return JSON.stringify(value, null, 2) ?? String(value);
   } catch {
@@ -155,14 +187,91 @@ function safeStringify(value: unknown): string {
   }
 }
 
-function assistantParts(content: UsfAssistantItem['content']): readonly UsfAssistantPart[] {
+export function assistantParts(content: UsfAssistantItem['content']): readonly UsfAssistantPart[] {
   return typeof content === 'string' ? [{ type: 'text', text: content }] : content;
 }
 
 type UsfAssistantItem = Extract<UsfItem, { type: 'assistant' }>;
 
+const COMPLETE = { type: 'complete', reason: 'stop' } as const;
+
+type TurnFactory = () => TurnMeta;
+
+export function runArgs(run: UsfRun, extra: { phaseStart?: boolean } = {}): RunArgs {
+  const base = {
+    ...(run.status ? { status: run.status } : {}),
+    ...(run.duration_ms !== undefined ? { durationMs: run.duration_ms } : {}),
+  };
+  if (run.kind === 'workflow') return { name: run.name || 'Workflow', agents: run.agents.length, ...base };
+  return {
+    name: run.name || run.label || run.description || 'Subagent',
+    ...(run.model ? { model: run.model } : {}),
+    ...(run.tool_calls !== undefined ? { toolCalls: run.tool_calls } : {}),
+    ...(run.description ? { description: run.description } : {}),
+    ...(run.phase ? { phase: run.phase } : {}),
+    ...base,
+    ...(extra.phaseStart ? { phaseStart: true } : {}),
+  };
+}
+
+function toThread(likes: readonly ThreadMessageLike[], prefix: string): ThreadMessage[] {
+  return likes.map((like, i) => fromThreadMessageLike(like, like.id ?? `${prefix}:${i}`, COMPLETE));
+}
+
+/** A run's items as the nested thread of the part that carries it. */
+function nestedThread(items: readonly UsfItem[], mode: ViewMode, turn: TurnMeta, prefix: string): ThreadMessage[] {
+  const nestedTurn = (): TurnMeta => ({ index: turn.index, id: turn.id, itemCount: items.length, isStart: false });
+  return toThread(projectItems(items, mode, nestedTurn, undefined, prefix), prefix);
+}
+
+function agentPart(agent: UsfAgentRun, mode: ViewMode, turn: TurnMeta, phaseStart: boolean): LikePart {
+  const args = runArgs(agent, { phaseStart });
+  return {
+    type: 'tool-call',
+    toolCallId: `agent:${agent.id}`,
+    toolName: AGENT_TOOL,
+    args: args as never,
+    argsText: JSON.stringify(args),
+    messages: nestedThread(agent.items, mode, turn, `agent:${agent.id}`),
+    parentId: ANSWER,
+  } as LikePart;
+}
+
+/** A message holding one run as a synthetic tool-call part. */
+function runMessage(run: UsfRun, part: LikePart, items: readonly UsfItem[], turn: TurnMeta, id: string): ThreadMessageLike {
+  const callId = part.type === 'tool-call' ? part.toolCallId : undefined;
+  const meta: UsfMessageMeta = {
+    kind: 'assistant',
+    turn,
+    items,
+    calls: {},
+    ...(callId ? { runs: { [callId]: run } } : {}),
+    process: { steps: 0, subagents: 0, workflows: 0, thoughts: 0 },
+  };
+  return { id, role: 'assistant', content: [part], status: COMPLETE, metadata: { custom: { usf: meta } } };
+}
+
+/**
+ * What a tool call that started runs shows when opened: a lone subagent's own
+ * conversation, or one message per agent (each carrying that agent as a nested
+ * call) for workflows and several runs.
+ */
+function runThread(runs: readonly UsfRun[], mode: ViewMode, turn: TurnMeta, prefix: string): ThreadMessage[] {
+  if (runs.length === 1 && runs[0].kind === 'agent') return nestedThread(runs[0].items, mode, turn, prefix);
+  const likes: ThreadMessageLike[] = [];
+  for (const run of runs) {
+    let lastPhase: string | undefined;
+    for (const agent of run.kind === 'agent' ? [run] : run.agents) {
+      const phaseStart = Boolean(agent.phase) && agent.phase !== lastPhase;
+      lastPhase = agent.phase;
+      likes.push(runMessage(agent, agentPart(agent, mode, turn, phaseStart), [], turn, `${prefix}:${agent.id}`));
+    }
+  }
+  return toThread(likes, prefix);
+}
+
 /** Builds the parts of one assistant message from one or more consecutive assistant items. */
-function buildAssistant(items: readonly UsfAssistantItem[], turn: TurnMeta, durationMs: number | undefined, id: string): ThreadMessageLike {
+function buildAssistant(items: readonly UsfAssistantItem[], mode: ViewMode, turn: TurnMeta, durationMs: number | undefined, id: string): ThreadMessageLike {
   const parts: LikePart[] = [];
   const calls: Record<string, UsfToolCallPart> = {};
   let steps = 0;
@@ -195,7 +304,8 @@ function buildAssistant(items: readonly UsfAssistantItem[], turn: TurnMeta, dura
           args: toolArgs(part.input) as never,
           argsText: safeStringify(part.input),
           ...(part.result ? { result: contentText(part.result.content), isError: part.result.error === true } : {}),
-        });
+          ...(part.runs?.length ? { messages: runThread(part.runs, mode, turn, `${id}:${callId}`) } : {}),
+        } as LikePart);
       }
     }
   }
@@ -217,18 +327,36 @@ function buildAssistant(items: readonly UsfAssistantItem[], turn: TurnMeta, dura
     role: 'assistant',
     content: marked,
     createdAt: toDate(items[items.length - 1].at),
-    status: { type: 'complete', reason: 'stop' },
+    status: COMPLETE,
     metadata: { custom: { usf: meta } },
   };
 }
 
-function buildUser(item: UsfUserItem, turn: TurnMeta, id: string): ThreadMessageLike {
+/** A run item not attached to any tool call becomes a message holding the run as a nested call. */
+function buildRunItem(item: UsfRunItem, mode: ViewMode, turn: TurnMeta, id: string): ThreadMessageLike {
+  const { run } = item;
+  const part: LikePart = run.kind === 'agent'
+    ? agentPart(run, mode, turn, false)
+    : ({
+        type: 'tool-call',
+        toolCallId: `workflow:${run.id}`,
+        toolName: WORKFLOW_TOOL,
+        args: runArgs(run) as never,
+        argsText: JSON.stringify(runArgs(run)),
+        messages: runThread([run], mode, turn, `${id}:${run.id}`),
+        parentId: ANSWER,
+      } as LikePart);
+  return { ...runMessage(run, part, [item], turn, id), createdAt: toDate(item.at) };
+}
+
+function buildUser(item: UsfUserItem, mode: ViewMode, turn: TurnMeta, id: string): ThreadMessageLike {
   const parts: LikePart[] = [];
   const media: MediaRef[] = [];
   const content = typeof item.content === 'string' ? [{ type: 'text' as const, text: item.content }] : item.content;
   for (const part of content) {
     if (part.type === 'text') {
-      if (part.text.trim()) parts.push({ type: 'text', text: part.text });
+      const text = mode === 'reader' ? spokenText(part.text) : part.text;
+      if (text.trim()) parts.push({ type: 'text', text });
     } else {
       media.push({ kind: part.type, mediaType: part.media_type, bytes: part.blob.bytes, sha256: part.blob.sha256 });
     }
@@ -244,207 +372,70 @@ function buildSpecial(item: SpecialItem, turn: TurnMeta, id: string): ThreadMess
     role: 'assistant',
     content: [],
     createdAt: toDate(item.at),
-    status: { type: 'complete', reason: 'stop' },
+    status: COMPLETE,
     metadata: { custom: { usf: meta } },
   };
 }
 
-function projectTurn(turn: UsfTurn, index: number, mode: ViewMode, out: ThreadMessageLike[]): void {
-  const items = mode === 'reader' ? turn.items.filter((it) => !it.state && it.type !== 'system') : turn.items;
-  let first = true;
-  let durationPending = turn.duration_ms;
-  const meta = (): TurnMeta => {
-    const m: TurnMeta = {
-      index,
-      id: turn.id,
-      ...(turn.duration_ms !== undefined ? { durationMs: turn.duration_ms } : {}),
-      itemCount: turn.items.length,
-      isStart: first,
-    };
-    first = false;
-    return m;
-  };
-  const nextId = (suffix: string) => `t${index}:${out.length}:${suffix}`;
+/** Projects a list of items (a turn, or the items of a run) onto thread messages. */
+function projectItems(
+  all: readonly UsfItem[],
+  mode: ViewMode,
+  turn: TurnFactory,
+  durationMs: number | undefined,
+  prefix: string,
+): ThreadMessageLike[] {
+  const items = mode === 'reader' ? all.filter((it) => !it.state && it.type !== 'system') : all;
+  const out: ThreadMessageLike[] = [];
+  let durationPending = durationMs;
+  const nextId = (suffix: string) => `${prefix}:${out.length}:${suffix}`;
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     if (item.type === 'user') {
-      out.push(buildUser(item, meta(), nextId(item.id)));
+      // A message the harness wrote on its own says nothing the person did.
+      if (mode === 'reader' && typeof item.content === 'string' && item.content.trim() && !spokenText(item.content)) continue;
+      out.push(buildUser(item, mode, turn(), nextId(item.id)));
     } else if (item.type === 'assistant') {
       const group: UsfAssistantItem[] = [item];
       if (mode === 'reader') {
         while (i + 1 < items.length && items[i + 1].type === 'assistant') group.push(items[++i] as UsfAssistantItem);
       }
-      out.push(buildAssistant(group, meta(), durationPending, nextId(item.id)));
+      out.push(buildAssistant(group, mode, turn(), durationPending, nextId(item.id)));
       durationPending = undefined;
+    } else if (item.type === 'run') {
+      out.push(buildRunItem(item, mode, turn(), nextId(item.id)));
     } else {
-      out.push(buildSpecial(item, meta(), nextId(item.id)));
+      out.push(buildSpecial(item, turn(), nextId(item.id)));
     }
   }
+  return out;
 }
 
 /** Projects `session` for the given mode. Turn numbering follows the session's own turn order. */
 export function toThreadMessages(session: UsfSession, mode: ViewMode): ThreadMessageLike[] {
   const out: ThreadMessageLike[] = [];
-  session.turns.forEach((turn, i) => projectTurn(turn, i + 1, mode, out));
+  session.turns.forEach((turn, i) => {
+    let first = true;
+    const meta = (): TurnMeta => {
+      const m: TurnMeta = {
+        index: i + 1,
+        id: turn.id,
+        ...(turn.duration_ms !== undefined ? { durationMs: turn.duration_ms } : {}),
+        itemCount: turn.items.length,
+        isStart: first,
+      };
+      first = false;
+      return m;
+    };
+    out.push(...projectItems(turn.items, mode, meta, turn.duration_ms, `t${i + 1}`));
+  });
   return out;
 }
 
 export function readUsfMeta(metadata: { readonly custom?: Record<string, unknown> } | undefined): UsfMessageMeta | undefined {
   const value = metadata?.custom?.usf;
   return value && typeof value === 'object' ? (value as UsfMessageMeta) : undefined;
-}
-
-export type ContentCategory = 'prompt' | 'reply' | 'thinking' | 'tool' | 'subagent' | 'context';
-
-/** Legend order of the composition bar. */
-export const CONTENT_CATEGORIES: readonly ContentCategory[] = ['prompt', 'reply', 'thinking', 'tool', 'subagent', 'context'];
-
-/** A top-level item and the turn it sits in: enough to open it and scroll to it. */
-export interface ItemRef {
-  readonly item: UsfItem;
-  readonly turnIndex: number;
-}
-
-export interface CompositionSlice extends ItemRef {
-  readonly category: ContentCategory;
-  /** Estimated tokens of text in this slice. A subagent slice belongs to its tool call's item. */
-  readonly weight: number;
-  readonly rolledBack: boolean;
-}
-
-export interface TraceComposition {
-  readonly slices: readonly CompositionSlice[];
-  readonly totals: Readonly<Record<ContentCategory, number>>;
-  readonly total: number;
-  /** Model-reported usage; `cached` is the part of `input` served from cache. */
-  readonly usage: { readonly input: number; readonly cached: number; readonly output: number };
-  readonly tools: { readonly total: number; readonly failed: number; readonly firstFailed?: ItemRef };
-  readonly items: number;
-  readonly rolledBack: number;
-  readonly firstRolledBack?: ItemRef;
-}
-
-const WIDE_CHARS = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/g;
-
-/**
- * Rough token count of text: about one token per CJK character and one per
- * four other characters. Good enough to compare parts of one trace.
- * @internal Exported for tests.
- */
-export function estimateTokens(text: string): number {
-  if (!text) return 0;
-  const wide = text.match(WIDE_CHARS)?.length ?? 0;
-  return wide + Math.ceil((text.length - wide) / 4);
-}
-
-function itemsText(items: readonly UsfItem[]): string {
-  return items.map(itemText).join('\n');
-}
-
-function runText(run: UsfRun): string {
-  return run.kind === 'agent' ? itemsText(run.items) : run.agents.map((agent) => itemsText(agent.items)).join('\n');
-}
-
-function itemText(item: UsfItem): string {
-  switch (item.type) {
-    case 'assistant':
-      return assistantParts(item.content)
-        .map((p) => (p.type === 'tool_call' ? `${safeStringify(p.input)}\n${p.result ? contentText(p.result.content) : ''}` : p.text))
-        .join('\n');
-    case 'run':
-      return runText(item.run);
-    default:
-      return contentText(item.content);
-  }
-}
-
-const MAX_SLICES = 96;
-
-/** Where the text of a session goes, in timeline order, plus usage and tool outcomes. */
-export function traceComposition(session: UsfSession): TraceComposition {
-  const raw: CompositionSlice[] = [];
-  const totals: Record<ContentCategory, number> = { prompt: 0, reply: 0, thinking: 0, tool: 0, subagent: 0, context: 0 };
-  const usage = { input: 0, cached: 0, output: 0 };
-  const tools: { total: number; failed: number; firstFailed?: ItemRef } = { total: 0, failed: 0 };
-  let items = 0;
-  let rolledBack = 0;
-  let firstRolledBack: ItemRef | undefined;
-
-  session.turns.forEach((turn, i) => {
-    for (const item of turn.items) {
-      items++;
-      const ref: ItemRef = { item, turnIndex: i + 1 };
-      if (item.state) {
-        rolledBack++;
-        firstRolledBack ??= ref;
-      }
-      const fail = () => {
-        tools.failed++;
-        tools.firstFailed ??= ref;
-      };
-      const push = (category: ContentCategory, text: string) => {
-        const weight = estimateTokens(text);
-        if (weight === 0) return;
-        totals[category] += weight;
-        const last = raw[raw.length - 1];
-        if (last && last.item === item && last.category === category) {
-          raw[raw.length - 1] = { ...last, weight: last.weight + weight };
-        } else {
-          raw.push({ category, weight, item, turnIndex: i + 1, rolledBack: Boolean(item.state) });
-        }
-      };
-      if ('usage' in item && item.usage) {
-        usage.input += item.usage.input ?? 0;
-        usage.cached += item.usage.cached ?? 0;
-        usage.output += item.usage.output ?? 0;
-      }
-      switch (item.type) {
-        case 'user':
-          push('prompt', contentText(item.content));
-          break;
-        case 'assistant':
-          for (const part of assistantParts(item.content)) {
-            if (part.type === 'text') push('reply', part.text);
-            else if (part.type === 'reasoning') push('thinking', part.text);
-            else {
-              tools.total++;
-              if (part.result?.error) fail();
-              push('tool', `${safeStringify(part.input)}\n${part.result ? contentText(part.result.content) : ''}`);
-              for (const run of part.runs ?? []) push('subagent', runText(run));
-            }
-          }
-          break;
-        case 'tool_result':
-          tools.total++;
-          if (item.error) fail();
-          push('tool', contentText(item.content));
-          break;
-        case 'run':
-          push('subagent', itemText(item));
-          break;
-        default:
-          push('context', contentText(item.content));
-      }
-    }
-  });
-
-  // Long sessions: fold neighbours of one kind together so the bar stays legible.
-  let slices = raw;
-  if (raw.length > MAX_SLICES) {
-    slices = [];
-    for (const slice of raw) {
-      const last = slices[slices.length - 1];
-      if (last && last.category === slice.category && last.rolledBack === slice.rolledBack) {
-        slices[slices.length - 1] = { ...last, weight: last.weight + slice.weight };
-      } else {
-        slices.push(slice);
-      }
-    }
-  }
-
-  const total = CONTENT_CATEGORIES.reduce((n, c) => n + totals[c], 0);
-  return { slices, totals, total, usage, tools, items, rolledBack, ...(firstRolledBack ? { firstRolledBack } : {}) };
 }
 
 /** One-line human summary of a tool call, e.g. the shell command or the file it read. */
@@ -467,15 +458,30 @@ export function summarizeToolCall(call: UsfToolCallPart): string {
   return call.file ? `${call.name} ${call.file}` : call.name;
 }
 
-/** Shell command text when the tool call is a command, otherwise `undefined`. */
-export function toolCommand(call: UsfToolCallPart): string | undefined {
-  const input = call.input;
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
-  const obj = input as Record<string, unknown>;
-  for (const key of ['command', 'cmd']) {
-    const v = obj[key];
-    if (typeof v === 'string') return v;
-    if (Array.isArray(v) && v.every((x) => typeof x === 'string')) return v.join(' ');
+/** What the last reply of a subagent says. */
+export function closingText(run: UsfRun | undefined): string | undefined {
+  if (run?.kind !== 'agent') return undefined;
+  const last = run.items.findLast((item) => item.type === 'assistant' && !item.state);
+  if (last?.type !== 'assistant') return undefined;
+  const text = assistantParts(last.content).findLast((p) => p.type === 'text');
+  return text?.type === 'text' ? text.text.trim() || undefined : undefined;
+}
+
+/**
+ * One paragraph saying what a run came to: what it returned, else its last
+ * reply, else what it was asked. Structured output says little in a line, so
+ * it gives way to the next.
+ */
+export function runSummary(run: UsfRun | undefined, result: string | undefined, task: string | undefined): string | undefined {
+  for (const text of [result, closingText(run), task]) {
+    const trimmed = text?.trim();
+    if (!trimmed || /^[[{<]/.test(trimmed)) continue;
+    const plain = trimmed
+      .slice(0, 600)
+      .replace(/^\s*(?:#{1,6}|[-*>]|\d+\.)\s+/gm, '')
+      .replace(/\*\*|`+/g, '')
+      .replace(/\s+/g, ' ');
+    return plain;
   }
   return undefined;
 }

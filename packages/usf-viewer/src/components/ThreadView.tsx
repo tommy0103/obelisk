@@ -9,7 +9,7 @@ import {
 } from '@assistant-ui/react';
 import { useMemo, type ReactNode } from 'react';
 import { toThreadMessages, type ResolvedEnvelope, type ViewMode } from '../usf-adapter.ts';
-import { AssistantMessage, UserMessage } from './Messages.tsx';
+import { messageComponents } from './Messages.tsx';
 import { ViewerContext, type InspectTarget } from './viewer-context.ts';
 
 const passThrough = (message: ThreadMessageLike) => message;
@@ -18,8 +18,6 @@ const passThrough = (message: ThreadMessageLike) => message;
 const rejectNew = async () => {
   throw new Error('Trace viewer is read-only');
 };
-
-const messageComponents = { UserMessage, AssistantMessage };
 
 /** One session as an assistant-ui thread, driven by an external store that never runs. */
 export function ThreadView({
@@ -43,7 +41,7 @@ export function ThreadView({
     onNew: rejectNew,
   });
   const viewer = useMemo(
-    () => ({ mode, turns: envelope.session.turns, selectedKey, select: onSelect }),
+    () => ({ mode, sessionId: envelope.session.id, turns: envelope.session.turns, selectedKey, select: onSelect }),
     [mode, envelope, selectedKey, onSelect],
   );
 

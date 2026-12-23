@@ -8,7 +8,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { serializeTrace, type UsfProfile, type UsfTraceFormat } from '@obelisk/core/usf-interop';
 import { BackIcon } from '../icons.tsx';
-import { formatBytes, traceComposition, type ItemRef, type ResolvedEnvelope } from '../usf-adapter.ts';
+import { traceComposition, type ItemRef } from '../composition.ts';
+import { formatBytes, type ResolvedEnvelope } from '../usf-adapter.ts';
 import { Overview } from './Overview.tsx';
 import type { InspectTarget } from './viewer-context.ts';
 

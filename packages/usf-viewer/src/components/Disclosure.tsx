@@ -1,9 +1,9 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useId, useState, type ReactNode } from 'react';
+import { useContext, useId, useState, type ReactNode } from 'react';
 import { ChevronRight } from '../icons.tsx';
-import { useViewer, type InspectTarget } from './viewer-context.ts';
+import { RunPathContext, useViewer, type InspectTarget } from './viewer-context.ts';
 
 /**
  * The one disclosure grammar used for process, thinking, tool calls, runs,
@@ -64,17 +64,20 @@ export function Disclosure({
 }
 
 /** Inspector-only chip that shows a node of the trace in the side panel. */
-export function InspectChip({ target, label }: { target: InspectTarget; label: ReactNode }) {
+export function InspectChip({ target, label, facts }: { target: InspectTarget; label: ReactNode; facts?: string }) {
   const { selectedKey, select } = useViewer();
+  const windows = useContext(RunPathContext);
   return (
     <button
       type="button"
       className="chip"
       aria-pressed={selectedKey === target.key}
-      title="Show in Inspector"
+      title={facts ? `${target.id}\n${facts}` : target.id}
       onClick={(event) => {
         event.stopPropagation();
         select(target);
+        // The Inspector is behind an open run window, so make way for it.
+        windows[0]?.close();
       }}
     >
       {label}

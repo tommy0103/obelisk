@@ -98,12 +98,70 @@ export function FileIcon(props: IconProps) {
   );
 }
 
+export function PencilIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <path d="M4.5 19.5l.9-4L16 4.9a2.1 2.1 0 0 1 3 3L8.5 18.5z" />
+      <path d="m14 7 3 3" />
+    </svg>
+  );
+}
+
+export function SearchIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <circle cx="11" cy="11" r="6" />
+      <path d="m15.5 15.5 4.5 4.5" />
+    </svg>
+  );
+}
+
+export function GlobeIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M3.5 12h17M12 3.5c5 5 5 12 0 17M12 3.5c-5 5-5 12 0 17" />
+    </svg>
+  );
+}
+
 export function ImageIcon(props: IconProps) {
   return (
     <svg viewBox="0 0 24 24" {...stroke} {...props}>
       <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
       <circle cx="9" cy="10" r="1.6" />
       <path d="m20.5 16-4.5-4.5L6 19.5" />
+    </svg>
+  );
+}
+
+/** Source code a tool ran. */
+export function CodeIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <path d="m8 7-5 5 5 5" />
+      <path d="m16 7 5 5-5 5" />
+    </svg>
+  );
+}
+
+/** A to-do list. */
+export function ListIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <path d="m3.5 7 1.8 1.8L8.5 5.5" />
+      <path d="m3.5 16 1.8 1.8 3.2-3.3" />
+      <path d="M12.5 7.5h8" />
+      <path d="M12.5 16.5h8" />
+    </svg>
+  );
+}
+
+/** Something said to a person or another agent. */
+export function SpeechIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} {...props}>
+      <path d="M5.5 5h13a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H11l-4.5 3.5V17h-1a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z" />
     </svg>
   );
 }
@@ -136,6 +194,15 @@ export function RunIcon(props: IconProps) {
       <rect x="14.5" y="3.5" width="6" height="6" rx="1.5" />
       <rect x="14.5" y="14.5" width="6" height="6" rx="1.5" />
       <path d="M9.5 12h2.5M12 6.5v11M12 6.5h2.5M12 17.5h2.5" />
+    </svg>
+  );
+}
+
+/** Opens larger, over the page. */
+export function ExpandIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" {...stroke} strokeWidth={1.8} {...props}>
+      <path d="M14 4.5h5.5V10M19.5 4.5 13.5 10.5M10 19.5H4.5V14M4.5 19.5l6-6" />
     </svg>
   );
 }

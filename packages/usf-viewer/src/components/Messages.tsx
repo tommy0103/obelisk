@@ -6,8 +6,9 @@
 // out by `MessagePrimitive.GroupedParts`, which folds every part marked as
 // process into one quiet disclosure and leaves the answer on the page.
 
-import { ActionBarPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui/react';
-import { useState, type ReactNode } from 'react';
+import { ActionBarPrimitive, MessagePartPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui/react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
+import type { UsfItem } from '@obelisk/core/usf-interop';
 import { CheckIcon, CopyIcon, FileIcon, ImageIcon } from '../icons.tsx';
 import { MarkdownPart } from '../markdown.tsx';
 import {
@@ -21,8 +22,10 @@ import {
   type UsfMessageMeta,
 } from '../usf-adapter.ts';
 import { Disclosure, InspectChip } from './Disclosure.tsx';
-import { OrphanResultView, RunView, SummaryView, SystemView, ThinkingView, ToolCallView } from './steps.tsx';
-import { itemTarget, useViewer } from './viewer-context.ts';
+import { OrphanResultView, SummaryView, SystemView, ThinkingView } from './steps.tsx';
+import { RunCard, isRunPart } from './run-card.tsx';
+import { ToolCallCard } from './tool-card.tsx';
+import { itemLabel, itemTarget, useViewer } from './viewer-context.ts';
 
 function useUsfMeta(): UsfMessageMeta | undefined {
   return useAuiState((s) => readUsfMeta(s.message.metadata));
@@ -48,6 +51,7 @@ function TurnStrip({ turn }: { turn: TurnMeta }) {
   const { mode, turns } = useViewer();
   if (mode !== 'inspector' || !turn.isStart) return null;
   const payload = turns[turn.index - 1];
+  const models = [...new Set(payload?.items.flatMap((item) => (item.type === 'assistant' && item.model ? [item.model] : [])))];
   return (
     <div className="turn-strip">
       <span>Turn {turn.index}</span>
@@ -55,6 +59,7 @@ function TurnStrip({ turn }: { turn: TurnMeta }) {
         target={{ key: `turn:${turn.index}`, kind: `Turn ${turn.index}`, id: turn.id, payload }}
         label={shortHash(turn.id)}
       />
+      {models.map((model) => <span key={model}>{model}</span>)}
       {turn.durationMs !== undefined && <span>{formatDuration(turn.durationMs)}</span>}
     </div>
   );
@@ -104,9 +109,9 @@ function UserText({ text }: { text: string }) {
   );
 }
 
-export function UserMessage() {
+function UserMessage() {
   const meta = useUsfMeta();
-  const { mode } = useViewer();
+  const { mode, sessionId } = useViewer();
   if (meta?.kind !== 'user') return null;
   const { item, turn, media } = meta;
   return (
@@ -130,8 +135,8 @@ export function UserMessage() {
         </div>
       </MessagePrimitive.If>
       <div className="msg-foot msg-foot-end">
-        {mode === 'inspector' && <InspectChip target={itemTarget(item, turn.index)} label={item.id} />}
         <CopyMessage />
+        {mode === 'inspector' && <InspectChip target={itemTarget(item, turn.index)} label={itemLabel(item.id, sessionId)} />}
       </div>
     </MessagePrimitive.Root>
   );
@@ -158,11 +163,14 @@ const groupByProcess = (part: object) =>
   ('parentId' in part && part.parentId === PROCESS ? (['group-process'] as const) : null);
 
 function AssistantParts({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assistant' }> }) {
+  const { mode } = useViewer();
   return (
     <MessagePrimitive.GroupedParts groupBy={groupByProcess} indicator="never">
       {({ part, children }) => {
         switch (part.type) {
           case 'group-process':
+            // The Inspector shows item by item, so there is nothing to fold away.
+            if (mode === 'inspector') return <div className="steps-flat">{children}</div>;
             return <ProcessFold summary={meta.process}>{children}</ProcessFold>;
           case 'text':
             return <MarkdownPart className={part.parentId === PROCESS ? 'narration' : 'answer'} />;
@@ -170,7 +178,15 @@ function AssistantParts({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assis
             return <ThinkingView text={part.text} />;
           case 'tool-call': {
             const call = meta.calls[part.toolCallId];
-            return call ? <ToolCallView call={call} /> : <></>;
+            if (!isRunPart(part, call)) return <ToolCallCard part={part} call={call} />;
+            return (
+              <RunCard
+                part={part}
+                call={call}
+                run={meta.runs?.[part.toolCallId]}
+                nested={<MessagePartPrimitive.Messages components={messageComponents} />}
+              />
+            );
           }
           default:
             return <></>;
@@ -180,14 +196,38 @@ function AssistantParts({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assis
   );
 }
 
-function AssistantChips({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'assistant' }> }) {
+function itemFacts(item: UsfItem): string | undefined {
+  if (item.type !== 'assistant') return undefined;
+  const usage = item.usage && `${formatTokens(item.usage.input)} in, ${formatTokens(item.usage.output)} out`;
+  return [item.model, usage].filter(Boolean).join('\n') || undefined;
+}
+
+/** Whether a message is only thoughts and tool calls, with no answer under them. */
+function isStepsOnly(items: readonly UsfItem[]): boolean {
+  return items.every((item) => item.type === 'assistant' && typeof item.content !== 'string' && item.content.length > 0 && item.content[item.content.length - 1].type !== 'text');
+}
+
+/** Rows with the chips of their items at the end of the first line; the rows leave room for them. */
+function StepsLine({ items, chips, children }: { items: readonly UsfItem[]; chips: ReactNode; children: ReactNode }) {
+  const { sessionId } = useViewer();
+  const room = items.reduce((n, item) => n + itemLabel(item.id, sessionId).length + 3, 0);
+  return (
+    <div className="steps-line" style={{ '--chip-room': room } as CSSProperties}>
+      {children}
+      <div className="steps-chips">{chips}</div>
+    </div>
+  );
+}
+
+/** `bare` leaves the usage to the chip's tooltip, for chips that share a line with a step. */
+function AssistantChips({ meta, bare = false }: { meta: Extract<UsfMessageMeta, { kind: 'assistant' }>; bare?: boolean }) {
+  const { sessionId } = useViewer();
   return (
     <>
       {meta.items.map((item) => (
         <span key={item.id} className="chip-group">
-          <InspectChip target={itemTarget(item, meta.turn.index)} label={item.id} />
-          {item.type === 'assistant' && item.model && <span className="chip-meta">{item.model}</span>}
-          {item.type === 'assistant' && item.usage && (
+          <InspectChip target={itemTarget(item, meta.turn.index)} label={itemLabel(item.id, sessionId)} facts={itemFacts(item)} />
+          {!bare && item.type === 'assistant' && item.usage && (
             <>
               <span className="chip-meta">{formatTokens(item.usage.input)} in</span>
               <span className="chip-meta">{formatTokens(item.usage.output)} out</span>
@@ -206,8 +246,6 @@ function SpecialItemView({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'spec
       return <SummaryView item={item} />;
     case 'system':
       return <SystemView item={item} />;
-    case 'run':
-      return <RunView run={item.run} />;
     case 'tool_result':
       return <OrphanResultView item={item} />;
     default:
@@ -215,9 +253,9 @@ function SpecialItemView({ meta }: { meta: Extract<UsfMessageMeta, { kind: 'spec
   }
 }
 
-export function AssistantMessage() {
+function AssistantMessage() {
   const meta = useUsfMeta();
-  const { mode } = useViewer();
+  const { mode, sessionId } = useViewer();
   if (!meta || meta.kind === 'user') return null;
 
   if (meta.kind === 'special') {
@@ -226,11 +264,12 @@ export function AssistantMessage() {
       <MessagePrimitive.Root className={msgClass('msg msg-special', turn, item.state && 'rolled-back')} data-usf-items={item.id}>
         <TurnStrip turn={turn} />
         <RolledBackTag state={item.state} />
-        <SpecialItemView meta={meta} />
-        {mode === 'inspector' && (
-          <div className="chip-row">
-            <InspectChip target={itemTarget(item, turn.index)} label={item.id} />
-          </div>
+        {mode === 'inspector' ? (
+          <StepsLine items={[item]} chips={<InspectChip target={itemTarget(item, turn.index)} label={itemLabel(item.id, sessionId)} />}>
+            <div className="steps-flat"><SpecialItemView meta={meta} /></div>
+          </StepsLine>
+        ) : (
+          <SpecialItemView meta={meta} />
         )}
       </MessagePrimitive.Root>
     );
@@ -244,11 +283,22 @@ export function AssistantMessage() {
     >
       <TurnStrip turn={meta.turn} />
       <RolledBackTag state={state} />
-      <AssistantParts meta={meta} />
-      <div className="msg-foot">
-        <CopyMessage />
-        {mode === 'inspector' && <AssistantChips meta={meta} />}
-      </div>
+      {mode === 'inspector' && isStepsOnly(meta.items) ? (
+        <StepsLine items={meta.items} chips={<AssistantChips meta={meta} bare />}>
+          <AssistantParts meta={meta} />
+        </StepsLine>
+      ) : (
+        <>
+          <AssistantParts meta={meta} />
+          <div className="msg-foot">
+            {mode === 'inspector' && <AssistantChips meta={meta} />}
+            <CopyMessage />
+          </div>
+        </>
+      )}
     </MessagePrimitive.Root>
   );
 }
+
+/** User and assistant message components, shared by the thread and every nested run thread. */
+export const messageComponents = { UserMessage, AssistantMessage };

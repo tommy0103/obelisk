@@ -12,7 +12,8 @@ import { BranchIcon, CloseIcon, FolderIcon, SparkIcon } from './icons.tsx';
 import { SAMPLE_TRACES } from './samples.ts';
 import { useTheme } from './theme.ts';
 import { fetchPreload, loadTraceText, type LoadedTrace } from './trace-source.ts';
-import { projectEnvelope, type ItemRef, type ViewMode } from './usf-adapter.ts';
+import type { ItemRef } from './composition.ts';
+import { projectEnvelope, type ViewMode } from './usf-adapter.ts';
 
 const ACCEPT = '.json,.jsonl,application/json,application/x-ndjson,text/plain';
 
