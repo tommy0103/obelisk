@@ -51,18 +51,22 @@ function firstTimestamp(session: UsfSession): string | undefined {
 export interface ProvenancePart {
   readonly kind: 'harness' | 'project' | 'branch' | 'date';
   readonly text: string;
+  /** What the text stands for in full. */
+  readonly title?: string;
 }
 
-/** One quiet provenance line: harness, project, branch, date. */
+/** One quiet provenance line: harness, project, branch, date. The machine and the full path are a hover away. */
 export function provenance(envelope: ResolvedEnvelope): ProvenancePart[] {
-  const { session, workspace } = envelope;
-  const project = projectName(workspace);
+  const { session, origin, workspace } = envelope;
+  const { name, version } = session.harness;
+  const machine = origin && (origin.machine_name || origin.machine_id);
+  const project = projectName(workspace) || workspace?.cwd?.split(/[\\/]+/).filter(Boolean).at(-1);
   const at = firstTimestamp(session);
   const parts: (ProvenancePart | null)[] = [
-    { kind: 'harness', text: session.harness.name },
-    project ? { kind: 'project', text: project } : null,
+    { kind: 'harness', text: name, title: [name, version, machine && `on ${machine}`].filter(Boolean).join(' ') },
+    project ? { kind: 'project', text: project, title: workspace?.cwd ?? project } : null,
     // A detached checkout is on no branch.
-    workspace?.branch && workspace.branch !== 'HEAD' ? { kind: 'branch', text: workspace.branch } : null,
+    workspace?.branch && workspace.branch !== 'HEAD' ? { kind: 'branch', text: workspace.branch, title: 'Branch' } : null,
     at ? { kind: 'date', text: new Date(at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) } : null,
   ];
   return parts.filter((part): part is ProvenancePart => part !== null && part.text.length > 0);

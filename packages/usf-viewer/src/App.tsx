@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import type { UsfProfile } from '@obelisk/core/usf-interop';
+import type { UsfItem, UsfProfile } from '@obelisk/core/usf-interop';
+import { DocHead } from './components/DocHead.tsx';
 import { InspectorPanel } from './components/Inspector.tsx';
 import { ThreadView } from './components/ThreadView.tsx';
 import { TopBar, type Selection } from './components/TopBar.tsx';
-import { provenance, sessionTitle } from './components/session-info.ts';
 import { itemTarget, type InspectTarget } from './components/viewer-context.ts';
-import { BranchIcon, CloseIcon, FolderIcon, SparkIcon } from './icons.tsx';
+import { CloseIcon } from './icons.tsx';
 import { SAMPLE_TRACES } from './samples.ts';
 import { useTheme } from './theme.ts';
 import { fetchPreload, loadTraceText, type LoadedTrace } from './trace-source.ts';
@@ -25,6 +25,18 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Where an item is on the page, or the nearest shown item of its turn: reading leaves some out. */
+function shownElement(items: readonly UsfItem[], item: UsfItem): HTMLElement | null {
+  const at = items.findIndex((it) => it.id === item.id);
+  for (let d = 0; d <= items.length; d += 1) {
+    for (const near of d === 0 ? [item] : [items[at - d], items[at + d]]) {
+      const el = near && document.querySelector<HTMLElement>(`[data-usf-items~="${CSS.escape(near.id)}"]`);
+      if (el) return el;
+    }
+  }
+  return null;
+}
+
 interface Toast {
   readonly title: string;
   readonly detail: string;
@@ -34,6 +46,7 @@ export function App() {
   const [traces, setTraces] = useState<LoadedTrace[]>(loadSamples);
   const [selection, setSelection] = useState<Selection | null>(() => (traces[0] ? { traceKey: traces[0].key, index: 0 } : null));
   const [mode, setMode] = useState<ViewMode>('reader');
+  const [sideOpen, setSideOpen] = useState(false);
   const [profile, setProfile] = useState<UsfProfile>('local');
   const [target, setTarget] = useState<InspectTarget | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
@@ -129,25 +142,30 @@ export function App() {
   const shownMode = useDeferredValue(mode);
   const shownProfile = useDeferredValue(profile);
   const view = useMemo(
-    () => (base ? (shownMode === 'inspector' ? projectEnvelope(base, shownProfile) : base) : undefined),
-    [base, shownMode, shownProfile],
+    () => (base ? projectEnvelope(base, shownProfile) : undefined),
+    [base, shownProfile],
   );
 
-  // The overview opens an item and brings its message into view.
+  const inspect = useCallback((next: InspectTarget) => {
+    setTarget(next);
+    setSideOpen(true);
+  }, []);
+
+  // The overview brings an item's message into view, and among the raw records opens its record too.
   const pick = useCallback((ref: ItemRef) => {
-    setTarget(itemTarget(ref.item, ref.turnIndex));
-    const el = document.querySelector<HTMLElement>(`[data-usf-items~="${CSS.escape(ref.item.id)}"]`);
+    if (mode === 'inspector') setTarget(itemTarget(ref.item, ref.turnIndex));
+    const el = view && shownElement(view.session.turns[ref.turnIndex]?.items ?? [], ref.item);
     if (!el) return;
     el.scrollIntoView({ block: 'center', behavior: 'smooth' });
     el.classList.remove('is-flash');
     void el.offsetWidth;
     el.classList.add('is-flash');
-  }, []);
+  }, [mode, view]);
 
-  const changeMode = (next: ViewMode) => {
-    setMode(next);
-    if (next === 'reader') setTarget(null);
-  };
+  const toggleRecords = useCallback(() => {
+    setMode((now) => (now === 'reader' ? 'inspector' : 'reader'));
+    setTarget(null);
+  }, []);
 
   const changeProfile = (next: UsfProfile) => {
     setProfile(next);
@@ -156,21 +174,10 @@ export function App() {
 
   const clearTarget = useCallback(() => setTarget(null), []);
 
-  const header = useMemo(() => view && (
-    <header className="doc-head">
-      <h1 className="doc-title">{sessionTitle(view.session)}</h1>
-      <div className="doc-meta">
-        {provenance(view).map((part) => (
-          <span key={part.kind} className="doc-meta-item" title={part.kind === 'date' ? undefined : part.kind}>
-            {part.kind === 'harness' && <SparkIcon />}
-            {part.kind === 'project' && <FolderIcon />}
-            {part.kind === 'branch' && <BranchIcon />}
-            {part.text}
-          </span>
-        ))}
-      </div>
-    </header>
-  ), [view]);
+  const header = useMemo(
+    () => view && <DocHead envelope={view} records={mode === 'inspector'} onRecords={toggleRecords} />,
+    [view, mode, toggleRecords],
+  );
 
   return (
     <div className="shell">
@@ -179,8 +186,8 @@ export function App() {
         selection={selection}
         onSelect={select}
         onOpen={() => fileInput.current?.click()}
-        mode={mode}
-        onMode={changeMode}
+        sideOpen={sideOpen}
+        onSideOpen={setSideOpen}
         theme={theme}
         onToggleTheme={toggleTheme}
       />
@@ -196,7 +203,7 @@ export function App() {
           void openFiles(files);
         }}
       />
-      <main className={mode === 'inspector' ? 'body with-inspector' : 'body'}>
+      <main className={view ? `body with-inspector${sideOpen ? ' side-open' : ''}` : 'body'}>
         {view && base && loaded && selection ? (
           <>
             <ThreadView
@@ -205,21 +212,19 @@ export function App() {
               mode={shownMode}
               header={header}
               selectedKey={target?.key ?? null}
-              onSelect={setTarget}
+              onSelect={inspect}
             />
-            {mode === 'inspector' && (
-              <aside className="inspector" aria-label="Inspector">
-                <InspectorPanel
-                  base={base}
-                  view={view}
-                  profile={profile}
-                  onProfile={changeProfile}
-                  target={target}
-                  onClearTarget={clearTarget}
-                  onPick={pick}
-                />
-              </aside>
-            )}
+            <aside className="inspector" aria-label="Overview">
+              <InspectorPanel
+                base={base}
+                view={view}
+                profile={profile}
+                onProfile={changeProfile}
+                target={target}
+                onClearTarget={clearTarget}
+                onPick={pick}
+              />
+            </aside>
           </>
         ) : (
           <div className="empty">

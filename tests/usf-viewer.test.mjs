@@ -10,6 +10,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
 import { computeUsfTurnId } from '../packages/core/src/usf-hash.ts';
 import {
   AGENT_TOOL,
@@ -719,14 +720,28 @@ test('the page separates facts with space and commas, never a middle dot', { tim
   }
 });
 
-test('the Inspector shows machine and working directory only while they exist', { timeout: 120_000 }, async () => {
-  const { renderInspector } = await renderer();
-  const local = renderInspector(richText, 'demo.usf.json', 'local');
-  assert.match(local, /dev-box/);
+test('the head tells machine and working directory only while they exist, and the session id only among the raw records', { timeout: 120_000 }, async () => {
+  const { renderHead, renderInspector } = await renderer();
+  const local = renderHead(richText, 'demo.usf.json', 'local', false);
+  assert.match(local, /title="[^"]* on dev-box"/);
   assert.match(local, /title="\/home\/dev\/demo"/, 'the full working directory is one hover away');
-  const published = renderInspector(richText, 'demo.usf.json', 'published');
+  assert.doesNotMatch(local, /title="Copy /);
+  assert.match(renderHead(richText, 'demo.usf.json', 'local', true), /title="Copy /);
+  const published = renderHead(richText, 'demo.usf.json', 'published', true) + renderInspector(richText, 'demo.usf.json', 'published');
   assert.doesNotMatch(published, /dev-box|m-1|\/home\/dev/, 'nothing about the machine survives publishing');
   assert.match(published, /pt1_/);
+});
+
+test('every built-in harness shows its own mark, but for the two that have none', { timeout: 120_000 }, async () => {
+  const { renderHead } = await renderer();
+  const unmarked = createBuiltinProviderRegistry({}, { homeDir: makeTempDir('obelisk-usf-viewer-home-') }).list()
+    .map((provider) => provider.name)
+    .filter((name) => {
+      const trace = { ...envelope([turn([{ type: 'user', id: 'u', content: 'go' }])]) };
+      trace.session = { ...trace.session, harness: { name } };
+      return !renderHead(JSON.stringify(trace), 'h.usf.json', 'local', false).includes('harness-mark');
+    });
+  assert.deepEqual(unmarked.sort(), ['dsbot', 'omp']);
 });
 
 test('trace text renders as text: HTML, javascript: links and remote images in a trace never become markup', { timeout: 120_000 }, async () => {

@@ -4,7 +4,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { BrandMark, ChevronDown, MoonIcon, OpenIcon, PanelIcon, SunIcon } from '../icons.tsx';
 import type { LoadedTrace } from '../trace-source.ts';
-import type { ViewMode } from '../usf-adapter.ts';
 import type { Theme } from '../theme.ts';
 import { sessionTitle } from './session-info.ts';
 
@@ -122,8 +121,8 @@ export function TopBar({
   selection,
   onSelect,
   onOpen,
-  mode,
-  onMode,
+  sideOpen,
+  onSideOpen,
   theme,
   onToggleTheme,
 }: {
@@ -131,12 +130,11 @@ export function TopBar({
   selection: Selection | null;
   onSelect: (selection: Selection) => void;
   onOpen: () => void;
-  mode: ViewMode;
-  onMode: (mode: ViewMode) => void;
+  sideOpen: boolean;
+  onSideOpen: (open: boolean) => void;
   theme: Theme;
   onToggleTheme: () => void;
 }) {
-  const inspecting = mode === 'inspector';
   return (
     <header className="bar">
       <div className="bar-group bar-start">
@@ -164,13 +162,14 @@ export function TopBar({
         >
           {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
         </button>
+        {/* Beside the conversation the overview is always there; only a narrow window has to call it up. */}
         <button
           type="button"
-          className="btn btn-icon btn-toggle"
-          aria-pressed={inspecting}
-          aria-label="Inspector"
-          title="Inspector"
-          onClick={() => onMode(inspecting ? 'reader' : 'inspector')}
+          className="btn btn-icon btn-toggle only-stacked"
+          aria-pressed={sideOpen}
+          aria-label="Overview"
+          title="Overview"
+          onClick={() => onSideOpen(!sideOpen)}
         >
           <PanelIcon />
         </button>

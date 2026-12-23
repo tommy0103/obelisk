@@ -6,6 +6,7 @@
 // components, assistant-ui runtime and markdown pipeline the browser gets.
 
 import { renderToStaticMarkup } from 'react-dom/server';
+import { DocHead } from '../../../packages/usf-viewer/src/components/DocHead.tsx';
 import { InspectorPanel } from '../../../packages/usf-viewer/src/components/Inspector.tsx';
 import { RunBody } from '../../../packages/usf-viewer/src/components/run-card.tsx';
 import { ToolBody } from '../../../packages/usf-viewer/src/components/tool-card.tsx';
@@ -28,6 +29,11 @@ export function renderTrace(text: string, filename: string, mode: ViewMode, prof
       onSelect={() => {}}
     />,
   );
+}
+
+export function renderHead(text: string, filename: string, profile: 'local' | 'published', records: boolean): string {
+  const base = loadTraceText(text, filename, 'file').envelopes[0];
+  return renderToStaticMarkup(<DocHead envelope={projectEnvelope(base, profile)} records={records} onRecords={() => {}} />);
 }
 
 export function renderInspector(text: string, filename: string, profile: 'local' | 'published'): string {

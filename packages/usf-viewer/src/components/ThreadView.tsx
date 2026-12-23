@@ -71,7 +71,6 @@ export const ThreadView = memo(function ThreadView({
                 scrollToBottomOnThreadSwitch={false}
                 scrollToBottomOnRunStart={false}
               >
-                <div className="aurora" aria-hidden="true" />
                 <article className="column">
                   {header}
                   {messages.length === 0 ? (

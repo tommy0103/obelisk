@@ -1,16 +1,15 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// The Inspector's at-a-glance card: where a session's text goes, in timeline
+// The Inspector's at-a-glance part: where a session's text goes, in timeline
 // order, then the few ratios worth checking. Every slice of the bar is a
 // button that jumps to its message.
 
 import { useState, type ReactNode } from 'react';
 import type { UsfProfile } from '@obelisk/core/usf-interop';
 import { seriesWeight, type CompositionColumn, type CompositionSlice, type Dimension, type ItemRef, type Series, type TraceComposition } from '../composition.ts';
-import { formatTokens, type ResolvedEnvelope } from '../usf-adapter.ts';
-import { useCopyText } from '../copy.tsx';
-import { ChevronRight, FolderIcon, HashIcon, LaptopIcon } from '../icons.tsx';
+import { formatTokens } from '../usf-adapter.ts';
+import { ChevronRight } from '../icons.tsx';
 
 const DIMENSIONS: readonly (readonly [Dimension, string])[] = [
   ['kind', 'Kind'],
@@ -99,42 +98,6 @@ function Note({ dot, onClick, children }: { dot: string; onClick: () => void; ch
   );
 }
 
-function shortId(id: string): string {
-  return id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
-}
-
-function shortPath(path: string): string {
-  const parts = path.split(/[\\/]+/).filter(Boolean);
-  return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : path;
-}
-
-/** Where the session came from, as quiet chips; the session id copies on click. */
-function Identity({ envelope }: { envelope: ResolvedEnvelope }) {
-  const { session, origin, workspace } = envelope;
-  const [copied, copy] = useCopyText();
-  const copyId = () => copy(session.id);
-  return (
-    <div className="ov-identity">
-      {origin && (
-        <span className="id-item" title={origin.machine_id}>
-          <LaptopIcon />
-          {origin.machine_name || origin.machine_id}
-        </span>
-      )}
-      {workspace?.cwd && (
-        <span className="id-item" title={workspace.cwd}>
-          <FolderIcon />
-          <span className="id-path">{shortPath(workspace.cwd)}</span>
-        </span>
-      )}
-      <button type="button" className="id-item id-copy" title={`Copy ${session.id}`} onClick={copyId}>
-        <HashIcon />
-        <span className="id-mono">{copied ? 'Copied' : shortId(session.id)}</span>
-      </button>
-    </div>
-  );
-}
-
 /** The largest part of a stretch, for its tooltip. */
 function mostly(by: Readonly<Record<string, number>>, series: readonly Series[]): string {
   return series.reduce((a, b) => (seriesWeight(by, b) > seriesWeight(by, a) ? b : a)).label;
@@ -212,13 +175,11 @@ function Bar({ slices, dimension, series, hovered, onPick }: ChartProps & { slic
 }
 
 export function Overview({
-  envelope,
   composition,
   profile,
   onProfile,
   onPick,
 }: {
-  envelope: ResolvedEnvelope;
   composition: TraceComposition;
   profile: UsfProfile;
   onProfile: (profile: UsfProfile) => void;
@@ -231,17 +192,15 @@ export function Overview({
   const dimension = dimensions[chosen] ? chosen : 'kind';
   const series = dimensions[dimension] ?? dimensions.kind;
   const choices = DIMENSIONS.filter(([id]) => dimensions[id]);
-  const turns = envelope.session.turns.length;
   const firstTurn = slices[0]?.turnIndex;
   const lastTurn = slices.at(-1)?.turnIndex;
 
   return (
-    <section className="card overview" aria-label="Session overview">
+    <section className="part overview" aria-label="Session overview">
       <div className="ov-head">
         <div className="ov-figure">
-          <span className="ov-caption">Content tokens</span>
           <span className="ov-number">≈ {formatTokens(total)}</span>
-          <span className="ov-unit">in {turns === 1 ? '1 turn' : `${turns} turns`}</span>
+          <span className="ov-unit">content tokens</span>
         </div>
         <div className="seg" role="group" aria-label="Profile">
           <button type="button" aria-pressed={profile === 'local'} onClick={() => onProfile('local')}>
@@ -315,8 +274,6 @@ export function Overview({
           <TokenMeter composition={composition} />
         </div>
       )}
-
-      <Identity envelope={envelope} />
     </section>
   );
 }

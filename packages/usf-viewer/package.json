@@ -15,6 +15,7 @@
     "@assistant-ui/react": "0.15.45",
     "@assistant-ui/react-markdown": "0.14.29",
     "@fontsource-variable/newsreader": "5.3.1",
+    "@lobehub/icons-static-svg": "1.107.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "remark-gfm": "4.0.1"

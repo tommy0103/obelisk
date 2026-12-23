@@ -4,8 +4,8 @@
  * USF Viewer visual system.
  *
  * Two palettes taken from the README hero: "Horizon" (obsidian night sky,
- * warm-white serif wordmark, lilac/rose/iris nebula) and "Satin" (lavender
- * haze on pale porcelain, deep ink wordmark). The serif face is reserved for
+ * warm-white serif wordmark, lilac/rose/iris nebula) and "Satin" (deep
+ * ink and lavender on white). The serif face is reserved for
  * the session title and the brand; everything a reader scans is set in the
  * system sans, and everything a machine wrote verbatim in mono.
  *
@@ -32,7 +32,7 @@
   --radius-mark: 4px; /* tags, chips, inline code */
   --radius-control: 6px; /* buttons, rows, menu items */
   --radius-block: 10px; /* code, tool output, notices, menus */
-  --radius-panel: 16px; /* cards, windows, message bubbles */
+  --radius-panel: 16px; /* windows, message bubbles */
   --radius-full: 99px; /* dots, scrollbars */
   --radius-bar: 2px; /* the end of a bar: square enough to read its value */
 
@@ -51,24 +51,22 @@
   --column: 44rem;
   --icon: 14px; /* the icon that leads a row */
   --dot: 7px;
-  --pane-gap: var(--space-3); /* around and between the inspector's cards */
 
-  /* light-dark(Satin, Horizon) */
-  --bg: light-dark(#f8f7fb, #090a14);
-  --bg-bar: light-dark(rgba(248, 247, 251, 0.8), rgba(9, 10, 20, 0.78));
+  /* light-dark(Satin, Horizon). The light page is plain white and every fill on it is a tint of
+   * one violet: greys, or a tinted page under them, look like dirt. */
+  --bg: light-dark(#ffffff, #090a14);
   --bg-raised: light-dark(#ffffff, #12131f);
   --bg-popover: light-dark(rgba(255, 255, 255, 0.98), rgba(20, 21, 34, 0.97));
-  --surface-user: light-dark(#ecebf4, #1a1b2c);
-  --surface-sunken: light-dark(rgba(32, 33, 55, 0.035), rgba(255, 255, 255, 0.032));
-  --surface-code: light-dark(#f1f0f7, #0d0e19);
-  --surface-tool: light-dark(#efeef6, #12131e);
-  --surface-hover: light-dark(rgba(32, 33, 55, 0.05), rgba(255, 255, 255, 0.05));
-  --surface-control: light-dark(rgba(32, 33, 55, 0.055), rgba(255, 255, 255, 0.055));
-  --surface-control-hover: light-dark(rgba(32, 33, 55, 0.09), rgba(255, 255, 255, 0.09));
+  --surface-user: light-dark(#f3f1fd, #1a1b2c);
+  --surface-sunken: light-dark(rgba(84, 66, 190, 0.035), rgba(255, 255, 255, 0.032));
+  --surface-code: light-dark(#f8f7fe, #0d0e19);
+  --surface-tool: light-dark(#f8f7fe, #12131e);
+  --surface-hover: light-dark(rgba(84, 66, 190, 0.05), rgba(255, 255, 255, 0.05));
+  --surface-control: light-dark(rgba(84, 66, 190, 0.065), rgba(255, 255, 255, 0.055));
+  --surface-control-hover: light-dark(rgba(84, 66, 190, 0.11), rgba(255, 255, 255, 0.09));
 
-  --hairline: light-dark(rgba(32, 33, 55, 0.09), rgba(255, 255, 255, 0.075));
-  --hairline-strong: light-dark(rgba(32, 33, 55, 0.15), rgba(255, 255, 255, 0.13));
-  --rim: light-dark(rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0.09));
+  --hairline: light-dark(rgba(84, 66, 190, 0.13), rgba(255, 255, 255, 0.075));
+  --hairline-strong: light-dark(rgba(84, 66, 190, 0.2), rgba(255, 255, 255, 0.13));
 
   --text-1: light-dark(#202137, #f1efe9);
   --text-2: light-dark(#4b4d64, #bcc1dc);
@@ -113,14 +111,11 @@
   --fresh: light-dark(#ab9ce3, #b8a6fa);
   --cached: light-dark(#d9d0f7, #564f80);
 
-  --glow-lilac: light-dark(rgba(167, 139, 250, 0.22), rgba(167, 139, 250, 0.2));
-  --glow-rose: light-dark(rgba(215, 137, 177, 0.16), rgba(236, 72, 153, 0.1));
-  --glow-iris: light-dark(rgba(124, 144, 220, 0.16), rgba(99, 102, 241, 0.14));
 
   --shadow-near: light-dark(rgba(32, 33, 55, 0.12), rgba(0, 0, 0, 0.6));
   --shadow-far: light-dark(rgba(32, 33, 55, 0.14), rgba(0, 0, 0, 0.55));
   --shadow-pop: 0 0 0 0.5px var(--shadow-near), 0 18px 44px var(--shadow-far);
-  --scrollbar: light-dark(rgba(32, 33, 55, 0.14), rgba(255, 255, 255, 0.1));
+  --scrollbar: light-dark(rgba(84, 66, 190, 0.18), rgba(255, 255, 255, 0.1));
   --selection: light-dark(rgba(124, 108, 188, 0.22), rgba(167, 139, 250, 0.28));
 }
 
@@ -196,9 +191,6 @@ select {
   justify-content: space-between;
   gap: var(--space-3);
   border-bottom: 0.5px solid var(--hairline);
-  background: var(--bg-bar);
-  backdrop-filter: blur(18px) saturate(1.4);
-  -webkit-backdrop-filter: blur(18px) saturate(1.4);
   position: relative;
   z-index: 20;
 }
@@ -440,14 +432,47 @@ select {
   grid-template-columns: minmax(0, 1fr);
 }
 
+/* The conversation and the Inspector are one page, centred together: the same margin outside
+ * both, one gap between. Each pane still reaches its window edge, so it scrolls from the margin. */
 .body.with-inspector {
-  grid-template-columns: minmax(0, 1fr) minmax(384px, 30vw);
+  --side: clamp(340px, 26vw, 400px);
+  --edge: max(var(--space-6), calc((100vw - var(--column) - var(--space-14) - var(--side)) / 2));
+  grid-template-columns: minmax(0, 1fr) calc(var(--side) + var(--edge));
+}
+
+@media (min-width: 981px) {
+  .body.with-inspector .column {
+    --gap: calc(var(--space-14) - var(--space-2)); /* the scrollbar is the rest */
+    width: min(100% - var(--edge) - var(--gap), var(--column));
+    margin-right: var(--gap);
+  }
+}
+
+.only-stacked {
+  display: none;
 }
 
 @media (max-width: 980px) {
+  .only-stacked {
+    display: inline-flex;
+  }
+
   .body.with-inspector {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .body.side-open {
     grid-template-rows: minmax(0, 1fr) minmax(0, 46vh);
+  }
+
+  .body:not(.side-open) > .inspector {
+    display: none;
+  }
+
+  .body.with-inspector > .inspector {
+    padding-top: var(--space-5);
+    padding-left: var(--edge);
+    border-top: 0.5px solid var(--hairline);
   }
 }
 
@@ -470,38 +495,39 @@ select {
   width: 8px;
 }
 
+/* Shown in the pane being used: a bar standing between the panes would divide them. The colour
+ * comes from the pane, because a scrollbar is not repainted when the pointer leaves it. */
+.viewport,
+.inspector {
+  --thumb: transparent;
+}
+
+.viewport:hover,
+.inspector:hover {
+  --thumb: var(--scrollbar);
+}
+
 .viewport::-webkit-scrollbar-thumb,
 .inspector::-webkit-scrollbar-thumb {
-  background: var(--scrollbar);
+  background: var(--thumb);
   border-radius: var(--radius-full);
   border: 2px solid transparent;
   background-clip: content-box;
-}
-
-/* The hero's nebula, reduced to a quiet wash behind the title. It lives in
- * the scrolled content, so reading further leaves it behind. */
-.aurora {
-  position: absolute;
-  inset: 0 0 auto 0;
-  height: 420px;
-  pointer-events: none;
-  background:
-    radial-gradient(38% 60% at 78% 0%, var(--glow-lilac) 0%, transparent 70%),
-    radial-gradient(30% 48% at 62% 6%, var(--glow-rose) 0%, transparent 72%),
-    radial-gradient(34% 56% at 94% 14%, var(--glow-iris) 0%, transparent 70%);
-  mask-image: linear-gradient(to bottom, #000 30%, transparent 100%);
-  -webkit-mask-image: linear-gradient(to bottom, #000 30%, transparent 100%);
 }
 
 .column {
   position: relative;
   width: min(100% - 40px, var(--column));
   margin: 0 auto;
-  padding: var(--space-14) 0 calc(3 * var(--space-10));
+  padding: var(--space-10) 0 calc(3 * var(--space-10));
 }
 
+/* The hero's horizon: the title stands on it, and so does the obelisk, with its shadow along the ground. */
 .doc-head {
+  position: relative;
   margin-bottom: var(--space-10);
+  padding-bottom: var(--space-6);
+  border-bottom: 0.5px solid var(--hairline-strong);
 }
 
 .doc-title {
@@ -516,6 +542,16 @@ select {
   overflow-wrap: anywhere;
 }
 
+.horizon {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 200px;
+  height: 40px;
+  color: var(--text-1);
+  pointer-events: none;
+}
+
 .doc-meta {
   margin-top: var(--space-3);
   display: flex;
@@ -525,6 +561,29 @@ select {
   font-size: 12.5px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
+  padding-right: var(--space-10); /* the obelisk */
+}
+
+.harness-mark {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  background: currentColor;
+  mask: var(--mark) center / contain no-repeat;
+  -webkit-mask: var(--mark) center / contain no-repeat;
+}
+
+.doc-id {
+  margin-block: calc(-1 * var(--space-half)); /* no taller than the line it is on */
+}
+
+.doc-records {
+  margin: calc(-1 * var(--space-1)) 0 calc(-1 * var(--space-1)) auto; /* no taller than the line it is on */
+}
+
+.doc-records[aria-pressed='true'] {
+  background: var(--accent);
+  color: var(--bg);
 }
 
 .doc-empty {
@@ -1021,14 +1080,15 @@ select {
 .inspector {
   min-width: 0;
   min-height: 0;
-  padding: var(--pane-gap);
+  padding: var(--space-10) var(--edge) var(--space-6) 0;
   overflow-y: auto;
+  position: relative;
 }
 
 /* The scrollbar lives inside the right gap, so the gaps stay equal with or without it. */
 @supports selector(::-webkit-scrollbar) {
   .inspector {
-    padding-right: calc(var(--pane-gap) - var(--space-2));
+    padding-right: calc(var(--edge) - var(--space-2));
     scrollbar-gutter: stable;
   }
 }
@@ -1437,86 +1497,87 @@ select {
 }
 
 
-/* ── Inspector cards ────────────────────────────────────────────────────── */
+/* ── Inspector parts ────────────────────────────────────────────────────── */
 
 .inspector-stack {
   min-height: 100%;
   display: flex;
   flex-direction: column;
-  gap: var(--pane-gap);
+  gap: var(--space-5);
 }
 
-.card {
+.part {
   flex: none;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
-  padding: var(--space-5);
-  border-radius: var(--radius-panel);
-  background: var(--bg-raised);
-  box-shadow:
-    inset 0 0 0 0.5px var(--hairline-strong),
-    inset 0 0.5px 0 var(--rim);
+}
+
+.part + .part {
+  padding-top: var(--space-5);
+  border-top: 0.5px solid var(--hairline);
 }
 
 /* Fills what is left of the pane; in a short window the pane scrolls instead of crushing it. */
-.card-fill {
+.part-fill {
   flex: 1 0 300px;
   min-height: 0;
 }
 
-.card-head,
-.card-foot {
+.part-head,
+.part-foot {
   flex: none;
   display: flex;
   align-items: center;
   gap: var(--space-2);
 }
 
-.card-head {
+.part-head {
   justify-content: space-between;
 }
 
-.card-foot {
+.part-foot {
   justify-content: flex-end;
 }
 
-/* Overview */
+/* Overview. Its first line is set on the title's: same type, same line height, so the figure and
+ * the title share a baseline. The chart then stands on the title's horizon. */
 
 .ov-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
+  margin-bottom: calc(-1 * var(--space-1));
 }
 
 .ov-figure {
-  display: grid;
-  grid-template-columns: auto auto;
-  align-items: baseline;
-  column-gap: var(--space-2);
-  row-gap: var(--space-half);
-}
-
-.ov-caption {
-  grid-column: 1 / -1;
-  font-size: 11.5px;
-  color: var(--text-3);
+  font-family: var(--font-display);
+  font-size: 30px;
+  font-weight: 450;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .ov-number {
-  font-family: var(--font-display);
   font-size: 26px;
-  font-weight: 450;
-  line-height: 1.1;
+  line-height: 1;
   letter-spacing: -0.01em;
   color: var(--text-1);
   font-variant-numeric: tabular-nums;
 }
 
 .ov-unit {
+  margin-left: var(--space-2);
+  font-family: var(--font-ui);
   font-size: 12px;
+  font-weight: 400;
   color: var(--text-3);
+}
+
+/* What replaces the overview starts on the same line. */
+.part:first-child > .part-head {
+  min-height: 36px;
 }
 
 .ov-bar {
@@ -1779,12 +1840,6 @@ select {
   font-variant-numeric: tabular-nums;
 }
 
-.id-path {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .dot {
   display: inline-block;
   width: var(--dot);
@@ -1852,53 +1907,6 @@ select {
 
 .meter-fill {
   background-color: var(--c);
-}
-
-.ov-identity {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1-half) var(--space-4);
-  padding-top: var(--space-4);
-  border-top: 0.5px solid var(--hairline);
-}
-
-.id-item {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1-half);
-  min-width: 0;
-  max-width: 100%;
-  padding: 0;
-  border: 0;
-  background: none;
-  font-size: 11.5px;
-  line-height: 18px;
-  color: var(--text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.id-item svg {
-  width: 12px;
-  height: 12px;
-  flex: none;
-  opacity: 0.8;
-}
-
-.id-copy {
-  cursor: pointer;
-  transition: color var(--dur-fast) var(--ease);
-}
-
-.id-copy:hover {
-  color: var(--text-1);
-}
-
-.id-mono {
-  font-family: var(--font-mono);
-  font-size: 11px;
 }
 
 .ov-notes {

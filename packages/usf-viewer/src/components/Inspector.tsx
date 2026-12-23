@@ -90,8 +90,8 @@ export function InspectorPanel({
     const json = JSON.stringify(target.payload, null, 2) ?? 'undefined';
     return (
       <div className="inspector-stack">
-        <section className="card card-fill" aria-label={`${target.kind} ${target.id}`}>
-          <div className="card-head">
+        <section className="part part-fill" aria-label={`${target.kind} ${target.id}`}>
+          <div className="part-head">
             <button type="button" className="btn btn-icon" aria-label="Back to session" onClick={onClearTarget}>
               <BackIcon />
             </button>
@@ -112,9 +112,9 @@ export function InspectorPanel({
   const ext = FORMATS.find((f) => f.id === asked.format)?.ext ?? '.json';
   return (
     <div className="inspector-stack">
-      <Overview envelope={view} composition={composition} profile={profile} onProfile={onProfile} onPick={onPick} />
-      <section className="card card-fill" aria-label="Serialized trace">
-        <div className="card-head">
+      <Overview composition={composition} profile={profile} onProfile={onProfile} onPick={onPick} />
+      <section className="part part-fill" aria-label="Serialized trace">
+        <div className="part-head">
           <div className="seg seg-mono" role="tablist" aria-label="Output format">
             {FORMATS.map((f) => (
               <button key={f.id} type="button" role="tab" aria-selected={format === f.id} onClick={() => setFormat(f.id)}>
@@ -129,7 +129,7 @@ export function InspectorPanel({
         ) : (
           <CodeText text={serialized.text} />
         )}
-        <div className="card-foot">
+        <div className="part-foot">
           <button type="button" className="mini" disabled={!serialized.text} onClick={() => serialized.text && copy('trace', serialized.text)}>
             {copied === 'trace' ? 'Copied' : 'Copy'}
           </button>

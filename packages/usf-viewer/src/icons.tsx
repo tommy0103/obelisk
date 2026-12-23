@@ -26,6 +26,23 @@ export function BrandMark(props: IconProps) {
   );
 }
 
+/** The spire of the mark on the horizon below a title: one face lit, its shadow falling along the ground. */
+export function Horizon() {
+  return (
+    <svg className="horizon" viewBox="0 0 200 40" aria-hidden="true">
+      <defs>
+        <linearGradient id="horizon-shadow" x1="1" x2="0">
+          <stop offset="0" stopColor="var(--accent)" stopOpacity="0.5" />
+          <stop offset="1" stopColor="var(--accent)" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <path d="M180 40H20L180 37.8Z" fill="url(#horizon-shadow)" />
+      <path d="M179.6 40 181 6 183 1 183.4 40Z" fill="currentColor" />
+      <path d="M183 1 185 6 186.4 40H183.4Z" fill="var(--accent)" />
+    </svg>
+  );
+}
+
 export function ChevronRight(props: IconProps) {
   return (
     <svg viewBox="0 0 14 14" {...stroke} strokeWidth={1.75} {...props}>
@@ -220,23 +237,6 @@ export function InfoIcon(props: IconProps) {
     <svg viewBox="0 0 24 24" {...stroke} {...props}>
       <circle cx="12" cy="12" r="8.5" />
       <path d="M12 11v5.5M12 7.8v.1" />
-    </svg>
-  );
-}
-
-export function LaptopIcon(props: IconProps) {
-  return (
-    <svg viewBox="0 0 24 24" {...stroke} {...props}>
-      <rect x="4.5" y="5" width="15" height="10.5" rx="1.8" />
-      <path d="M2.5 19h19" />
-    </svg>
-  );
-}
-
-export function HashIcon(props: IconProps) {
-  return (
-    <svg viewBox="0 0 24 24" {...stroke} {...props}>
-      <path d="M9.5 4 7.5 20M16.5 4l-2 16M4.5 9h16M3.5 15h16" />
     </svg>
   );
 }
