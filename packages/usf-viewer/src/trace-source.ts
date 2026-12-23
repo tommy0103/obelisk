@@ -37,9 +37,11 @@ export function loadTraceText(text: string, filename: string, origin: TraceOrigi
   };
 }
 
-/** Payload written by `obelisk trace view` next to the static viewer. */
+/** Payload `obelisk trace view` puts next to the static viewer (packages/cli/src/trace-view.ts). */
 interface PreloadPayload {
   readonly filename?: unknown;
+  /** What the envelopes were read from. */
+  readonly format?: unknown;
   readonly envelopes?: unknown;
 }
 
@@ -65,5 +67,6 @@ export async function fetchPreload(): Promise<LoadedTrace | null> {
   if (!Array.isArray(payload.envelopes) || payload.envelopes.length === 0) return null;
   const filename = typeof payload.filename === 'string' && payload.filename ? payload.filename : 'trace.usf.jsonl';
   const text = payload.envelopes.map((env) => JSON.stringify(env)).join('\n');
-  return loadTraceText(text, filename, 'preload');
+  const loaded = loadTraceText(text, filename, 'preload');
+  return payload.format === 'atif' || payload.format === 'sts' ? { ...loaded, format: payload.format } : loaded;
 }

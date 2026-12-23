@@ -42,5 +42,7 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'es2022',
     chunkSizeWarningLimit: 1200,
+    // Published inside @obelisk-apps/cli, which ships what is bundled here.
+    license: { fileName: 'THIRD_PARTY_LICENSES.md' },
   },
 });

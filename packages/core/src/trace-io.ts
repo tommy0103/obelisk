@@ -57,7 +57,12 @@ export interface TraceSessionFilter {
   readonly before?: string;
   readonly limit?: number;
   readonly all?: boolean;
+  /** By start time; `limit` keeps the first of them. Defaults to `'asc'`. */
+  readonly order?: 'asc' | 'desc';
 }
+
+/** Called for a session whose lossless source is gone; the export then goes on without it. */
+type OnUnavailableSession = (session: IndexedSessionRow, reason: string) => void;
 
 export interface IndexedSessionRow {
   readonly id: string;
@@ -202,6 +207,7 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
     params.push(filter.before);
   }
 
+  const direction = filter.order === 'desc' ? 'DESC' : 'ASC';
   let sql = `
     SELECT
       s.id,
@@ -220,7 +226,7 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
       ${colExpr('repo')}
     FROM sessions s
     WHERE ${clauses.join(' AND ')}
-    ORDER BY COALESCE(s.started_at, s.ended_at) ASC, s.id ASC
+    ORDER BY COALESCE(s.started_at, s.ended_at) ${direction}, s.id ${direction}
   `;
   if (filter.limit !== undefined) {
     sql += ' LIMIT ?';
@@ -362,14 +368,20 @@ function collectTransitiveChildAgentIds(db: SqliteDb, rootIds: readonly string[]
  * Losslessly reconstruct `UsfEnvelope`s for selected indexed sessions:
  * - `'self-contained'` sessions decompress directly from `usf_turns` (zero disk read).
  * - `'external'` sessions re-parse only the matching provider units under `withTextLimit(Infinity)`.
- * - Fails closed if neither lossless source is available.
+ * - Fails closed if neither lossless source is available, unless `onUnavailable` takes the session.
  */
 export function exportIndexedSessionsAsUsf(
   db: SqliteDb,
   sessions: readonly IndexedSessionRow[],
-  options: { readonly providerRegistry?: ProviderRegistry } = {},
+  options: { readonly providerRegistry?: ProviderRegistry; readonly onUnavailable?: OnUnavailableSession } = {},
 ): UsfEnvelope[] {
   if (sessions.length === 0) return [];
+  const unavailable = (row: IndexedSessionRow, cause?: unknown): void => {
+    const reason = `source artifact "${row.jsonl_path ?? 'unknown'}" is unavailable and lossless turns are not stored in obelisk.sqlite${
+      cause === undefined ? '' : ` (${cause instanceof Error ? cause.message : String(cause)})`}`;
+    if (options.onUnavailable) return options.onUnavailable(row, reason);
+    throw new Error(`Cannot export session "${row.id}" losslessly: ${reason}`, cause === undefined ? undefined : { cause });
+  };
   const outById = new Map<string, UsfEnvelope>();
   const externalBySource = new Map<string, IndexedSessionRow[]>();
 
@@ -389,10 +401,8 @@ export function exportIndexedSessionsAsUsf(
     for (const [source, group] of externalBySource) {
       const provider = registry.get(source);
       if (!provider) {
-        const first = group[0];
-        throw new Error(
-          `Cannot export session "${first.id}" losslessly: source artifact "${first.jsonl_path ?? 'unknown'}" is unavailable and lossless turns are not stored in obelisk.sqlite`,
-        );
+        for (const row of group) unavailable(row);
+        continue;
       }
 
       const indexedSessions = allProvenance
@@ -418,11 +428,8 @@ export function exportIndexedSessionsAsUsf(
           indexedSessions: () => indexedSessions,
         });
       } catch (err) {
-        const first = group[0];
-        throw new Error(
-          `Cannot export session "${first.id}" losslessly: source artifact "${first.jsonl_path ?? 'unknown'}" is unavailable and lossless turns are not stored in obelisk.sqlite (${err instanceof Error ? err.message : String(err)})`,
-          { cause: err },
-        );
+        for (const row of group) unavailable(row, err);
+        continue;
       }
 
       const matchedUnits = units.filter(
@@ -432,12 +439,24 @@ export function exportIndexedSessionsAsUsf(
             || (u.agentId != null && neededIds.has(u.agentId))
             || neededPaths.has(u.key)),
       );
+      const isPartOf = (unit: typeof matchedUnits[number], row: IndexedSessionRow, subtreeIds: ReadonlySet<string>) =>
+        subtreeIds.has(unit.sessionId)
+        || (unit.agentId != null && subtreeIds.has(unit.agentId))
+        || (row.jsonl_path != null && unit.key === row.jsonl_path);
 
       const recordsByUnit = new Map<typeof matchedUnits[number], TranscriptRecord[]>();
+      const unreadable = new Map<typeof matchedUnits[number], unknown>();
       const allRecords: TranscriptRecord[] = withTextLimit(Infinity, () => {
         const collected: TranscriptRecord[] = [];
         for (const unit of matchedUnits) {
-          const unitRecords = [...provider.parse(unit, null)];
+          let unitRecords: TranscriptRecord[];
+          try {
+            unitRecords = [...provider.parse(unit, null)];
+          } catch (err) {
+            if (!options.onUnavailable) throw err;
+            unreadable.set(unit, err);
+            continue;
+          }
           recordsByUnit.set(unit, unitRecords);
           for (const rec of unitRecords) collected.push(rec);
         }
@@ -448,6 +467,15 @@ export function exportIndexedSessionsAsUsf(
       const assembledById = new Map(assembled.sessions.map((s) => [s.session.id, s]));
 
       for (const row of group) {
+        if (unreadable.size > 0) {
+          // Without one of its files a session would look whole and not be.
+          const subtreeIds = collectTransitiveChildAgentIds(db, [row.id]);
+          const broken = [...unreadable].find(([unit]) => isPartOf(unit, row, subtreeIds));
+          if (broken) {
+            unavailable(row, broken[1]);
+            continue;
+          }
+        }
         let hit = assembledById.get(row.id);
         // When both a parent session and its standalone child subagent session are explicitly
         // requested together (`--session-id <parent> --session-id <child>`), batch `assembleUsf`
@@ -456,11 +484,7 @@ export function exportIndexedSessionsAsUsf(
           const rowSubtreeIds = collectTransitiveChildAgentIds(db, [row.id]);
           const singleRecords: TranscriptRecord[] = [];
           for (const [u, unitRecs] of recordsByUnit) {
-            if (
-              rowSubtreeIds.has(u.sessionId)
-              || (u.agentId != null && rowSubtreeIds.has(u.agentId))
-              || (row.jsonl_path != null && u.key === row.jsonl_path)
-            ) {
+            if (isPartOf(u, row, rowSubtreeIds)) {
               for (const rec of unitRecs) singleRecords.push(rec);
             }
           }
@@ -469,9 +493,8 @@ export function exportIndexedSessionsAsUsf(
           }
         }
         if (!hit) {
-          throw new Error(
-            `Cannot export session "${row.id}" losslessly: source artifact "${row.jsonl_path ?? 'unknown'}" is unavailable and lossless turns are not stored in obelisk.sqlite`,
-          );
+          unavailable(row);
+          continue;
         }
         const workspace = buildWorkspaceFromRow(row, hit.workspace);
         const origin = buildOriginFromRow(row, hit.source_ref);
@@ -488,11 +511,14 @@ export function exportIndexedSessionsAsUsf(
     }
   }
 
-  return sessions.map((row) => outById.get(row.id) as UsfEnvelope);
+  return sessions.flatMap((row) => outById.get(row.id) ?? []);
 }
 
 /** Run lightweight pre-export index refresh when writable & not daemon-owned, then export USF envelopes. */
-export function runTraceExportFromDefaultDb(filter: TraceSessionFilter): UsfEnvelope[] {
+export function runTraceExportFromDefaultDb(
+  filter: TraceSessionFilter,
+  options: { readonly onUnavailable?: OnUnavailableSession } = {},
+): UsfEnvelope[] {
   const settings = readPersistedProviderSettings();
   const registry = createConfiguredBuiltinProviderRuntime(
     settings.ok ? settings.settings : { providerRoots: {}, retiredProviders: [] },
@@ -526,7 +552,7 @@ export function runTraceExportFromDefaultDb(filter: TraceSessionFilter): UsfEnve
   const db = openReadDb();
   try {
     const selected = selectIndexedSessions(db, filter);
-    return exportIndexedSessionsAsUsf(db, selected, { providerRegistry: registry });
+    return exportIndexedSessionsAsUsf(db, selected, { providerRegistry: registry, ...options });
   } finally {
     db.close();
   }

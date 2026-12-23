@@ -580,6 +580,10 @@ test('a CLI preload is validated like an opened file', async (t) => {
   assert.equal(loaded.origin, 'preload');
   assert.equal(loaded.filename, 'recent.usf.jsonl');
   assert.equal(loaded.envelopes[0].session.id, 'sess-1');
+  assert.equal(loaded.format, 'usf');
+
+  respond({ filename: 'run.atif.json', format: 'atif', envelopes: [envelope(richTurns)] });
+  assert.equal((await fetchPreload()).format, 'atif', 'the file the CLI read, not how it was sent');
 
   respond({ envelopes: [{ session: { usf: 1, id: 'x', harness: { name: 'h' }, turns: [{ id: 'lt1_bogus', items: 'nope' }] } }] });
   await assert.rejects(fetchPreload());
@@ -844,6 +848,15 @@ test('the built viewer is a relative-path static bundle with no inline script', 
 
   const scripts = readdirSync(join(dist, 'assets')).filter((f) => f.endsWith('.js'));
   assert.ok(scripts.length > 0);
+});
+
+test('the build carries the license of everything bundled in it', () => {
+  const dist = join(viewerDir, 'dist');
+  const sections = readFileSync(join(dist, 'THIRD_PARTY_LICENSES.md'), 'utf8').split(/^## /m).slice(1);
+  assert.ok(sections.some((section) => section.startsWith('react - ')));
+  const bare = sections.filter((section) => !section.slice(section.indexOf('\n')).trim()).map((section) => section.split(' - ')[0]);
+  assert.deepEqual(bare, ['@lobehub/icons-static-svg'], 'its package has no license file, so the viewer ships one');
+  assert.match(readFileSync(join(dist, 'LICENSE-lobe-icons.txt'), 'utf8'), /MIT License\s+Copyright \(c\) \d+ LobeHub/);
 });
 
 test('the viewer build refuses a Node builtin instead of shipping an empty stand-in', { timeout: 120_000 }, async () => {

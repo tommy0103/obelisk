@@ -76,7 +76,7 @@ refreshes the local index when write ownership is available, then exits.
 
 ### External trace interoperability (`obelisk trace`)
 
-`obelisk trace` exports, converts, and imports lossless sessions across **USF v1**
+`obelisk trace` exports, converts, imports, and shows lossless sessions across **USF v1**
 (`.usf.json` / `.usf.jsonl`), **Harbor ATIF 1.8** (`.atif.json`), and
 **Hugging Face `STS-Format`** (`.sts.jsonl`) without altering the four-verb
 agent retrieval contract (`--build`, `--search`, `--query`, `--attune`):
@@ -93,6 +93,14 @@ cat ./trajectory.sts.jsonl | obelisk trace convert - --to usf --profile local
 
 # Import external USF / ATIF 1.8 / HF STS traces into obelisk.sqlite as self-contained sessions
 obelisk trace import ./trajectory.atif.json
+
+# Read traces in the browser: the 20 most recent indexed sessions, chosen ones, or a file
+obelisk trace view
+obelisk trace view --session-id <id>
+obelisk trace view ./trajectory.atif.json
+
+# Write the viewer and the traces to a directory for a static host
+obelisk trace view --session-id <id> --export-static ./site
 ```
 
 - `export` reads `'self-contained'` sessions directly from in-DB `usf_turns` and
@@ -104,6 +112,19 @@ obelisk trace import ./trajectory.atif.json
   `'self-contained'` (`origin.machine_id` defaults to `'imported'` unless
   `--machine-id` is supplied). Imported sessions are immediately queryable via
   `sql()`, `--search`, `--query`, `raw()`, and the Desktop app.
+- `view` serves the bundled viewer on `127.0.0.1` until Ctrl+C and opens the
+  browser (`--no-open` only prints the address, `--port <n>` fixes the port).
+  While it runs, any user of this computer can open the address. It takes a
+  trace file, `-` for stdin (`--format` when the format cannot be detected), or
+  the same session filters as `export`. Browsing skips sessions whose source
+  artifact is gone, with a warning; a session named by `--session-id` fails
+  closed as in `export`.
+- `view --export-static <dir>` starts no server. It writes to a new or empty
+  directory and defaults to `--profile published`, which removes machine and
+  source identity, working directories and inactive branches before anything is
+  written. Message and tool text is kept as written, so check it before
+  publishing. Open the result through a web server, not as a `file://` page.
+  `--no-preload` writes the viewer alone, without reading the index.
 - All `obelisk trace` warnings and errors are written to `stderr`, leaving
   `stdout` empty on failure so pipeline redirects are never polluted.
 

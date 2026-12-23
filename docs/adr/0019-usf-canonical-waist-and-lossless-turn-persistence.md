@@ -115,6 +115,13 @@ two-table lossless turn store inside `obelisk.sqlite`:
      mints `'self-contained'` sessions (`origin.machine_id` defaulting to
      `'imported'`) immediately queryable through `sql()`, `--search`, `--query`,
      `raw()`, and the Desktop UI.
+   - `obelisk trace view` shows traces in the static viewer
+     (`packages/usf-viewer`), which bundles `usf-interop` and has no backend. It
+     is built into `@obelisk-apps/cli` at `dist/viewer/`, so the CLI gains no
+     runtime dependency. The command serves it on `127.0.0.1` only, answers a
+     fixed set of paths, and refuses other `Host` names, because what it serves
+     is the `local` profile. `--export-static` writes the `published` profile by
+     default, applied before writing rather than hidden by the page.
 
 **Consequences.** A single `obelisk.sqlite` file is now self-contained for both
 fast `10,000`-char FTS/relational queries and lossless on-demand `raw()`

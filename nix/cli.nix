@@ -48,6 +48,8 @@ buildNpmPackage {
     test "$("$out/bin/obelisk" --version)" = "$version"
     echo "return sql('SELECT COUNT(*) AS count FROM sessions')[0].count" > "$TMPDIR/query.mjs"
     test "$("$out/bin/obelisk" --query "$TMPDIR/query.mjs")" = 0
+    "$out/bin/obelisk" trace view --export-static "$TMPDIR/viewer" --no-preload
+    test -f "$TMPDIR/viewer/index.html"
     skillDir="$out/share/skills/obelisk/obelisk"
     cmp ${../packaging/skill-package.json} "$skillDir/package.json"
     cmp ${../skill-doc/SKILL.md} "$skillDir/SKILL.md"
