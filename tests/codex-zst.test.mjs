@@ -2660,3 +2660,56 @@ test('a settled sibling can still switch to an archive while another family is a
     assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d', 'original-later']);
   }
 });
+
+function writeGuardianAtNewPath(s, key) {
+  const file = s.write(key);
+  const [first, ...rest] = readFileSync(file, 'utf8').trimEnd().split('\n');
+  const header = JSON.parse(first);
+  header.payload.source = { subagent: { other: 'guardian' } };
+  const path = join(s.root, 'sessions', `rollout-guardian-${key}.jsonl`);
+  writeFileSync(path, [JSON.stringify(header), ...rest, ''].join('\n'));
+  unlinkSync(file);
+  return path;
+}
+
+for (const target of ['parent', 'child']) {
+  test(`a guardian at a different path cannot retract an isolated ${target} while unrelated sessions advance`, async t => {
+    const s = await deviceShiftIndex(t, `guardian-${target}`, true);
+    const a = s.write('a');
+    const d = s.write('d', 'a');
+    s.write('c');
+    s.shift();
+    const cursors = [s.cursor(a), s.cursor(d)];
+    unlinkSync(a);
+    unlinkSync(d);
+    assert.equal(s.apply().incompleteProviders.has('codex'), true);
+    const guardian = writeGuardianAtNewPath(s, target === 'parent' ? 'a' : 'd');
+    const unrelated = writeGuardianAtNewPath(s, 'e');
+    const b = s.write('b');
+    for (const options of [{ changedPaths: [guardian, unrelated, b] }, {}]) {
+      const plan = s.apply(s.plan(options));
+      assert.ok(plan.retainedSessions.some(row => row.sessionId === `codex:${s.id('a')}`));
+      assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d']);
+      assert.equal(s.path('a'), a);
+      assert.deepEqual([s.cursor(a), s.cursor(d)], cursors);
+      assert.equal(s.cursor(guardian), undefined);
+      assert.ok(s.cursor(unrelated), 'an unrelated guardian remains eligible');
+    }
+  });
+}
+
+test('a guardian cannot switch targets after discovery to retract a retained session', async t => {
+  const s = await deviceShiftIndex(t, 'guardian-retarget', true);
+  const a = s.write('a');
+  s.write('c');
+  s.shift();
+  unlinkSync(a);
+  s.apply();
+  const guardian = writeGuardianAtNewPath(s, 'e');
+  const plan = s.plan();
+  writeFileSync(guardian, readFileSync(guardian, 'utf8').replaceAll(s.id('e'), s.id('a')));
+  assert.throws(() => s.apply(plan), /guardian target changed/i);
+  s.apply();
+  assert.deepEqual(s.texts(), ['original-a', 'original-c']);
+  assert.equal(s.cursor(guardian), undefined);
+});
