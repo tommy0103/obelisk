@@ -406,6 +406,16 @@ test('review regressions: title backfill on import, atomic multi-session rollbac
   const emojiId = 's'.repeat(99) + '🚀tail';
   const safeEmoji = sanitizeTraceFilenameBase(emojiId, used);
   assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(safeEmoji), false);
+
+  // 7. Linear O(N) dot/whitespace trimming without polynomial ReDoS on interior spaces/dots
+  const t0 = performance.now();
+  const safeAdversarial = sanitizeTraceFilenameBase('a' + ' .'.repeat(40_000) + 'b', used);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(
+    elapsedMs < 100,
+    `sanitizeTraceFilenameBase must run in linear O(N) time without polynomial backtracking (took ${elapsedMs.toFixed(1)}ms)`,
+  );
+  assert.ok(safeAdversarial.startsWith('a .'));
 });
 
 test('obelisk --help and obelisk trace [subcommand] --help document options on stdout with exit 0 and zero DB side effects', () => {
