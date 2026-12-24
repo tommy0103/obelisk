@@ -234,10 +234,14 @@ function transcriptLocation(path: string) {
   return { root, project: pathImpl.basename(projectDir), file: pathImpl.basename(path) };
 }
 
+// macOS assigns a volume's device number at mount, so it can change across a
+// reboot. `allowDeviceShift` then accepts the same inode and creation time. A
+// cloned volume can carry both, so only use it for a file or store at its
+// recorded path, never to find one somewhere else.
 function checkpointIdentifiesFile(
   fields: readonly string[],
   stat: ExactFileStats,
-  { allowLegacyRoundedDouble = false }: { allowLegacyRoundedDouble?: boolean } = {},
+  { allowLegacyRoundedDouble = false, allowDeviceShift = false }: { allowLegacyRoundedDouble?: boolean; allowDeviceShift?: boolean } = {},
 ): boolean {
   if (fields.length < 5 || stat.ino === '0' || !stat.isFile()) return false;
   // Older full cursors lack a device and creation time. A file created
@@ -246,7 +250,8 @@ function checkpointIdentifiesFile(
   return storedStatIdMatches(fields[4]!, stat.ino, { allowLegacyRoundedDouble })
     && stat.ctimeMs >= Number(fields[3])
     && (fields.length >= 7
-      ? storedStatIdMatches(fields[5]!, stat.dev, { allowLegacyRoundedDouble }) && Number(fields[6]) === stat.birthtimeMs
+      ? Number(fields[6]) === stat.birthtimeMs
+        && (storedStatIdMatches(fields[5]!, stat.dev, { allowLegacyRoundedDouble }) || (allowDeviceShift && stat.birthtimeMs > 0))
       : stat.birthtimeMs > 0 && stat.birthtimeMs <= Number(fields[3]));
 }
 
@@ -270,7 +275,7 @@ function checkpointMatchesFile(cursor: Cursor, path: string): string | null {
 function mayUseStoredPath(cursor: Cursor, path: string): boolean {
   try {
     const stat = exactStatSync(path);
-    return checkpointIdentifiesFile(cursor?.split(':') ?? [], stat, { allowLegacyRoundedDouble: true });
+    return checkpointIdentifiesFile(cursor?.split(':') ?? [], stat, { allowLegacyRoundedDouble: true, allowDeviceShift: true });
   } catch (error) {
     // Surviving children may still attest a missing main transcript.
     return error instanceof Error && 'code' in error && error.code === 'ENOENT';
@@ -284,7 +289,11 @@ function physicalDirectoryIdentity(root: string): string | null {
   } catch { return null; }
 }
 
-function rootIdentityMatches(storedIdentity: string, root: string): boolean {
+function rootIdentityMatches(
+  storedIdentity: string,
+  root: string,
+  { allowDeviceShift = false }: { allowDeviceShift?: boolean } = {},
+): boolean {
   try {
     const stat = exactStatSync(root);
     if (!stat.isDirectory() || stat.ino === '0') return false;
@@ -292,7 +301,7 @@ function rootIdentityMatches(storedIdentity: string, root: string): boolean {
     if (storedIdentity === live) return true;
     const storedParts = storedIdentity.split(':');
     if (storedParts.length !== 3) return false;
-    return storedStatIdMatches(storedParts[0]!, stat.dev, { allowLegacyRoundedDouble: true })
+    return (storedStatIdMatches(storedParts[0]!, stat.dev, { allowLegacyRoundedDouble: true }) || (allowDeviceShift && stat.birthtimeMs > 0))
       && storedStatIdMatches(storedParts[1]!, stat.ino, { allowLegacyRoundedDouble: true })
       && Number(storedParts[2]) === stat.birthtimeMs;
   } catch { return false; }
@@ -305,7 +314,7 @@ function checkpointRootIdentity(cursor: Cursor): string | null {
 
 function checkpointOwnsStoredPath(cursor: Cursor, root: string, path: string): boolean {
   const identity = checkpointRootIdentity(cursor);
-  return identity === null ? mayUseStoredPath(cursor, path) : rootIdentityMatches(identity, root);
+  return identity === null ? mayUseStoredPath(cursor, path) : rootIdentityMatches(identity, root, { allowDeviceShift: true });
 }
 
 function rootMatchingCheckpoint(
@@ -1078,10 +1087,17 @@ function* parseUnit(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord
   }
   const stat = exactStatSync(unit.key);
   const fields = cursor?.split(':') ?? [];
-  const resume = fields.length < 5 || (checkpointIdentifiesFile(fields, stat) && stat.size >= Number(fields[2]));
+  const isSubagent = unit.isSubagent === true;
+  // On another device number a grown main transcript may continue a copy of
+  // what was indexed, so it replays from the start; an unchanged one keeps its
+  // position. A grown subagent resumes: it has no session record to mark a
+  // replay, so self-contained storage would append the repeated records.
+  const resume = fields.length < 5
+    || (checkpointIdentifiesFile(fields, stat, { allowDeviceShift: isSubagent }) && stat.size >= Number(fields[2]))
+    || (checkpointIdentifiesFile(fields, stat, { allowDeviceShift: true })
+      && stat.size === Number(fields[2]) && stat.mtimeMs === Number(fields[0]) && stat.ctimeMs === Number(fields[3]));
   const skip = resume ? cursorToSkip(cursor) : 0;
   const mtime = stat.mtimeMs;
-  const isSubagent = unit.isSubagent === true;
   const location = isSubagent ? null : transcriptLocation(unit.key);
   const physical = location === null ? null : tryRealpath(location.root);
   const rootIdentity = physical !== null && location !== null && sameNormalizedPath(location.root, physical)
@@ -1534,7 +1550,7 @@ function rawClaude(input: RawLookup): RawRecord | null {
   if (location !== null) {
     const realRoot = tryRealpath(location.root);
     const rootIdentity = checkpointRootIdentity(input.cursor ?? null);
-    if (rootIdentity !== null && !rootIdentityMatches(rootIdentity, location.root)) return null;
+    if (rootIdentity !== null && !rootIdentityMatches(rootIdentity, location.root, { allowDeviceShift: true })) return null;
     if (realRoot !== null && !sameNormalizedPath(location.root, realRoot)) {
       if (checkpointMatchesFile(input.cursor ?? null, mainPath) === null) return null;
     } else if (input.cursor != null && !mayUseStoredPath(input.cursor, mainPath)) {
