@@ -272,20 +272,17 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
     if (registry === undefined || sessionStorageMode === undefined) {
       const settings = readPersistedProviderSettings();
       if (!settings.ok) {
-        if (registry === undefined) {
-          return { skip: true, reason: 'settings_unavailable', error: settings.error };
-        }
-      } else {
-        if (sessionStorageMode === undefined) {
-          effectiveStorageMode = resolveSessionStorageMode(settings.settings);
-        }
-        if (registry === undefined) {
-          registry = createConfiguredBuiltinProviderRuntime(settings.settings, {
-            openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
-            openHermesStore: openHermesStoreWithNodeSqlite,
-            openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
-          }).registry;
-        }
+        return { skip: true, reason: 'settings_unavailable', error: settings.error };
+      }
+      if (sessionStorageMode === undefined) {
+        effectiveStorageMode = resolveSessionStorageMode(settings.settings);
+      }
+      if (registry === undefined) {
+        registry = createConfiguredBuiltinProviderRuntime(settings.settings, {
+          openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+          openHermesStore: openHermesStoreWithNodeSqlite,
+          openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+        }).registry;
       }
     }
     if (registry === undefined) {

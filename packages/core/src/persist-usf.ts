@@ -181,7 +181,7 @@ function getStatements(db: SqliteDb): PreparedStatements {
     waOwner: db.prepare('SELECT session_id FROM workflow_agents WHERE agent_id = ?'),
     sumOwner: db.prepare('SELECT session_id FROM summaries WHERE id = ?'),
     findSessionMsg: db.prepare(
-      'SELECT uuid, cwd FROM messages WHERE session_id = ? AND (uuid = ? OR uuid = ?) LIMIT 1',
+      'SELECT uuid, cwd, role, timestamp, substr(text, 1, 200) AS text_prefix, parent_uuid FROM messages WHERE session_id = ? AND (uuid = ? OR uuid = ?) LIMIT 1',
     ),
     upsertMsg: db.prepare(`
       INSERT INTO messages (
@@ -1333,12 +1333,42 @@ export function projectUsfRecords(
   return out;
 }
 
-function firstRawCausalItemId(turns: readonly UsfTurnInput[]): string | null {
+interface OpeningCausalFingerprint {
+  readonly id: string;
+  readonly role: 'user' | 'assistant' | 'system';
+  readonly timestamp: string | null;
+  readonly textPrefix: string | null;
+}
+
+function firstOpeningCausalFingerprint(turns: readonly UsfTurnInput[]): OpeningCausalFingerprint | null {
   for (const entry of turns) {
     if (isTurnRef(entry)) continue;
     for (const item of entry.items) {
-      if (item.type === 'user' || item.type === 'assistant' || item.type === 'system') {
-        return item.id;
+      if (item.type === 'user') {
+        const { text } = projectContentText(item.content, 200, false);
+        return { id: item.id, role: 'user', timestamp: normalizeAt(item.at), textPrefix: text };
+      }
+      if (item.type === 'assistant') {
+        let textPrefix: string | null = null;
+        if (typeof item.content === 'string') {
+          textPrefix = sliceText(item.content, 200);
+        } else {
+          const texts = item.content.filter((p) => p.type === 'text').map((p) => p.text);
+          const thinks = item.content.filter((p) => p.type === 'reasoning').map((p) => p.text);
+          const calls = item.content.filter((p) => p.type === 'tool_call');
+          if (thinks.length > 0 && texts.length === 0 && calls.length === 0) {
+            textPrefix = sliceText(thinks.join('\n\n'), 200);
+          } else if (texts.length > 0) {
+            textPrefix = sliceText(texts.join('\n'), 200);
+          }
+        }
+        return { id: item.id, role: 'assistant', timestamp: normalizeAt(item.at), textPrefix };
+      }
+      if (item.type === 'system') {
+        const isSkill = item.kind === 'context' && item.skill !== undefined;
+        const { text } = projectContentText(item.content, 200, isSkill);
+        const role = item.kind === 'error' ? 'assistant' : item.kind === 'event' ? 'system' : 'user';
+        return { id: item.id, role, timestamp: normalizeAt(item.at), textPrefix: text };
       }
     }
   }
@@ -1365,7 +1395,7 @@ function resolveCollisionScopedSessionId(
     : isTurnRef(firstEntry)
       ? firstEntry.ref
       : firstEntry.id;
-  const incomingFirstCausalId = firstRawCausalItemId(envelope.session.turns);
+  const incomingOpening = firstOpeningCausalFingerprint(envelope.session.turns);
 
   const baseCandidates = machineId && machineId.length > 0
     ? [rawId, `${machineId}:${rawId}`, `${machineId}:${source}:${rawId}`]
@@ -1430,15 +1460,31 @@ function resolveCollisionScopedSessionId(
       return null;
     }
 
-    const matchingFirstMessage =
-      incomingFirstCausalId !== null
-      && Boolean(
-        st.findSessionMsg.get(
-          candidate,
-          `${candidate}:${incomingFirstCausalId}`,
-          incomingFirstCausalId,
-        ),
+    let matchingFirstMessage = false;
+    if (incomingOpening !== null) {
+      const existingOpening = st.findSessionMsg.get(
+        candidate,
+        `${candidate}:${incomingOpening.id}`,
+        incomingOpening.id,
       );
+      if (existingOpening !== undefined) {
+        const existingParent = typeof existingOpening.parent_uuid === 'string' && existingOpening.parent_uuid.length > 0
+          ? existingOpening.parent_uuid
+          : null;
+        const existingRole = typeof existingOpening.role === 'string' ? existingOpening.role : null;
+        const existingTs = typeof existingOpening.timestamp === 'string' && existingOpening.timestamp.length > 0
+          ? existingOpening.timestamp
+          : null;
+        const existingText = typeof existingOpening.text_prefix === 'string' ? existingOpening.text_prefix : null;
+        const tsMatches = existingTs === incomingOpening.timestamp;
+        const textMatches = existingText === incomingOpening.textPrefix;
+        matchingFirstMessage =
+          existingParent === null
+          && existingRole === incomingOpening.role
+          && tsMatches
+          && textMatches;
+      }
+    }
     const sameLocalTranscript =
       prevSource === source
       && (machineId === null || matchingSourceRef || matchingFirstMessage);

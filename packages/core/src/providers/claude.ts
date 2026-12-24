@@ -1590,11 +1590,15 @@ const CLAUDE_WIRE_RECORD_TYPES = new Set([
   'last-prompt',
 ]);
 
-function inspectStandaloneClaudeMainJsonl(
+function isSafeSinglePathSegment(seg: string): boolean {
+  return seg.length > 0 && seg !== '.' && seg !== '..' && !/[\\/\0:]/.test(seg);
+}
+
+function inspectStandaloneClaudeJsonl(
   filePath: string,
-): { readonly sessionId: string; readonly cwd: string | null } | null {
+): { sessionId: string; cwd: string | null; isSubagent: boolean; agentId: string | null } | null {
   if (!filePath.toLowerCase().endsWith('.jsonl')) return null;
-  let found: { sessionId: string; cwd: string | null } | null = null;
+  let found: { sessionId: string; cwd: string | null; isSubagent: boolean; agentId: string | null } | null = null;
   let invalid = false;
   try {
     readLines(filePath, (line) => {
@@ -1622,9 +1626,13 @@ function inspectStandaloneClaudeMainJsonl(
         invalid = true;
         return false;
       }
+      const rawAgentId = typeof obj.agentId === 'string' && obj.agentId.length > 0 ? obj.agentId : null;
+      const isSubagent = obj.isSidechain === true || rawAgentId !== null;
       found = {
         sessionId: obj.sessionId,
         cwd: typeof obj.cwd === 'string' && obj.cwd.trim() ? obj.cwd : null,
+        isSubagent,
+        agentId: rawAgentId,
       };
       return false;
     });
@@ -1634,83 +1642,111 @@ function inspectStandaloneClaudeMainJsonl(
   return invalid ? null : found;
 }
 
-function buildStandaloneClaudeUnitsForMainFile(mainFilePath: string): IndexUnit[] | null {
-  const inspected = inspectStandaloneClaudeMainJsonl(mainFilePath);
+function buildStandaloneClaudeUnitsForMainFile(
+  mainFilePath: string,
+  options: { readonly allowStandaloneSubagent?: boolean } = {},
+): IndexUnit[] | null {
+  const inspected = inspectStandaloneClaudeJsonl(mainFilePath);
   if (inspected === null) return null;
   const stem = basename(mainFilePath, '.jsonl');
-  const sessionId = inspected.sessionId || stem;
+  const sessionId = isSafeSinglePathSegment(inspected.sessionId) ? inspected.sessionId : stem;
   const project = inspected.cwd ? (projectSlugFromPath(normalizeObservedCwd(inspected.cwd)) ?? undefined) : undefined;
+
+  if (inspected.isSubagent) {
+    if (!options.allowStandaloneSubagent) return null;
+    const agentId = inspected.agentId ?? stem;
+    return [
+      {
+        key: mainFilePath,
+        sessionId,
+        ...(project ? { project } : {}),
+        isSubagent: true,
+        agentId,
+      },
+    ];
+  }
+
   const units: IndexUnit[] = [
     {
       key: mainFilePath,
-      sessionId,
+      sessionId: inspected.sessionId || stem,
       ...(project ? { project } : {}),
     },
   ];
+  const targetSessionId = units[0]!.sessionId;
 
-  const candidateCompanionDirs = [...new Set([
-    join(dirname(mainFilePath), stem),
-    join(dirname(mainFilePath), sessionId),
-  ])];
+  const parentDir = dirname(mainFilePath);
+  const candidateNames = new Set<string>();
+  if (isSafeSinglePathSegment(stem)) candidateNames.add(stem);
+  if (isSafeSinglePathSegment(inspected.sessionId)) candidateNames.add(inspected.sessionId);
 
-  for (const companionDir of candidateCompanionDirs) {
+  for (const nameSeg of candidateNames) {
+    const companionDir = join(parentDir, nameSeg);
+    let compStat: Stats;
+    try {
+      compStat = lstatSync(companionDir);
+    } catch {
+      continue;
+    }
+    if (compStat.isSymbolicLink() || !compStat.isDirectory()) continue;
+
     const subDir = join(companionDir, 'subagents');
-    if (isDir(subDir)) {
-      let subEntries: string[];
-      try {
-        subEntries = readdirSync(subDir).sort();
-      } catch {
-        subEntries = [];
-      }
-      for (const entry of subEntries) {
-        if (!entry.endsWith('.jsonl')) continue;
-        const subPath = join(subDir, entry);
-        let st: Stats;
-        try {
-          st = statSync(subPath);
-        } catch {
-          continue;
+    try {
+      const subDirStat = lstatSync(subDir);
+      if (!subDirStat.isSymbolicLink() && subDirStat.isDirectory()) {
+        const subEntries = readdirSync(subDir).sort();
+        for (const entry of subEntries) {
+          if (!entry.endsWith('.jsonl')) continue;
+          const subPath = join(subDir, entry);
+          let st: Stats;
+          try {
+            st = lstatSync(subPath);
+          } catch {
+            continue;
+          }
+          if (st.isSymbolicLink() || !st.isFile()) continue;
+          const agentId = basename(entry, '.jsonl');
+          units.push({
+            key: subPath,
+            sessionId: targetSessionId,
+            ...(project ? { project } : {}),
+            isSubagent: true,
+            agentId,
+          });
         }
-        if (!st.isFile()) continue;
-        const agentId = basename(entry, '.jsonl');
-        units.push({
-          key: subPath,
-          sessionId,
-          ...(project ? { project } : {}),
-          isSubagent: true,
-          agentId,
-        });
       }
+    } catch {
+      // Optional subagents dir absent
     }
 
     const wfDir = join(companionDir, 'workflows');
-    if (isDir(wfDir)) {
-      let wfEntries: string[];
-      try {
-        wfEntries = readdirSync(wfDir).sort();
-      } catch {
-        wfEntries = [];
-      }
-      for (const entry of wfEntries) {
-        if (!entry.endsWith('.json')) continue;
-        const wfPath = join(wfDir, entry);
-        let st: Stats;
-        try {
-          st = statSync(wfPath);
-        } catch {
-          continue;
+    try {
+      const wfDirStat = lstatSync(wfDir);
+      if (!wfDirStat.isSymbolicLink() && wfDirStat.isDirectory()) {
+        const wfEntries = readdirSync(wfDir).sort();
+        for (const entry of wfEntries) {
+          if (!entry.endsWith('.json')) continue;
+          const wfPath = join(wfDir, entry);
+          let st: Stats;
+          try {
+            st = lstatSync(wfPath);
+          } catch {
+            continue;
+          }
+          if (st.isSymbolicLink() || !st.isFile()) continue;
+          units.push({
+            key: wfPath,
+            sessionId: targetSessionId,
+            ...(project ? { project } : {}),
+            meta: {
+              kind: 'workflow',
+              mainTranscriptPath: mainFilePath,
+            } satisfies ClaudeWorkflowUnitMeta,
+          });
         }
-        if (!st.isFile()) continue;
-        units.push({
-          key: wfPath,
-          sessionId,
-          ...(project ? { project } : {}),
-          meta: {
-            kind: 'workflow',
-            mainTranscriptPath: mainFilePath,
-          } satisfies ClaudeWorkflowUnitMeta,
-        });
       }
+    } catch {
+      // Optional workflows dir absent
     }
   }
 
@@ -1727,13 +1763,14 @@ function discoverStandaloneClaude(targetPath: string): IndexUnit[] | null {
   }
 
   if (st.isFile()) {
-    return buildStandaloneClaudeUnitsForMainFile(resolved);
+    return buildStandaloneClaudeUnitsForMainFile(resolved, { allowStandaloneSubagent: true });
   }
   if (!st.isDirectory()) return null;
 
   const siblingMain = `${resolved}.jsonl`;
   try {
-    if (statSync(siblingMain).isFile()) {
+    const sibStat = lstatSync(siblingMain);
+    if (!sibStat.isSymbolicLink() && sibStat.isFile()) {
       const paired = buildStandaloneClaudeUnitsForMainFile(siblingMain);
       if (paired !== null) return paired;
     }
@@ -1752,6 +1789,7 @@ function discoverStandaloneClaude(targetPath: string): IndexUnit[] | null {
       continue;
     }
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       const full = join(cur, entry.name);
       if (entry.isDirectory()) {
         if (entry.name === 'subagents' || entry.name === 'workflows') continue;

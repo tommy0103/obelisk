@@ -5,7 +5,19 @@
 // cross-platform safe trace file naming, and writer-arbitrated external trace import.
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -161,6 +173,40 @@ function createStandaloneProviderRegistry(): ProviderRegistry {
   return createBuiltinProviderRegistry({}, { dedupeDsbotRoot: false });
 }
 
+function readHeadBytes(filePath: string, maxBytes = 256 * 1024): Buffer {
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Distinct wire-format families for directory `auto` probing (collapsing wire-identical
+ * clone pairs `pi`/`omp`, `deepseek`/`dsbot`, and `antigravity`/`antigravity-cli` to their
+ * path-hinted or primary representative so mixed multi-provider directories fail closed).
+ */
+function distinctStandaloneFamiliesForDirectory(pathHint: string): StandaloneTraceProviderId[] {
+  const preferOmp = /(?:^|[\\/])\.omp(?:[\\/]|$)/i.test(pathHint);
+  const preferDsbot = /(?:^|[\\/])\.dsbot(?:[\\/]|$)/i.test(pathHint);
+  const preferAgCli = /(?:^|[\\/._-])antigravity-cli(?:[\\/._-]|$)/i.test(pathHint);
+
+  return [
+    'claude',
+    'codex',
+    'kimi',
+    'minimax',
+    'kiro',
+    'copilot',
+    'codexhost-antigravity',
+    preferAgCli ? 'antigravity-cli' : 'antigravity',
+    preferDsbot ? 'dsbot' : 'deepseek',
+    preferOmp ? 'omp' : 'pi',
+  ];
+}
 function hasZstdMagic(bytes: Uint8Array): boolean {
   if (bytes.length < 4) return false;
   return (
@@ -390,23 +436,33 @@ export function parseTraceInputSource(
     const orderedProviders = orderedStandaloneProvidersForPath(absPath);
 
     if (st.isDirectory()) {
-      for (const pid of orderedProviders) {
+      const families = distinctStandaloneFamiliesForDirectory(absPath);
+      const matches: { readonly provider: ProviderAdapter; readonly units: readonly IndexUnit[] }[] = [];
+      for (const pid of families) {
         const provider = registry.get(pid);
         const units = provider?.discoverStandalone?.(absPath);
         if (provider && units && units.length > 0) {
-          return assembleStandaloneUnits(provider, units, {
-            allowSourceRef: true,
-            fallbackSourceRef: absPath,
-          });
+          matches.push({ provider, units });
         }
+      }
+      if (matches.length > 1) {
+        throw new Error(
+          `Directory "${absPath}" contains transcripts from multiple providers (${matches.map((m) => m.provider.name).join(', ')}); pass --from <provider> to select one`,
+        );
+      }
+      if (matches.length === 1) {
+        return assembleStandaloneUnits(matches[0]!.provider, matches[0]!.units, {
+          allowSourceRef: true,
+          fallbackSourceRef: absPath,
+        });
       }
       throw new Error(
         `No supported standalone provider session transcripts were found in directory "${absPath}"`,
       );
     }
 
-    const bytes = readFileSync(absPath);
-    if (hasZstdMagic(bytes)) {
+    const head = readHeadBytes(absPath);
+    if (hasZstdMagic(head)) {
       for (const pid of orderedProviders) {
         const provider = registry.get(pid);
         const units = provider?.discoverStandalone?.(absPath);
@@ -417,6 +473,7 @@ export function parseTraceInputSource(
           });
         }
       }
+      const bytes = readFileSync(absPath);
       const stagedZstdHit = probeProvidersOnBytes(bytes, orderedProviders, registry, {
         allowSourceRef: true,
         fallbackSourceRef: absPath,
@@ -427,18 +484,29 @@ export function parseTraceInputSource(
       );
     }
 
-    const text = bytes.toString('utf8');
+    // Sniff external interchange format from bounded 256 KB head first (only reading full file into a V8 string
+    // if it matches `usf`/`atif`/`sts` or is a <=32 MB multi-line JSON document).
+    const headEnd = head.length === 256 * 1024 ? head.lastIndexOf(0x0a) : head.length;
+    const headText = (headEnd > 0 ? head.subarray(0, headEnd) : head).toString('utf8');
     let detectedExternal: UsfTraceFormat | null = null;
     let detectError: unknown = null;
     try {
-      detectedExternal = detectTraceFormat(text, absPath);
+      detectedExternal = detectTraceFormat(headText, absPath);
     } catch (err) {
-      detectError = err;
+      if (head.length < st.size && st.size <= 32 * 1024 * 1024 && err instanceof Error && err.message.startsWith('Invalid JSON trace input:')) {
+        try {
+          detectedExternal = detectTraceFormat(readFileSync(absPath, 'utf8'), absPath);
+        } catch (fullErr) {
+          detectError = fullErr;
+        }
+      } else {
+        detectError = err;
+      }
     }
     if (detectedExternal !== null) {
-      return parseTraceText(text, { format: detectedExternal, filenameHint: absPath });
+      return parseTraceText(readFileSync(absPath, 'utf8'), { format: detectedExternal, filenameHint: absPath });
     }
-    if (!text.trim()) {
+    if (st.size === 0 || !headText.trim()) {
       throw detectError instanceof Error ? detectError : new Error('Invalid JSON trace input: input is empty');
     }
 

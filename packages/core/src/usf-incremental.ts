@@ -5,10 +5,12 @@
 // provenance-aware unit persistence for local `sessionStorageMode = "self-contained"`.
 
 import { statSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 import { withTextLimit } from './parsing.ts';
 import { deleteSession, persist, redirectSessionMemories } from './persist.ts';
 import { getSessionStorageMode, persistUsf } from './persist-usf.ts';
+import { RetryableSourceReadError } from './providers/source-read-error.ts';
 import type {
   Cursor,
   IndexedSession,
@@ -183,12 +185,24 @@ function drainParse(
   });
 }
 
-function isTombstoneUnit(unit: IndexUnit): boolean {
-  if (isLocalBackingPathMissing(unit.key)) return true;
-  const meta = unit.meta as { kind?: unknown; tombstone?: unknown } | undefined;
-  if (meta?.tombstone === true) return true;
-  if (typeof meta?.kind === 'string' && meta.kind.includes('tombstone')) return true;
-  if (unit.key.startsWith('hermes-unit:')) return true;
+/**
+ * Recognize deleted-session tombstone units across all built-in providers without
+ * probing virtual `unit.key` identifiers (`copilot-unit:`, `kiro-unit:`, `hermes-unit:`) on disk.
+ */
+export function isProviderTombstoneUnit(unit: IndexUnit): boolean {
+  const meta = unit.meta as {
+    tombstone?: unknown;
+    mode?: unknown;
+    kind?: unknown;
+    rawSessionId?: unknown;
+    members?: unknown;
+  } | undefined;
+  if (!meta || typeof meta !== 'object') return false;
+  if (meta.tombstone === true) return true;
+  if (meta.mode === 'tombstone') return true;
+  if (typeof meta.kind === 'string' && meta.kind.includes('tombstone')) return true;
+  if (meta.rawSessionId === '') return true;
+  if (Array.isArray(meta.members) && meta.members.length === 0) return true;
   return false;
 }
 
@@ -262,19 +276,25 @@ function applyMemoryRedirectsAndRetractions(
   unit: IndexUnit,
   retractedIds: ReadonlySet<string>,
   uuidAliases?: ReadonlyMap<string, string>,
+  isTombstone = false,
 ): void {
   const redirect = unit.redirectRetractedSessionMemories;
   const getMessage = db.prepare('SELECT 1 FROM messages WHERE uuid = ? AND session_id = ?');
-  const getMemories = db.prepare('SELECT id, message_start, message_end FROM memories WHERE session_id = ?');
-  const updateMemoryExact = db.prepare(
-    'UPDATE memories SET session_id = ?, message_start = ?, message_end = ? WHERE id = ?',
+  const hasMemoriesTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get(),
   );
+  const getMemories = hasMemoriesTable
+    ? db.prepare('SELECT id, message_start, message_end FROM memories WHERE session_id = ?')
+    : null;
+  const updateMemoryExact = hasMemoriesTable
+    ? db.prepare('UPDATE memories SET session_id = ?, message_start = ?, message_end = ? WHERE id = ?')
+    : null;
 
   for (const oldId of retractedIds) {
     if (oldId === unit.sessionId) continue;
     if (redirect !== undefined) {
       const oldPrefix = redirect.oldMessagePrefixes.get(oldId);
-      if (oldPrefix !== undefined) {
+      if (oldPrefix !== undefined && getMemories && updateMemoryExact) {
         const memories = getMemories.all(oldId);
         let usedAliasFallback = false;
         const resolvedRows: { id: string; start: string; end: string }[] = [];
@@ -288,6 +308,10 @@ function applyMemoryRedirectsAndRetractions(
             if (aliased && getMessage.get(aliased, unit.sessionId)) {
               usedAliasFallback = true;
               return aliased;
+            }
+            if (aliased && getMessage.get(`${aliased}:think`, unit.sessionId)) {
+              usedAliasFallback = true;
+              return `${aliased}:think`;
             }
             throw new Error('Cannot reconcile session aliases while a memory anchor is unavailable');
           };
@@ -314,9 +338,9 @@ function applyMemoryRedirectsAndRetractions(
       continue;
     }
 
-    // Without redirect metadata, only delete non-self-contained retracted sessions
-    // (or child subagent session rows folded into their parent).
-    if (getSessionStorageMode(db, oldId) !== 'self-contained') {
+    // Without redirect metadata, retain self-contained sessions ONLY against deleted-source tombstones;
+    // explicit non-tombstone retractions from live units (e.g. legacy guardian cleanup) delete the superseded session.
+    if (!isTombstone || getSessionStorageMode(db, oldId) !== 'self-contained') {
       deleteSession(db, oldId);
     }
   }
@@ -628,6 +652,94 @@ function readProviderIndexedSessionsForUpgrade(db: SqliteDb, providerName: strin
     }));
 }
 
+function computeAllUuidAliases(
+  sessionId: string,
+  records: readonly TranscriptRecord[],
+): Map<string, string> {
+  const aliases = new Map<string, string>();
+  const mainListed: UsfListedRecord[] = [];
+  const childByAgent = new Map<string, UsfListedRecord[]>();
+  const msgAgentByUuid = new Map<string, string | null>();
+  let agentStarted = false;
+
+  for (const r of records) {
+    if (r.kind === 'session' && r.id === sessionId && r.started_by === 'agent') {
+      agentStarted = true;
+    } else if (r.kind === 'message') {
+      msgAgentByUuid.set(r.uuid, r.agent_id && r.agent_id !== sessionId ? r.agent_id : null);
+    }
+  }
+  for (const r of records) {
+    if (r.kind === 'message') {
+      if (r.agent_id && r.agent_id !== sessionId) {
+        const list = childByAgent.get(r.agent_id) ?? [];
+        list.push(r);
+        childByAgent.set(r.agent_id, list);
+      } else {
+        mainListed.push(r);
+      }
+    } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
+      const ownerAgent = msgAgentByUuid.get(r.message_uuid);
+      if (ownerAgent) {
+        const list = childByAgent.get(ownerAgent) ?? [];
+        list.push(r);
+        childByAgent.set(ownerAgent, list);
+      } else if (r.session_id === sessionId) {
+        mainListed.push(r);
+      }
+    } else if (r.kind === 'summary' && r.session_id === sessionId) {
+      mainListed.push(r);
+    }
+  }
+
+  const mainBuilt = buildUsfItemsFromRecords(mainListed, { top: true, agentStarted });
+  for (const [rawUuid, itemId] of mainBuilt.emittedCausalIdByMsgUuid) {
+    aliases.set(rawUuid, itemId);
+  }
+  for (const childList of childByAgent.values()) {
+    const childBuilt = buildUsfItemsFromRecords(childList, { top: false, agentStarted: true });
+    for (const [rawUuid, itemId] of childBuilt.emittedCausalIdByMsgUuid) {
+      aliases.set(rawUuid, itemId);
+    }
+  }
+  return aliases;
+}
+
+const upgradeDiscoveryCache = new WeakMap<SqliteDb, Map<ProviderAdapter, IndexUnit[]>>();
+
+function discoverProviderUnitsForUpgradeCached(
+  db: SqliteDb,
+  provider: ProviderAdapter,
+): IndexUnit[] {
+  let byProvider = upgradeDiscoveryCache.get(db);
+  if (!byProvider) {
+    byProvider = new Map();
+    upgradeDiscoveryCache.set(db, byProvider);
+  }
+  const cached = byProvider.get(provider);
+  if (cached) return cached;
+
+  const indexedSessions = readProviderIndexedSessionsForUpgrade(db, provider.name);
+  let incompleteIssue: { path: string; error: string } | null = null;
+  const discovered = provider.discover({
+    force: true,
+    readMode: 'strict',
+    snapshotRequired: true,
+    lastCursor: () => null,
+    previousCursor: (k) => readStoredRawCursor(db, k),
+    indexedSessions: () => indexedSessions,
+    reportIncompleteInventory: (issue) => {
+      if (issue && !incompleteIssue) incompleteIssue = issue;
+    },
+  });
+  if (incompleteIssue !== null) {
+    const issue = incompleteIssue as { path: string; error: string };
+    throw new RetryableSourceReadError(issue.path, issue.error);
+  }
+  byProvider.set(provider, discovered);
+  return discovered;
+}
+
 function upgradeExternalSessionToSelfContained(
   db: SqliteDb,
   provider: ProviderAdapter,
@@ -635,22 +747,15 @@ function upgradeExternalSessionToSelfContained(
 ): Cursor {
   const targetSessionId = triggerUnit.sessionId;
   const preservedCrossLinks = readCrossSessionChildLinks(db, targetSessionId);
-  const indexedSessions = readProviderIndexedSessionsForUpgrade(db, provider.name);
 
   let familyUnits: IndexUnit[];
-  try {
-    const discovered = provider.discover({
-      force: true,
-      readMode: 'strict',
-      snapshotRequired: true,
-      lastCursor: () => null,
-      previousCursor: (k) => readStoredRawCursor(db, k),
-      indexedSessions: () => indexedSessions,
-    });
+  // Only Claude splits a single session across separate main/subagent/workflow IndexUnits.
+  if (provider.name === 'claude' && !isOrphanFamilyUnit(triggerUnit)) {
+    const discovered = discoverProviderUnitsForUpgradeCached(db, provider);
     familyUnits = discovered.filter(
       (u) => u.sessionId === targetSessionId || u.key === triggerUnit.key,
     );
-  } catch {
+  } else {
     familyUnits = [triggerUnit];
   }
   if (!familyUnits.some((u) => u.key === triggerUnit.key)) {
@@ -687,9 +792,11 @@ function upgradeExternalSessionToSelfContained(
   ) ?? null;
 
   if (hit) {
-    const localSourceRef = hit.source_ref
-      ?? sessionRec?.jsonl_path
-      ?? (typeof prevSession?.jsonl_path === 'string' && prevSession.jsonl_path ? prevSession.jsonl_path : triggerUnit.key);
+    const localSourceRef = isOrphanFamilyUnit(triggerUnit)
+      ? triggerUnit.key
+      : (hit.source_ref
+        ?? sessionRec?.jsonl_path
+        ?? (typeof prevSession?.jsonl_path === 'string' && prevSession.jsonl_path ? prevSession.jsonl_path : triggerUnit.key));
     const res = persistUsf(
       db,
       {
@@ -711,7 +818,7 @@ function upgradeExternalSessionToSelfContained(
     );
     persistUsf(db, envelope, {
       storeTurns: true,
-      localSourceRef: localSourceRef || triggerUnit.key,
+      localSourceRef: isOrphanFamilyUnit(triggerUnit) ? triggerUnit.key : (localSourceRef || triggerUnit.key),
     });
   }
 
@@ -721,7 +828,13 @@ function upgradeExternalSessionToSelfContained(
   for (const r of allRecords) {
     if (r.kind === 'delete-session') retracted.add(r.sessionId);
   }
-  applyMemoryRedirectsAndRetractions(db, triggerUnit, retracted);
+  applyMemoryRedirectsAndRetractions(
+    db,
+    triggerUnit,
+    retracted,
+    computeAllUuidAliases(targetSessionId, ownRecords),
+    false,
+  );
 
   for (const [uKey, uCursor] of cursorsByKey) {
     writeIndexStateCursor(db, uKey, uCursor);
@@ -750,6 +863,7 @@ function classifyUnitRecords(
   if (nonDelete.length === 0) return { kind: 'empty' };
 
   const targetSessionId = unit.sessionId;
+  if (isOrphanFamilyUnit(unit)) return { kind: 'full-snapshot' };
   const metaKind = (unit.meta as { kind?: unknown } | undefined)?.kind;
   if (metaKind === 'workflow') return { kind: 'same-session-child' };
   if (unit.isSubagent && unit.agentId && unit.agentId !== targetSessionId) {
@@ -763,6 +877,11 @@ function classifyUnitRecords(
   const hasSelfDelete = records.some(
     (r) => r.kind === 'delete-session' && r.sessionId === targetSessionId,
   );
+
+  const msgByUuid = new Map<string, MessageRecord>();
+  for (const r of nonDelete) {
+    if (r.kind === 'message') msgByUuid.set(r.uuid, r);
+  }
 
   for (const r of nonDelete) {
     if (r.kind === 'session') {
@@ -781,9 +900,7 @@ function classifyUnitRecords(
       hasMainContent = true;
     } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
       // Check if its message belongs to a child agent
-      const msg = nonDelete.find(
-        (m): m is MessageRecord => m.kind === 'message' && m.uuid === r.message_uuid,
-      );
+      const msg = msgByUuid.get(r.message_uuid);
       if (msg?.agent_id && msg.agent_id !== targetSessionId) hasChildContent = true;
       else hasMainContent = true;
     }
@@ -1399,6 +1516,15 @@ function locateOwningTurnIndex(
   };
 }
 
+function resolveChildOrOrphanLocalSourceRef(localSourceRef: string, unit: IndexUnit): string {
+  if (isOrphanFamilyUnit(unit)) return unit.key;
+  const candidate = localSourceRef || unit.key;
+  if (isLocalBackingPathMissing(candidate) && !isLocalBackingPathMissing(unit.key)) {
+    return dirname(unit.key);
+  }
+  return candidate;
+}
+
 function foldSameSessionChildUnit(
   db: SqliteDb,
   provider: ProviderAdapter,
@@ -1420,6 +1546,10 @@ function foldSameSessionChildUnit(
   if (wfRec || (unit.meta as { kind?: unknown } | undefined)?.kind === 'workflow') {
     if (!wfRec) return;
     const waRecords = records.filter((r): r is WorkflowAgentRecord => r.kind === 'workflow_agent');
+    const wfMsgByUuid = new Map<string, MessageRecord>();
+    for (const r of records) {
+      if (r.kind === 'message') wfMsgByUuid.set(r.uuid, r);
+    }
     const listedByAgent = new Map<string, UsfListedRecord[]>();
     for (const r of records) {
       if (r.kind === 'message' && r.agent_id) {
@@ -1427,9 +1557,7 @@ function foldSameSessionChildUnit(
         b.push(r);
         listedByAgent.set(r.agent_id, b);
       } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
-        const ownerMsg = records.find(
-          (m): m is MessageRecord => m.kind === 'message' && m.uuid === r.message_uuid,
-        );
+        const ownerMsg = wfMsgByUuid.get(r.message_uuid);
         if (ownerMsg?.agent_id) {
           const b = listedByAgent.get(ownerMsg.agent_id) ?? [];
           b.push(r);
@@ -1510,7 +1638,10 @@ function foldSameSessionChildUnit(
         provider.name,
         singleTurns,
       );
-      persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+      persistUsf(db, envelope, {
+        storeTurns: true,
+        localSourceRef: resolveChildOrOrphanLocalSourceRef(localSourceRef, unit),
+      });
       return;
     }
 
@@ -1530,17 +1661,24 @@ function foldSameSessionChildUnit(
       provider.name,
       turnsInput,
     );
-    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+    persistUsf(db, envelope, {
+      storeTurns: true,
+      localSourceRef: resolveChildOrOrphanLocalSourceRef(localSourceRef, unit),
+    });
     return;
   }
 
   // Same-session subagent unit
   const subRec = records.find((r): r is SubagentRecord => r.kind === 'subagent') ?? null;
   const agentId = subRec?.agent_id
-    ?? unit.agentId
     ?? records.find((r): r is MessageRecord => r.kind === 'message' && Boolean(r.agent_id))?.agent_id
+    ?? unit.agentId
     ?? null;
   if (!agentId) return;
+  const candidateAgentIds = new Set<string>([
+    agentId,
+    ...(unit.agentId ? [unit.agentId, `${targetSessionId}:${unit.agentId}`] : []),
+  ]);
 
   const storedSub = db
     .prepare('SELECT parent_tool_use_id, agent_type, description, duration_ms, total_tokens FROM subagents WHERE session_id = ? AND (agent_id = ? OR agent_id = ?)')
@@ -1564,6 +1702,7 @@ function foldSameSessionChildUnit(
   let existingAgentRun: UsfAgentRun | null = null;
   let targetTurnIndex = 0;
   let targetTurn: UsfTurn | null = null;
+  const cleanedOtherTurns = new Map<number, UsfTurn>();
 
   if (prevTurnIds.length > 0) {
     const located = locateOwningTurnIndex(db, targetSessionId, prevTurnIds, {
@@ -1574,24 +1713,76 @@ function foldSameSessionChildUnit(
     targetTurnIndex = located.turnIndex;
     targetTurn = located.turn;
 
-    if (!isSnapshotReplace) {
-      for (const item of targetTurn.items) {
-        if (item.type === 'run' && item.run.kind === 'agent' && item.run.id === agentId) {
-          existingAgentRun = item.run;
+    const findAndStripInTurn = (turn: UsfTurn, stripTopLevelRun: boolean): { found: UsfAgentRun | null; stripped: UsfTurn | null } => {
+      let found: UsfAgentRun | null = null;
+      for (const item of turn.items) {
+        if (item.type === 'run' && item.run.kind === 'agent' && candidateAgentIds.has(item.run.id)) {
+          found = item.run;
           break;
         }
         if (item.type === 'assistant' && Array.isArray(item.content)) {
           for (const part of item.content) {
             if (part.type === 'tool_call' && part.runs) {
               const hit = part.runs.find(
-                (r: UsfRun): r is UsfAgentRun => r.kind === 'agent' && r.id === agentId,
+                (r: UsfRun): r is UsfAgentRun => r.kind === 'agent' && candidateAgentIds.has(r.id),
               );
               if (hit) {
-                existingAgentRun = hit;
+                found = hit;
                 break;
               }
             }
           }
+          if (found) break;
+        }
+      }
+      if (!found || !stripTopLevelRun) return { found, stripped: null };
+      const nextItems = turn.items
+        .filter((it) => !(it.type === 'run' && it.run.kind === 'agent' && candidateAgentIds.has(it.run.id)))
+        .map((it): UsfItem => {
+          if (it.type !== 'assistant' || !Array.isArray(it.content)) return it;
+          let hitPart = false;
+          const nextParts = it.content.map((p): UsfAssistantPart => {
+            if (p.type !== 'tool_call' || !p.runs) return p;
+            const kept = p.runs.filter((r: UsfRun) => !(r.kind === 'agent' && candidateAgentIds.has(r.id)));
+            if (kept.length === p.runs.length) return p;
+            hitPart = true;
+            const { runs: _oldRuns, ...restPart } = p;
+            return kept.length > 0 ? { ...restPart, runs: kept } : restPart;
+          });
+          return hitPart ? { ...it, content: nextParts } : it;
+        });
+      const draft = {
+        items: nextItems,
+        ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
+      };
+      return {
+        found,
+        stripped: {
+          id: computeUsfTurnId(draft, 'local'),
+          ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
+          items: nextItems,
+        },
+      };
+    };
+
+    const inTarget = findAndStripInTurn(targetTurn, Boolean(parentToolUseId));
+    if (!isSnapshotReplace && inTarget.found) {
+      existingAgentRun = inTarget.found;
+      if (inTarget.stripped) targetTurn = inTarget.stripped;
+    }
+
+    if (!existingAgentRun) {
+      // Check other turns in case an unlinked UsfRunItem landed in T_k before `.meta.json` supplied `parent_tool_use_id` in T_j
+      for (let idx = 0; idx < prevTurnIds.length; idx++) {
+        if (idx === targetTurnIndex) continue;
+        const otherTurn = decodeStoredTurn(db, targetSessionId, prevTurnIds[idx]!);
+        const res = findAndStripInTurn(otherTurn, true);
+        if (res.found) {
+          if (!isSnapshotReplace) existingAgentRun = res.found;
+          if (res.stripped && res.stripped.items.length > 0) {
+            cleanedOtherTurns.set(idx, res.stripped);
+          }
+          break;
         }
       }
     }
@@ -1662,14 +1853,19 @@ function foldSameSessionChildUnit(
       provider.name,
       singleTurns,
     );
-    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+    persistUsf(db, envelope, {
+      storeTurns: true,
+      localSourceRef: resolveChildOrOrphanLocalSourceRef(localSourceRef, unit),
+    });
     return;
   }
 
   const [patchedTurn] = attachRunIntoTurns([targetTurn], agentRun, parentToolUseId, targetTurnIndex);
-  const turnsInput: UsfTurnInput[] = prevTurnIds.map((tid, idx) =>
-    idx === targetTurnIndex ? patchedTurn! : { ref: tid },
-  );
+  const turnsInput: UsfTurnInput[] = prevTurnIds.map((tid, idx) => {
+    if (idx === targetTurnIndex) return patchedTurn!;
+    const cleaned = cleanedOtherTurns.get(idx);
+    return cleaned ?? { ref: tid };
+  });
   const { envelope, localSourceRef } = buildEnvelopeForSession(
     targetSessionId,
     prevSession,
@@ -1677,7 +1873,10 @@ function foldSameSessionChildUnit(
     provider.name,
     turnsInput,
   );
-  persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+  persistUsf(db, envelope, {
+    storeTurns: true,
+    localSourceRef: resolveChildOrOrphanLocalSourceRef(localSourceRef, unit),
+  });
 }
 
 function foldMainTranscriptDelta(
@@ -1700,18 +1899,84 @@ function foldMainTranscriptDelta(
   const deltaListed: UsfListedRecord[] = [];
   const durations: MessageTurnDurationRecord[] = [];
   const inlineSubagents: SubagentRecord[] = [];
+  const childMsgUuids = new Set<string>();
+  const sameSessionChildByAgent = new Map<string, TranscriptRecord[]>();
+  const sameSessionWorkflowRecords: TranscriptRecord[] = [];
+
+  for (const r of records) {
+    if (r.kind === 'message' && r.agent_id && r.agent_id !== targetSessionId) {
+      childMsgUuids.add(r.uuid);
+    }
+  }
 
   for (const r of records) {
     if (r.kind === 'message') {
-      if (!r.agent_id || r.agent_id === targetSessionId) deltaListed.push(r);
-    } else if (r.kind === 'tool_call' || r.kind === 'tool_result' || r.kind === 'summary') {
+      if (!r.agent_id || r.agent_id === targetSessionId) {
+        deltaListed.push(r);
+      } else {
+        const bucket = sameSessionChildByAgent.get(r.agent_id) ?? [];
+        bucket.push(r);
+        sameSessionChildByAgent.set(r.agent_id, bucket);
+      }
+    } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
+      if (childMsgUuids.has(r.message_uuid)) {
+        const ownerMsg = records.find(
+          (m): m is MessageRecord => m.kind === 'message' && m.uuid === r.message_uuid,
+        );
+        if (ownerMsg?.agent_id) {
+          const bucket = sameSessionChildByAgent.get(ownerMsg.agent_id) ?? [];
+          bucket.push(r);
+          sameSessionChildByAgent.set(ownerMsg.agent_id, bucket);
+        }
+      } else {
+        deltaListed.push(r);
+      }
+    } else if (r.kind === 'summary') {
       deltaListed.push(r);
     } else if (r.kind === 'message-turn-duration') {
       durations.push(r);
     } else if (r.kind === 'subagent') {
       inlineSubagents.push(r);
+      if (r.session_id === targetSessionId && r.agent_id !== targetSessionId) {
+        const bucket = sameSessionChildByAgent.get(r.agent_id) ?? [];
+        bucket.push(r);
+        sameSessionChildByAgent.set(r.agent_id, bucket);
+      }
+    } else if (r.kind === 'workflow' || r.kind === 'workflow_agent') {
+      sameSessionWorkflowRecords.push(r);
     }
   }
+
+  const flushInlineChildDeltas = () => {
+    if (sameSessionChildByAgent.size === 0 && sameSessionWorkflowRecords.length === 0) return;
+    const readFreshTurnIds = (): string[] => {
+      const row = db.prepare('SELECT turn_ids_json FROM usf_sessions WHERE session_id = ?').get(targetSessionId);
+      return row && typeof row.turn_ids_json === 'string' ? (JSON.parse(row.turn_ids_json) as string[]) : [];
+    };
+    const freshPrevSession = () => db.prepare('SELECT * FROM sessions WHERE id = ?').get(targetSessionId);
+    for (const [childAid, childRecs] of sameSessionChildByAgent) {
+      foldSameSessionChildUnit(
+        db,
+        provider,
+        { ...unit, key: `${unit.key}#agent:${childAid}`, isSubagent: true, agentId: childAid },
+        'delta',
+        childRecs,
+        freshPrevSession(),
+        readFreshTurnIds(),
+      );
+    }
+    if (sameSessionWorkflowRecords.length > 0) {
+      foldSameSessionChildUnit(
+        db,
+        provider,
+        { ...unit, key: `${unit.key}#workflows`, meta: { kind: 'workflow' } },
+        'delta',
+        sameSessionWorkflowRecords,
+        freshPrevSession(),
+        readFreshTurnIds(),
+      );
+    }
+  };
 
   if (inlineSubagents.length > 0) {
     upsertCrossSessionSubagents(
@@ -1766,6 +2031,7 @@ function foldMainTranscriptDelta(
       normalizedDetected,
     );
     persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+    flushInlineChildDeltas();
     return;
   }
 
@@ -1847,6 +2113,7 @@ function foldMainTranscriptDelta(
     normalizedDetected,
   );
   persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+  flushInlineChildDeltas();
 }
 
 function applyDurationsToDrafts(
@@ -1894,11 +2161,9 @@ export function persistSelfContainedUnit(
 
   // 2. Existing local `'external'` session modified while in `'self-contained'` mode:
   //    perform a one-time lossless family upgrade from `cursor = null`.
+  const unitIsTombstone = isProviderTombstoneUnit(unit);
   if (prevSession !== undefined && !alreadySelfContained) {
-    if (isOrphanFamilyUnit(unit)) {
-      return persist(db, unit, provider.parse(unit, cursor));
-    }
-    if (isTombstoneUnit(unit)) {
+    if (unitIsTombstone) {
       return persist(db, unit, provider.parse(unit, cursor));
     }
     return upgradeExternalSessionToSelfContained(db, provider, unit);
@@ -1921,7 +2186,7 @@ export function persistSelfContainedUnit(
   // 3. Empty stream / tombstone / guardian retraction handling
   if (classification.kind === 'empty') {
     if (retractedIds.size > 0) {
-      const tombstone = isTombstoneUnit(unit);
+      const tombstone = unitIsTombstone;
       for (const retId of retractedIds) {
         const retSelfContained = getSessionStorageMode(db, retId) === 'self-contained';
         if (retSelfContained && tombstone) {
@@ -1964,7 +2229,7 @@ export function persistSelfContainedUnit(
       turnRefs,
     );
     persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
-    applyMemoryRedirectsAndRetractions(db, unit, retractedIds);
+    applyMemoryRedirectsAndRetractions(db, unit, retractedIds, undefined, unitIsTombstone);
     writeIndexStateCursor(db, unit.key, nextCursor);
     return nextCursor;
   }
@@ -1972,7 +2237,13 @@ export function persistSelfContainedUnit(
   // 5. Case C: Same-session child subagent / workflow unit -> O(delta + |T_j|), single-turn patch!
   if (classification.kind === 'same-session-child') {
     foldSameSessionChildUnit(db, provider, unit, effectiveCursor, records, prevSession, prevTurnIds);
-    applyMemoryRedirectsAndRetractions(db, unit, retractedIds);
+    applyMemoryRedirectsAndRetractions(
+      db,
+      unit,
+      retractedIds,
+      retractedIds.size > 0 ? computeAllUuidAliases(targetSessionId, records) : undefined,
+      unitIsTombstone,
+    );
     writeIndexStateCursor(db, unit.key, nextCursor);
     return nextCursor;
   }
@@ -1980,7 +2251,13 @@ export function persistSelfContainedUnit(
   // 6. Case B: Main transcript incremental delta -> O(delta + |T_k|), tail-turn patch!
   if (classification.kind === 'main-delta' && alreadySelfContained && prevUsf !== undefined) {
     foldMainTranscriptDelta(db, provider, unit, records, prevSession, prevUsf, prevTurnIds);
-    applyMemoryRedirectsAndRetractions(db, unit, retractedIds);
+    applyMemoryRedirectsAndRetractions(
+      db,
+      unit,
+      retractedIds,
+      retractedIds.size > 0 ? computeAllUuidAliases(targetSessionId, records) : undefined,
+      unitIsTombstone,
+    );
     writeIndexStateCursor(db, unit.key, nextCursor);
     return nextCursor;
   }
@@ -2007,10 +2284,24 @@ export function persistSelfContainedUnit(
 
   if (hit) {
     let concreteTurns: UsfTurn[] = [...hit.session.turns];
-    if (prevTurnIds.length > 0) {
+    // Only Claude splits a single session across separate main/subagent/workflow IndexUnits where a child unit
+    // may have committed ahead of the main `.jsonl` unit; single-unit snapshot providers emit all live subagents
+    // in `ownRecords`, so anything absent from `concreteTurns` was deliberately rewound/compacted away.
+    if (prevTurnIds.length > 0 && provider.name === 'claude' && !isOrphanFamilyUnit(unit)) {
       const placedIds = collectPlacedRunIdsInTurns(concreteTurns);
+      const liveToolCallIds = new Set<string>();
+      for (const turn of concreteTurns) {
+        for (const it of turn.items) {
+          if (it.type === 'assistant' && Array.isArray(it.content)) {
+            for (const p of it.content) {
+              if (p.type === 'tool_call') liveToolCallIds.add(p.id);
+            }
+          }
+        }
+      }
       const aheadRuns = harvestAheadOfMainRuns(db, targetSessionId, prevTurnIds, placedIds);
       for (const entry of aheadRuns) {
+        if (entry.parentToolUseId && !liveToolCallIds.has(entry.parentToolUseId)) continue;
         concreteTurns = attachRunIntoTurns(concreteTurns, entry.run, entry.parentToolUseId);
       }
     }
@@ -2019,9 +2310,11 @@ export function persistSelfContainedUnit(
     const turnsWithRefs: UsfTurnInput[] = concreteTurns.map((t) =>
       prevTurnIdSet.has(t.id) ? { ref: t.id } : t,
     );
-    const localSourceRef = hit.source_ref
-      ?? sessionRec?.jsonl_path
-      ?? (typeof prevSession?.jsonl_path === 'string' && prevSession.jsonl_path ? prevSession.jsonl_path : unit.key);
+    const localSourceRef = isOrphanFamilyUnit(unit)
+      ? unit.key
+      : (hit.source_ref
+        ?? sessionRec?.jsonl_path
+        ?? (typeof prevSession?.jsonl_path === 'string' && prevSession.jsonl_path ? prevSession.jsonl_path : unit.key));
 
     const res = persistUsf(
       db,
@@ -2045,7 +2338,10 @@ export function persistSelfContainedUnit(
       provider.name,
       [],
     );
-    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+    persistUsf(db, envelope, {
+      storeTurns: true,
+      localSourceRef: isOrphanFamilyUnit(unit) ? unit.key : (localSourceRef || unit.key),
+    });
   }
 
   upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents]);
@@ -2060,7 +2356,8 @@ export function persistSelfContainedUnit(
     db,
     unit,
     retractedIds,
-    new Map(Object.entries(checkpoint.uuidToItemId)),
+    retractedIds.size > 0 ? computeAllUuidAliases(targetSessionId, ownRecords) : undefined,
+    unitIsTombstone,
   );
   writeIndexStateCursor(db, unit.key, nextCursor);
   return nextCursor;

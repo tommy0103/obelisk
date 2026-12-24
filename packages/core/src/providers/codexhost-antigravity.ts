@@ -6,7 +6,7 @@
 // are indexed by their existing Obelisk providers.
 
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 
@@ -44,7 +44,7 @@ interface SourceSnapshot {
   readonly mappingPath: string;
   readonly hostThreadId: string;
   readonly nativeSessionId: string;
-  readonly cwd: string;
+  readonly cwd: string | null;
   readonly title: string | null;
   readonly createdAt: string | null;
   readonly updatedAt: string | null;
@@ -224,11 +224,16 @@ function standaloneCodexHostUnitFromFile(filePath: string): IndexUnit | null {
       join(dirname(filePath), HISTORY_DIR, fileName),
     ];
     const historyPath = candidateHistoryPaths.find((p) => {
-      try { return statSync(p).isFile(); } catch { return false; }
+      try {
+        const st = lstatSync(p);
+        return !st.isSymbolicLink() && st.isFile();
+      } catch {
+        return false;
+      }
     }) ?? candidateHistoryPaths[0]!;
     try {
       const snap = sourceSnapshot(filePath, historyPath);
-      if (snap === null) return null;
+      if (snap === null || snap.cwd === null) return null;
       const id = sessionId(snap.hostThreadId, snap.cwd);
       return {
         key: normalize(filePath),
@@ -245,7 +250,8 @@ function standaloneCodexHostUnitFromFile(filePath: string): IndexUnit | null {
   if (val.formatVersion === 1 && typeof val.nativeSessionId === 'string' && Array.isArray(val.turns)) {
     const pairedMapping = join(dirname(filePath), '..', MAPPING_DIR, basename(filePath));
     try {
-      if (statSync(pairedMapping).isFile()) {
+      const pmStat = lstatSync(pairedMapping);
+      if (!pmStat.isSymbolicLink() && pmStat.isFile()) {
         return standaloneCodexHostUnitFromFile(pairedMapping);
       }
     } catch {
@@ -256,24 +262,24 @@ function standaloneCodexHostUnitFromFile(filePath: string): IndexUnit | null {
     } catch {
       return null;
     }
+    const normPath = normalize(filePath);
     const hostThreadId = basename(filePath, '.json');
-    const cwd = '/standalone';
     const digest = createHash('sha256').update(doc.signature).digest('base64url');
     const snap: SourceSnapshot = {
-      historyPath: normalize(filePath),
-      mappingPath: normalize(filePath),
+      historyPath: normPath,
+      mappingPath: normPath,
       hostThreadId,
       nativeSessionId: val.nativeSessionId,
-      cwd,
+      cwd: null,
       title: null,
       createdAt: null,
       updatedAt: null,
       history: val,
       cursor: `${doc.mtimeMs}:0:${CURSOR_TAG}:standalone:${digest}`,
     };
-    const id = sessionId(hostThreadId, cwd);
+    const id = sessionId(hostThreadId, `${val.nativeSessionId}:${normPath}`);
     return {
-      key: normalize(filePath),
+      key: normPath,
       sessionId: id,
       meta: { snapshot: snap, standaloneHistory: true } satisfies UnitMeta,
       retractSessionIds: [id],
@@ -484,7 +490,7 @@ export function createCodexHostAntigravityProvider({
           issue(mappingPath, error);
           continue;
         }
-        if (snapshot === null) continue;
+        if (snapshot === null || snapshot.cwd === null) continue;
         const id = sessionId(snapshot.hostThreadId, snapshot.cwd);
         live.add(id);
         const key = normalize(mappingPath);
@@ -548,7 +554,7 @@ export function createCodexHostAntigravityProvider({
       }
       const expected = meta.snapshot!;
       const current = sourceSnapshot(expected.mappingPath, expected.historyPath);
-      if (current === null || current.cursor !== expected.cursor || sessionId(current.hostThreadId, current.cwd) !== unit.sessionId) {
+      if (current === null || current.cwd === null || current.cursor !== expected.cursor || sessionId(current.hostThreadId, current.cwd) !== unit.sessionId) {
         throw new Error(`CodexHost Antigravity source changed after discovery: ${unit.key}`);
       }
       const records = projectedRecords(current, unit.sessionId);
@@ -566,7 +572,7 @@ export function createCodexHostAntigravityProvider({
         const outcomeMatch = /:t(\d{6}):outcome$/.exec(input.messageUuid);
         if ((match === null && outcomeMatch === null) || !input.messageUuid.startsWith(`${id}:`)) return null;
         const snapshot = sourceSnapshot(path, join(historyRoot, basename(path)));
-        if (snapshot === null || snapshot.history === null || sessionId(snapshot.hostThreadId, snapshot.cwd) !== id) return null;
+        if (snapshot === null || snapshot.cwd === null || snapshot.history === null || sessionId(snapshot.hostThreadId, snapshot.cwd) !== id) return null;
         if (input.cursor !== undefined && input.cursor !== snapshot.cursor) return null;
         const turnIndex = Number((outcomeMatch ?? match)![1]);
         const turn = object((snapshot.history.turns as unknown[])[turnIndex - 1]);

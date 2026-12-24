@@ -16,7 +16,11 @@ import type {
   ProviderAdapter,
 } from './providers/types.ts';
 import type { SqliteDb, SqliteStatement } from './sqlite-types.ts';
-import { isLocalBackingPathMissing, persistSelfContainedUnit } from './usf-incremental.ts';
+import {
+  isLocalBackingPathMissing,
+  isProviderTombstoneUnit,
+  persistSelfContainedUnit,
+} from './usf-incremental.ts';
 
 export interface ProviderSessionProvenance extends IndexedSession {
   readonly source: string;
@@ -61,6 +65,7 @@ export interface ProviderIndexPlan {
    */
   readonly skippedArtifacts: readonly ProviderInventoryIssue[];
   readonly sessionStorageMode?: SessionStorageMode;
+  readonly preExistingSelfContainedIds?: ReadonlySet<string>;
 }
 
 export interface ProviderIndexResult {
@@ -322,7 +327,7 @@ export function storedSessionCursor(
     : storedProviderCursor(db, unitKey);
 }
 
-function classifyUsfSessions(
+export function classifyUsfSessions(
   db: SqliteDb,
   schema: 'main' | 'previous_obelisk' = 'main',
 ): {
@@ -436,6 +441,7 @@ export function createProviderIndexPlan(
     changedPaths,
     priorSessions,
     priorUsfSessions,
+    priorLiveLocalSelfContained,
     priorIndexState,
     readMode = 'normal',
     sessionStorageMode = 'external',
@@ -444,6 +450,7 @@ export function createProviderIndexPlan(
     changedPaths?: string[];
     priorSessions?: readonly ProviderSessionProvenance[];
     priorUsfSessions?: readonly RetainedSession[];
+    priorLiveLocalSelfContained?: readonly RetainedSession[];
     priorIndexState?: ReadonlyMap<string, StoredProviderState>;
     readMode?: ProviderReadMode;
     sessionStorageMode?: SessionStorageMode;
@@ -457,8 +464,15 @@ export function createProviderIndexPlan(
   const inventoryIssues: ProviderInventoryIssue[] = [];
   const skippedArtifacts: ProviderInventoryIssue[] = [];
   const classifiedUsf = priorUsfSessions
-    ? { fencedRetained: [...priorUsfSessions], liveLocalSelfContained: [] as RetainedSession[] }
+    ? {
+        fencedRetained: [...priorUsfSessions],
+        liveLocalSelfContained: [...(priorLiveLocalSelfContained ?? [])],
+      }
     : classifyUsfSessions(db);
+  const preExistingSelfContainedIds = new Set<string>([
+    ...classifiedUsf.fencedRetained.map((s) => s.sessionId),
+    ...classifiedUsf.liveLocalSelfContained.map((s) => s.sessionId),
+  ]);
   const usfSessions = classifiedUsf.fencedRetained;
   const usfManagedIds = new Set(usfSessions.map((session) => session.sessionId));
   if (force) {
@@ -570,7 +584,7 @@ export function createProviderIndexPlan(
   if (force && classifiedUsf.liveLocalSelfContained.length > 0) {
     const discoveredLiveSessionIds = new Set(
       items
-        .filter(({ unit }) => unit.sessionId !== '' && !(unit.retractSessionIds?.includes(unit.sessionId) && (unit.meta as { kind?: unknown } | undefined)?.kind?.toString().includes('tombstone')))
+        .filter(({ unit }) => unit.sessionId !== '' && !isProviderTombstoneUnit(unit))
         .map(({ unit }) => unit.sessionId),
     );
     const alreadyRetainedIds = new Set(retainedSessions.map((s) => s.sessionId));
@@ -590,6 +604,7 @@ export function createProviderIndexPlan(
     inventoryIssues,
     skippedArtifacts,
     sessionStorageMode,
+    preExistingSelfContainedIds,
   };
 }
 
@@ -650,12 +665,16 @@ export function indexProviderPlan({
               throw new RetryableSourceReadError(item.unit.key, `Source observation prerequisite was not committed: ${required.key}`);
             }
           }
+          const preExistingSc = plan.preExistingSelfContainedIds;
           const useSelfContained =
             item.unit.sessionId !== ''
             && (
               plan.sessionStorageMode === 'self-contained'
+              || (preExistingSc?.has(item.unit.sessionId) ?? false)
               || getSessionStorageMode(db, item.unit.sessionId) === 'self-contained'
-              || (item.unit.retractSessionIds?.some((id) => getSessionStorageMode(db, id) === 'self-contained') ?? false)
+              || (item.unit.retractSessionIds?.some(
+                (id) => (preExistingSc?.has(id) ?? false) || getSessionStorageMode(db, id) === 'self-contained',
+              ) ?? false)
             );
           const nextCursor = useSelfContained
             ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor)

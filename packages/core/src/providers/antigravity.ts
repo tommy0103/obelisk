@@ -13,7 +13,7 @@
 // and temporary summary DB locks preserve previously observed metadata.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync, type Stats } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync, type Stats } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path';
@@ -743,7 +743,47 @@ function createProvider(product: Product, {
     return units;
   }
 
-  function buildStandaloneAntigravityUnit(file: string, conversationIdHint?: string): IndexUnit | null {
+  function lookupStandaloneAntigravityMeta(
+    normFile: string,
+    conversationId: string,
+    summaryCache: Map<string, ReadonlyMap<string, ConversationMeta>>,
+    extraRoots: readonly string[] = [],
+  ): ConversationMeta {
+    const d1 = dirname(normFile);
+    const d2 = dirname(d1);
+    const d3 = dirname(d2);
+    const d4 = dirname(d3);
+    const d5 = dirname(d4);
+    const candidateRoots = [...new Set([...extraRoots, d1, d2, d3, d4, d5])];
+    for (const candidateRoot of candidateRoots) {
+      let byConv = summaryCache.get(candidateRoot);
+      if (!byConv) {
+        const dbPath = join(candidateRoot, SUMMARY_DB);
+        try {
+          const st = lstatSync(dbPath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            const res = readSummaries(candidateRoot, openDatabase);
+            byConv = res.ok ? res.summaries : new Map();
+          } else {
+            byConv = new Map();
+          }
+        } catch {
+          byConv = new Map();
+        }
+        summaryCache.set(candidateRoot, byConv);
+      }
+      const hit = byConv.get(conversationId);
+      if (hit) return hit;
+    }
+    return NO_META;
+  }
+
+  function buildStandaloneAntigravityUnit(
+    file: string,
+    summaryCache: Map<string, ReadonlyMap<string, ConversationMeta>>,
+    conversationIdHint?: string,
+    extraRoots: readonly string[] = [],
+  ): IndexUnit | null {
     if (!file.toLowerCase().endsWith('.jsonl')) return null;
     let stat: Stats;
     try {
@@ -769,14 +809,17 @@ function createProvider(product: Product, {
       : undefined;
     const conversationId = conversationIdHint
       ?? (convDirName && convDirName.length > 0 ? convDirName : basename(normFile, '.jsonl'));
+    const convMeta = lookupStandaloneAntigravityMeta(normFile, conversationId, summaryCache, extraRoots);
     const id = `${product.name}:${conversationId}`;
-    const cursor = cursorFor(stat, NO_META, product.cursorTag);
+    const cursor = cursorFor(stat, convMeta, product.cursorTag);
+    const project = projectSlugFromPath(convMeta.cwd);
     return {
       key: normFile,
       sessionId: id,
+      ...(project ? { project } : {}),
       retractSessionIds: [id],
       meta: {
-        ...NO_META,
+        ...convMeta,
         conversationId,
         path: normFile,
         stat,
@@ -795,8 +838,9 @@ function createProvider(product: Product, {
     } catch {
       return null;
     }
+    const summaryCache = new Map<string, ReadonlyMap<string, ConversationMeta>>();
     if (st.isFile()) {
-      const unit = buildStandaloneAntigravityUnit(resolved);
+      const unit = buildStandaloneAntigravityUnit(resolved, summaryCache);
       return unit === null ? null : [unit];
     }
     if (!st.isDirectory()) return null;
@@ -804,7 +848,7 @@ function createProvider(product: Product, {
     // Check if target directory itself is a single Antigravity conversation dir
     const directFile = transcriptPath(resolved, () => {});
     if (directFile !== null) {
-      const unit = buildStandaloneAntigravityUnit(directFile, basename(resolved));
+      const unit = buildStandaloneAntigravityUnit(directFile, summaryCache, basename(resolved), [resolved, dirname(resolved)]);
       if (unit !== null) return [unit];
     }
 
@@ -814,7 +858,7 @@ function createProvider(product: Product, {
       const cur = stack.pop()!;
       const convTranscript = cur === resolved ? null : transcriptPath(cur, () => {});
       if (convTranscript !== null) {
-        const unit = buildStandaloneAntigravityUnit(convTranscript, basename(cur));
+        const unit = buildStandaloneAntigravityUnit(convTranscript, summaryCache, basename(cur), [resolved]);
         if (unit !== null) units.push(unit);
         continue;
       }
@@ -825,10 +869,11 @@ function createProvider(product: Product, {
         continue;
       }
       for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
         const full = join(cur, entry.name);
         if (entry.isDirectory()) stack.push(full);
         else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
-          const unit = buildStandaloneAntigravityUnit(full);
+          const unit = buildStandaloneAntigravityUnit(full, summaryCache, undefined, [resolved]);
           if (unit !== null) units.push(unit);
         }
       }

@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import {
+  closeSync,
   existsSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -701,7 +704,16 @@ function isKimiWireJsonlFile(filePath: string): boolean {
   try {
     const st = statSync(filePath);
     if (!st.isFile()) return false;
-    text = readFileSync(filePath, 'utf8');
+    const fd = openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      const slice = buf.subarray(0, n);
+      const endNl = n === buf.length ? slice.lastIndexOf(0x0a) : n;
+      text = (endNl > 0 ? slice.subarray(0, endNl) : slice).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return false;
   }
@@ -812,6 +824,7 @@ function discoverStandaloneKimi(targetPath: string): IndexUnit[] | null {
       continue;
     }
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) stack.push(join(cur, entry.name));
     }
   }

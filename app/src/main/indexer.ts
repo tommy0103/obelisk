@@ -30,6 +30,7 @@ import {
 } from '../../../packages/core/src/provider-settings.ts';
 import type { SessionStorageMode } from '../../../packages/core/src/persist-usf.ts';
 import {
+  classifyUsfSessions,
   createProviderIndexPlan,
   indexProviderPlan,
   indexProviderPlanStrict,
@@ -37,7 +38,6 @@ import {
   readRecentTranscriptHints,
   readProviderIndexState,
   readProviderSessionProvenance,
-  readUsfRetainedSessions,
   writeProviderIndexMarkers,
   type ProviderIndexItem,
   type ProviderIndexResult,
@@ -87,6 +87,7 @@ function openIndexDb({ dbPath = DEFAULT_DB_PATH, schemaPath = resolveSchemaPath(
 function copyPreservedDataFromDb(db: Database.Database, sourceDbPath: string): {
   sessions: ProviderSessionProvenance[];
   usfSessions: RetainedSession[];
+  liveLocalSelfContained: RetainedSession[];
   indexState: ReadonlyMap<string, StoredProviderState>;
 } {
   if (!sourceDbPath || !fs.existsSync(sourceDbPath)) {
@@ -138,8 +139,13 @@ function copyPreservedDataFromDb(db: Database.Database, sourceDbPath: string): {
       throw new Error(`Preserved Obelisk sessions schema is incomplete: ${sourceDbPath}`);
     }
     const sessions = readProviderSessionProvenance(db, 'previous_obelisk');
-    const usfSessions = readUsfRetainedSessions(db, 'previous_obelisk');
-    return { sessions, usfSessions, indexState: readProviderIndexState(db, 'previous_obelisk') };
+    const classifiedUsf = classifyUsfSessions(db, 'previous_obelisk');
+    return {
+      sessions,
+      usfSessions: classifiedUsf.fencedRetained,
+      liveLocalSelfContained: classifiedUsf.liveLocalSelfContained,
+      indexState: readProviderIndexState(db, 'previous_obelisk'),
+    };
   } finally {
     db.exec('DETACH DATABASE previous_obelisk');
   }
@@ -222,6 +228,7 @@ interface BuildIndexOptions {
   codexDir?: string;
   projectsDir?: string;
   dbPath?: string;
+  settingsPath?: string;
   schemaPath?: string;
   DatabaseImpl?: DatabaseConstructor;
   LockDatabaseImpl?: DatabaseConstructor;
@@ -323,11 +330,13 @@ function buildIndex({
     try {
       let priorSessions: ProviderSessionProvenance[] | undefined;
       let priorUsfSessions: RetainedSession[] | undefined;
+      let priorLiveLocalSelfContained: RetainedSession[] | undefined;
       let priorIndexState: ReadonlyMap<string, StoredProviderState> | undefined;
       if (preserveDbPath && path.resolve(preserveDbPath) !== path.resolve(dbPath)) {
         const previous = copyPreservedDataFromDb(db, preserveDbPath);
         priorSessions = previous.sessions;
         priorUsfSessions = previous.usfSessions;
+        priorLiveLocalSelfContained = previous.liveLocalSelfContained;
         priorIndexState = previous.indexState;
       }
       const defaultHome = os.homedir();
@@ -441,6 +450,7 @@ function buildIndex({
         changedPaths,
         priorSessions,
         priorUsfSessions,
+        priorLiveLocalSelfContained,
         priorIndexState,
         readMode,
         sessionStorageMode: sessionStorageMode ?? resolveSessionStorageMode(providerSettings),

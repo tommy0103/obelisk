@@ -75,7 +75,7 @@
 // the projection's `default:` branch. The lifted message-level `isError`
 // supplements the released wrapper flag and optional `data.error` metadata.
 
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, readdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
@@ -1872,8 +1872,17 @@ function inspectStandaloneDshFile(filePath: string): DshHeader | null {
   if (isZstd) return header;
 
   // Plain `.jsonl`: verify DSH slash-namespaced body events (`user/message`, `assistant/message`, etc.)
+  // Read only a bounded 256 KB prefix rather than loading multi-hundred-MB transcripts twice.
   try {
-    const text = readFileSync(filePath, 'utf8');
+    const fd = openSync(filePath, 'r');
+    let text: string;
+    try {
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      text = buf.subarray(0, n).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
     let sawSlashEvent = false;
     let bodyCount = 0;
     for (const rawLine of text.split(/\r?\n/)) {
@@ -1892,7 +1901,7 @@ function inspectStandaloneDshFile(filePath: string): DshHeader | null {
       if (obj.type.includes('/')) sawSlashEvent = true;
       if (bodyCount >= 32 && sawSlashEvent) break;
     }
-    const hasPathHint = lower.includes('.dsh') || lower.includes('.dsbot');
+    const hasPathHint = /(?:^|[\\/])\.(?:dsh|dsbot)(?:[\\/]|$)/i.test(filePath);
     if (!sawSlashEvent && !(bodyCount === 0 && hasPathHint)) return null;
   } catch {
     return null;
@@ -1910,15 +1919,17 @@ function discoverStandaloneDsh(targetPath: string, sourceName: string): IndexUni
     return null;
   }
 
+  const headerByPath = new Map<string, DshHeader>();
   const candidatePaths: string[] = [];
   if (st.isFile()) {
     const mainHeader = inspectStandaloneDshFile(resolved);
     if (mainHeader === null) return null;
+    headerByPath.set(resolved, mainHeader);
     candidatePaths.push(resolved);
     // Also inspect direct sibling files in the same directory so parent/subagent DSH trees stay connected
     try {
       for (const entry of readdirSync(dirname(resolved), { withFileTypes: true })) {
-        if (!entry.isFile()) continue;
+        if (entry.isSymbolicLink() || !entry.isFile()) continue;
         const sib = normalize(join(dirname(resolved), entry.name));
         if (sib === resolved) continue;
         const sibHeader = inspectStandaloneDshFile(sib);
@@ -1928,6 +1939,7 @@ function discoverStandaloneDsh(targetPath: string, sourceName: string): IndexUni
             || mainHeader.parentSession === sibHeader.id
             || (mainHeader.parentSession && sibHeader.parentSession === mainHeader.parentSession))
         ) {
+          headerByPath.set(sib, sibHeader);
           candidatePaths.push(sib);
         }
       }
@@ -1945,10 +1957,15 @@ function discoverStandaloneDsh(targetPath: string, sourceName: string): IndexUni
         continue;
       }
       for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
         const full = normalize(join(cur, entry.name));
         if (entry.isDirectory()) stack.push(full);
-        else if (entry.isFile() && inspectStandaloneDshFile(full) !== null) {
-          candidatePaths.push(full);
+        else if (entry.isFile()) {
+          const h = inspectStandaloneDshFile(full);
+          if (h !== null) {
+            headerByPath.set(full, h);
+            candidatePaths.push(full);
+          }
         }
       }
     }
@@ -1958,11 +1975,10 @@ function discoverStandaloneDsh(targetPath: string, sourceName: string): IndexUni
 
   if (candidatePaths.length === 0) return null;
 
-  const headerByPath = new Map<string, DshHeader>();
   const rawIdByPath = new Map<string, string>();
   const headersByScopedId = new Map<string, DshHeader>();
   for (const p of candidatePaths) {
-    const h = inspectStandaloneDshFile(p);
+    const h = headerByPath.get(p) ?? inspectStandaloneDshFile(p);
     if (!h || typeof h.id !== 'string') continue;
     headerByPath.set(p, h);
     rawIdByPath.set(p, h.id);

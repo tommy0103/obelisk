@@ -4,6 +4,10 @@
 import { parentPort } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { buildIndex } from './indexer.ts';
+import {
+  readPersistedProviderSettings,
+  resolveSessionStorageMode,
+} from '../../../packages/core/src/provider-settings.ts';
 import { createHermesProvider } from '../../../packages/core/src/providers/hermes.ts';
 import { createZcodeProvider } from '../../../packages/core/src/providers/zcode.ts';
 import { createKiroProvider } from '../../../packages/core/src/providers/kiro.ts';
@@ -49,7 +53,29 @@ port.on('message', ({ id, operation, args }: { id: number; operation?: string; a
                 rootDir: typeof args?.rootDir === 'string' ? args.rootDir : undefined,
                 openDatabase: sourcePath => new Database(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 }),
               }).raw(args as unknown as RawLookup)?.messageText ?? null
-              : buildIndex(args || {});
+              : (() => {
+                const buildArgs = { ...(args || {}) };
+                if (typeof buildArgs.settingsPath === 'string' && buildArgs.sessionStorageMode === undefined) {
+                  const live = readPersistedProviderSettings(buildArgs.settingsPath);
+                  if (!live.ok) {
+                    return {
+                      files: 0,
+                      latestSourceMtime: 0,
+                      affectedSessionIds: [],
+                      ftsRebuilt: false,
+                      skipped: 0,
+                      skippedFiles: [],
+                      deferred: true,
+                      complete: false,
+                      incompleteProviders: [],
+                      inventoryIssues: [],
+                      reason: 'settings_unavailable',
+                    };
+                  }
+                  buildArgs.sessionStorageMode = resolveSessionStorageMode(live.settings);
+                }
+                return buildIndex(buildArgs);
+              })();
     port.postMessage({ id, result });
   } catch (error) {
     port.postMessage({

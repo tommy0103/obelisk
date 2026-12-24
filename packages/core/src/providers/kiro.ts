@@ -781,6 +781,7 @@ function discoverStandaloneKiro(targetPath: string): IndexUnit[] | null {
           continue;
         }
         for (const entry of entries) {
+          if (entry.isSymbolicLink()) continue;
           const full = join(cur, entry.name);
           if (entry.isDirectory()) stack.push(full);
           else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {

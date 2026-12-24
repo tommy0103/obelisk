@@ -1644,8 +1644,19 @@ function inspectStandalonePiFile(path: string, config: PiFamilyConfig): IndexUni
   }
 
   // Ensure body lines do not use DeepSeek's slash-namespaced event types (`user/message`, etc.).
+  // Read only a bounded 256 KB prefix rather than loading multi-hundred-MB transcripts twice.
   try {
-    const content = readFileSync(path, 'utf8');
+    const fd = openSync(path, 'r');
+    let content: string;
+    try {
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      const slice = buf.subarray(0, n);
+      const endNl = n === buf.length ? slice.lastIndexOf(0x0a) : n;
+      content = (endNl > 0 ? slice.subarray(0, endNl) : slice).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
     const lines = content.split(/\r?\n/);
     let checked = 0;
     for (const rawLine of lines) {
@@ -1699,10 +1710,26 @@ function discoverStandalonePiFamily(targetPath: string, config: PiFamilyConfig):
   }
   if (!stat.isDirectory()) return null;
 
-  const inventory = listJsonlFiles(resolved, 'pi-recursive');
-  const units = inventory.files
-    .map((f) => inspectStandalonePiFile(f, config))
-    .filter((u): u is IndexUnit => u !== null);
+  const units: IndexUnit[] = [];
+  const stack = [resolved];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = normalize(join(cur, entry.name));
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
+        const unit = inspectStandalonePiFile(full, config);
+        if (unit !== null) units.push(unit);
+      }
+    }
+  }
   return units.length > 0 ? units : null;
 }
 
