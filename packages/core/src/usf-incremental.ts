@@ -1,0 +1,2067 @@
+// Copyright (C) 2026 tommy0103 and contributors.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Cursor-preserving O(delta + |T_affected|) incremental USF folder and
+// provenance-aware unit persistence for local `sessionStorageMode = "self-contained"`.
+
+import { statSync } from 'node:fs';
+
+import { withTextLimit } from './parsing.ts';
+import { deleteSession, persist, redirectSessionMemories } from './persist.ts';
+import { getSessionStorageMode, persistUsf } from './persist-usf.ts';
+import type {
+  Cursor,
+  IndexedSession,
+  IndexUnit,
+  MessageRecord,
+  MessageTurnDurationRecord,
+  ProviderAdapter,
+  SessionRecord,
+  SubagentRecord,
+  ToolCallRecord,
+  ToolResultRecord,
+  TranscriptRecord,
+  WorkflowAgentRecord,
+  WorkflowRecord,
+} from './providers/types.ts';
+import type { SqliteDb, SqliteRow } from './sqlite-types.ts';
+import {
+  USF_VERSION,
+  accumulateRawMaxUsage,
+  assembleUsf,
+  buildUsfItemsFromRecords,
+  clampSubsetUsage,
+  computeUsfTurnId,
+  decodeUsfTurnPayload,
+  isPlainUsfAssistantRecord,
+  isUsfTime,
+  normalizeUsfCwd,
+  parseJsonOrRaw,
+  placeUsfItemByTime,
+  stateOf,
+  toContentParts,
+  usfProjectSlugFromPath,
+  type UsfAgentRun,
+  type UsfAssistantItem,
+  type UsfAssistantPart,
+  type UsfCompressionCodec,
+  type UsfContent,
+  type UsfEnvelope,
+  type UsfItem,
+  type UsfListedRecord,
+  type UsfRawUsageAccumulator,
+  type UsfRun,
+  type UsfRunItem,
+  type UsfStreamTailState,
+  type UsfToolCallPart,
+  type UsfTurn,
+  type UsfTurnInput,
+  type UsfUserItem,
+  type UsfWorkflowRun,
+  type UsfWorkspace,
+} from './usf.ts';
+
+const COMPOUND_UNIT_PATH_RE = /^(.*?)#(?:ses|session|z|kiro|devin):/;
+const TAIL_STATE_PREFIX = '__usf_tail__:';
+const MAX_TAIL_UUID_ENTRIES = 256;
+
+function backingPathFromJsonlPath(jsonlPath: string): string {
+  const match = COMPOUND_UNIT_PATH_RE.exec(jsonlPath);
+  return match ? match[1]! : jsonlPath;
+}
+
+export function isLocalBackingPathMissing(jsonlPath: string): boolean {
+  const backing = backingPathFromJsonlPath(jsonlPath);
+  if (!backing) return true;
+  try {
+    statSync(backing);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
+}
+
+interface StoredUnitTailCheckpoint {
+  readonly sessionId: string;
+  readonly hasExplicitParents: boolean;
+  readonly uuidToItemId: Record<string, string>;
+  readonly tail: UsfStreamTailState;
+}
+
+function tailStateKey(unitKey: string): string {
+  return `${TAIL_STATE_PREFIX}${unitKey}`;
+}
+
+function readUnitTailCheckpoint(
+  db: SqliteDb,
+  unitKey: string,
+  expectedSessionId: string,
+): StoredUnitTailCheckpoint | null {
+  const row = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(tailStateKey(unitKey));
+  if (!row || typeof row.cursor !== 'string') return null;
+  try {
+    const parsed = JSON.parse(row.cursor) as StoredUnitTailCheckpoint;
+    if (!parsed || typeof parsed !== 'object' || parsed.sessionId !== expectedSessionId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeUnitTailCheckpoint(
+  db: SqliteDb,
+  unitKey: string,
+  checkpoint: StoredUnitTailCheckpoint,
+): void {
+  const entries = Object.entries(checkpoint.uuidToItemId);
+  const boundedMap = entries.length > MAX_TAIL_UUID_ENTRIES
+    ? Object.fromEntries(entries.slice(entries.length - MAX_TAIL_UUID_ENTRIES))
+    : checkpoint.uuidToItemId;
+  db.prepare('INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, 0, 0, ?)').run(
+    tailStateKey(unitKey),
+    JSON.stringify({
+      ...checkpoint,
+      uuidToItemId: boundedMap,
+    }),
+  );
+}
+
+function deleteUnitTailCheckpoint(db: SqliteDb, unitKey: string): void {
+  db.prepare('DELETE FROM index_state WHERE jsonl_path = ?').run(tailStateKey(unitKey));
+}
+
+function writeIndexStateCursor(db: SqliteDb, unitKey: string, cursor: Cursor): void {
+  if (cursor == null) return;
+  const [mtime, lines] = cursor.split(':');
+  db.prepare(
+    'INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, ?, ?, ?)',
+  ).run(unitKey, Number(mtime), Number(lines), cursor);
+}
+
+function readStoredProviderCursor(db: SqliteDb, unitKey: string): Cursor {
+  const row = db.prepare('SELECT mtime, lines_processed, cursor, replay_required FROM index_state WHERE jsonl_path = ?').get(unitKey);
+  if (!row || row.replay_required === 1) return null;
+  return typeof row.cursor === 'string'
+    ? row.cursor
+    : `${Number(row.mtime)}:${Number(row.lines_processed)}`;
+}
+
+function readStoredRawCursor(db: SqliteDb, unitKey: string): Cursor {
+  const row = db.prepare('SELECT mtime, lines_processed, cursor FROM index_state WHERE jsonl_path = ?').get(unitKey);
+  if (!row) return null;
+  return typeof row.cursor === 'string'
+    ? row.cursor
+    : `${Number(row.mtime)}:${Number(row.lines_processed)}`;
+}
+
+function drainParse(
+  provider: ProviderAdapter,
+  unit: IndexUnit,
+  cursor: Cursor,
+): { records: TranscriptRecord[]; nextCursor: Cursor } {
+  return withTextLimit(Infinity, () => {
+    const gen = provider.parse(unit, cursor);
+    const records: TranscriptRecord[] = [];
+    let step: IteratorResult<TranscriptRecord, Cursor> | undefined;
+    try {
+      step = gen.next();
+      while (!step.done) {
+        records.push(step.value);
+        step = gen.next();
+      }
+    } finally {
+      if (step && !step.done) {
+        try {
+          gen.return?.(undefined as unknown as Cursor);
+        } catch {
+          // Never mask original parse failure.
+        }
+      }
+    }
+    return { records, nextCursor: step.value };
+  });
+}
+
+function isTombstoneUnit(unit: IndexUnit): boolean {
+  if (isLocalBackingPathMissing(unit.key)) return true;
+  const meta = unit.meta as { kind?: unknown; tombstone?: unknown } | undefined;
+  if (meta?.tombstone === true) return true;
+  if (typeof meta?.kind === 'string' && meta.kind.includes('tombstone')) return true;
+  if (unit.key.startsWith('hermes-unit:')) return true;
+  return false;
+}
+
+function isOrphanFamilyUnit(unit: IndexUnit): boolean {
+  const meta = unit.meta as { kind?: unknown } | undefined;
+  return meta?.kind === 'orphan-family';
+}
+
+function decodeStoredTurn(db: SqliteDb, sessionId: string, turnId: string): UsfTurn {
+  const row = db
+    .prepare('SELECT codec, payload FROM usf_turns WHERE session_id = ? AND turn_id = ?')
+    .get(sessionId, turnId);
+  if (!row) {
+    throw new Error(`Missing stored USF turn "${turnId}" for self-contained session "${sessionId}"`);
+  }
+  return decodeUsfTurnPayload(
+    row.payload as Uint8Array,
+    String(row.codec) as UsfCompressionCodec,
+  );
+}
+
+function upsertCrossSessionSubagents(db: SqliteDb, subagents: readonly SubagentRecord[]): void {
+  if (subagents.length === 0) return;
+  const stmt = db.prepare(`
+    INSERT INTO subagents (agent_id, session_id, parent_tool_use_id, agent_type, description, duration_ms, total_tokens)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(agent_id) DO UPDATE SET
+      session_id = excluded.session_id,
+      parent_tool_use_id = COALESCE(excluded.parent_tool_use_id, subagents.parent_tool_use_id),
+      agent_type = COALESCE(excluded.agent_type, subagents.agent_type),
+      description = COALESCE(excluded.description, subagents.description),
+      duration_ms = COALESCE(excluded.duration_ms, subagents.duration_ms),
+      total_tokens = COALESCE(excluded.total_tokens, subagents.total_tokens)
+  `);
+  for (const r of subagents) {
+    stmt.run(
+      r.agent_id,
+      r.session_id,
+      r.parent_tool_use_id ?? null,
+      r.agent_type ?? null,
+      r.description ?? null,
+      r.duration_ms ?? null,
+      r.total_tokens ?? null,
+    );
+  }
+}
+
+function readCrossSessionChildLinks(db: SqliteDb, parentSessionId: string): SubagentRecord[] {
+  return db
+    .prepare(`
+      SELECT sa.agent_id, sa.session_id, sa.parent_tool_use_id, sa.agent_type, sa.description, sa.duration_ms, sa.total_tokens
+      FROM subagents sa
+      JOIN sessions cs ON cs.id = sa.agent_id
+      WHERE sa.session_id = ? AND sa.agent_id != sa.session_id
+    `)
+    .all(parentSessionId)
+    .map((row) => ({
+      kind: 'subagent' as const,
+      agent_id: String(row.agent_id),
+      session_id: String(row.session_id),
+      parent_tool_use_id: typeof row.parent_tool_use_id === 'string' ? row.parent_tool_use_id : null,
+      agent_type: typeof row.agent_type === 'string' ? row.agent_type : null,
+      description: typeof row.description === 'string' ? row.description : null,
+      duration_ms: typeof row.duration_ms === 'number' ? row.duration_ms : null,
+      total_tokens: typeof row.total_tokens === 'number' ? row.total_tokens : null,
+    }));
+}
+
+function applyMemoryRedirectsAndRetractions(
+  db: SqliteDb,
+  unit: IndexUnit,
+  retractedIds: ReadonlySet<string>,
+  uuidAliases?: ReadonlyMap<string, string>,
+): void {
+  const redirect = unit.redirectRetractedSessionMemories;
+  const getMessage = db.prepare('SELECT 1 FROM messages WHERE uuid = ? AND session_id = ?');
+  const getMemories = db.prepare('SELECT id, message_start, message_end FROM memories WHERE session_id = ?');
+  const updateMemoryExact = db.prepare(
+    'UPDATE memories SET session_id = ?, message_start = ?, message_end = ? WHERE id = ?',
+  );
+
+  for (const oldId of retractedIds) {
+    if (oldId === unit.sessionId) continue;
+    if (redirect !== undefined) {
+      const oldPrefix = redirect.oldMessagePrefixes.get(oldId);
+      if (oldPrefix !== undefined) {
+        const memories = getMemories.all(oldId);
+        let usedAliasFallback = false;
+        const resolvedRows: { id: string; start: string; end: string }[] = [];
+        for (const memory of memories) {
+          const mapAnchor = (raw: unknown): string => {
+            if (typeof raw !== 'string' || raw === '') return '';
+            if (!raw.startsWith(oldPrefix)) return raw;
+            const candidate = redirect.newMessagePrefix + raw.slice(oldPrefix.length);
+            if (getMessage.get(candidate, unit.sessionId)) return candidate;
+            const aliased = uuidAliases?.get(candidate);
+            if (aliased && getMessage.get(aliased, unit.sessionId)) {
+              usedAliasFallback = true;
+              return aliased;
+            }
+            throw new Error('Cannot reconcile session aliases while a memory anchor is unavailable');
+          };
+          resolvedRows.push({
+            id: String(memory.id),
+            start: mapAnchor(memory.message_start),
+            end: mapAnchor(memory.message_end),
+          });
+        }
+        if (usedAliasFallback) {
+          for (const row of resolvedRows) {
+            updateMemoryExact.run(unit.sessionId, row.start, row.end, row.id);
+          }
+        } else {
+          redirectSessionMemories(db, {
+            oldId,
+            newId: unit.sessionId,
+            oldPrefix,
+            newPrefix: redirect.newMessagePrefix,
+          });
+        }
+      }
+      deleteSession(db, oldId);
+      continue;
+    }
+
+    // Without redirect metadata, only delete non-self-contained retracted sessions
+    // (or child subagent session rows folded into their parent).
+    if (getSessionStorageMode(db, oldId) !== 'self-contained') {
+      deleteSession(db, oldId);
+    }
+  }
+}
+
+function buildWorkspaceFromMetadata(
+  prevSession: SqliteRow | undefined,
+  sessionRec: SessionRecord | null,
+  detectedCwd?: string,
+): UsfWorkspace | undefined {
+  const cwd = detectedCwd
+    ?? (typeof prevSession?.project_path === 'string' && prevSession.project_path
+      ? (normalizeUsfCwd(prevSession.project_path) ?? prevSession.project_path)
+      : undefined);
+  const project = sessionRec?.project
+    ?? (typeof prevSession?.project === 'string' && prevSession.project ? prevSession.project : undefined)
+    ?? (cwd ? (usfProjectSlugFromPath(cwd) ?? undefined) : undefined);
+  const branch = sessionRec?.git_branch
+    ?? (typeof prevSession?.git_branch === 'string' && prevSession.git_branch ? prevSession.git_branch : undefined);
+  const repo = typeof prevSession?.repo === 'string' && prevSession.repo ? prevSession.repo : undefined;
+  if (!project && !cwd && !branch && !repo) return undefined;
+  return {
+    ...(project ? { project } : {}),
+    ...(repo ? { repo } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(branch ? { branch } : {}),
+  };
+}
+
+function buildEnvelopeForSession(
+  targetSessionId: string,
+  prevSession: SqliteRow | undefined,
+  sessionRec: SessionRecord | null,
+  providerName: string,
+  turns: readonly UsfTurnInput[],
+  detectedCwd?: string,
+): { envelope: UsfEnvelope; localSourceRef: string } {
+  const source = sessionRec?.source
+    ?? (typeof prevSession?.source === 'string' && prevSession.source ? prevSession.source : providerName);
+  const version = sessionRec?.version
+    ?? (typeof prevSession?.version === 'string' && prevSession.version ? prevSession.version : undefined);
+  const title = sessionRec?.title
+    ?? (typeof prevSession?.title === 'string' ? prevSession.title : undefined);
+  const startedBy = sessionRec !== null
+    ? (sessionRec.started_by === 'agent' ? 'agent' : undefined)
+    : (prevSession?.started_by === 'agent' ? 'agent' : undefined);
+  const workspace = buildWorkspaceFromMetadata(prevSession, sessionRec, detectedCwd);
+  const localSourceRef = sessionRec?.jsonl_path
+    ?? (typeof prevSession?.jsonl_path === 'string' && prevSession.jsonl_path.length > 0
+      ? prevSession.jsonl_path
+      : '');
+
+  return {
+    localSourceRef,
+    envelope: {
+      ...(workspace ? { workspace } : {}),
+      session: {
+        usf: USF_VERSION,
+        id: targetSessionId,
+        harness: {
+          name: source,
+          ...(version ? { version } : {}),
+        },
+        ...(typeof title === 'string' && title.length > 0 ? { title } : {}),
+        ...(startedBy === 'agent' ? { started_by: 'agent' as const } : {}),
+        turns,
+      },
+    },
+  };
+}
+
+function normalizeRecordsForFullAssembly(records: readonly TranscriptRecord[]): TranscriptRecord[] {
+  const out: TranscriptRecord[] = [];
+  for (const r of records) {
+    if (r.kind === 'delete-session') continue;
+    if (r.kind === 'session' && r.countMode === 'delta') {
+      out.push({ ...r, countMode: 'total' });
+      continue;
+    }
+    out.push(r);
+  }
+  return out;
+}
+
+function collectPlacedRunIdsInTurns(turns: readonly UsfTurn[]): Set<string> {
+  const ids = new Set<string>();
+  const visitItems = (items: readonly UsfItem[]) => {
+    for (const item of items) {
+      if (item.type === 'run') {
+        ids.add(item.run.id);
+        if (item.run.kind === 'agent') visitItems(item.run.items);
+        else for (const ag of item.run.agents) { ids.add(ag.id); visitItems(ag.items); }
+      } else if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call' && part.runs) {
+            for (const run of part.runs) {
+              ids.add(run.id);
+              if (run.kind === 'agent') visitItems(run.items);
+              else for (const ag of run.agents) { ids.add(ag.id); visitItems(ag.items); }
+            }
+          }
+        }
+      }
+    }
+  };
+  for (const turn of turns) visitItems(turn.items);
+  return ids;
+}
+
+interface HarvestedRunEntry {
+  readonly run: UsfRun;
+  readonly parentToolUseId: string | null;
+}
+
+function harvestAheadOfMainRuns(
+  db: SqliteDb,
+  sessionId: string,
+  prevTurnIds: readonly string[],
+  alreadyPlacedIds: ReadonlySet<string>,
+): HarvestedRunEntry[] {
+  if (prevTurnIds.length === 0) return [];
+  const harvested: HarvestedRunEntry[] = [];
+  const seen = new Set<string>(alreadyPlacedIds);
+  const getSubLink = db.prepare('SELECT parent_tool_use_id FROM subagents WHERE session_id = ? AND agent_id = ?');
+  const getWfLink = db.prepare('SELECT parent_tool_use_id FROM workflows WHERE session_id = ? AND run_id = ?');
+
+  for (const turnId of prevTurnIds) {
+    let turn: UsfTurn;
+    try {
+      turn = decodeStoredTurn(db, sessionId, turnId);
+    } catch {
+      continue;
+    }
+    for (const item of turn.items) {
+      if (item.type === 'run' && !seen.has(item.run.id)) {
+        seen.add(item.run.id);
+        const linkRow = item.run.kind === 'agent'
+          ? getSubLink.get(sessionId, item.run.id)
+          : getWfLink.get(sessionId, item.run.id);
+        harvested.push({
+          run: item.run,
+          parentToolUseId: typeof linkRow?.parent_tool_use_id === 'string' ? linkRow.parent_tool_use_id : null,
+        });
+      } else if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call' && part.runs) {
+            for (const run of part.runs) {
+              if (seen.has(run.id)) continue;
+              seen.add(run.id);
+              harvested.push({ run, parentToolUseId: part.id });
+            }
+          }
+        }
+      }
+    }
+  }
+  return harvested;
+}
+
+function placeRunItemRespectingTurnLead(
+  items: UsfItem[],
+  runItem: UsfRunItem,
+  turnIndex: number,
+): void {
+  if (turnIndex > 0 && items.length > 0 && items[0]!.type === 'user' && !items[0]!.state) {
+    const rest = items.slice(1);
+    placeUsfItemByTime(rest, runItem);
+    items.splice(1, items.length - 1, ...rest);
+    return;
+  }
+  placeUsfItemByTime(items, runItem);
+}
+function attachRunIntoTurns(
+  turns: UsfTurn[],
+  run: UsfRun,
+  parentToolUseId: string | null,
+  turnIndexOffset = 0,
+): UsfTurn[] {
+  if (turns.length === 0) {
+    const firstAt = run.kind === 'agent'
+      ? run.items.find((it) => it.at !== undefined)?.at
+      : (run.at ?? run.agents.flatMap((a) => a.items).find((it) => it.at !== undefined)?.at);
+    const runItem: UsfRunItem = {
+      type: 'run',
+      id: run.id,
+      ...(firstAt ? { at: firstAt } : {}),
+      run,
+    };
+    const draft = { items: [runItem] };
+    return [{ id: computeUsfTurnId(draft, 'local'), items: draft.items }];
+  }
+
+  if (parentToolUseId) {
+    for (let tIdx = 0; tIdx < turns.length; tIdx++) {
+      const turn = turns[tIdx]!;
+      let attached = false;
+      const nextItems = turn.items.map((item): UsfItem => {
+        if (item.type !== 'assistant' || !Array.isArray(item.content)) return item;
+        let hit = false;
+        const nextParts = item.content.map((part): UsfAssistantPart => {
+          if (part.type !== 'tool_call' || part.id !== parentToolUseId) return part;
+          hit = true;
+          attached = true;
+          const prevRuns = (part.runs ?? []).filter((r: UsfRun) => r.id !== run.id);
+          return { ...part, runs: [...prevRuns, run] };
+        });
+        return hit ? { ...item, content: nextParts } : item;
+      });
+      if (attached) {
+        const draft = {
+          items: nextItems,
+          ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
+        };
+        const updatedTurn: UsfTurn = {
+          id: computeUsfTurnId(draft, 'local'),
+          ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
+          items: nextItems,
+        };
+        return turns.map((t, i) => (i === tIdx ? updatedTurn : t));
+      }
+    }
+  }
+
+  const firstAt = run.kind === 'agent'
+    ? run.items.find((it) => it.at !== undefined)?.at
+    : (run.at ?? run.agents.flatMap((a) => a.items).find((it) => it.at !== undefined)?.at);
+  const runItem: UsfRunItem = {
+    type: 'run',
+    id: run.id,
+    ...(firstAt ? { at: firstAt } : {}),
+    run,
+  };
+
+  let targetIdx = turns.length - 1;
+  if (firstAt !== undefined) {
+    const targetMs = Date.parse(firstAt);
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turnStartAt = turns[i]!.items.find((it) => it.at !== undefined)?.at;
+      if (turnStartAt !== undefined && Date.parse(turnStartAt) <= targetMs) {
+        targetIdx = i;
+        break;
+      }
+    }
+  }
+
+  const targetTurn = turns[targetIdx]!;
+  const nextItems = targetTurn.items.filter((it) => !(it.type === 'run' && it.run.id === run.id));
+  placeRunItemRespectingTurnLead(nextItems, runItem, turnIndexOffset + targetIdx);
+  const draft = {
+    items: nextItems,
+    ...(targetTurn.duration_ms !== undefined ? { duration_ms: targetTurn.duration_ms } : {}),
+  };
+  const updatedTurn: UsfTurn = {
+    id: computeUsfTurnId(draft, 'local'),
+    ...(targetTurn.duration_ms !== undefined ? { duration_ms: targetTurn.duration_ms } : {}),
+    items: nextItems,
+  };
+  return turns.map((t, i) => (i === targetIdx ? updatedTurn : t));
+}
+
+function computeCheckpointFromMainRecords(
+  sessionId: string,
+  records: readonly TranscriptRecord[],
+): StoredUnitTailCheckpoint {
+  const mainListed: UsfListedRecord[] = [];
+  let agentStarted = false;
+  for (const r of records) {
+    if (r.kind === 'session' && r.id === sessionId && r.started_by === 'agent') {
+      agentStarted = true;
+    } else if (r.kind === 'message') {
+      if (!r.agent_id || r.agent_id === sessionId) mainListed.push(r);
+    } else if (r.kind === 'tool_call' || r.kind === 'tool_result' || r.kind === 'summary') {
+      if (r.session_id === sessionId) mainListed.push(r);
+    }
+  }
+  const initialCwd = mainListed.find(
+    (r): r is MessageRecord => r.kind === 'message' && typeof r.cwd === 'string' && r.cwd.trim().length > 0,
+  )?.cwd;
+  const built = buildUsfItemsFromRecords(mainListed, {
+    top: true,
+    agentStarted,
+    initialCwd: initialCwd ? (normalizeUsfCwd(initialCwd) ?? initialCwd) : undefined,
+  });
+  return {
+    sessionId,
+    hasExplicitParents: built.hasExplicitParents,
+    uuidToItemId: Object.fromEntries(built.emittedCausalIdByMsgUuid),
+    tail: built.tailState,
+  };
+}
+
+function readProviderIndexedSessionsForUpgrade(db: SqliteDb, providerName: string): IndexedSession[] {
+  const members = new Map<string, string[]>();
+  for (const row of db.prepare('SELECT session_id, agent_id FROM subagents').all()) {
+    if (typeof row.session_id !== 'string' || typeof row.agent_id !== 'string') continue;
+    const list = members.get(row.session_id) ?? [];
+    list.push(row.agent_id);
+    members.set(row.session_id, list);
+  }
+  return db
+    .prepare(
+      "SELECT id, jsonl_path FROM sessions WHERE COALESCE(source, 'claude') = ? AND (machine_id IS NULL OR machine_id = '') AND jsonl_path IS NOT NULL AND jsonl_path != ''",
+    )
+    .all(providerName)
+    .map((row) => ({
+      sessionId: String(row.id),
+      jsonlPath: String(row.jsonl_path),
+      memberSessionIds: members.get(String(row.id)) ?? [],
+    }));
+}
+
+function upgradeExternalSessionToSelfContained(
+  db: SqliteDb,
+  provider: ProviderAdapter,
+  triggerUnit: IndexUnit,
+): Cursor {
+  const targetSessionId = triggerUnit.sessionId;
+  const preservedCrossLinks = readCrossSessionChildLinks(db, targetSessionId);
+  const indexedSessions = readProviderIndexedSessionsForUpgrade(db, provider.name);
+
+  let familyUnits: IndexUnit[];
+  try {
+    const discovered = provider.discover({
+      force: true,
+      readMode: 'strict',
+      snapshotRequired: true,
+      lastCursor: () => null,
+      previousCursor: (k) => readStoredRawCursor(db, k),
+      indexedSessions: () => indexedSessions,
+    });
+    familyUnits = discovered.filter(
+      (u) => u.sessionId === targetSessionId || u.key === triggerUnit.key,
+    );
+  } catch {
+    familyUnits = [triggerUnit];
+  }
+  if (!familyUnits.some((u) => u.key === triggerUnit.key)) {
+    familyUnits.push(triggerUnit);
+  }
+
+  const allRecords: TranscriptRecord[] = [];
+  const cursorsByKey = new Map<string, Cursor>();
+  const mainUnitRecords = new Map<string, TranscriptRecord[]>();
+
+  for (const famUnit of familyUnits) {
+    const { records, nextCursor } = drainParse(provider, famUnit, null);
+    cursorsByKey.set(famUnit.key, nextCursor);
+    for (const r of records) allRecords.push(r);
+    if (!famUnit.isSubagent) mainUnitRecords.set(famUnit.key, records);
+  }
+
+  const crossSubagents: SubagentRecord[] = [];
+  const ownRecords: TranscriptRecord[] = [];
+  for (const r of allRecords) {
+    if (r.kind === 'subagent' && r.session_id !== targetSessionId) {
+      crossSubagents.push(r);
+    } else {
+      ownRecords.push(r);
+    }
+  }
+
+  const normalized = normalizeRecordsForFullAssembly(ownRecords);
+  const assembled = assembleUsf(normalized);
+  const hit = assembled.sessions.find((s) => s.session.id === targetSessionId) ?? assembled.sessions[0];
+  const prevSession = db.prepare('SELECT * FROM sessions WHERE id = ?').get(targetSessionId);
+  const sessionRec = ownRecords.find(
+    (r): r is SessionRecord => r.kind === 'session' && r.id === targetSessionId,
+  ) ?? null;
+
+  if (hit) {
+    const localSourceRef = hit.source_ref
+      ?? sessionRec?.jsonl_path
+      ?? (typeof prevSession?.jsonl_path === 'string' && prevSession.jsonl_path ? prevSession.jsonl_path : triggerUnit.key);
+    const res = persistUsf(
+      db,
+      {
+        ...(hit.workspace ? { workspace: hit.workspace } : {}),
+        session: hit.session,
+      },
+      { storeTurns: true, localSourceRef },
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to upgrade session "${targetSessionId}" to self-contained: missing turn refs`);
+    }
+  } else {
+    const { envelope, localSourceRef } = buildEnvelopeForSession(
+      targetSessionId,
+      prevSession,
+      sessionRec,
+      provider.name,
+      [],
+    );
+    persistUsf(db, envelope, {
+      storeTurns: true,
+      localSourceRef: localSourceRef || triggerUnit.key,
+    });
+  }
+
+  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents]);
+
+  const retracted = new Set<string>(triggerUnit.retractSessionIds ?? []);
+  for (const r of allRecords) {
+    if (r.kind === 'delete-session') retracted.add(r.sessionId);
+  }
+  applyMemoryRedirectsAndRetractions(db, triggerUnit, retracted);
+
+  for (const [uKey, uCursor] of cursorsByKey) {
+    writeIndexStateCursor(db, uKey, uCursor);
+    const unitRecs = mainUnitRecords.get(uKey);
+    if (unitRecs) {
+      writeUnitTailCheckpoint(db, uKey, computeCheckpointFromMainRecords(targetSessionId, unitRecs));
+    }
+  }
+
+  return cursorsByKey.get(triggerUnit.key) ?? null;
+}
+
+type StreamClassification =
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'metadata-only'; readonly sessionRecord: SessionRecord }
+  | { readonly kind: 'same-session-child' }
+  | { readonly kind: 'main-delta' }
+  | { readonly kind: 'full-snapshot' };
+
+function classifyUnitRecords(
+  unit: IndexUnit,
+  records: readonly TranscriptRecord[],
+  cursor: Cursor,
+): StreamClassification {
+  const nonDelete = records.filter((r) => r.kind !== 'delete-session');
+  if (nonDelete.length === 0) return { kind: 'empty' };
+
+  const targetSessionId = unit.sessionId;
+  const metaKind = (unit.meta as { kind?: unknown } | undefined)?.kind;
+  if (metaKind === 'workflow') return { kind: 'same-session-child' };
+  if (unit.isSubagent && unit.agentId && unit.agentId !== targetSessionId) {
+    return { kind: 'same-session-child' };
+  }
+
+  let hasSessionRec: SessionRecord | null = null;
+  let hasMainContent = false;
+  let hasChildContent = false;
+  let hasTotalCountMode = false;
+  const hasSelfDelete = records.some(
+    (r) => r.kind === 'delete-session' && r.sessionId === targetSessionId,
+  );
+
+  for (const r of nonDelete) {
+    if (r.kind === 'session') {
+      hasSessionRec = r;
+      if (r.countMode === 'total') hasTotalCountMode = true;
+    } else if (r.kind === 'subagent') {
+      if (r.session_id === targetSessionId && r.agent_id !== targetSessionId) {
+        hasChildContent = true;
+      }
+    } else if (r.kind === 'workflow' || r.kind === 'workflow_agent') {
+      hasChildContent = true;
+    } else if (r.kind === 'message') {
+      if (r.agent_id && r.agent_id !== targetSessionId) hasChildContent = true;
+      else hasMainContent = true;
+    } else if (r.kind === 'summary' || r.kind === 'message-turn-duration') {
+      hasMainContent = true;
+    } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
+      // Check if its message belongs to a child agent
+      const msg = nonDelete.find(
+        (m): m is MessageRecord => m.kind === 'message' && m.uuid === r.message_uuid,
+      );
+      if (msg?.agent_id && msg.agent_id !== targetSessionId) hasChildContent = true;
+      else hasMainContent = true;
+    }
+  }
+
+  if (hasSessionRec && !hasMainContent && !hasChildContent && !hasSelfDelete) {
+    return { kind: 'metadata-only', sessionRecord: hasSessionRec };
+  }
+  if (hasChildContent && !hasMainContent) {
+    return { kind: 'same-session-child' };
+  }
+  if (cursor !== null && !hasSelfDelete && !hasTotalCountMode) {
+    return { kind: 'main-delta' };
+  }
+  return { kind: 'full-snapshot' };
+}
+
+function collectTurnToolCallMap(items: readonly UsfItem[]): Map<string, UsfToolCallPart> {
+  const map = new Map<string, UsfToolCallPart>();
+  for (const item of items) {
+    if (item.type === 'assistant' && Array.isArray(item.content)) {
+      for (const part of item.content) {
+        if (part.type === 'tool_call') map.set(part.id, part);
+      }
+    }
+  }
+  return map;
+}
+
+function cloneTurnItemsForMutation(items: readonly UsfItem[]): UsfItem[] {
+  return items.map((item): UsfItem => {
+    if (item.type === 'assistant' && Array.isArray(item.content)) {
+      return {
+        ...item,
+        content: item.content.map((part) => (part.type === 'tool_call' ? { ...part } : part)),
+      };
+    }
+    return { ...item };
+  });
+}
+
+function lookupStoredMessageCausalId(
+  db: SqliteDb,
+  sessionId: string,
+  rawUuid: string,
+): string | undefined {
+  const row = db
+    .prepare('SELECT uuid FROM messages WHERE session_id = ? AND (uuid = ? OR uuid = ?) LIMIT 1')
+    .get(sessionId, rawUuid, `${sessionId}:${rawUuid}`);
+  if (!row || typeof row.uuid !== 'string') return undefined;
+  const prefix = `${sessionId}:`;
+  return row.uuid.startsWith(prefix) ? row.uuid.slice(prefix.length) : row.uuid;
+}
+
+function relocateMatchingRunItemsIntoToolCalls(
+  db: SqliteDb,
+  sessionId: string,
+  items: UsfItem[],
+): UsfItem[] {
+  const runItems = items.filter((it): it is UsfRunItem => it.type === 'run');
+  if (runItems.length === 0) return items;
+
+  const toolCallIds = new Set<string>();
+  for (const it of items) {
+    if (it.type === 'assistant' && Array.isArray(it.content)) {
+      for (const p of it.content) {
+        if (p.type === 'tool_call') toolCallIds.add(p.id);
+      }
+    }
+  }
+  if (toolCallIds.size === 0) return items;
+
+  const getSubLink = db.prepare('SELECT parent_tool_use_id FROM subagents WHERE session_id = ? AND agent_id = ?');
+  const getWfLink = db.prepare('SELECT parent_tool_use_id FROM workflows WHERE session_id = ? AND run_id = ?');
+  const attachByCallId = new Map<string, UsfRun[]>();
+  const relocatedRunIds = new Set<string>();
+
+  for (const ri of runItems) {
+    const linkRow = ri.run.kind === 'agent'
+      ? getSubLink.get(sessionId, ri.run.id)
+      : getWfLink.get(sessionId, ri.run.id);
+    const parentTcId = typeof linkRow?.parent_tool_use_id === 'string' ? linkRow.parent_tool_use_id : null;
+    if (parentTcId && toolCallIds.has(parentTcId)) {
+      const bucket = attachByCallId.get(parentTcId) ?? [];
+      bucket.push(ri.run);
+      attachByCallId.set(parentTcId, bucket);
+      relocatedRunIds.add(ri.run.id);
+    }
+  }
+
+  if (relocatedRunIds.size === 0) return items;
+
+  return items
+    .filter((it) => !(it.type === 'run' && relocatedRunIds.has(it.run.id)))
+    .map((it): UsfItem => {
+      if (it.type !== 'assistant' || !Array.isArray(it.content)) return it;
+      let changed = false;
+      const nextContent = it.content.map((part): UsfAssistantPart => {
+        if (part.type !== 'tool_call') return part;
+        const runsToAdd = attachByCallId.get(part.id);
+        if (!runsToAdd || runsToAdd.length === 0) return part;
+        changed = true;
+        return {
+          ...part,
+          runs: [...(part.runs ?? []), ...runsToAdd],
+        };
+      });
+      return changed ? { ...it, content: nextContent } : it;
+    });
+}
+
+function foldItemSequenceOntoOpenList(
+  db: SqliteDb,
+  sessionId: string,
+  existingItems: readonly UsfItem[],
+  deltaListed: readonly UsfListedRecord[],
+  options: {
+    readonly top: boolean;
+    readonly agentStarted: boolean;
+    readonly initialTailCwd: string | undefined;
+    readonly priorCausalBeforeList: number;
+    readonly checkpoint: StoredUnitTailCheckpoint | null;
+  },
+): {
+  readonly combinedItems: UsfItem[];
+  readonly nextCheckpoint: StoredUnitTailCheckpoint;
+} {
+  const workingItems = cloneTurnItemsForMutation(existingItems);
+  const existingToolCalls = collectTurnToolCallMap(workingItems);
+
+  const emittedMap = new Map<string, string>(
+    options.checkpoint ? Object.entries(options.checkpoint.uuidToItemId) : [],
+  );
+  let lastCausalId: string | null = null;
+  let causalInList = 0;
+  let explicitParentSeen = Boolean(options.checkpoint?.hasExplicitParents);
+
+  for (const it of workingItems) {
+    if (it.type === 'user' || it.type === 'assistant' || it.type === 'system') {
+      emittedMap.set(it.id, it.id);
+      lastCausalId = it.id;
+      causalInList++;
+      if (Object.hasOwn(it, 'parent')) explicitParentSeen = true;
+    }
+  }
+  if (deltaListed.some((r) => r.kind === 'message' && r.parent_uuid !== null)) {
+    explicitParentSeen = true;
+  }
+
+  let activeCwd = options.initialTailCwd;
+  let currentTail: UsfStreamTailState = options.checkpoint?.tail ?? { kind: 'other' };
+
+  const messagesInDelta = new Map<string, MessageRecord>();
+  const callsByMsgInDelta = new Map<string, { index: number; record: ToolCallRecord }[]>();
+  const resultsByCallInDelta = new Map<string, { index: number; record: ToolResultRecord }>();
+  const resultsByMsgInDelta = new Map<string, { index: number; record: ToolResultRecord }[]>();
+
+  deltaListed.forEach((rec, index) => {
+    if (rec.kind === 'message') {
+      messagesInDelta.set(rec.uuid, rec);
+    } else if (rec.kind === 'tool_call') {
+      const b = callsByMsgInDelta.get(rec.message_uuid) ?? [];
+      b.push({ index, record: rec });
+      callsByMsgInDelta.set(rec.message_uuid, b);
+    } else if (rec.kind === 'tool_result') {
+      resultsByCallInDelta.set(rec.tool_use_id, { index, record: rec });
+      const b = resultsByMsgInDelta.get(rec.message_uuid) ?? [];
+      b.push({ index, record: rec });
+      resultsByMsgInDelta.set(rec.message_uuid, b);
+    }
+  });
+
+  const consumed = new Set<number>();
+
+  // Seam Rule 2: Leading split `call_id` plain assistant continuation onto trailing `UsfAssistantItem`.
+  const lastIdx = workingItems.length - 1;
+  if (
+    lastIdx >= 0
+    && workingItems[lastIdx]!.type === 'assistant'
+    && currentTail.kind === 'assistant'
+    && currentTail.callId !== null
+  ) {
+    const targetCallId = currentTail.callId;
+    const targetVis = currentTail.visibility;
+    const continuedGroup: MessageRecord[] = [];
+    let scan = 0;
+    while (scan < deltaListed.length) {
+      const rec = deltaListed[scan]!;
+      if (rec.kind === 'tool_call' && messagesInDelta.has(rec.message_uuid)) {
+        scan++;
+        continue;
+      }
+      if (
+        rec.kind === 'message'
+        && isPlainUsfAssistantRecord(rec)
+        && rec.call_id === targetCallId
+        && (rec.visibility ?? 'visible') === targetVis
+      ) {
+        continuedGroup.push(rec);
+        consumed.add(scan);
+        for (const tcEntry of callsByMsgInDelta.get(rec.uuid) ?? []) {
+          consumed.add(tcEntry.index);
+        }
+        scan++;
+      } else {
+        break;
+      }
+    }
+
+    if (continuedGroup.length > 0) {
+      const existingSelfUuidSet = new Set(currentTail.selfUuids);
+      const freshContinued = continuedGroup.filter((g) => !existingSelfUuidSet.has(g.uuid));
+      const trailing = workingItems[lastIdx] as UsfAssistantItem;
+      const wasPureReasoning = currentTail.pureReasoning;
+      const firstNonThinking = freshContinued.find((g) => g.content_type !== 'thinking');
+      const oldId = trailing.id;
+      const nextId = wasPureReasoning && firstNonThinking ? firstNonThinking.uuid : oldId;
+
+      const timeOf = (ts: string | null | undefined) => (ts != null && isUsfTime(ts) ? ts : undefined);
+      const nextAt = wasPureReasoning && firstNonThinking
+        ? (timeOf(firstNonThinking.timestamp) ?? trailing.at)
+        : (trailing.at ?? freshContinued.map((g) => timeOf(g.timestamp)).find((t) => t !== undefined));
+
+      let groupCwd: string | undefined;
+      for (const g of freshContinued) {
+        if (typeof g.cwd === 'string' && g.cwd.trim()) {
+          const norm = normalizeUsfCwd(g.cwd) ?? g.cwd;
+          if (norm !== activeCwd) {
+            activeCwd = norm;
+            groupCwd = norm;
+          }
+        }
+      }
+      const nextCwd = groupCwd ?? trailing.cwd;
+      const nextModel = trailing.model ?? freshContinued.find((g) => g.model)?.model ?? undefined;
+      const nextSkill = trailing.skill ?? freshContinued.find((g) => g.skill)?.skill ?? undefined;
+
+      // Always accumulate usage across all records (including Claude's re-emitted skippedOwnerObj usage carrier).
+      const rawUsage: UsfRawUsageAccumulator = { ...currentTail.rawUsage };
+      for (const g of continuedGroup) accumulateRawMaxUsage(rawUsage, g);
+      const nextUsage = clampSubsetUsage(rawUsage.input, rawUsage.cached, rawUsage.output, rawUsage.reasoning);
+
+      let partsOut: UsfAssistantPart[] = typeof trailing.content === 'string'
+        ? [{ type: 'text', text: trailing.content }]
+        : [...trailing.content];
+      let hasToolOrReasoning = typeof trailing.content !== 'string';
+
+      const continuedHasNonEmpty = freshContinued.some(
+        (g) => g.content_type !== 'thinking' || Boolean(g.text) || (callsByMsgInDelta.get(g.uuid)?.length ?? 0) > 0,
+      );
+      if (
+        wasPureReasoning
+        && continuedHasNonEmpty
+        && partsOut.length === 1
+        && partsOut[0]!.type === 'reasoning'
+        && partsOut[0]!.text === ''
+      ) {
+        partsOut = [];
+      }
+
+      let addedNonThinkingOrCall = false;
+      for (const g of freshContinued) {
+        const gCalls = (callsByMsgInDelta.get(g.uuid) ?? []).map((e) => e.record);
+        if (g.content_type === 'thinking') {
+          if (!g.text && gCalls.length === 0 && (partsOut.length > 0 || continuedHasNonEmpty)) {
+            // Skip empty sibling thinking placeholder
+          } else {
+            hasToolOrReasoning = true;
+            partsOut.push({ type: 'reasoning', text: g.text ?? '' });
+          }
+        } else if (gCalls.length > 0) {
+          addedNonThinkingOrCall = true;
+          hasToolOrReasoning = true;
+          if (g.text != null && g.text.length > 0) {
+            partsOut.push({ type: 'text', text: g.text });
+          }
+        } else {
+          addedNonThinkingOrCall = true;
+          partsOut.push({ type: 'text', text: g.text ?? '' });
+        }
+
+        for (const tc of gCalls) {
+          addedNonThinkingOrCall = true;
+          hasToolOrReasoning = true;
+          const parsed = parseJsonOrRaw(tc.input_json);
+          const tcPart: UsfToolCallPart = {
+            type: 'tool_call',
+            id: tc.id,
+            name: tc.name,
+            input: parsed.value,
+            ...(parsed.raw ? { raw: true as const } : {}),
+            ...(tc.file_path ? { file: tc.file_path } : {}),
+            ...(tc.presentation === 'skill' ? { skill: true as const } : {}),
+          };
+          partsOut.push(tcPart);
+          existingToolCalls.set(tc.id, tcPart);
+        }
+      }
+
+      const nextContent: string | readonly UsfAssistantPart[] =
+        !hasToolOrReasoning && partsOut.length === 1 && partsOut[0]!.type === 'text'
+          ? partsOut[0]!.text
+          : partsOut;
+
+      const updatedAssistant: UsfAssistantItem = {
+        type: 'assistant',
+        id: nextId,
+        ...(nextAt ? { at: nextAt } : {}),
+        ...(Object.hasOwn(trailing, 'parent') ? { parent: trailing.parent } : {}),
+        ...(trailing.state ? { state: trailing.state } : {}),
+        ...(nextCwd ? { cwd: nextCwd } : {}),
+        ...(nextSkill ? { skill: nextSkill } : {}),
+        ...(nextModel ? { model: nextModel } : {}),
+        ...(nextUsage ? { usage: nextUsage } : {}),
+        content: nextContent,
+      };
+      workingItems[lastIdx] = updatedAssistant;
+
+      const nextSelfUuids = [...currentTail.selfUuids, ...freshContinued.map((g) => g.uuid)];
+      if (nextId !== oldId) {
+        for (const [k, v] of emittedMap) {
+          if (v === oldId) emittedMap.set(k, nextId);
+        }
+        emittedMap.delete(oldId);
+      }
+      for (const uid of nextSelfUuids) emittedMap.set(uid, nextId);
+      lastCausalId = nextId;
+      currentTail = {
+        kind: 'assistant',
+        callId: targetCallId,
+        itemId: nextId,
+        selfUuids: nextSelfUuids,
+        pureReasoning: wasPureReasoning && !addedNonThinkingOrCall,
+        visibility: targetVis,
+        rawUsage,
+      };
+    }
+  }
+
+  // Seam Rule 3: Leading multi-part same-timestamp human `user` join onto trailing `UsfUserItem`.
+  if (
+    options.top
+    && !options.agentStarted
+    && lastIdx >= 0
+    && workingItems[lastIdx]!.type === 'user'
+    && currentTail.kind === 'user'
+  ) {
+    const trailingUser = workingItems[lastIdx] as UsfUserItem;
+    let lastRawUuid = currentTail.lastRawUuid;
+    let scan = 0;
+    while (scan < deltaListed.length) {
+      if (consumed.has(scan)) {
+        scan++;
+        continue;
+      }
+      const rec = deltaListed[scan]!;
+      if (
+        rec.kind === 'message'
+        && rec.role === 'user'
+        && rec.content_type !== 'tool_result'
+        && (rec.harness_kind ?? null) === null
+        && !rec.is_meta
+        && !rec.is_sidechain
+        && (!rec.agent_id || rec.agent_id === rec.session_id)
+        && rec.timestamp != null
+        && isUsfTime(rec.timestamp)
+        && rec.timestamp === trailingUser.at
+        && stateOf(rec.visibility).state === trailingUser.state
+        && rec.parent_uuid === lastRawUuid
+      ) {
+        (trailingUser as { content: UsfContent }).content = [
+          ...toContentParts(trailingUser.content),
+          { type: 'text', text: rec.text ?? '' },
+        ];
+        lastRawUuid = rec.uuid;
+        emittedMap.set(rec.uuid, trailingUser.id);
+        consumed.add(scan);
+        currentTail = {
+          kind: 'user',
+          itemId: trailingUser.id,
+          lastRawUuid,
+          ...(trailingUser.at ? { at: trailingUser.at } : {}),
+          ...(trailingUser.state ? { state: trailingUser.state } : {}),
+        };
+        scan++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Seam Rule 1: Attach `ToolResultRecord`s matching `existingToolCalls` in `workingItems`.
+  const matchedResultsByCarrierMsg = new Map<string, ToolResultRecord[]>();
+  deltaListed.forEach((rec, idx) => {
+    if (consumed.has(idx) || rec.kind !== 'tool_result') return;
+    const targetCall = existingToolCalls.get(rec.tool_use_id);
+    if (!targetCall) return;
+    const carrier = messagesInDelta.get(rec.message_uuid);
+    const resAt = carrier?.timestamp != null && isUsfTime(carrier.timestamp) ? carrier.timestamp : undefined;
+    (targetCall as { file?: string }).file = targetCall.file ?? rec.file_path ?? undefined;
+    if (targetCall.file === undefined) delete (targetCall as { file?: string }).file;
+    (targetCall as { result?: unknown }).result = {
+      ...(resAt ? { at: resAt } : {}),
+      content: rec.content ?? '',
+      ...(rec.is_error ? { error: true as const } : {}),
+    };
+    consumed.add(idx);
+    const b = matchedResultsByCarrierMsg.get(rec.message_uuid) ?? [];
+    b.push(rec);
+    matchedResultsByCarrierMsg.set(rec.message_uuid, b);
+  });
+
+  // Seam Rule 1b: Consume carrier `content_type === 'tool_result'` messages whose results attached to `workingItems`
+  // when they carry no extra non-result text and no unconsumed orphan tool results.
+  deltaListed.forEach((rec, idx) => {
+    if (consumed.has(idx) || rec.kind !== 'message' || rec.content_type !== 'tool_result') return;
+    const allResultsForCarrier = resultsByMsgInDelta.get(rec.uuid) ?? [];
+    const matchedForCarrier = matchedResultsByCarrierMsg.get(rec.uuid) ?? [];
+    if (matchedForCarrier.length === 0) return;
+    const hasUnmatchedResult = allResultsForCarrier.some((entry) => !consumed.has(entry.index));
+    if (hasUnmatchedResult) return;
+    const text = (rec.text ?? '').trim();
+    const hasExtraText = text.length > 0 && !matchedForCarrier.some((r) => (r.content ?? '').trim() === text);
+    if (hasExtraText) return;
+
+    consumed.add(idx);
+    // Forward parent chain across the absorbed tool-result carrier message
+    let parentCursor = rec.parent_uuid;
+    const seen = new Set<string>([rec.uuid]);
+    let forwardedTarget: string | undefined;
+    while (parentCursor !== null) {
+      if (seen.has(parentCursor)) break;
+      seen.add(parentCursor);
+      const mapped = emittedMap.get(parentCursor);
+      if (mapped !== undefined) {
+        forwardedTarget = mapped;
+        break;
+      }
+      const inDelta = messagesInDelta.get(parentCursor);
+      if (inDelta) {
+        parentCursor = inDelta.parent_uuid;
+        continue;
+      }
+      forwardedTarget = lookupStoredMessageCausalId(db, sessionId, parentCursor);
+      break;
+    }
+    if (forwardedTarget !== undefined) {
+      emittedMap.set(rec.uuid, forwardedTarget);
+    } else if (lastCausalId !== null) {
+      emittedMap.set(rec.uuid, lastCausalId);
+    }
+    currentTail = { kind: 'other' };
+  });
+
+  const remainingListed = deltaListed.filter((_, idx) => !consumed.has(idx));
+  if (remainingListed.length === 0) {
+    return {
+      combinedItems: workingItems,
+      nextCheckpoint: {
+        sessionId,
+        hasExplicitParents: explicitParentSeen,
+        uuidToItemId: Object.fromEntries(emittedMap),
+        tail: currentTail,
+      },
+    };
+  }
+
+  // Deduplicate any re-emitted message UUID already present as a causal item in `workingItems`
+  const existingItemIds = new Set(workingItems.map((it) => it.id));
+  const dedupedRemaining = remainingListed.filter((r) => {
+    if (r.kind === 'message' && existingItemIds.has(r.uuid)) return false;
+    return true;
+  });
+
+  if (dedupedRemaining.length === 0) {
+    return {
+      combinedItems: workingItems,
+      nextCheckpoint: {
+        sessionId,
+        hasExplicitParents: explicitParentSeen,
+        uuidToItemId: Object.fromEntries(emittedMap),
+        tail: currentTail,
+      },
+    };
+  }
+
+  const built = buildUsfItemsFromRecords(dedupedRemaining, {
+    top: options.top,
+    agentStarted: options.agentStarted,
+    initialCwd: activeCwd,
+    initialPrevCausalId: lastCausalId,
+    initialCausalCount: options.priorCausalBeforeList + causalInList,
+    initialHasExplicitParents: explicitParentSeen,
+    initialEmittedCausalIdByMsgUuid: emittedMap,
+    knownExistingToolCallIds: new Set(existingToolCalls.keys()),
+    resolveExternalParentCausalId: (rawParentUuid) =>
+      lookupStoredMessageCausalId(db, sessionId, rawParentUuid),
+  });
+
+  return {
+    combinedItems: [...workingItems, ...built.items],
+    nextCheckpoint: {
+      sessionId,
+      hasExplicitParents: built.hasExplicitParents,
+      uuidToItemId: Object.fromEntries(built.emittedCausalIdByMsgUuid),
+      tail: built.tailState,
+    },
+  };
+}
+
+function locateOwningTurnIndex(
+  db: SqliteDb,
+  sessionId: string,
+  prevTurnIds: readonly string[],
+  options: {
+    readonly parentToolUseId: string | null;
+    readonly runId: string;
+    readonly fallbackTimestamp: string | null;
+  },
+): { readonly turnIndex: number; readonly turn: UsfTurn } {
+  const turnHasTarget = (turn: UsfTurn): boolean => {
+    for (const item of turn.items) {
+      if (item.type === 'run' && item.run.id === options.runId) return true;
+      if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type !== 'tool_call') continue;
+          if (options.parentToolUseId && part.id === options.parentToolUseId) return true;
+          if (part.runs?.some((r: UsfRun) => r.id === options.runId)) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  let targetTs: string | null = null;
+  if (options.parentToolUseId) {
+    const tcRow = db
+      .prepare(`
+        SELECT m.timestamp AS ts
+        FROM tool_calls tc
+        JOIN messages m ON m.uuid = tc.message_uuid
+        WHERE tc.session_id = ? AND (tc.id = ? OR tc.id = ?)
+        LIMIT 1
+      `)
+      .get(sessionId, options.parentToolUseId, `${sessionId}:${options.parentToolUseId}`);
+    if (typeof tcRow?.ts === 'string') targetTs = tcRow.ts;
+  }
+  if (!targetTs) {
+    const agentMsgRow = db
+      .prepare(
+        'SELECT MIN(timestamp) AS min_ts FROM messages WHERE session_id = ? AND (agent_id = ? OR agent_id = ?)',
+      )
+      .get(sessionId, options.runId, `${sessionId}:${options.runId}`);
+    if (typeof agentMsgRow?.min_ts === 'string') targetTs = agentMsgRow.min_ts;
+  }
+  if (!targetTs && options.fallbackTimestamp) {
+    targetTs = options.fallbackTimestamp;
+  }
+
+  const spanRows = db
+    .prepare('SELECT turn_id, min_at, max_at FROM usf_turns WHERE session_id = ?')
+    .all(sessionId);
+  const spanByTurnId = new Map<string, { minAt: string | null; maxAt: string | null }>();
+  for (const r of spanRows) {
+    spanByTurnId.set(String(r.turn_id), {
+      minAt: typeof r.min_at === 'string' ? r.min_at : null,
+      maxAt: typeof r.max_at === 'string' ? r.max_at : null,
+    });
+  }
+
+  const checkedIndices = new Set<number>();
+  if (targetTs !== null) {
+    let timeBracketIndex = -1;
+    for (let i = 0; i < prevTurnIds.length; i++) {
+      const span = spanByTurnId.get(prevTurnIds[i]!);
+      if (span?.minAt != null && span.minAt <= targetTs) {
+        timeBracketIndex = i;
+      }
+      if (span?.minAt != null && span.maxAt != null && span.minAt <= targetTs && targetTs <= span.maxAt) {
+        checkedIndices.add(i);
+        const decoded = decodeStoredTurn(db, sessionId, prevTurnIds[i]!);
+        if (turnHasTarget(decoded)) return { turnIndex: i, turn: decoded };
+      }
+    }
+    if (!options.parentToolUseId && timeBracketIndex >= 0) {
+      return {
+        turnIndex: timeBracketIndex,
+        turn: decodeStoredTurn(db, sessionId, prevTurnIds[timeBracketIndex]!),
+      };
+    }
+  }
+
+  // Check tail turn next (most common when tool_call has no timestamp or unlinked run)
+  const tailIdx = prevTurnIds.length - 1;
+  if (!checkedIndices.has(tailIdx)) {
+    checkedIndices.add(tailIdx);
+    const tailTurn = decodeStoredTurn(db, sessionId, prevTurnIds[tailIdx]!);
+    if (turnHasTarget(tailTurn) || !options.parentToolUseId) {
+      return { turnIndex: tailIdx, turn: tailTurn };
+    }
+  }
+
+  // Rare fallback if timestamps were missing on the spawning turn: scan backwards
+  for (let i = prevTurnIds.length - 2; i >= 0; i--) {
+    if (checkedIndices.has(i)) continue;
+    const decoded = decodeStoredTurn(db, sessionId, prevTurnIds[i]!);
+    if (turnHasTarget(decoded)) return { turnIndex: i, turn: decoded };
+  }
+
+  return {
+    turnIndex: tailIdx,
+    turn: decodeStoredTurn(db, sessionId, prevTurnIds[tailIdx]!),
+  };
+}
+
+function foldSameSessionChildUnit(
+  db: SqliteDb,
+  provider: ProviderAdapter,
+  unit: IndexUnit,
+  cursor: Cursor,
+  records: readonly TranscriptRecord[],
+  prevSession: SqliteRow | undefined,
+  prevTurnIds: readonly string[],
+): void {
+  const targetSessionId = unit.sessionId;
+  const sessionRec = records.find(
+    (r): r is SessionRecord => r.kind === 'session' && r.id === targetSessionId,
+  ) ?? null;
+  const rootCwd = typeof prevSession?.project_path === 'string' && prevSession.project_path
+    ? (normalizeUsfCwd(prevSession.project_path) ?? prevSession.project_path)
+    : undefined;
+
+  const wfRec = records.find((r): r is WorkflowRecord => r.kind === 'workflow') ?? null;
+  if (wfRec || (unit.meta as { kind?: unknown } | undefined)?.kind === 'workflow') {
+    if (!wfRec) return;
+    const waRecords = records.filter((r): r is WorkflowAgentRecord => r.kind === 'workflow_agent');
+    const listedByAgent = new Map<string, UsfListedRecord[]>();
+    for (const r of records) {
+      if (r.kind === 'message' && r.agent_id) {
+        const b = listedByAgent.get(r.agent_id) ?? [];
+        b.push(r);
+        listedByAgent.set(r.agent_id, b);
+      } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
+        const ownerMsg = records.find(
+          (m): m is MessageRecord => m.kind === 'message' && m.uuid === r.message_uuid,
+        );
+        if (ownerMsg?.agent_id) {
+          const b = listedByAgent.get(ownerMsg.agent_id) ?? [];
+          b.push(r);
+          listedByAgent.set(ownerMsg.agent_id, b);
+        }
+      }
+    }
+
+    const wfAt = wfRec.timestamp != null && isUsfTime(wfRec.timestamp) ? wfRec.timestamp : undefined;
+    let parsedResult: unknown;
+    let hasResult = false;
+    if (wfRec.result_json != null) {
+      hasResult = true;
+      try {
+        parsedResult = JSON.parse(wfRec.result_json);
+      } catch {
+        parsedResult = wfRec.result_json;
+      }
+    }
+    const wfAgents: UsfAgentRun[] = waRecords.map((meta) => {
+      const built = buildUsfItemsFromRecords(listedByAgent.get(meta.agent_id) ?? [], {
+        top: false,
+        agentStarted: true,
+        initialCwd: rootCwd,
+      });
+      return {
+        kind: 'agent',
+        id: meta.agent_id,
+        ...(meta.agent_type ? { name: meta.agent_type } : {}),
+        ...(meta.label ? { label: meta.label } : {}),
+        ...(meta.description ? { description: meta.description } : {}),
+        ...(meta.phase ? { phase: meta.phase } : {}),
+        ...(meta.model ? { model: meta.model } : {}),
+        ...(meta.state ? { status: meta.state } : {}),
+        ...(typeof meta.duration_ms === 'number' && Number.isSafeInteger(meta.duration_ms) && meta.duration_ms >= 0
+          ? { duration_ms: meta.duration_ms }
+          : {}),
+        ...(typeof meta.tokens === 'number' && Number.isSafeInteger(meta.tokens) && meta.tokens >= 0
+          ? { tokens: meta.tokens }
+          : {}),
+        ...(typeof meta.tool_calls === 'number' && Number.isSafeInteger(meta.tool_calls) && meta.tool_calls >= 0
+          ? { tool_calls: meta.tool_calls }
+          : {}),
+        items: built.items,
+      };
+    });
+
+    const storedParentTc = db
+      .prepare('SELECT parent_tool_use_id FROM workflows WHERE session_id = ? AND run_id = ?')
+      .get(targetSessionId, wfRec.run_id);
+    const parentToolUseId = wfRec.parent_tool_use_id
+      ?? (typeof storedParentTc?.parent_tool_use_id === 'string' ? storedParentTc.parent_tool_use_id : null);
+
+    const wfRun: UsfWorkflowRun = {
+      kind: 'workflow',
+      id: wfRec.run_id,
+      ...(wfAt ? { at: wfAt } : {}),
+      ...(wfRec.workflow_name ? { name: wfRec.workflow_name } : {}),
+      ...(wfRec.task_id ? { task_id: wfRec.task_id } : {}),
+      ...(wfRec.script ? { script: wfRec.script } : {}),
+      ...(hasResult ? { result: parsedResult } : {}),
+      ...(wfRec.status ? { status: wfRec.status } : {}),
+      ...(typeof wfRec.duration_ms === 'number' && Number.isSafeInteger(wfRec.duration_ms) && wfRec.duration_ms >= 0
+        ? { duration_ms: wfRec.duration_ms }
+        : {}),
+      ...(typeof wfRec.total_tokens === 'number' && Number.isSafeInteger(wfRec.total_tokens) && wfRec.total_tokens >= 0
+        ? { tokens: wfRec.total_tokens }
+        : {}),
+      agents: wfAgents,
+    };
+
+    if (prevTurnIds.length === 0) {
+      const singleTurns = attachRunIntoTurns([], wfRun, parentToolUseId);
+      const { envelope, localSourceRef } = buildEnvelopeForSession(
+        targetSessionId,
+        prevSession,
+        sessionRec,
+        provider.name,
+        singleTurns,
+      );
+      persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+      return;
+    }
+
+    const { turnIndex, turn } = locateOwningTurnIndex(db, targetSessionId, prevTurnIds, {
+      parentToolUseId,
+      runId: wfRec.run_id,
+      fallbackTimestamp: wfAt ?? null,
+    });
+    const [patchedTurn] = attachRunIntoTurns([turn], wfRun, parentToolUseId, turnIndex);
+    const turnsInput: UsfTurnInput[] = prevTurnIds.map((tid, idx) =>
+      idx === turnIndex ? patchedTurn! : { ref: tid },
+    );
+    const { envelope, localSourceRef } = buildEnvelopeForSession(
+      targetSessionId,
+      prevSession,
+      sessionRec,
+      provider.name,
+      turnsInput,
+    );
+    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+    return;
+  }
+
+  // Same-session subagent unit
+  const subRec = records.find((r): r is SubagentRecord => r.kind === 'subagent') ?? null;
+  const agentId = subRec?.agent_id
+    ?? unit.agentId
+    ?? records.find((r): r is MessageRecord => r.kind === 'message' && Boolean(r.agent_id))?.agent_id
+    ?? null;
+  if (!agentId) return;
+
+  const storedSub = db
+    .prepare('SELECT parent_tool_use_id, agent_type, description, duration_ms, total_tokens FROM subagents WHERE session_id = ? AND (agent_id = ? OR agent_id = ?)')
+    .get(targetSessionId, agentId, `${targetSessionId}:${agentId}`);
+  const parentToolUseId = subRec?.parent_tool_use_id
+    ?? (typeof storedSub?.parent_tool_use_id === 'string' ? storedSub.parent_tool_use_id : null);
+
+  const deltaListed = records.filter(
+    (r): r is UsfListedRecord =>
+      r.kind === 'message' || r.kind === 'tool_call' || r.kind === 'tool_result' || r.kind === 'summary',
+  );
+  const firstMsgTs = deltaListed.find(
+    (r): r is MessageRecord => r.kind === 'message' && r.timestamp != null && isUsfTime(r.timestamp),
+  )?.timestamp ?? null;
+
+  const isSnapshotReplace =
+    cursor === null
+    || records.some((r) => r.kind === 'delete-session')
+    || (sessionRec !== null && sessionRec.countMode === 'total');
+
+  let existingAgentRun: UsfAgentRun | null = null;
+  let targetTurnIndex = 0;
+  let targetTurn: UsfTurn | null = null;
+
+  if (prevTurnIds.length > 0) {
+    const located = locateOwningTurnIndex(db, targetSessionId, prevTurnIds, {
+      parentToolUseId,
+      runId: agentId,
+      fallbackTimestamp: firstMsgTs,
+    });
+    targetTurnIndex = located.turnIndex;
+    targetTurn = located.turn;
+
+    if (!isSnapshotReplace) {
+      for (const item of targetTurn.items) {
+        if (item.type === 'run' && item.run.kind === 'agent' && item.run.id === agentId) {
+          existingAgentRun = item.run;
+          break;
+        }
+        if (item.type === 'assistant' && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (part.type === 'tool_call' && part.runs) {
+              const hit = part.runs.find(
+                (r: UsfRun): r is UsfAgentRun => r.kind === 'agent' && r.id === agentId,
+              );
+              if (hit) {
+                existingAgentRun = hit;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let nextAgentItems: UsfItem[];
+  if (existingAgentRun && !isSnapshotReplace) {
+    const checkpoint = readUnitTailCheckpoint(db, unit.key, targetSessionId);
+    const lastSubCwd = [...existingAgentRun.items]
+      .reverse()
+      .find((it): it is UsfAssistantItem | UsfUserItem => (it.type === 'assistant' || it.type === 'user' || it.type === 'system') && Boolean(it.cwd))
+      ?.cwd ?? rootCwd;
+    const folded = foldItemSequenceOntoOpenList(
+      db,
+      targetSessionId,
+      existingAgentRun.items,
+      deltaListed,
+      {
+        top: false,
+        agentStarted: true,
+        initialTailCwd: lastSubCwd,
+        priorCausalBeforeList: 0,
+        checkpoint,
+      },
+    );
+    nextAgentItems = folded.combinedItems;
+    writeUnitTailCheckpoint(db, unit.key, folded.nextCheckpoint);
+  } else {
+    const built = buildUsfItemsFromRecords(deltaListed, {
+      top: false,
+      agentStarted: true,
+      initialCwd: rootCwd,
+    });
+    nextAgentItems = built.items;
+    writeUnitTailCheckpoint(db, unit.key, {
+      sessionId: targetSessionId,
+      hasExplicitParents: built.hasExplicitParents,
+      uuidToItemId: Object.fromEntries(built.emittedCausalIdByMsgUuid),
+      tail: built.tailState,
+    });
+  }
+
+  const name = subRec?.agent_type ?? existingAgentRun?.name ?? (typeof storedSub?.agent_type === 'string' ? storedSub.agent_type : undefined);
+  const description = subRec?.description ?? existingAgentRun?.description ?? (typeof storedSub?.description === 'string' ? storedSub.description : undefined);
+  const durationMs = subRec?.duration_ms ?? existingAgentRun?.duration_ms ?? (typeof storedSub?.duration_ms === 'number' ? storedSub.duration_ms : undefined);
+  const totalTokens = subRec?.total_tokens ?? existingAgentRun?.tokens ?? (typeof storedSub?.total_tokens === 'number' ? storedSub.total_tokens : undefined);
+
+  const agentRun: UsfAgentRun = {
+    kind: 'agent',
+    id: agentId,
+    ...(name ? { name } : {}),
+    ...(description ? { description } : {}),
+    ...(typeof durationMs === 'number' && Number.isSafeInteger(durationMs) && durationMs >= 0
+      ? { duration_ms: durationMs }
+      : {}),
+    ...(typeof totalTokens === 'number' && Number.isSafeInteger(totalTokens) && totalTokens >= 0
+      ? { tokens: totalTokens }
+      : {}),
+    items: nextAgentItems,
+  };
+
+  if (prevTurnIds.length === 0 || targetTurn === null) {
+    const singleTurns = attachRunIntoTurns([], agentRun, parentToolUseId);
+    const { envelope, localSourceRef } = buildEnvelopeForSession(
+      targetSessionId,
+      prevSession,
+      sessionRec,
+      provider.name,
+      singleTurns,
+    );
+    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+    return;
+  }
+
+  const [patchedTurn] = attachRunIntoTurns([targetTurn], agentRun, parentToolUseId, targetTurnIndex);
+  const turnsInput: UsfTurnInput[] = prevTurnIds.map((tid, idx) =>
+    idx === targetTurnIndex ? patchedTurn! : { ref: tid },
+  );
+  const { envelope, localSourceRef } = buildEnvelopeForSession(
+    targetSessionId,
+    prevSession,
+    sessionRec,
+    provider.name,
+    turnsInput,
+  );
+  persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+}
+
+function foldMainTranscriptDelta(
+  db: SqliteDb,
+  provider: ProviderAdapter,
+  unit: IndexUnit,
+  records: readonly TranscriptRecord[],
+  prevSession: SqliteRow | undefined,
+  prevUsf: SqliteRow,
+  prevTurnIds: readonly string[],
+): void {
+  const targetSessionId = unit.sessionId;
+  const sessionRec = records.find(
+    (r): r is SessionRecord => r.kind === 'session' && r.id === targetSessionId,
+  ) ?? null;
+  const agentStarted = sessionRec !== null
+    ? sessionRec.started_by === 'agent'
+    : prevSession?.started_by === 'agent';
+
+  const deltaListed: UsfListedRecord[] = [];
+  const durations: MessageTurnDurationRecord[] = [];
+  const inlineSubagents: SubagentRecord[] = [];
+
+  for (const r of records) {
+    if (r.kind === 'message') {
+      if (!r.agent_id || r.agent_id === targetSessionId) deltaListed.push(r);
+    } else if (r.kind === 'tool_call' || r.kind === 'tool_result' || r.kind === 'summary') {
+      deltaListed.push(r);
+    } else if (r.kind === 'message-turn-duration') {
+      durations.push(r);
+    } else if (r.kind === 'subagent') {
+      inlineSubagents.push(r);
+    }
+  }
+
+  if (inlineSubagents.length > 0) {
+    upsertCrossSessionSubagents(
+      db,
+      inlineSubagents.filter((s) => s.session_id !== targetSessionId),
+    );
+  }
+
+  const firstDetected = deltaListed.find(
+    (r): r is MessageRecord => r.kind === 'message' && typeof r.cwd === 'string' && r.cwd.trim().length > 0,
+  )?.cwd;
+  const normalizedDetected = firstDetected ? (normalizeUsfCwd(firstDetected) ?? firstDetected) : undefined;
+  const initialTailCwd = typeof prevUsf.tail_cwd === 'string' && prevUsf.tail_cwd.length > 0
+    ? prevUsf.tail_cwd
+    : (typeof prevSession?.project_path === 'string' && prevSession.project_path.length > 0
+      ? (normalizeUsfCwd(prevSession.project_path) ?? prevSession.project_path)
+      : normalizedDetected);
+
+  const checkpoint = readUnitTailCheckpoint(db, unit.key, targetSessionId);
+
+  if (prevTurnIds.length === 0) {
+    const folded = foldItemSequenceOntoOpenList(db, targetSessionId, [], deltaListed, {
+      top: true,
+      agentStarted,
+      initialTailCwd,
+      priorCausalBeforeList: 0,
+      checkpoint,
+    });
+    writeUnitTailCheckpoint(db, unit.key, folded.nextCheckpoint);
+    const items = relocateMatchingRunItemsIntoToolCalls(db, targetSessionId, folded.combinedItems);
+    const drafts: { items: UsfItem[]; duration_ms?: number }[] = [];
+    const submits = (it: UsfItem) => it.type === 'user' && !it.state;
+    for (const item of items) {
+      if (submits(item) && !(drafts.length === 1 && !drafts[0]!.items.some(submits))) {
+        drafts.push({ items: [] });
+      }
+      if (drafts.length === 0) drafts.push({ items: [] });
+      drafts[drafts.length - 1]!.items.push(item);
+    }
+    applyDurationsToDrafts(durations, drafts, folded.nextCheckpoint.uuidToItemId);
+    const nextTurns: UsfTurn[] = drafts.map((d) => ({
+      id: computeUsfTurnId(d, 'local'),
+      ...(d.duration_ms !== undefined ? { duration_ms: d.duration_ms } : {}),
+      items: d.items,
+    }));
+    const { envelope, localSourceRef } = buildEnvelopeForSession(
+      targetSessionId,
+      prevSession,
+      sessionRec,
+      provider.name,
+      nextTurns,
+      normalizedDetected,
+    );
+    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+    return;
+  }
+
+  const tailIdx = prevTurnIds.length - 1;
+  const tailTurn = decodeStoredTurn(db, targetSessionId, prevTurnIds[tailIdx]!);
+  const folded = foldItemSequenceOntoOpenList(
+    db,
+    targetSessionId,
+    tailTurn.items,
+    deltaListed,
+    {
+      top: true,
+      agentStarted,
+      initialTailCwd,
+      priorCausalBeforeList: tailIdx > 0 ? 1 : 0,
+      checkpoint,
+    },
+  );
+
+  const combinedItems = relocateMatchingRunItemsIntoToolCalls(
+    db,
+    targetSessionId,
+    folded.combinedItems,
+  );
+
+  // Split `combinedItems` (starting at turn `tailIdx`) into `[T'_{tailIdx}, T_{tailIdx+1}, ...]`
+  const drafts: { items: UsfItem[]; duration_ms?: number }[] = [];
+  const submits = (it: UsfItem) => it.type === 'user' && !it.state;
+  for (const item of combinedItems) {
+    const activeTurnIdx = tailIdx + Math.max(0, drafts.length - 1);
+    const currentHasSubmit = drafts.length > 0 && drafts[drafts.length - 1]!.items.some(submits);
+    if (
+      submits(item)
+      && drafts.length > 0
+      && (currentHasSubmit || activeTurnIdx > 0)
+    ) {
+      drafts.push({ items: [] });
+    }
+    if (drafts.length === 0) {
+      drafts.push({
+        items: [],
+        ...(tailTurn.duration_ms !== undefined ? { duration_ms: tailTurn.duration_ms } : {}),
+      });
+    }
+    drafts[drafts.length - 1]!.items.push(item);
+  }
+
+  applyDurationsToDrafts(durations, drafts, folded.nextCheckpoint.uuidToItemId);
+
+  // Keep only open-tail-turn UUID mappings in checkpoint so memory stays O(|T_open|)
+  const openTurnDraft = drafts[drafts.length - 1];
+  const openItemIds = new Set(openTurnDraft?.items.map((it) => it.id) ?? []);
+  const prunedUuidMap: Record<string, string> = {};
+  for (const [rawUuid, itemId] of Object.entries(folded.nextCheckpoint.uuidToItemId)) {
+    if (openItemIds.has(itemId)) prunedUuidMap[rawUuid] = itemId;
+  }
+  writeUnitTailCheckpoint(db, unit.key, {
+    ...folded.nextCheckpoint,
+    uuidToItemId: prunedUuidMap,
+  });
+
+  const builtTailTurns: UsfTurn[] = drafts.map((d) => ({
+    id: computeUsfTurnId(d, 'local'),
+    ...(d.duration_ms !== undefined ? { duration_ms: d.duration_ms } : {}),
+    items: d.items,
+  }));
+
+  const prefixRefs: UsfTurnInput[] = prevTurnIds.slice(0, tailIdx).map((tid) => ({ ref: tid }));
+  const suffixInputs: UsfTurnInput[] = builtTailTurns.map((t, idx) =>
+    idx === 0 && t.id === prevTurnIds[tailIdx] ? { ref: t.id } : t,
+  );
+
+  const { envelope, localSourceRef } = buildEnvelopeForSession(
+    targetSessionId,
+    prevSession,
+    sessionRec,
+    provider.name,
+    [...prefixRefs, ...suffixInputs],
+    normalizedDetected,
+  );
+  persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+}
+
+function applyDurationsToDrafts(
+  durations: readonly MessageTurnDurationRecord[],
+  drafts: { items: UsfItem[]; duration_ms?: number }[],
+  uuidToItemId: Readonly<Record<string, string>>,
+): void {
+  if (durations.length === 0 || drafts.length === 0) return;
+  const itemIdToDraft = new Map<string, number>();
+  drafts.forEach((draft, idx) => {
+    for (const item of draft.items) itemIdToDraft.set(item.id, idx);
+  });
+  for (const dur of durations) {
+    const ms = dur.turn_duration_ms;
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) continue;
+    const itemId = uuidToItemId[dur.uuid] ?? dur.uuid;
+    const dIdx = itemIdToDraft.get(itemId);
+    if (dIdx !== undefined) {
+      drafts[dIdx]!.duration_ms = (drafts[dIdx]!.duration_ms ?? 0) + Math.round(ms);
+    }
+  }
+}
+
+/**
+ * Consume one `IndexUnit` in `self-contained` mode (`usf_turns` lossless BLOBs + hot SQL projection)
+ * while preserving the provider's native `index_state` cursor and `O(delta + |T_affected|)` complexity.
+ */
+export function persistSelfContainedUnit(
+  db: SqliteDb,
+  provider: ProviderAdapter,
+  unit: IndexUnit,
+  cursor: Cursor,
+): Cursor {
+  // 1. Control / observation units carry no session rows — pass straight through `persist()`.
+  if (unit.sessionId === '') {
+    return persist(db, unit, provider.parse(unit, cursor));
+  }
+
+  const targetSessionId = unit.sessionId;
+  const prevSession = db.prepare('SELECT * FROM sessions WHERE id = ?').get(targetSessionId);
+  const prevUsf = db
+    .prepare('SELECT session_id, turns_stored, turn_ids_json, tail_msg_uuid, tail_cwd FROM usf_sessions WHERE session_id = ?')
+    .get(targetSessionId);
+  const alreadySelfContained = Boolean(prevUsf && Number(prevUsf.turns_stored) === 1);
+
+  // 2. Existing local `'external'` session modified while in `'self-contained'` mode:
+  //    perform a one-time lossless family upgrade from `cursor = null`.
+  if (prevSession !== undefined && !alreadySelfContained) {
+    if (isOrphanFamilyUnit(unit)) {
+      return persist(db, unit, provider.parse(unit, cursor));
+    }
+    if (isTombstoneUnit(unit)) {
+      return persist(db, unit, provider.parse(unit, cursor));
+    }
+    return upgradeExternalSessionToSelfContained(db, provider, unit);
+  }
+
+  // If an earlier sibling unit in the same batch upgraded the whole family at `cursor = null`,
+  // advance `effectiveCursor` to the freshly committed checkpoint so delta lines are never replayed twice.
+  const storedNow = cursor !== null ? readStoredProviderCursor(db, unit.key) : null;
+  const effectiveCursor = cursor !== null && storedNow !== null ? storedNow : cursor;
+
+  const { records, nextCursor } = drainParse(provider, unit, effectiveCursor);
+
+  const retractedIds = new Set<string>(unit.retractSessionIds ?? []);
+  for (const r of records) {
+    if (r.kind === 'delete-session') retractedIds.add(r.sessionId);
+  }
+
+  const classification = classifyUnitRecords(unit, records, effectiveCursor);
+
+  // 3. Empty stream / tombstone / guardian retraction handling
+  if (classification.kind === 'empty') {
+    if (retractedIds.size > 0) {
+      const tombstone = isTombstoneUnit(unit);
+      for (const retId of retractedIds) {
+        const retSelfContained = getSessionStorageMode(db, retId) === 'self-contained';
+        if (retSelfContained && tombstone) {
+          // Retain self-contained session when its external file/DB row is deleted!
+          // If its backing store still exists on disk (e.g. a deleted row inside a live SQLite store),
+          // promote `machine_id = 'local'` so the provider stops re-emitting tombstones on future refreshes.
+          const retRow = db.prepare('SELECT jsonl_path, machine_id FROM sessions WHERE id = ?').get(retId);
+          const retPath = typeof retRow?.jsonl_path === 'string' ? retRow.jsonl_path : '';
+          if (retPath && !isLocalBackingPathMissing(retPath)) {
+            db.prepare("UPDATE sessions SET machine_id = 'local' WHERE id = ? AND (machine_id IS NULL OR machine_id = '')").run(retId);
+          }
+          db.prepare('DELETE FROM index_state WHERE jsonl_path = ?').run(unit.key);
+          deleteUnitTailCheckpoint(db, unit.key);
+        } else {
+          deleteSession(db, retId);
+          deleteUnitTailCheckpoint(db, unit.key);
+          if (!tombstone) writeIndexStateCursor(db, unit.key, nextCursor);
+          else db.prepare('DELETE FROM index_state WHERE jsonl_path = ?').run(unit.key);
+        }
+      }
+      return nextCursor;
+    }
+
+    writeIndexStateCursor(db, unit.key, nextCursor);
+    return nextCursor;
+  }
+
+  const prevTurnIds: string[] = alreadySelfContained && typeof prevUsf?.turn_ids_json === 'string'
+    ? (JSON.parse(prevUsf.turn_ids_json) as string[])
+    : [];
+
+  // 4. Case A: Metadata-only `SessionRecord` patch -> O(1), zero turn decompressions!
+  if (classification.kind === 'metadata-only' && alreadySelfContained) {
+    const turnRefs: UsfTurnInput[] = prevTurnIds.map((tid) => ({ ref: tid }));
+    const { envelope, localSourceRef } = buildEnvelopeForSession(
+      targetSessionId,
+      prevSession,
+      classification.sessionRecord,
+      provider.name,
+      turnRefs,
+    );
+    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+    applyMemoryRedirectsAndRetractions(db, unit, retractedIds);
+    writeIndexStateCursor(db, unit.key, nextCursor);
+    return nextCursor;
+  }
+
+  // 5. Case C: Same-session child subagent / workflow unit -> O(delta + |T_j|), single-turn patch!
+  if (classification.kind === 'same-session-child') {
+    foldSameSessionChildUnit(db, provider, unit, effectiveCursor, records, prevSession, prevTurnIds);
+    applyMemoryRedirectsAndRetractions(db, unit, retractedIds);
+    writeIndexStateCursor(db, unit.key, nextCursor);
+    return nextCursor;
+  }
+
+  // 6. Case B: Main transcript incremental delta -> O(delta + |T_k|), tail-turn patch!
+  if (classification.kind === 'main-delta' && alreadySelfContained && prevUsf !== undefined) {
+    foldMainTranscriptDelta(db, provider, unit, records, prevSession, prevUsf, prevTurnIds);
+    applyMemoryRedirectsAndRetractions(db, unit, retractedIds);
+    writeIndexStateCursor(db, unit.key, nextCursor);
+    return nextCursor;
+  }
+
+  // 7. Case D: Full-unit snapshot assembly (initial `cursor = null`, force rebuild, or snapshot provider)
+  //    with `{ ref }` reuse for unchanged turns, ahead-of-main child run harvesting, and cross-session subagent links.
+  const preservedCrossLinks = readCrossSessionChildLinks(db, targetSessionId);
+  const crossSubagents: SubagentRecord[] = [];
+  const ownRecords: TranscriptRecord[] = [];
+  for (const r of records) {
+    if (r.kind === 'subagent' && r.session_id !== targetSessionId) {
+      crossSubagents.push(r);
+    } else {
+      ownRecords.push(r);
+    }
+  }
+
+  const normalized = normalizeRecordsForFullAssembly(ownRecords);
+  const assembled = assembleUsf(normalized);
+  const hit = assembled.sessions.find((s) => s.session.id === targetSessionId) ?? assembled.sessions[0];
+  const sessionRec = ownRecords.find(
+    (r): r is SessionRecord => r.kind === 'session' && r.id === targetSessionId,
+  ) ?? null;
+
+  if (hit) {
+    let concreteTurns: UsfTurn[] = [...hit.session.turns];
+    if (prevTurnIds.length > 0) {
+      const placedIds = collectPlacedRunIdsInTurns(concreteTurns);
+      const aheadRuns = harvestAheadOfMainRuns(db, targetSessionId, prevTurnIds, placedIds);
+      for (const entry of aheadRuns) {
+        concreteTurns = attachRunIntoTurns(concreteTurns, entry.run, entry.parentToolUseId);
+      }
+    }
+
+    const prevTurnIdSet = new Set(prevTurnIds);
+    const turnsWithRefs: UsfTurnInput[] = concreteTurns.map((t) =>
+      prevTurnIdSet.has(t.id) ? { ref: t.id } : t,
+    );
+    const localSourceRef = hit.source_ref
+      ?? sessionRec?.jsonl_path
+      ?? (typeof prevSession?.jsonl_path === 'string' && prevSession.jsonl_path ? prevSession.jsonl_path : unit.key);
+
+    const res = persistUsf(
+      db,
+      {
+        ...(hit.workspace ? { workspace: hit.workspace } : {}),
+        session: {
+          ...hit.session,
+          turns: turnsWithRefs,
+        },
+      },
+      { storeTurns: true, localSourceRef },
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to persist self-contained session "${targetSessionId}": missing turn refs`);
+    }
+  } else {
+    const { envelope, localSourceRef } = buildEnvelopeForSession(
+      targetSessionId,
+      prevSession,
+      sessionRec,
+      provider.name,
+      [],
+    );
+    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+  }
+
+  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents]);
+
+  const checkpoint = computeCheckpointFromMainRecords(targetSessionId, ownRecords);
+  writeUnitTailCheckpoint(
+    db,
+    unit.key,
+    checkpoint,
+  );
+  applyMemoryRedirectsAndRetractions(
+    db,
+    unit,
+    retractedIds,
+    new Map(Object.entries(checkpoint.uuidToItemId)),
+  );
+  writeIndexStateCursor(db, unit.key, nextCursor);
+  return nextCursor;
+}

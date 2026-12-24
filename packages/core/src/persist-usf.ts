@@ -52,6 +52,7 @@ export interface PersistUsfOptions {
   readonly textLimit?: number;
   readonly codec?: UsfCompressionCodec;
   readonly storeTurns?: boolean;
+  readonly localSourceRef?: string;
 }
 
 export interface ProjectUsfOptions {
@@ -2049,7 +2050,8 @@ export function persistUsf(
       envelope.session.harness.version
         ?? (typeof prevSession?.version === 'string' ? prevSession.version : null),
       messageCount,
-      envelope.origin?.source_ref
+      options.localSourceRef
+        ?? envelope.origin?.source_ref
         ?? (typeof prevSession?.jsonl_path === 'string' ? prevSession.jsonl_path : ''),
       source,
       envelope.session.started_by ?? null,

@@ -25,8 +25,10 @@ import type { Cursor } from '../../../packages/core/src/providers/types.ts';
 import {
   createConfiguredBuiltinProviderRuntime,
   hasExplicitProviderRoot,
+  resolveSessionStorageMode,
   type PersistedProviderSettings,
 } from '../../../packages/core/src/provider-settings.ts';
+import type { SessionStorageMode } from '../../../packages/core/src/persist-usf.ts';
 import {
   createProviderIndexPlan,
   indexProviderPlan,
@@ -214,6 +216,7 @@ interface BuildIndexOptions {
   providerRoots?: Record<string, string>;
   providerSettings?: PersistedProviderSettings;
   providerRegistry?: ProviderRegistry;
+  sessionStorageMode?: SessionStorageMode;
   claudeDir?: string;
   defaultClaudeDir?: string;
   codexDir?: string;
@@ -280,6 +283,7 @@ function buildIndex({
   providerRoots = {},
   providerSettings,
   providerRegistry,
+  sessionStorageMode = undefined,
   claudeDir = DEFAULT_CLAUDE_DIR,
   defaultClaudeDir = undefined,
   codexDir = undefined,
@@ -439,6 +443,7 @@ function buildIndex({
         priorUsfSessions,
         priorIndexState,
         readMode,
+        sessionStorageMode: sessionStorageMode ?? resolveSessionStorageMode(providerSettings),
       });
       let latestSourceMtime = providerPlan.items.reduce((latest, { unit }) => {
         const providerCursor = (unit.meta as { currentCursor?: unknown } | undefined)?.currentCursor;

@@ -32,7 +32,9 @@ import { runRetryableWriteTransaction, isBeginBusyFailure, hasUnusableTransactio
 import {
   createConfiguredBuiltinProviderRuntime,
   readPersistedProviderSettings,
+  resolveSessionStorageMode,
 } from './provider-settings.ts';
+import type { SessionStorageMode } from './persist-usf.ts';
 import { coreSchemaNeedsMigration } from './schema-migrations.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
@@ -66,6 +68,7 @@ interface BuildIndexOptions {
   // imply this; the carve-out is always explicit (ADR 0006 amendment).
   ignoreDaemonOwnership?: boolean;
   providerRegistry?: ProviderRegistry;
+  sessionStorageMode?: SessionStorageMode;
   // 'strict' disables cooperative append: a full-inventory refresh that acts
   // as its caller's reconciliation verifies prefixes instead of trusting
   // append-only growth (RFC #172). Defaults to 'normal'; force builds are
@@ -247,7 +250,7 @@ function ensureReadableSchema(): { ready: boolean; reason?: string } {
   }
 }
 
-function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, readMode = 'normal' }: BuildIndexOptions = {}) {
+function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, sessionStorageMode, readMode = 'normal' }: BuildIndexOptions = {}) {
   const ownership = inspectBuildOwnership({ force, ignoreRecentBuild, ignoreDaemonOwnership });
   if (ownership.skip) return ownership;
   let lease;
@@ -265,16 +268,28 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
     const ownershipAfterLease = inspectBuildOwnership({ force, ignoreRecentBuild, ignoreDaemonOwnership });
     if (ownershipAfterLease.skip) return ownershipAfterLease;
     let registry = providerRegistry;
-    if (registry === undefined) {
+    let effectiveStorageMode: SessionStorageMode = sessionStorageMode ?? 'external';
+    if (registry === undefined || sessionStorageMode === undefined) {
       const settings = readPersistedProviderSettings();
       if (!settings.ok) {
-        return { skip: true, reason: 'settings_unavailable', error: settings.error };
+        if (registry === undefined) {
+          return { skip: true, reason: 'settings_unavailable', error: settings.error };
+        }
+      } else {
+        if (sessionStorageMode === undefined) {
+          effectiveStorageMode = resolveSessionStorageMode(settings.settings);
+        }
+        if (registry === undefined) {
+          registry = createConfiguredBuiltinProviderRuntime(settings.settings, {
+            openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+            openHermesStore: openHermesStoreWithNodeSqlite,
+            openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+          }).registry;
+        }
       }
-      registry = createConfiguredBuiltinProviderRuntime(settings.settings, {
-        openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
-        openHermesStore: openHermesStoreWithNodeSqlite,
-        openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
-      }).registry;
+    }
+    if (registry === undefined) {
+      return { skip: true, reason: 'settings_unavailable' };
     }
 
     let db;
@@ -327,7 +342,11 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           throw indexAccessFailure(error);
         }
       }
-      const providerPlan = createProviderIndexPlan(db, registry, { force, readMode });
+      const providerPlan = createProviderIndexPlan(db, registry, {
+        force,
+        readMode,
+        sessionStorageMode: effectiveStorageMode,
+      });
       const incompleteProviders = [...providerPlan.incompleteProviders].sort();
       const inventoryIssues = [...providerPlan.inventoryIssues];
       // Known-but-unprojectable artifacts are skips, not inventory gaps: they are
