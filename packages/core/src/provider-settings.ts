@@ -1,9 +1,11 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, normalize, resolve } from 'node:path';
+import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
+
+import type { SessionStorageMode } from './persist-usf.ts';
 
 import {
   canonicalProviderRoot,
@@ -31,7 +33,20 @@ export type PersistedProviderSettings = Record<string, unknown> & {
   providerRoots?: Record<string, unknown>;
   copilotEditions?: Record<string, unknown>;
   retiredProviders?: readonly string[];
+  sessionStorageMode?: SessionStorageMode;
 };
+
+export function isValidSessionStorageMode(value: unknown): value is SessionStorageMode {
+  return value === 'external' || value === 'self-contained';
+}
+
+export function resolveSessionStorageMode(
+  persisted: PersistedProviderSettings = {},
+): SessionStorageMode {
+  return isValidSessionStorageMode(persisted.sessionStorageMode)
+    ? persisted.sessionStorageMode
+    : 'external';
+}
 
 export function getCopilotEditions(persisted: PersistedProviderSettings) {
   const [stable, insiders] = defaultCopilotUserDataRoots();
@@ -227,8 +242,16 @@ export function readPersistedProviderSettings(
     }
     const roots = (parsed as PersistedProviderSettings).providerRoots;
     const retired = (parsed as PersistedProviderSettings).retiredProviders;
+    const storageMode = (parsed as PersistedProviderSettings).sessionStorageMode;
     if (retired !== undefined && !isValidRetiredProviders(retired)) {
       return { ok: false, settings: {}, error: `Obelisk retiredProviders must be an array of non-empty strings: ${settingsPath}` };
+    }
+    if (storageMode !== undefined && !isValidSessionStorageMode(storageMode)) {
+      return {
+        ok: false,
+        settings: {},
+        error: `Obelisk sessionStorageMode must be "external" or "self-contained": ${settingsPath}`,
+      };
     }
     if (
       roots !== undefined
@@ -250,6 +273,57 @@ export function readPersistedProviderSettings(
       error: `Unable to read Obelisk settings at ${settingsPath}: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
+}
+
+export function writePersistedSessionStorageMode(
+  mode: SessionStorageMode,
+  settingsPath = resolveObeliskPaths().settingsPath,
+): SessionStorageMode {
+  if (!isValidSessionStorageMode(mode)) {
+    throw new Error(
+      `Invalid sessionStorageMode "${String(mode)}"; expected "external" or "self-contained"`,
+    );
+  }
+  let current: Record<string, unknown> = {};
+  try {
+    const raw = readFileSync(settingsPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Obelisk settings are not an object: ${settingsPath}`);
+    }
+    current = parsed as Record<string, unknown>;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+      if (error instanceof Error && error.message.startsWith('Obelisk settings are not an object:')) {
+        throw error;
+      }
+      throw new Error(
+        `Unable to read Obelisk settings at ${settingsPath}: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+  }
+
+  const next: Record<string, unknown> = {
+    ...current,
+    sessionStorageMode: mode,
+  };
+  const abs = resolve(settingsPath);
+  const dir = dirname(abs);
+  mkdirSync(dir, { recursive: true });
+  const tmp = join(dir, `.obelisk-settings-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`);
+  try {
+    writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+    renameSync(tmp, abs);
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // Preserve primary write/rename exception.
+    }
+    throw error;
+  }
+  return mode;
 }
 
 function resolveRetiredProviders(persisted: PersistedProviderSettings): Set<string> {

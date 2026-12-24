@@ -20,8 +20,12 @@ import { buildIndex, ensureReadableSchema } from './indexer.ts';
 import { coreSchemaNeedsMigration } from './schema-migrations.ts';
 import {
   createConfiguredBuiltinProviderRuntime,
+  isValidSessionStorageMode,
   readPersistedProviderSettings,
+  resolveSessionStorageMode,
+  writePersistedSessionStorageMode,
 } from './provider-settings.ts';
+import { resolveObeliskPaths } from './paths.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
 import { createQueryApi, createAttuneApi } from './query.ts';
@@ -79,10 +83,14 @@ export {
   fromHfSts,
   getSessionStorageMode,
   importExternalTraceIntoDb,
+  isValidSessionStorageMode,
   parseTraceText,
   persistUsf,
   projectUsfRecords,
+  readPersistedProviderSettings,
   readSelfContainedMessageText,
+  resolveObeliskPaths,
+  resolveSessionStorageMode,
   retractUsfSession,
   runTraceExportFromDefaultDb,
   sanitizeTraceFilenameBase,
@@ -92,6 +100,7 @@ export {
   toHfSts,
   toHfStsLines,
   traceFileExtensionForFormat,
+  writePersistedSessionStorageMode,
   writeTextFileAtomic,
   type AtifTrajectory,
   type HfStsLine,

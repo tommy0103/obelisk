@@ -9,6 +9,7 @@ export const SHORT_USAGE = `Usage:
   obelisk --help | -h
   obelisk --version | -v
   obelisk install [skills options]
+  obelisk config session-storage-mode [external | self-contained]
   obelisk trace <export | convert | import | view> [options]
   obelisk --build
   obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]
@@ -23,6 +24,8 @@ Commands & Options:
   --help, -h               Show this help message and exit
   --version, -v            Print installed CLI version
   install [options]        Install the Obelisk agent skill (forwards options to "npx skills add")
+  config <setting>         Inspect or update local Obelisk settings in ~/.obelisk/settings.json
+                           Run "obelisk config --help" for available settings
   trace <subcommand>       Export, convert, import, or view agent traces (USF v1, ATIF 1.8, HF STS)
                            Run "obelisk trace --help" or "obelisk trace <subcommand> --help"
 
@@ -142,3 +145,37 @@ Server & Static Export Options:
   --no-preload           With --export-static <dir>, export the viewer shell alone without trace data
   --help, -h             Show this help message and exit
 `;
+
+export const CONFIG_SESSION_STORAGE_MODE_HELP = `Usage:
+  obelisk config session-storage-mode [external | self-contained]
+
+Inspect or update how local indexing persists session transcripts in settings.json
+(honors OBELISK_HOME and XDG config layout):
+
+  external        Default. Store bounded 10,000-char index rows in obelisk.sqlite
+                  and read untruncated raw() text from provider files on disk.
+  self-contained  Store lossless compressed USF turns inside obelisk.sqlite so
+                  sessions remain fully queryable and exportable even after raw
+                  provider JSONL transcripts are cleaned up on disk.
+
+Switching to self-contained applies to new and newly modified sessions immediately;
+run "obelisk --build" to upgrade readable historical external sessions in bulk.
+Switching back to external keeps existing self-contained sessions intact.
+
+Options:
+  --help, -h      Show this help message and exit
+`;
+
+export const CONFIG_HELP = `Usage:
+  obelisk config <setting> [value]
+
+Inspect or atomically update local Obelisk settings (~/.obelisk/settings.json).
+
+Settings:
+  session-storage-mode [external | self-contained]
+      Print the active session storage mode when omitted, or update it in settings.json.
+
+Options:
+  --help, -h  Show help for "obelisk config" or a specific setting
+`;
+

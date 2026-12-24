@@ -15,12 +15,17 @@ import {
   executeQuery,
   executeAttune,
   importExternalTraceIntoDb,
+  isValidSessionStorageMode,
   parseTraceText,
+  readPersistedProviderSettings,
+  resolveObeliskPaths,
+  resolveSessionStorageMode,
   runTraceExportFromDefaultDb,
   sanitizeTraceFilenameBase,
   serializeTrace,
   toAtif,
   traceFileExtensionForFormat,
+  writePersistedSessionStorageMode,
   writeTextFileAtomic,
   type UsfTraceFormat,
 } from '../../core/src/core.ts';
@@ -28,6 +33,8 @@ import type { TraceSessionFilter } from '../../core/src/trace-io.ts';
 import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
 import { checkStaticTarget, exportStaticViewer, serveViewer, tracePreload } from './trace-view.ts';
 import {
+  CONFIG_HELP,
+  CONFIG_SESSION_STORAGE_MODE_HELP,
   SHORT_USAGE,
   TOP_LEVEL_HELP,
   TRACE_CONVERT_HELP,
@@ -397,6 +404,51 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
   );
 }
 
+function runConfigCommand(subArgs: readonly string[]): void {
+  const key = subArgs[0];
+  if (isHelpFlag(key)) {
+    process.stdout.write(CONFIG_HELP);
+    return;
+  }
+  if (key === 'session-storage-mode') {
+    if (subArgs.slice(1).some(isHelpFlag)) {
+      process.stdout.write(CONFIG_SESSION_STORAGE_MODE_HELP);
+      return;
+    }
+    if (subArgs.length > 2) {
+      throw new Error(
+        `Unexpected extra argument "${subArgs[2]}"; usage: obelisk config session-storage-mode [external | self-contained]`,
+      );
+    }
+    const settingsPath = resolveObeliskPaths().settingsPath;
+    if (subArgs.length === 1) {
+      const readRes = readPersistedProviderSettings(settingsPath);
+      if (!readRes.ok) {
+        throw new Error(readRes.error ?? `Unable to read Obelisk settings at ${settingsPath}`);
+      }
+      process.stdout.write(`${resolveSessionStorageMode(readRes.settings)}\n`);
+      return;
+    }
+    const rawMode = subArgs[1];
+    if (!isValidSessionStorageMode(rawMode)) {
+      throw new Error(
+        `Invalid session-storage-mode "${rawMode}"; expected "external" or "self-contained"`,
+      );
+    }
+    const written = writePersistedSessionStorageMode(rawMode, settingsPath);
+    process.stdout.write(`${written}\n`);
+    return;
+  }
+  if (!key) {
+    throw new Error(
+      'Usage: obelisk config session-storage-mode [external | self-contained]',
+    );
+  }
+  throw new Error(
+    `Unknown config setting "${key}"; supported settings: session-storage-mode`,
+  );
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const fail = (value: unknown): void => {
@@ -524,6 +576,16 @@ async function main() {
       return;
     }
     try { emit(await executeAttune(readFileSync(resolve(args[1]), 'utf8'))); } catch (error) { fail(error); }
+    return;
+  }
+  if (args[0] === 'config') {
+    try {
+      runConfigCommand(args.slice(1));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
     return;
   }
   if (args[0] === 'trace') {
