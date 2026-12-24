@@ -13,7 +13,8 @@
 // and temporary summary DB locks preserve previously observed metadata.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync, type Stats } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { exactStatSync, type ExactFileStats } from './exact-stat.ts';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, normalize, relative } from 'node:path';
@@ -72,7 +73,7 @@ const SUMMARY_COLUMNS = ['conversation_id', 'title', 'workspace_uris', 'parent_c
 interface TranscriptUnitMeta extends ConversationMeta {
   readonly conversationId: string;
   readonly path: string;
-  readonly stat: Stats;
+  readonly stat: ExactFileStats;
   readonly digest: string;
   readonly allowGrowth: boolean;
   readonly currentCursor: string;
@@ -252,23 +253,23 @@ function transcriptDigest(buffer: Buffer): string {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
-function sameFile(a: Stats, b: Stats): boolean {
+function sameFile(a: ExactFileStats, b: ExactFileStats): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
-function sameRevision(a: Stats, b: Stats): boolean {
+function sameRevision(a: ExactFileStats, b: ExactFileStats): boolean {
   return sameFile(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
 
-function transcriptStat(path: string): Stats {
+function transcriptStat(path: string): ExactFileStats {
   try {
-    return statSync(path);
+    return exactStatSync(path);
   } catch (error) {
     throw new RetryableSourceReadError(path, 'Antigravity transcript is unavailable', { cause: error });
   }
 }
 
-function readStablePrefix(path: string, before: Stats, size = before.size): Buffer {
+function readStablePrefix(path: string, before: ExactFileStats, size = before.size): Buffer {
   let buffer: Buffer;
   try {
     buffer = readFileSync(path).subarray(0, size);
@@ -283,7 +284,7 @@ function readStablePrefix(path: string, before: Stats, size = before.size): Buff
 
 // mtime + ctime + size + inode + encoded metadata so a rewrite or summary
 // update triggers re-projection, while DB locks preserve prior metadata.
-function cursorFor(stat: Stats, meta: ConversationMeta, cursorTag: string): string {
+function cursorFor(stat: ExactFileStats, meta: ConversationMeta, cursorTag: string): string {
   return `${stat.mtimeMs}:0:${cursorTag}:${stat.ctimeMs}:${stat.size}:${stat.ino}:${encodeMeta(meta)}`;
 }
 
@@ -654,9 +655,9 @@ function createProvider(product: Product, {
       if (prior && basename(prior.jsonlPath) === TRANSCRIPT_FILES[0] && basename(file) !== TRANSCRIPT_FILES[0]) {
         continue;
       }
-      let stat: Stats;
+      let stat: ExactFileStats;
       try {
-        stat = statSync(file);
+        stat = exactStatSync(file);
       } catch (error) {
         if (!isAbsence(error)) ctx.reportIncompleteInventory?.(sourceInventoryIssue(file, error));
         continue;

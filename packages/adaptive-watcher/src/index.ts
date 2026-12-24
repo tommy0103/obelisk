@@ -207,7 +207,7 @@ export function createAdaptiveWatcher({
   loadSubscribe = defaultLoadParcelSubscribe,
   access = fs.promises.access,
   realpath = fs.promises.realpath,
-  stat = fs.promises.stat,
+  stat = (file: string) => fs.promises.stat(file, { bigint: true }),
   timers = {
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
@@ -372,11 +372,14 @@ export function createAdaptiveWatcher({
   const statFile = async (key: string, file: string): Promise<FileSignature | null> => {
     try {
       const stats = await stat(file);
+      const mtimeMs = typeof stats.mtimeNs === 'bigint'
+        ? Number(stats.mtimeNs / 1_000_000_000n) * 1000 + Number(stats.mtimeNs % 1_000_000_000n) / 1_000_000
+        : Number(stats.mtimeMs);
       return {
         dev: stats.dev,
         ino: stats.ino,
-        size: stats.size,
-        mtimeMs: stats.mtimeMs,
+        size: Number(stats.size),
+        mtimeMs,
         isDirectory: typeof stats.isDirectory === 'function'
           ? stats.isDirectory()
           : stats.isDirectory === true,

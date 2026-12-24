@@ -75,8 +75,9 @@
 // the projection's `default:` branch. The lifted message-level `isError`
 // supplements the released wrapper flag and optional `data.error` metadata.
 
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, realpathSync, readdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { exactFstatSync } from './exact-stat.ts';
 import { homedir } from 'node:os';
 import { dirname, basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 
@@ -1005,7 +1006,7 @@ interface MemberState {
   agentId: string | null;
   /** sha256 of the header line — identity (id, cwd, createdAt) must not change. */
   headerHash: string;
-  inode: number;
+  inode: number | string;
   /** Committed frame count (zstd) or non-empty line count (plaintext). */
   count: number;
   /** sha256 over ALL committed entry bytes [0, count) — prefix continuity must
@@ -1057,8 +1058,11 @@ interface TreeCursorState {
  * half-populated member. */
 function asMemberState(value: unknown): MemberState | null {
   if (!isRecord(value)) return null;
+  const validInode = typeof value.inode === 'number'
+    ? Number.isSafeInteger(value.inode) && value.inode >= 0
+    : typeof value.inode === 'string' && /^\d+$/.test(value.inode);
   if (typeof value.headerHash !== 'string'
-    || typeof value.inode !== 'number'
+    || !validInode
     || typeof value.count !== 'number'
     || typeof value.prefixHash !== 'string'
     || (value.agentId !== null && typeof value.agentId !== 'string')) return null;
@@ -1097,7 +1101,7 @@ function encodeCursor(mtime: number, totalCount: number, state: TreeCursorState)
 }
 
 interface MemberSnapshot {
-  stat: { mtimeMs: number; size: number; ctimeMs: number; ino: number };
+  stat: { mtimeMs: number; size: number; ctimeMs: number; ino: number | string };
   count: number;
   prefixHash: string;
   headerHash: string;
@@ -1164,7 +1168,7 @@ function snapshotMember(path: string): MemberSnapshot | null {
     let stat;
     let buffer: Buffer;
     try {
-      stat = fstatSync(fd);
+      stat = exactFstatSync(fd);
       buffer = readFileSync(fd);
     } finally {
       closeSync(fd);
@@ -1174,7 +1178,7 @@ function snapshotMember(path: string): MemberSnapshot | null {
     if (path.endsWith('.jsonl.zstd')) {
       const { frames } = scanZstdFrames(buffer);
       const snap: MemberSnapshot = {
-        stat: { mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, ino: stat.ino },
+        stat: { mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, ino: stat.inoJson },
         count: frames.length,
         prefixHash: '',
         headerHash: headerHashOf(header),
@@ -1185,7 +1189,7 @@ function snapshotMember(path: string): MemberSnapshot | null {
     }
     const lines = buffer.toString('utf8').split('\n').filter((line) => line.trim().length > 0);
     const snap: MemberSnapshot = {
-      stat: { mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, ino: stat.ino },
+      stat: { mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, ino: stat.inoJson },
       count: lines.length,
       prefixHash: '',
       headerHash: headerHashOf(header),
