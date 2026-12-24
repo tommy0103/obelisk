@@ -1,0 +1,4 @@
+# Check text files out with LF on every platform. Tests hash and pattern-match
+# tracked files (schema.sql, the API reference), and bash runs the *.sh files,
+# so a CRLF checkout (core.autocrlf=true, the Git for Windows default) breaks them.
+* text=auto eol=lf
