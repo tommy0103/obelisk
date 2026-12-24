@@ -552,7 +552,7 @@ ipcMain.handle('file-ref:open', async (_, ref) => {
   const roots = querySessionFileRoots(db, sessionId);
   // The renderer-supplied cwd only counts if this session actually recorded it.
   const scopedCwd = typeof cwd === 'string' && roots.includes(cwd) ? cwd : null;
-  const filePath = resolveFileReference({ rawPath, cwd: scopedCwd, roots });
+  const filePath = await resolveFileReference({ rawPath, cwd: scopedCwd, roots });
   if (!filePath) return { opened: false };
   const { editorScheme } = loadPersistedSettings();
   try {
