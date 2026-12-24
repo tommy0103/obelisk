@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 import { buildIndex as buildDesktopIndex } from '../app/src/main/indexer.ts';
 import { buildIndex as buildCoreIndex } from '../packages/core/src/indexer.ts';
@@ -628,6 +629,8 @@ test('Important #11, #12, #13, #16, #17: mixed directory auto fail-closed, singl
 
   // Important #13: Standalone Antigravity reads sibling `conversation_summaries.db` when present
   const agRoot = join(work, 'ag-export');
+  const agWorkspaceDir = join(work, 'ag-enriched');
+  const agExpectedCwd = agWorkspaceDir.replace(/^([a-z]):/, (_, drive) => `${drive.toUpperCase()}:`);
   const agConvId = '11111111-2222-3333-4444-555555555555';
   const agLogsDir = join(agRoot, 'brain', agConvId, '.system_generated', 'logs');
   mkdirSync(agLogsDir, { recursive: true });
@@ -641,14 +644,16 @@ test('Important #11, #12, #13, #16, #17: mixed directory auto fail-closed, singl
         parent_conversation_id TEXT,
         nesting_depth INTEGER
       );
-      INSERT INTO conversation_summaries VALUES (
-        '${agConvId}',
-        'Summary DB Enriched Title',
-        '["file:///work/ag-enriched"]',
-        'parent-conv-99',
-        1
-      );
     `);
+    sumDb
+      .prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)')
+      .run(
+        agConvId,
+        'Summary DB Enriched Title',
+        JSON.stringify([pathToFileURL(agWorkspaceDir).href]),
+        'parent-conv-99',
+        1,
+      );
   } finally {
     sumDb.close();
   }
@@ -664,7 +669,7 @@ test('Important #11, #12, #13, #16, #17: mixed directory auto fail-closed, singl
   assert.equal(agConverted.status, 0, agConverted.stderr);
   const agDoc = JSON.parse(agConverted.stdout);
   assert.equal(agDoc.session.title, 'Summary DB Enriched Title');
-  assert.equal(agDoc.workspace?.cwd, '/work/ag-enriched');
+  assert.equal(agDoc.workspace?.cwd, agExpectedCwd);
   assert.equal(agDoc.session.started_by, 'agent');
 
   // Important #16: Empty-body `{ type: "session" }` in `/tmp/foo.dsbot-backup/empty.jsonl` is NOT claimed by deepseek/dsbot
