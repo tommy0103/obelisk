@@ -1379,10 +1379,26 @@ export function importExternalTraceIntoDb(
   }
 }
 
+function isDotOrWhitespaceChar(ch: string): boolean {
+  return ch === '.' || /\s/.test(ch);
+}
+
+function trimDotsAndWhitespace(value: string): string {
+  let start = 0;
+  while (start < value.length && isDotOrWhitespaceChar(value[start]!)) {
+    start++;
+  }
+  let end = value.length;
+  while (end > start && isDotOrWhitespaceChar(value[end - 1]!)) {
+    end--;
+  }
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
 /** Produce a cross-platform safe, path-traversal-proof file basename for `--out-dir` trace exports. */
 export function sanitizeTraceFilenameBase(sessionId: string, usedLowerNames: Set<string>): string {
   // eslint-disable-next-line no-control-regex -- intentionally strips ASCII control characters from untrusted session IDs
-  let clean = sessionId.replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, '_').replace(/^[.\s]+|[.\s]+$/g, '');
+  let clean = trimDotsAndWhitespace(sessionId.replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, '_'));
   let wasReserved = false;
   if (!clean || clean === '.' || clean === '..' || WINDOWS_RESERVED_NAME_RE.test(clean)) {
     wasReserved = true;
