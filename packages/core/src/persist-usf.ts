@@ -2052,7 +2052,9 @@ export function persistUsf(
       messageCount,
       options.localSourceRef
         ?? envelope.origin?.source_ref
-        ?? (typeof prevSession?.jsonl_path === 'string' ? prevSession.jsonl_path : ''),
+        ?? (typeof prevSession?.jsonl_path === 'string' && prevSession.jsonl_path.length > 0
+          ? prevSession.jsonl_path
+          : `usf://${envelope.origin?.machine_id || 'local'}/${storedSessionId}`),
       source,
       envelope.session.started_by ?? null,
       envelope.origin?.machine_id

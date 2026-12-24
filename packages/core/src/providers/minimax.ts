@@ -2409,7 +2409,12 @@ export function createMinimaxProvider({
       }
 
       // Tier 3 (Case C): Safety net — full reachable-chain replay (`delete-session` + `countMode: 'total'`).
-      const chainRes = resolveReachableFiles(meta.sessionDir, sessionsDir, messagesPath, activeHead);
+      const chainRes = resolveReachableFiles(
+        meta.sessionDir,
+        meta.messagesPath ? meta.sessionDir : sessionsDir,
+        messagesPath,
+        activeHead,
+      );
       if (!chainRes.ok) {
         throw chainRes.error instanceof Error ? chainRes.error : new Error(String(chainRes.error));
       }

@@ -16,7 +16,8 @@ import {
   executeAttune,
   importExternalTraceIntoDb,
   isValidSessionStorageMode,
-  parseTraceText,
+  parseTraceInputFormatFlag,
+  parseTraceInputSource,
   readPersistedProviderSettings,
   resolveObeliskPaths,
   resolveSessionStorageMode,
@@ -27,6 +28,8 @@ import {
   traceFileExtensionForFormat,
   writePersistedSessionStorageMode,
   writeTextFileAtomic,
+  type TraceInputFormat,
+  type TraceInputTarget,
   type UsfTraceFormat,
 } from '../../core/src/core.ts';
 import type { TraceSessionFilter } from '../../core/src/trace-io.ts';
@@ -70,12 +73,9 @@ function inferFormatFromPath(outPath?: string): UsfTraceFormat {
   return 'usf';
 }
 
-function parseTraceFormatValue(raw: string, flagName: string, allowAuto = false): UsfTraceFormat | 'auto' {
-  if (allowAuto && raw === 'auto') return 'auto';
+function parseOutputTraceFormatValue(raw: string, flagName: string): UsfTraceFormat {
   if (raw === 'usf' || raw === 'atif' || raw === 'sts') return raw;
-  throw new Error(
-    `Invalid ${flagName} "${raw}"; expected ${allowAuto ? 'auto, usf, atif, or sts' : 'usf, atif, or sts'}`,
-  );
+  throw new Error(`Invalid ${flagName} "${raw}"; expected usf, atif, or sts`);
 }
 
 function parseProfileValue(raw: string): UsfProfile {
@@ -83,12 +83,11 @@ function parseProfileValue(raw: string): UsfProfile {
   throw new Error(`Invalid --profile "${raw}"; expected published or local`);
 }
 
-function readTraceInput(pathOrDash: string): { text: string; filenameHint?: string } {
+function readTraceTarget(pathOrDash: string): TraceInputTarget {
   if (pathOrDash === '-') {
-    return { text: readFileSync(0, 'utf8') };
+    return { kind: 'stdin', bytes: readFileSync(0) };
   }
-  const abs = resolve(pathOrDash);
-  return { text: readFileSync(abs, 'utf8'), filenameHint: abs };
+  return { kind: 'path', path: resolve(pathOrDash) };
 }
 
 function emitSerializedTraces(params: {
@@ -152,16 +151,13 @@ const VIEW_DEFAULT_LIMIT = 20;
 /** The sessions `trace view` was asked for, newest first, with the name and format they came from. */
 function readTracesToView(
   inputTarget: string | undefined,
-  inputFormat: UsfTraceFormat | 'auto',
+  inputFormat: TraceInputFormat | 'auto',
   filter: SessionFilter,
-): { envelopes: readonly UsfEnvelope[]; filename: string; format: UsfTraceFormat } {
+): { envelopes: readonly UsfEnvelope[]; filename: string; format: TraceInputFormat } {
   if (inputTarget !== undefined) {
-    const { text, filenameHint } = readTraceInput(inputTarget);
-    const parsed = parseTraceText(text, {
-      ...(inputFormat !== 'auto' ? { format: inputFormat } : {}),
-      ...(filenameHint ? { filenameHint } : {}),
-    });
-    const filename = filenameHint ? basename(filenameHint) : 'stdin';
+    const target = readTraceTarget(inputTarget);
+    const parsed = parseTraceInputSource(target, { format: inputFormat });
+    const filename = target.kind === 'path' ? basename(target.path) : 'stdin';
     if (parsed.envelopes.length === 0) throw new Error(`${filename} contains no sessions`);
     for (const w of parsed.report.warnings) process.stderr.write(`Warning: ${w}\n`);
     return { envelopes: parsed.envelopes, filename, format: parsed.report.format };
@@ -189,7 +185,7 @@ function readTracesToView(
 async function runTraceView(args: readonly string[]): Promise<void> {
   const filter: SessionFilter = {};
   let inputTarget: string | undefined;
-  let inputFormat: UsfTraceFormat | 'auto' = 'auto';
+  let inputFormat: TraceInputFormat | 'auto' = 'auto';
   let profile: UsfProfile | undefined;
   let port: number | undefined;
   let open = true;
@@ -208,7 +204,7 @@ async function runTraceView(args: readonly string[]): Promise<void> {
       return v;
     };
     if (takeSessionFilter(arg, nextVal, filter)) continue;
-    if (arg === '--format') inputFormat = parseTraceFormatValue(nextVal(), '--format', true);
+    if (arg === '--format') inputFormat = parseTraceInputFormatFlag(nextVal(), '--format');
     else if (arg === '--profile') profile = parseProfileValue(nextVal());
     else if (arg === '--port') {
       const raw = nextVal();
@@ -277,7 +273,7 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
       };
       if (takeSessionFilter(arg, nextVal, filter)) continue;
       if (arg === '--all') filter.all = true;
-      else if (arg === '--format') formatFlag = parseTraceFormatValue(nextVal(), '--format') as UsfTraceFormat;
+      else if (arg === '--format') formatFlag = parseOutputTraceFormatValue(nextVal(), '--format');
       else if (arg === '--profile') profile = parseProfileValue(nextVal());
       else if (arg === '--out') outFile = nextVal();
       else if (arg === '--out-dir') outDir = nextVal();
@@ -301,7 +297,7 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
   if (sub === 'convert') {
     let inputTarget: string | undefined;
     let toFormat: UsfTraceFormat | undefined;
-    let fromFormat: UsfTraceFormat | 'auto' = 'auto';
+    let fromFormat: TraceInputFormat | 'auto' = 'auto';
     let profile: UsfProfile = 'published';
     let outFile: string | undefined;
     let outDir: string | undefined;
@@ -317,8 +313,8 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
         if (v === undefined) throw new Error(`${arg} requires a value`);
         return v;
       };
-      if (arg === '--to') toFormat = parseTraceFormatValue(nextVal(), '--to') as UsfTraceFormat;
-      else if (arg === '--from') fromFormat = parseTraceFormatValue(nextVal(), '--from', true);
+      if (arg === '--to') toFormat = parseOutputTraceFormatValue(nextVal(), '--to');
+      else if (arg === '--from') fromFormat = parseTraceInputFormatFlag(nextVal(), '--from');
       else if (arg === '--profile') profile = parseProfileValue(nextVal());
       else if (arg === '--out') outFile = nextVal();
       else if (arg === '--out-dir') outDir = nextVal();
@@ -330,15 +326,11 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
       }
     }
 
-    if (!inputTarget) throw new Error('trace convert requires <input-file | ->');
+    if (!inputTarget) throw new Error('trace convert requires <input-path | ->');
     const format = toFormat ?? (outFile ? inferFormatFromPath(outFile) : undefined);
     if (!format) throw new Error('trace convert requires --to <usf|atif|sts>');
 
-    const { text, filenameHint } = readTraceInput(inputTarget);
-    const parsed = parseTraceText(text, {
-      ...(fromFormat !== 'auto' ? { format: fromFormat } : {}),
-      ...(filenameHint ? { filenameHint } : {}),
-    });
+    const parsed = parseTraceInputSource(readTraceTarget(inputTarget), { format: fromFormat });
     for (const w of parsed.report.warnings) {
       process.stderr.write(`Warning: ${w}\n`);
     }
@@ -356,7 +348,7 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
 
   if (sub === 'import') {
     let inputTarget: string | undefined;
-    let fromFormat: UsfTraceFormat | 'auto' = 'auto';
+    let fromFormat: TraceInputFormat | 'auto' = 'auto';
     let machineId: string | undefined;
     let machineName: string | undefined;
 
@@ -371,7 +363,7 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
         if (v === undefined) throw new Error(`${arg} requires a value`);
         return v;
       };
-      if (arg === '--from') fromFormat = parseTraceFormatValue(nextVal(), '--from', true);
+      if (arg === '--from') fromFormat = parseTraceInputFormatFlag(nextVal(), '--from');
       else if (arg === '--machine-id') machineId = nextVal();
       else if (arg === '--machine-name') machineName = nextVal();
       else if (arg === '-' || !arg.startsWith('--')) {
@@ -382,11 +374,9 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
       }
     }
 
-    if (!inputTarget) throw new Error('trace import requires <input-file | ->');
-    const { text, filenameHint } = readTraceInput(inputTarget);
-    const res = importExternalTraceIntoDb(text, {
-      ...(fromFormat !== 'auto' ? { format: fromFormat } : {}),
-      ...(filenameHint ? { filenameHint } : {}),
+    if (!inputTarget) throw new Error('trace import requires <input-path | ->');
+    const res = importExternalTraceIntoDb(readTraceTarget(inputTarget), {
+      format: fromFormat,
       ...(machineId !== undefined ? { machineId } : {}),
       ...(machineName !== undefined ? { machineName } : {}),
     });
