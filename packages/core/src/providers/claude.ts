@@ -18,7 +18,7 @@ import { basename, dirname, isAbsolute, join, normalize, posix, relative, resolv
 import {
   TEXT_LIMIT, TRANSCRIPT_FILE_FILTER, extractText, extractContentType, extractHarnessKind,
   filePath, trunc, truncJson, readLines, discoverJsonlFiles, isDir, sourceInventoryIssue,
-  normalizeTranscriptTimestamp,
+  normalizeObservedCwd, normalizeTranscriptTimestamp, projectSlugFromPath,
 } from '../parsing.ts';
 
 import type {
@@ -1577,6 +1577,195 @@ function rawClaude(input: RawLookup): RawRecord | null {
     : { text: raw, totalLength: raw.length, offset: 0, limit: raw.length, hasMore: false, messageText };
 }
 
+const CLAUDE_WIRE_RECORD_TYPES = new Set([
+  'user',
+  'assistant',
+  'system',
+  'summary',
+  'attachment',
+  'queue-operation',
+  'custom-title',
+  'ai-title',
+  'file-history-snapshot',
+  'last-prompt',
+]);
+
+function inspectStandaloneClaudeMainJsonl(
+  filePath: string,
+): { readonly sessionId: string; readonly cwd: string | null } | null {
+  if (!filePath.toLowerCase().endsWith('.jsonl')) return null;
+  let found: { sessionId: string; cwd: string | null } | null = null;
+  let invalid = false;
+  try {
+    readLines(filePath, (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let obj: any;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        invalid = true;
+        return false;
+      }
+      if (
+        !obj
+        || typeof obj !== 'object'
+        || Array.isArray(obj)
+        || obj.usf !== undefined
+        || obj.schema_version !== undefined
+        || obj.harness !== undefined
+        || typeof obj.type !== 'string'
+        || !CLAUDE_WIRE_RECORD_TYPES.has(obj.type)
+        || typeof obj.sessionId !== 'string'
+        || obj.sessionId.length === 0
+      ) {
+        invalid = true;
+        return false;
+      }
+      found = {
+        sessionId: obj.sessionId,
+        cwd: typeof obj.cwd === 'string' && obj.cwd.trim() ? obj.cwd : null,
+      };
+      return false;
+    });
+  } catch {
+    return null;
+  }
+  return invalid ? null : found;
+}
+
+function buildStandaloneClaudeUnitsForMainFile(mainFilePath: string): IndexUnit[] | null {
+  const inspected = inspectStandaloneClaudeMainJsonl(mainFilePath);
+  if (inspected === null) return null;
+  const stem = basename(mainFilePath, '.jsonl');
+  const sessionId = inspected.sessionId || stem;
+  const project = inspected.cwd ? (projectSlugFromPath(normalizeObservedCwd(inspected.cwd)) ?? undefined) : undefined;
+  const units: IndexUnit[] = [
+    {
+      key: mainFilePath,
+      sessionId,
+      ...(project ? { project } : {}),
+    },
+  ];
+
+  const candidateCompanionDirs = [...new Set([
+    join(dirname(mainFilePath), stem),
+    join(dirname(mainFilePath), sessionId),
+  ])];
+
+  for (const companionDir of candidateCompanionDirs) {
+    const subDir = join(companionDir, 'subagents');
+    if (isDir(subDir)) {
+      let subEntries: string[];
+      try {
+        subEntries = readdirSync(subDir).sort();
+      } catch {
+        subEntries = [];
+      }
+      for (const entry of subEntries) {
+        if (!entry.endsWith('.jsonl')) continue;
+        const subPath = join(subDir, entry);
+        let st: Stats;
+        try {
+          st = statSync(subPath);
+        } catch {
+          continue;
+        }
+        if (!st.isFile()) continue;
+        const agentId = basename(entry, '.jsonl');
+        units.push({
+          key: subPath,
+          sessionId,
+          ...(project ? { project } : {}),
+          isSubagent: true,
+          agentId,
+        });
+      }
+    }
+
+    const wfDir = join(companionDir, 'workflows');
+    if (isDir(wfDir)) {
+      let wfEntries: string[];
+      try {
+        wfEntries = readdirSync(wfDir).sort();
+      } catch {
+        wfEntries = [];
+      }
+      for (const entry of wfEntries) {
+        if (!entry.endsWith('.json')) continue;
+        const wfPath = join(wfDir, entry);
+        let st: Stats;
+        try {
+          st = statSync(wfPath);
+        } catch {
+          continue;
+        }
+        if (!st.isFile()) continue;
+        units.push({
+          key: wfPath,
+          sessionId,
+          ...(project ? { project } : {}),
+          meta: {
+            kind: 'workflow',
+            mainTranscriptPath: mainFilePath,
+          } satisfies ClaudeWorkflowUnitMeta,
+        });
+      }
+    }
+  }
+
+  return units;
+}
+
+function discoverStandaloneClaude(targetPath: string): IndexUnit[] | null {
+  const resolved = normalize(targetPath);
+  let st: Stats;
+  try {
+    st = statSync(resolved);
+  } catch {
+    return null;
+  }
+
+  if (st.isFile()) {
+    return buildStandaloneClaudeUnitsForMainFile(resolved);
+  }
+  if (!st.isDirectory()) return null;
+
+  const siblingMain = `${resolved}.jsonl`;
+  try {
+    if (statSync(siblingMain).isFile()) {
+      const paired = buildStandaloneClaudeUnitsForMainFile(siblingMain);
+      if (paired !== null) return paired;
+    }
+  } catch {
+    // Not a companion directory with a sibling `<dir>.jsonl`
+  }
+
+  const units: IndexUnit[] = [];
+  const stack = [resolved];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = join(cur, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === 'subagents' || entry.name === 'workflows') continue;
+        stack.push(full);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
+        if (basename(cur) === 'subagents') continue;
+        const built = buildStandaloneClaudeUnitsForMainFile(full);
+        if (built !== null) units.push(...built);
+      }
+    }
+  }
+  return units.length > 0 ? units : null;
+}
+
 export function createClaudeProvider({
   rootDir = join(homedir(), '.claude'),
   sourceRoots,
@@ -1634,6 +1823,7 @@ export function createClaudeProvider({
             physicalRoots.get(lexicalPathKey(root)) ?? { path: root, identity: null }));
       return [...rootObservationUnits(observedRoots, physicalRoots, indexed, ctx, usesRootSet), ...transcripts];
     },
+    discoverStandalone: discoverStandaloneClaude,
     parse,
     raw: rawClaude,
   };

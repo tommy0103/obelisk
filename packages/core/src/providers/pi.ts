@@ -1623,6 +1623,89 @@ const PI_FAMILY_CONFIG: PiFamilyConfig = {
   indexVersionMarker: PI_CANONICAL_TRANSCRIPT_MARKER,
 };
 
+function inspectStandalonePiFile(path: string, config: PiFamilyConfig): IndexUnit | null {
+  if (!path.toLowerCase().endsWith('.jsonl')) return null;
+  let stat;
+  try {
+    stat = statSync(path);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+
+  let header: PiHeader;
+  try {
+    header = inspectHeader(path, config);
+  } catch {
+    return null;
+  }
+  if (typeof (header as Record<string, unknown>).harness === 'string') {
+    return null;
+  }
+
+  // Ensure body lines do not use DeepSeek's slash-namespaced event types (`user/message`, etc.).
+  try {
+    const content = readFileSync(path, 'utf8');
+    const lines = content.split(/\r?\n/);
+    let checked = 0;
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      let obj: unknown;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const rec = obj as JsonRecord;
+        if (typeof rec.type === 'string' && rec.type.includes('/')) {
+          return null;
+        }
+      }
+      checked++;
+      if (checked >= 32) break;
+    }
+  } catch {
+    return null;
+  }
+
+  const normPath = normalize(path);
+  const sessionId = piFamilySessionId(header, config.source);
+  const cwd = normalizeObservedCwd(header.cwd);
+  return {
+    key: normPath,
+    sessionId,
+    ...(projectSlugFromPath(cwd) ? { project: projectSlugFromPath(cwd)! } : {}),
+    retractSessionIds: [sessionId],
+    meta: {
+      kind: `${config.source}-session`,
+      discoveredSessionId: sessionId,
+    } satisfies PiSessionUnitMeta,
+  };
+}
+
+function discoverStandalonePiFamily(targetPath: string, config: PiFamilyConfig): IndexUnit[] | null {
+  const resolved = normalize(targetPath);
+  let stat;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    return null;
+  }
+  if (stat.isFile()) {
+    const unit = inspectStandalonePiFile(resolved, config);
+    return unit === null ? null : [unit];
+  }
+  if (!stat.isDirectory()) return null;
+
+  const inventory = listJsonlFiles(resolved, 'pi-recursive');
+  const units = inventory.files
+    .map((f) => inspectStandalonePiFile(f, config))
+    .filter((u): u is IndexUnit => u !== null);
+  return units.length > 0 ? units : null;
+}
+
 export function createPiFamilyProvider({
   rootResolution,
   config,
@@ -1659,6 +1742,7 @@ export function createPiFamilyProvider({
       }
       return discoverAt(root, ctx, config);
     },
+    discoverStandalone: (targetPath) => discoverStandalonePiFamily(targetPath, config),
     *parse(unit: IndexUnit, _cursor: Cursor): Generator<TranscriptRecord, Cursor> {
       const parsed = parsePiFamily(unit, config);
       yield* parsed.records;

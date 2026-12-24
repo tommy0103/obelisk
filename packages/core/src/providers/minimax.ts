@@ -34,7 +34,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
 import {
   filePath as toolFilePath,
@@ -120,6 +120,7 @@ type SqliteMetadataResult =
 interface MinimaxUnitMeta {
   readonly kind: 'session' | 'tombstone';
   readonly sessionDir: string;
+  readonly messagesPath?: string;
   readonly rawSessionId: string;
   readonly title: string | null;
   readonly cwd: string | null;
@@ -2100,13 +2101,129 @@ export function createMinimaxProvider({
       });
     },
 
+    discoverStandalone(targetPath: string): IndexUnit[] | null {
+      const buildUnitFromMessagesFile = (messagesFilePath: string): IndexUnit | null => {
+        const normMsg = normalize(messagesFilePath);
+        if (!normMsg.toLowerCase().endsWith('.jsonl')) return null;
+        let st: BigIntStats;
+        try {
+          st = lstatSync(normMsg, { bigint: true });
+        } catch {
+          return null;
+        }
+        if (st.isSymbolicLink() || !st.isFile()) return null;
+
+        let headRes: FirstEnvelopeResult;
+        try {
+          headRes = readFirstEnvelope(normMsg);
+        } catch {
+          return null;
+        }
+        if (headRes.kind !== 'ok' || headRes.envelope === null) return null;
+        const head = headRes.envelope;
+        if (head.historyArtifact && !head.historyArtifact.supported) return null;
+        // Require genuine MiniMax envelope structure (`message_id` + `message.role` or `created_at_ms` / `content`)
+        if (
+          typeof head.message['role'] !== 'string'
+          && head.message['created_at_ms'] === undefined
+          && !Array.isArray(head.message['content'])
+        ) {
+          return null;
+        }
+
+        const sessionDir = dirname(normMsg);
+        const manifestRes = readManifestFile(join(sessionDir, 'manifest.json'));
+        if (manifestRes.kind === 'unsupported') return null;
+
+        const rawSessionId = manifestRes.kind === 'ok'
+          ? manifestRes.manifest.sessionId
+          : (basename(normMsg).toLowerCase() === 'messages.jsonl'
+            ? basename(sessionDir)
+            : basename(normMsg, '.jsonl'));
+        const createdAtMs = manifestRes.kind === 'ok' ? manifestRes.manifest.createdAtMs : null;
+        const updatedAtMs = manifestRes.kind === 'ok' ? manifestRes.manifest.updatedAtMs : null;
+        const canonicalId = minimaxSessionId(rawSessionId);
+        const structuralMetaHash = computeStructuralMetaHash({
+          sessionId: rawSessionId,
+          schemaVersion: 1,
+          createdAtMs,
+          cwd: null,
+          startedBy: null,
+        });
+        return {
+          key: basename(normMsg).toLowerCase() === 'messages.jsonl' ? sessionDir : normMsg,
+          sessionId: canonicalId,
+          meta: {
+            kind: 'session',
+            sessionDir,
+            messagesPath: normMsg,
+            rawSessionId,
+            title: null,
+            cwd: null,
+            startedBy: null,
+            createdAtMs,
+            updatedAtMs,
+            structuralMetaHash,
+            replaceExisting: false,
+            readMode: 'strict',
+          } satisfies MinimaxUnitMeta,
+        };
+      };
+
+      const resolved = normalize(targetPath);
+      let st;
+      try {
+        st = lstatSync(resolved);
+      } catch {
+        return null;
+      }
+      if (st.isSymbolicLink()) return null;
+      if (st.isFile()) {
+        if (basename(resolved).toLowerCase() === 'manifest.json') {
+          const unit = buildUnitFromMessagesFile(join(dirname(resolved), 'messages.jsonl'));
+          return unit === null ? null : [unit];
+        }
+        const unit = buildUnitFromMessagesFile(resolved);
+        return unit === null ? null : [unit];
+      }
+      if (!st.isDirectory()) return null;
+
+      const direct = buildUnitFromMessagesFile(join(resolved, 'messages.jsonl'));
+      if (direct !== null) return [direct];
+
+      const units: IndexUnit[] = [];
+      const stack = [resolved];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        let entries: Dirent[];
+        try {
+          entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          if (entry.isSymbolicLink()) continue;
+          const full = join(cur, entry.name);
+          if (entry.isDirectory()) {
+            const hit = buildUnitFromMessagesFile(join(full, 'messages.jsonl'));
+            if (hit !== null) units.push(hit);
+            else stack.push(full);
+          } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
+            const hit = buildUnitFromMessagesFile(full);
+            if (hit !== null) units.push(hit);
+          }
+        }
+      }
+      return units.length > 0 ? units : null;
+    },
+
     *parse(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord, Cursor> {
       const meta = unit.meta as MinimaxUnitMeta;
       if (meta.kind === 'tombstone') {
         return TOMBSTONE_CURSOR;
       }
 
-      const messagesPath = join(meta.sessionDir, 'messages.jsonl');
+      const messagesPath = meta.messagesPath ?? join(meta.sessionDir, 'messages.jsonl');
       const beforeStat = lstatSync(messagesPath, { bigint: true });
       if (beforeStat.isSymbolicLink() || !beforeStat.isFile()) {
         throw new Error(`MiniMax messages.jsonl is not a regular file: ${messagesPath}`);

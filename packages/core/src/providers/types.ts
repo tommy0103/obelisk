@@ -399,6 +399,12 @@ export interface ProviderAdapter extends Provider {
    * Files may be absent temporarily (for example, a checkpointed WAL).
    */
   watchHints?(unitKey: string): readonly string[];
+  /**
+   * Inspect a standalone file or directory outside configured roots and return
+   * self-contained `IndexUnit`s ready for `parse(unit, null)` when it matches
+   * this provider's wire format, or `null` when the target is not recognized.
+   */
+  discoverStandalone?(targetPath: string): IndexUnit[] | null;
   watchTargets(configuredRoot: string): WatchTarget[];
   raw(input: RawLookup): RawRecord | null;
 }
