@@ -1309,7 +1309,7 @@ export function projectUsfRecords(
     version: envelope.session.harness.version ?? null,
     message_count: messageCount,
     countMode: 'total',
-    jsonl_path: envelope.origin?.source_ref ?? '',
+    jsonl_path: envelope.origin?.source_ref ?? `usf://${envelope.origin?.machine_id || 'local'}/${storedSessionId}`,
     source,
     ...(envelope.session.started_by ? { started_by: envelope.session.started_by } : {}),
   };
