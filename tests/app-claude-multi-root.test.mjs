@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { createConfiguredBuiltinProviderRuntime } from '../packages/core/src/provider-settings.ts';
@@ -15,6 +15,7 @@ import {
   canonicalSessionId,
   rootTagFor,
 } from '../packages/core/src/providers/claude.ts';
+import { exactStatSync } from '../packages/core/src/providers/exact-stat.ts';
 import { buildIndex } from '../app/src/main/indexer.ts';
 import { createWatchRunner } from '../packages/core/src/watch-runner.ts';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -174,9 +175,9 @@ test('desktop multi-root: manual rebuild with preserveDbPath migrates pre-v7 cus
     VALUES ('orphan-main-1', ?, 'user', '2026-09-14T17:00:00.000Z', 'user', 'legacycachedmainneedle', 'text', 0, 'visible', 0, 'claude')
   `).run(orphanSid);
   seed.prepare("INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__claude_canonical_transcript_v6__', 1, 0)").run();
-  const { mtimeMs, ctimeMs, size, ino } = statSync(mainA);
+  const { mtimeMs, ctimeMs, size, inoCursor } = exactStatSync(mainA);
   seed.prepare('INSERT INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, ?, 1, ?)')
-    .run(mainA, mtimeMs, `${mtimeMs}:1:${size}:${ctimeMs}:${ino}`);
+    .run(mainA, mtimeMs, `${mtimeMs}:1:${size}:${ctimeMs}:${inoCursor}`);
   seed.close();
 
   // Simulate desktop `settings:rebuildIndex` building into `tempDbPath` with `preserveDbPath: oldDbPath`.
@@ -248,11 +249,11 @@ test('desktop force rebuild treats a staged v7 marker row with null cursor as es
     INSERT INTO memories (id,session_id,project,path,summary,created_at,message_start)
     VALUES ('anchor-v7',?,?,'notes/v7.md','preserve the old identity anchor','2026-09-14T18:10:00.000Z',?)
   `).run(REAL_SID, REAL_SLUG, REAL_FIXTURE_USER.uuid);
-  const { mtimeMs, ctimeMs, size, ino } = statSync(oldPath);
+  const { mtimeMs, ctimeMs, size, inoCursor } = exactStatSync(oldPath);
   oldDb.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,1,0,NULL)')
     .run('__claude_canonical_transcript_v7__');
   oldDb.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,1,?)')
-    .run(oldPath, mtimeMs, `${mtimeMs}:1:${size}:${ctimeMs}:${ino}`);
+    .run(oldPath, mtimeMs, `${mtimeMs}:1:${size}:${ctimeMs}:${inoCursor}`);
   oldDb.close();
 
   unlinkSync(defaultRoot);

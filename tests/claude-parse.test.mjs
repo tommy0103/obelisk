@@ -13,6 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { createClaudeProvider, parse } from '../packages/core/src/providers/claude.ts';
+import { exactStatSync } from '../packages/core/src/providers/exact-stat.ts';
 import { discoverJsonlFiles } from '../packages/core/src/parsing.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { assembleUsf } from '../packages/core/src/usf.ts';
@@ -91,8 +92,8 @@ test('claude parse() yields the expected record stream for a main session', () =
   assert.equal(detail.messages[1].tool_calls[0].result.content, 'file body');
 
   // Cursor encodes mtime:lines:signature (6 lines consumed).
-  const stat = statSync(path);
-  assert.equal(ret, `${stat.mtimeMs}:6:${stat.size}:${stat.ctimeMs}:${stat.ino}:${stat.dev}:${stat.birthtimeMs}`);
+  const stat = exactStatSync(path);
+  assert.equal(ret, `${stat.mtimeMs}:6:${stat.size}:${stat.ctimeMs}:${stat.inoCursor}:${stat.devCursor}:${stat.birthtimeMs}`);
 });
 
 test('a captured human mid-turn message is visible, searchable, and keeps its attachment identity', () => {
