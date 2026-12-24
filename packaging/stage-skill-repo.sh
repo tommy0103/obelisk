@@ -23,10 +23,9 @@ for required in SKILL.md package.json references; do
 done
 
 mkdir -p "$TARGET_DIR"
-find "$TARGET_DIR" -mindepth 1 \
-  ! -path "$TARGET_DIR/.git" \
-  ! -path "$TARGET_DIR/.git/*" \
-  -delete
+# Match .git by name: find reads -path as a glob, so a target path containing a
+# backslash (Windows) or brackets would not match itself and .git would be deleted.
+find "$TARGET_DIR" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
 
 mkdir -p "$TARGET_DIR/skills/obelisk"
 cp -R "$ARTIFACT_DIR"/. "$TARGET_DIR/skills/obelisk/"

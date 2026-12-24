@@ -54,6 +54,24 @@ test('skill release staging produces the npx skills repository layout', () => {
   }
 });
 
+test('skill release staging keeps .git when the target path contains glob characters', () => {
+  const root = makeTempDir('obelisk-skill-release-glob-');
+  const artifact = join(root, 'artifact');
+  const target = join(root, 'repo[1]');
+  mkdirSync(join(artifact, 'references'), { recursive: true });
+  mkdirSync(join(target, '.git'), { recursive: true });
+  writeFileSync(join(artifact, 'SKILL.md'), '# test\n');
+  writeFileSync(join(artifact, 'package.json'), '{}\n');
+  writeFileSync(join(target, '.git', 'keep'), 'preserved\n');
+  writeFileSync(join(target, 'stale.txt'), 'remove me\n');
+
+  const result = spawnSync('bash', [stageScript, target, artifact], { cwd: repoRoot, encoding: 'utf8' });
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(existsSync(join(target, '.git', 'keep')), true);
+  assert.equal(existsSync(join(target, 'stale.txt')), false);
+});
+
 test('CI and local publish use the same skill repository staging step', () => {
   const workflow = readFileSync(join(repoRoot, '.github', 'workflows', 'publish-skill.yml'), 'utf8');
   const localPublish = readFileSync(join(repoRoot, 'packaging', 'publish-skill.sh'), 'utf8');
