@@ -32,6 +32,27 @@ try {
   run('npm', ['install', '--global', '--prefix', prefix, '--ignore-scripts', '--omit=optional', tarball], { stdio: 'inherit' });
   const version = run(join(prefix, 'bin/obelisk'), ['--version']).trim();
   if (version !== manifest.version) throw new Error(`Installed version ${version} does not match ${manifest.version}`);
+  run(join(prefix, 'bin/obelisk'), ['serve', '--help']);
+  run(join(prefix, 'bin/obelisk'), ['remote', '--help']);
+  const srvHome = join(temp, 'srv-home');
+  const cliHome = join(temp, 'cli-home');
+  mkdirSync(srvHome, { recursive: true });
+  mkdirSync(cliHome, { recursive: true });
+  const srvEnv = { ...env, HOME: srvHome, USERPROFILE: srvHome, OBELISK_HOME: join(srvHome, '.obelisk') };
+  const cliEnv = { ...env, HOME: cliHome, USERPROFILE: cliHome, OBELISK_HOME: join(cliHome, '.obelisk') };
+  try {
+    const started = execFileSync(join(prefix, 'bin/obelisk'), ['serve', 'start', '--host', '127.0.0.1', '--port', '0', '--no-local-watch'], { cwd: root, env: srvEnv, encoding: 'utf8' });
+    const match = /obelisk remote set (http:\/\/127\.0\.0\.1:\d+) --token (obk_[A-Za-z0-9_-]+)/.exec(started);
+    if (!match) throw new Error(`Installed CLI did not emit onboarding token:\n${started}`);
+    execFileSync(join(prefix, 'bin/obelisk'), ['remote', 'set', match[1], '--token', match[2]], { cwd: root, env: cliEnv, encoding: 'utf8' });
+    const queryFile = join(cliHome, 'q.mjs');
+    execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(queryFile)}, 'return sessions().length;')`]);
+    const count = execFileSync(join(prefix, 'bin/obelisk'), ['--query', queryFile], { cwd: root, env: cliEnv, encoding: 'utf8' }).trim();
+    if (count !== '0') throw new Error(`Unexpected remote query count from packed CLI: ${count}`);
+  } finally {
+    try { execFileSync(join(prefix, 'bin/obelisk'), ['remote', 'clear'], { cwd: root, env: cliEnv, stdio: 'ignore' }); } catch { /* ignore cleanup error */ }
+    try { execFileSync(join(prefix, 'bin/obelisk'), ['serve', 'stop'], { cwd: root, env: srvEnv, stdio: 'ignore' }); } catch { /* ignore cleanup error */ }
+  }
   const site = join(temp, 'viewer');
   run(join(prefix, 'bin/obelisk'), ['trace', 'view', '--export-static', site, '--no-preload']);
   if (!readdirSync(site).includes('index.html')) throw new Error('Installed CLI is missing the trace viewer');

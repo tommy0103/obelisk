@@ -7,12 +7,14 @@
 // queued pushes into Group Commits with per-session SAVEPOINTs, and reopens
 // `obelisk.sqlite` whenever `(dev, ino)` changes after a Desktop atomic rebuild.
 
-import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 
-import { installSchema, openWriterLeaseDb } from './db.ts';
+import { writeHostedMemoryMarkdown } from './cas-blobs.ts';
+import { ATTUNE_MEMORY_COLUMNS, installSchema, openWriterLeaseDb, probeAttuneMemoryLayer } from './db.ts';
 import {
   backfillSessionTitles,
   ensureFtsReady,
@@ -35,11 +37,13 @@ import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts'
 import { exactStatSync } from './providers/exact-stat.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import type { RegisteredMachineRole } from './server-auth.ts';
 import { migrateCoreSchemaColumns } from './schema-migrations.ts';
 import type { NodeSqliteDb } from './sqlite-types.ts';
 import {
   applySyncPushBatchInTransaction,
   decodeSyncPushBody,
+  preverifySyncPushCasTurns,
   SessionHeadsLru,
   type SyncPushRequest,
   type SyncWireEncoding,
@@ -83,6 +87,16 @@ export type ServeWriterRequestMessage =
       readonly authenticatedMachineId: string;
       readonly authenticatedMachineName: string;
       readonly scopeRemote: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly type: 'attune_op';
+      readonly authenticatedMachineId: string;
+      readonly role: RegisteredMachineRole;
+      readonly clientCwd?: string;
+      readonly clientFiles: Readonly<Record<string, string>>;
+      readonly op: 'remember' | 'forget';
+      readonly input: unknown;
     }
   | {
       readonly id: number;
@@ -205,6 +219,12 @@ function processGroupPushBatch(
   }
   if (decodedEntries.length === 0) return;
 
+  // 1b. Inflate (<= 64 MiB cap) and JCS-verify all CAS-referenced turns OUTSIDE `writer.lock.sqlite`!
+  const preverifiedCasTurns = preverifySyncPushCasTurns(
+    decodedEntries.map((entry) => entry.request),
+    blobsDir,
+  );
+
   // 2. Acquire writer lease once and commit all ready pushes in ONE Group Commit transaction!
   let lease;
   try {
@@ -233,6 +253,7 @@ function processGroupPushBatch(
             blobsDir,
             headsCache,
             savepointPrefix: `sp_grp_${batchIdx}`,
+            preverifiedCasTurns,
           }),
         }));
         backfillSessionTitles(active);
@@ -461,9 +482,40 @@ function processTraceImport(msg: Extract<ServeWriterRequestMessage, { type: 'tra
         let turnsWritten = 0;
         let turnsReused = 0;
         for (const env of normalized) {
-          const res = persistUsf(active, env, {
+          // Guard against cross-machine session overwrite/wipe on `trace-import`:
+          // if `env.session.id` already exists under a different owner (`sessions.machine_id`),
+          // scope the imported trajectory under `<authenticatedMachineId>@<session.id>`.
+          let forceScopeRemote = msg.scopeRemote;
+          let importEnv = env;
+          if (!forceScopeRemote) {
+            const existingRow = active
+              .prepare('SELECT machine_id FROM sessions WHERE id = ?')
+              .get(env.session.id);
+            if (existingRow !== undefined) {
+              const existingOwner =
+                typeof existingRow.machine_id === 'string' && existingRow.machine_id
+                  ? existingRow.machine_id
+                  : init.serverMachine.machineId;
+              const incomingOwner = env.origin?.machine_id ?? 'imported';
+              if (
+                existingOwner !== incomingOwner
+                && existingOwner !== msg.authenticatedMachineId
+              ) {
+                forceScopeRemote = true;
+                importEnv = {
+                  ...env,
+                  origin: {
+                    ...env.origin,
+                    machine_id: msg.authenticatedMachineId,
+                  },
+                };
+              }
+            }
+          }
+
+          const res = persistUsf(active, importEnv, {
             storeTurns: true,
-            ...(msg.scopeRemote ? { scopeSessionId: 'remote-machine' as const } : {}),
+            ...(forceScopeRemote ? { scopeSessionId: 'remote-machine' as const } : {}),
             blobsDir,
           });
           if (!res.ok) {
@@ -498,6 +550,402 @@ function processTraceImport(msg: Extract<ServeWriterRequestMessage, { type: 'tra
   else sendOk(msg.id, importOut);
 }
 
+const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
+const CJK_TEXT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const WIN_DRIVE_PREFIX_RE = /^([A-Za-z]:)(\/.*)?$/;
+
+function normalizeAttuneAnchors(anchors: unknown): string | null {
+  if (anchors == null) return null;
+  let parsed = anchors;
+  if (typeof anchors === 'string') {
+    const trimmed = anchors.trim();
+    if (!trimmed) return null;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error('remember() anchors must be a JSON array');
+    }
+  }
+  if (!Array.isArray(parsed)) throw new Error('remember() anchors must be an array');
+  for (const anchor of parsed) {
+    if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) {
+      throw new Error('remember() anchors entries must be objects');
+    }
+  }
+  return parsed.length ? JSON.stringify(parsed) : null;
+}
+
+function joinCrossOsUnixKey(baseRaw: string, relSlashes: string): string {
+  if (relSlashes.startsWith('/') || WIN_DRIVE_PREFIX_RE.test(relSlashes)) {
+    return posix.normalize(relSlashes);
+  }
+  const baseUnix = baseRaw.replace(/\\/g, '/');
+  const winMatch = WIN_DRIVE_PREFIX_RE.exec(baseUnix);
+  if (winMatch) {
+    const drive = winMatch[1]!;
+    const rest = winMatch[2] ?? '/';
+    return `${drive}${posix.resolve('/', rest.replace(/^\/+/, ''), relSlashes)}`;
+  }
+  return posix.resolve(baseUnix, relSlashes);
+}
+
+function resolveClientFileContent(
+  memoryPath: string,
+  basePath: string | null,
+  clientCwd: string | undefined,
+  clientFiles: Readonly<Record<string, string>>,
+): string | null {
+  if (Object.hasOwn(clientFiles, memoryPath)) {
+    return clientFiles[memoryPath]!;
+  }
+  const normalizedSlashes = memoryPath.replace(/\\/g, '/');
+  if (Object.hasOwn(clientFiles, normalizedSlashes)) {
+    return clientFiles[normalizedSlashes]!;
+  }
+  for (const candidateBase of [basePath, clientCwd]) {
+    if (!candidateBase) continue;
+    const joined = joinCrossOsUnixKey(candidateBase, normalizedSlashes);
+    if (Object.hasOwn(clientFiles, joined)) {
+      return clientFiles[joined]!;
+    }
+    // Case-insensitive drive letter lookup on Windows (`c:/...` vs `C:/...`).
+    if (/^[A-Za-z]:\//.test(joined)) {
+      const toggled =
+        (joined[0] === joined[0]!.toUpperCase()
+          ? joined[0]!.toLowerCase()
+          : joined[0]!.toUpperCase()) + joined.slice(1);
+      if (Object.hasOwn(clientFiles, toggled)) {
+        return clientFiles[toggled]!;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveExistingHostedMemoryFile(
+  memoryPath: string,
+  dataDir: string,
+  authenticatedMachineId: string,
+  role: RegisteredMachineRole,
+  basePath: string | null,
+  clientCwd: string | undefined,
+): string | null {
+  const candidates: string[] = [];
+  if (isAbsolute(memoryPath)) {
+    candidates.push(resolve(memoryPath));
+  } else if (basePath && isAbsolute(basePath)) {
+    candidates.push(resolve(basePath, memoryPath));
+  } else if (clientCwd && isAbsolute(clientCwd)) {
+    candidates.push(resolve(clientCwd, memoryPath));
+  }
+
+  // Over HTTP RPC, referenced server files MUST strictly reside inside `<dataDir>/memories/`
+  // (never arbitrary host files outside `<dataDir>/memories/`!).
+  const memoriesRoot = resolve(dataDir, 'memories');
+  const ownMachineRoot = resolve(memoriesRoot, authenticatedMachineId);
+  const allowedRoot = role === 'full' ? memoriesRoot : ownMachineRoot;
+
+  for (const candidate of candidates) {
+    const rel = relative(allowedRoot, candidate);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+      continue;
+    }
+    let st;
+    try {
+      st = statSync(candidate);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) {
+      throw new Error(`remember() memory path is not a file: ${candidate}`);
+    }
+    return candidate;
+  }
+  return null;
+}
+
+function assertAttuneMemoryLayerReady(db: NodeSqliteDb): void {
+  const info = db.prepare('PRAGMA table_info(memories)').all();
+  const columns = new Set(info.map((r) => String(r.name)));
+  const pkColumns = info.filter((r) => Number(r.pk ?? 0) > 0).map((r) => String(r.name));
+  const ok =
+    ATTUNE_MEMORY_COLUMNS.length > 0
+    && ATTUNE_MEMORY_COLUMNS.every((col) => columns.has(col))
+    && pkColumns.length === 1
+    && pkColumns[0] === 'id';
+  if (!ok) {
+    throw new Error('Obelisk index predates the memory layer');
+  }
+}
+
+function processAttuneOp(msg: Extract<ServeWriterRequestMessage, { type: 'attune_op' }>): void {
+  let lease;
+  try {
+    lease = acquireLeaseOrThrow(5000);
+  } catch (err) {
+    sendErr(msg.id, err);
+    return;
+  }
+
+  let attuneOut: unknown = null;
+  let attuneErr: unknown = null;
+  let db: NodeSqliteDb | null = null;
+  try {
+    db = openFreshDbUnderLease();
+    const active = db;
+    assertAttuneMemoryLayerReady(active);
+    const txDb = nodeSqliteTransactionAdapter(active);
+    const runMutation = <T>(work: () => T): T =>
+      runRetryableWriteTransaction(
+        txDb,
+        work,
+        { label: 'serve-attune' },
+        { retryOnBeginBusy: true, budgetMs: 2000, retryDelayMs: 25, maxAttempts: 16 },
+      );
+
+    runMutation(() => probeAttuneMemoryLayer(active));
+
+    if (msg.op === 'remember') {
+      const rec = (msg.input && typeof msg.input === 'object' ? msg.input : {}) as {
+        path?: unknown;
+        session_id?: unknown;
+        message_start?: unknown;
+        message_end?: unknown;
+        summary?: unknown;
+        project?: unknown;
+        anchors?: unknown;
+      };
+      const memoryPath = typeof rec.path === 'string' ? rec.path.trim() : '';
+      const summary = typeof rec.summary === 'string' ? rec.summary.trim() : '';
+      if (!memoryPath || !summary) {
+        throw Object.assign(new Error('remember() requires path and summary'), { statusCode: 400 });
+      }
+      if (CJK_TEXT_RE.test(summary)) {
+        throw Object.assign(
+          new Error(
+            'remember() summary must be written in English; translate user-language terms before using the memory layer',
+          ),
+          { statusCode: 400 },
+        );
+      }
+      const normalizedAnchors = normalizeAttuneAnchors(rec.anchors);
+
+      const rawSid = typeof rec.session_id === 'string' && rec.session_id.trim() ? rec.session_id.trim() : null;
+      let resolvedSessionRow: { id?: unknown; project?: unknown; project_path?: unknown } | undefined;
+      if (rawSid) {
+        if (
+          msg.authenticatedMachineId !== init.serverMachine.machineId
+          && !rawSid.startsWith(`${msg.authenticatedMachineId}@`)
+        ) {
+          resolvedSessionRow = active
+            .prepare('SELECT id, project, project_path FROM sessions WHERE id = ?')
+            .get(`${msg.authenticatedMachineId}@${rawSid}`);
+        }
+        if (!resolvedSessionRow) {
+          resolvedSessionRow = active
+            .prepare('SELECT id, project, project_path FROM sessions WHERE id = ?')
+            .get(rawSid);
+        }
+      }
+
+      const effectiveSessionId =
+        typeof resolvedSessionRow?.id === 'string' ? resolvedSessionRow.id : rawSid;
+      const sessionProjectPath =
+        typeof resolvedSessionRow?.project_path === 'string' && resolvedSessionRow.project_path
+          ? resolvedSessionRow.project_path
+          : null;
+      const effectiveProject =
+        (typeof rec.project === 'string' && rec.project.trim() ? rec.project.trim() : null)
+        ?? (typeof resolvedSessionRow?.project === 'string' && resolvedSessionRow.project
+          ? resolvedSessionRow.project
+          : null);
+
+      const resolveMsgAnchor = (rawUuid: unknown): string | null => {
+        if (typeof rawUuid !== 'string' || !rawUuid.trim()) return null;
+        const trimmed = rawUuid.trim();
+        if (effectiveSessionId && !trimmed.startsWith(`${effectiveSessionId}:`)) {
+          const scopedCandidate = `${effectiveSessionId}:${trimmed}`;
+          const existsScoped = active
+            .prepare('SELECT 1 FROM messages WHERE session_id = ? AND uuid = ?')
+            .get(effectiveSessionId, scopedCandidate);
+          if (existsScoped) return scopedCandidate;
+        }
+        return trimmed;
+      };
+      const messageStart = resolveMsgAnchor(rec.message_start);
+      const messageEnd = resolveMsgAnchor(rec.message_end);
+
+      const bundledContent = resolveClientFileContent(
+        memoryPath,
+        sessionProjectPath,
+        msg.clientCwd,
+        msg.clientFiles,
+      );
+
+      let id = `mem-${randomUUID()}`;
+      let storedPath: string;
+      if (bundledContent !== null) {
+        storedPath = writeHostedMemoryMarkdown({
+          dataDir: init.dataDir,
+          machineId: msg.authenticatedMachineId,
+          projectSlug: effectiveProject,
+          memoryId: id,
+          content: bundledContent,
+        });
+      } else {
+        const existingHostedFile = resolveExistingHostedMemoryFile(
+          memoryPath,
+          init.dataDir,
+          msg.authenticatedMachineId,
+          msg.role,
+          sessionProjectPath,
+          msg.clientCwd,
+        );
+        if (!existingHostedFile) {
+          throw Object.assign(
+            new Error(`remember() memory file does not exist: ${memoryPath}`),
+            { statusCode: 400 },
+          );
+        }
+        storedPath = existingHostedFile;
+      }
+
+      const created_at = new Date().toISOString();
+      runMutation(() => {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            active
+              .prepare(
+                'INSERT INTO memories (id, session_id, project, message_start, message_end, path, anchors, summary, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+              )
+              .run(
+                id,
+                effectiveSessionId,
+                effectiveProject,
+                messageStart,
+                messageEnd,
+                storedPath,
+                normalizedAnchors,
+                summary,
+                created_at,
+              );
+            writeServeHeartbeatRow(active);
+            return;
+          } catch (err) {
+            const errcode = (err as { errcode?: unknown })?.errcode;
+            if (attempt < 2 && errcode === SQLITE_CONSTRAINT_PRIMARYKEY) {
+              id = `mem-${randomUUID()}`;
+              if (bundledContent !== null) {
+                storedPath = writeHostedMemoryMarkdown({
+                  dataDir: init.dataDir,
+                  machineId: msg.authenticatedMachineId,
+                  projectSlug: effectiveProject,
+                  memoryId: id,
+                  content: bundledContent,
+                });
+              }
+              continue;
+            }
+            throw err;
+          }
+        }
+      });
+
+      attuneOut = {
+        id,
+        path: storedPath,
+        project: effectiveProject,
+        anchors: normalizedAnchors,
+        created_at,
+      };
+    } else {
+      const rec = (msg.input && typeof msg.input === 'object' ? msg.input : {}) as {
+        id?: unknown;
+        reason?: unknown;
+      };
+      const targetId = typeof rec.id === 'string' ? rec.id.trim() : '';
+      const deletionReason = typeof rec.reason === 'string' ? rec.reason.trim() : '';
+      if (!targetId || !deletionReason) {
+        throw Object.assign(new Error('forget() requires id and reason'), { statusCode: 400 });
+      }
+
+      attuneOut = runMutation(() => {
+        const row = active
+          .prepare('SELECT id, path, deleted_at, deleted_reason FROM memories WHERE id = ?')
+          .get(targetId);
+        if (!row) {
+          throw Object.assign(new Error(`forget() memory not found: ${targetId}`), {
+            statusCode: 400,
+          });
+        }
+        if (msg.role === 'ingest-only') {
+          const ownPrefix = resolve(init.dataDir, 'memories', msg.authenticatedMachineId);
+          const rowPath = typeof row.path === 'string' ? resolve(row.path) : '';
+          const rel = relative(ownPrefix, rowPath);
+          if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+            throw Object.assign(
+              new Error(`forget() permission denied for ingest-only device on memory "${targetId}"`),
+              { statusCode: 403 },
+            );
+          }
+        }
+        if (row.deleted_at) {
+          return {
+            id: targetId,
+            deleted_at: row.deleted_at,
+            deleted_reason: row.deleted_reason,
+            already_deleted: true,
+          };
+        }
+        const deleted_at = new Date().toISOString();
+        active
+          .prepare('UPDATE memories SET deleted_at = ?, deleted_reason = ? WHERE id = ?')
+          .run(deleted_at, deletionReason, targetId);
+        writeServeHeartbeatRow(active);
+        return { id: targetId, deleted_at, deleted_reason: deletionReason };
+      });
+    }
+  } catch (err) {
+    attuneErr = err;
+  } finally {
+    db?.close();
+    lease.release();
+  }
+  if (attuneErr !== null) sendErr(msg.id, attuneErr);
+  else sendOk(msg.id, attuneOut);
+}
+
+function clearServeHeartbeatOnShutdown(): void {
+  if (!existsSync(init.dbPath)) return;
+  const lease = acquireWriterLease({
+    lockPath,
+    openDb: openWriterLeaseDb,
+    waitMs: 300,
+    retryDelayMs: 20,
+  });
+  if (!lease) return;
+  let db: NodeSqliteDb | null = null;
+  try {
+    db = new DatabaseSync(init.dbPath);
+    configureConnection(db, { busyTimeoutMs: 250 });
+    const active = db;
+    const txDb = nodeSqliteTransactionAdapter(active);
+    runRetryableWriteTransaction(
+      txDb,
+      () => {
+        active.prepare("DELETE FROM index_state WHERE jsonl_path = '__serve_heartbeat__'").run();
+      },
+      { label: 'serve-heartbeat-clear' },
+      { retryOnBeginBusy: true, budgetMs: 300 },
+    );
+  } catch {
+    // Best-effort cleanup on shutdown.
+  } finally {
+    db?.close();
+    lease.release();
+  }
+}
+
 function drainQueue(): void {
   if (draining) return;
   draining = true;
@@ -520,7 +968,10 @@ function drainQueue(): void {
         processLocalIndex(head);
       } else if (head.type === 'trace_import') {
         processTraceImport(head);
+      } else if (head.type === 'attune_op') {
+        processAttuneOp(head);
       } else if (head.type === 'shutdown') {
+        clearServeHeartbeatOnShutdown();
         sendOk(head.id, { closed: true });
         port!.close();
         return;

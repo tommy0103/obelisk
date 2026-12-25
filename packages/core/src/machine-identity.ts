@@ -316,3 +316,19 @@ export function rotateMachineIdentity(options: MachineIdentityOptions = {}): Mac
   writePrivateJsonAtomic(machinePath, rotated);
   return rotated;
 }
+
+/**
+ * Read `<dataDir>/machine.json` if already present on disk without creating files or
+ * spawning OS hardware-UUID subprocesses. Used by local & Desktop indexers to unfence
+ * local self-contained sessions previously stamped by `obelisk serve`.
+ */
+export function readExistingMachineStamp(
+  dataDir = resolveObeliskPaths().dataDir,
+): LocalMachineStamp | undefined {
+  const existing = readExistingMachineIdentity(join(dataDir, 'machine.json'));
+  if (!existing) return undefined;
+  return {
+    machineId: existing.machine_id,
+    machineName: existing.machine_name,
+  };
+}

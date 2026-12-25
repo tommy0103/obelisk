@@ -327,6 +327,58 @@ function readCurrentTurnIds(
   return [];
 }
 
+export type PreverifiedCasTurnOutcome =
+  | { readonly kind: 'ok'; readonly record: CasBlobRecord; readonly turn: UsfTurn }
+  | { readonly kind: 'missing'; readonly sha256: string }
+  | { readonly kind: 'error'; readonly message: string };
+
+/**
+ * Resolve, inflate (bounded by `MAX_USF_TURN_DECOMPRESSED_BYTES`), and JCS-verify
+ * all `cas_ref` entries across a batch of `SyncPushRequest`s OUTSIDE `writer.lock.sqlite`
+ * so multi-megabyte decompression and hashing never hold the SQLite write lock.
+ */
+export function preverifySyncPushCasTurns(
+  requests: readonly SyncPushRequest[],
+  blobsDir: string,
+): Map<string, PreverifiedCasTurnOutcome> {
+  const verified = new Map<string, PreverifiedCasTurnOutcome>();
+  for (const req of requests) {
+    for (const patch of req.patches) {
+      if (!patch || !Array.isArray(patch.turns)) continue;
+      for (const entry of patch.turns) {
+        if (!isCasTurnInput(entry)) continue;
+        const ref = entry.cas_ref;
+        const cacheKey = `${ref.sha256}:${ref.turn_id}`;
+        if (verified.has(cacheKey)) continue;
+        const found = hasCasBlob(blobsDir, ref.sha256);
+        if (!found) {
+          verified.set(cacheKey, { kind: 'missing', sha256: ref.sha256 });
+          continue;
+        }
+        try {
+          const compressed = readCasBlobBytes(blobsDir, ref.sha256, found.codec);
+          const turn = decodeUsfTurnPayload(compressed, found.codec);
+          const computedTurnId = computeUsfTurnId(turn, 'local');
+          if (computedTurnId !== ref.turn_id || turn.id !== ref.turn_id) {
+            verified.set(cacheKey, {
+              kind: 'error',
+              message: `CAS turn digest mismatch for "${ref.turn_id}" (computed "${computedTurnId}")`,
+            });
+            continue;
+          }
+          verified.set(cacheKey, { kind: 'ok', record: found, turn });
+        } catch (err) {
+          verified.set(cacheKey, {
+            kind: 'error',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+  }
+  return verified;
+}
+
 /**
  * Apply one `SyncPushRequest` inside the caller's active Group Commit write transaction,
  * isolating each session patch inside its own SQLite `SAVEPOINT`.
@@ -342,6 +394,7 @@ export function applySyncPushBatchInTransaction(
     readonly codec?: UsfCompressionCodec;
     readonly headsCache: SessionHeadsLru;
     readonly savepointPrefix?: string;
+    readonly preverifiedCasTurns?: ReadonlyMap<string, PreverifiedCasTurnOutcome>;
   },
 ): SyncPushResponse {
   const results: SyncPushSessionResult[] = [];
@@ -404,6 +457,20 @@ export function applySyncPushBatchInTransaction(
     for (const entry of patch.turns ?? []) {
       if (isCasTurnInput(entry)) {
         const ref = entry.cas_ref;
+        const pre = context.preverifiedCasTurns?.get(`${ref.sha256}:${ref.turn_id}`);
+        if (pre) {
+          if (pre.kind === 'missing') {
+            missingBlobs.push(pre.sha256);
+            continue;
+          }
+          if (pre.kind === 'error') {
+            casError = pre.message;
+            break;
+          }
+          casBlobs.set(pre.turn.id, pre.record);
+          resolvedPatchTurns.push(pre.turn);
+          continue;
+        }
         const found = hasCasBlob(context.blobsDir, ref.sha256);
         if (!found) {
           missingBlobs.push(ref.sha256);

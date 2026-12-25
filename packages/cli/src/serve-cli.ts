@@ -12,6 +12,7 @@ import {
   ensureServerAuthConfig,
   isValidMachineId,
   loadOrCreateMachineIdentity,
+  ObeliskServerAlreadyRunningError,
   parseQueryConcurrency,
   parseQueryTimeoutSec,
   probeActiveServerForDataDir,
@@ -83,8 +84,10 @@ function parseServeFlags(args: readonly string[]): ParsedServeFlags {
     else if (arg === '--token') explicitToken = nextVal();
     else if (arg === '--rotate-token') rotateToken = true;
     else if (arg === '--disable-remote-query') disableRemoteQuery = true;
+    else if (arg === '--enable-remote-query') disableRemoteQuery = false;
     else if (arg === '--machine-name') machineName = nextVal();
     else if (arg === '--no-local-watch') localWatch = false;
+    else if (arg === '--local-watch') localWatch = true;
     else if (arg === '--no-autostart') autostart = false;
     else if (arg === '--json') json = true;
     else if (arg === '--public') {
@@ -272,6 +275,11 @@ export async function runServeCommand(
       dataDir,
       ...(flags.explicitToken !== undefined ? { explicitToken: flags.explicitToken } : {}),
       ...(flags.rotateToken ? { rotateToken: true } : {}),
+      serverMachine: {
+        machineId: serverMachine.machine_id,
+        machineSecret: serverMachine.machine_secret,
+        machineName: serverMachine.machine_name,
+      },
       defaults: {
         default_host: normalizedHost,
         ...(requestedPort > 0 ? { default_port: requestedPort } : {}),
@@ -354,22 +362,36 @@ export async function runServeCommand(
 
   // Foreground `obelisk serve [options]`
   const flags = parseServeFlags(subArgs);
-  const server = await startObeliskServer({
-    dataDir,
-    tailscale: flags.tailscale,
-    ...(flags.host !== undefined ? { host: flags.host } : {}),
-    ...(flags.port !== undefined ? { port: flags.port } : {}),
-    ...(flags.queryConcurrency !== undefined ? { queryConcurrency: flags.queryConcurrency } : {}),
-    ...(flags.queryTimeoutSec !== undefined ? { queryTimeoutSec: flags.queryTimeoutSec } : {}),
-    ...(flags.explicitToken !== undefined ? { explicitToken: flags.explicitToken } : {}),
-    rotateToken: flags.rotateToken,
-    ...(flags.disableRemoteQuery !== undefined
-      ? { disableRemoteQuery: flags.disableRemoteQuery }
-      : {}),
-    ...(flags.machineName !== undefined ? { machineName: flags.machineName } : {}),
-    ...(flags.localWatch !== undefined ? { localWatch: flags.localWatch } : {}),
-    version,
-  });
+  let server;
+  try {
+    server = await startObeliskServer({
+      dataDir,
+      tailscale: flags.tailscale,
+      ...(flags.host !== undefined ? { host: flags.host } : {}),
+      ...(flags.port !== undefined ? { port: flags.port } : {}),
+      ...(flags.queryConcurrency !== undefined ? { queryConcurrency: flags.queryConcurrency } : {}),
+      ...(flags.queryTimeoutSec !== undefined ? { queryTimeoutSec: flags.queryTimeoutSec } : {}),
+      ...(flags.explicitToken !== undefined ? { explicitToken: flags.explicitToken } : {}),
+      rotateToken: flags.rotateToken,
+      ...(flags.disableRemoteQuery !== undefined
+        ? { disableRemoteQuery: flags.disableRemoteQuery }
+        : {}),
+      ...(flags.machineName !== undefined ? { machineName: flags.machineName } : {}),
+      ...(flags.localWatch !== undefined ? { localWatch: flags.localWatch } : {}),
+      version,
+    });
+  } catch (err) {
+    if (err instanceof ObeliskServerAlreadyRunningError) {
+      const authCfg = readServerAuthConfig(dataDir);
+      process.stdout.write(
+        `Obelisk server is already running at ${err.baseUrl} (PID ${err.lock.pid})\n`
+          + `  Active token hint: ${authCfg?.token_hint ?? 'configured'} (pass --rotate-token to mint a new token)\n`
+          + `  obelisk remote set ${err.baseUrl} --token <your-server-token>\n`,
+      );
+      return;
+    }
+    throw err;
+  }
 
   process.stdout.write(
     `Obelisk server listening at ${server.baseUrl} (foreground, PID ${process.pid})\n`

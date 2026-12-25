@@ -30,6 +30,10 @@ import {
 } from '../../../packages/core/src/provider-settings.ts';
 import type { SessionStorageMode } from '../../../packages/core/src/persist-usf.ts';
 import {
+  readExistingMachineStamp,
+  type LocalMachineStamp,
+} from '../../../packages/core/src/machine-identity.ts';
+import {
   classifyUsfSessions,
   createProviderIndexPlan,
   indexProviderPlan,
@@ -84,7 +88,11 @@ function openIndexDb({ dbPath = DEFAULT_DB_PATH, schemaPath = resolveSchemaPath(
   return db;
 }
 
-function copyPreservedDataFromDb(db: Database.Database, sourceDbPath: string): {
+function copyPreservedDataFromDb(
+  db: Database.Database,
+  sourceDbPath: string,
+  localMachineId?: string | null,
+): {
   sessions: ProviderSessionProvenance[];
   usfSessions: RetainedSession[];
   liveLocalSelfContained: RetainedSession[];
@@ -138,8 +146,8 @@ function copyPreservedDataFromDb(db: Database.Database, sourceDbPath: string): {
     if (!sessionColumns.has('id') || !sessionColumns.has('jsonl_path')) {
       throw new Error(`Preserved Obelisk sessions schema is incomplete: ${sourceDbPath}`);
     }
-    const sessions = readProviderSessionProvenance(db, 'previous_obelisk');
-    const classifiedUsf = classifyUsfSessions(db, 'previous_obelisk');
+    const sessions = readProviderSessionProvenance(db, 'previous_obelisk', { localMachineId });
+    const classifiedUsf = classifyUsfSessions(db, 'previous_obelisk', { localMachineId });
     return {
       sessions,
       usfSessions: classifiedUsf.fencedRetained,
@@ -223,6 +231,7 @@ interface BuildIndexOptions {
   providerSettings?: PersistedProviderSettings;
   providerRegistry?: ProviderRegistry;
   sessionStorageMode?: SessionStorageMode;
+  localMachine?: LocalMachineStamp;
   claudeDir?: string;
   defaultClaudeDir?: string;
   codexDir?: string;
@@ -291,6 +300,7 @@ function buildIndex({
   providerSettings,
   providerRegistry,
   sessionStorageMode = undefined,
+  localMachine = undefined,
   claudeDir = DEFAULT_CLAUDE_DIR,
   defaultClaudeDir = undefined,
   codexDir = undefined,
@@ -328,12 +338,14 @@ function buildIndex({
     const txDb = betterSqliteTransactionAdapter(db);
     let messageFtsTriggersDropped = false;
     try {
+      const effectiveLocalMachine =
+        localMachine ?? readExistingMachineStamp(path.dirname(preserveDbPath ?? dbPath));
       let priorSessions: ProviderSessionProvenance[] | undefined;
       let priorUsfSessions: RetainedSession[] | undefined;
       let priorLiveLocalSelfContained: RetainedSession[] | undefined;
       let priorIndexState: ReadonlyMap<string, StoredProviderState> | undefined;
       if (preserveDbPath && path.resolve(preserveDbPath) !== path.resolve(dbPath)) {
-        const previous = copyPreservedDataFromDb(db, preserveDbPath);
+        const previous = copyPreservedDataFromDb(db, preserveDbPath, effectiveLocalMachine?.machineId);
         priorSessions = previous.sessions;
         priorUsfSessions = previous.usfSessions;
         priorLiveLocalSelfContained = previous.liveLocalSelfContained;
@@ -454,6 +466,7 @@ function buildIndex({
         priorIndexState,
         readMode,
         sessionStorageMode: sessionStorageMode ?? resolveSessionStorageMode(providerSettings),
+        ...(effectiveLocalMachine ? { localMachine: effectiveLocalMachine } : {}),
       });
       let latestSourceMtime = providerPlan.items.reduce((latest, { unit }) => {
         const providerCursor = (unit.meta as { currentCursor?: unknown } | undefined)?.currentCursor;

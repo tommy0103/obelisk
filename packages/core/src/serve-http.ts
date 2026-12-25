@@ -10,7 +10,7 @@
 // `/v1/rpc/trace-export`, `/v1/rpc/trace-import`, and local `@parcel/watcher`
 // provider indexing yielding to Desktop `Obelisk.app`.
 
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -18,16 +18,16 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import {
   createServer,
   type IncomingMessage,
   type Server,
   type ServerResponse,
 } from 'node:http';
-import { dirname, isAbsolute, join, normalize, posix, relative, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
@@ -35,12 +35,11 @@ import {
   isValidSha256Hex,
   MAX_CLIENT_MEMORY_FILE_BYTES,
   writeCasBlobFromStream,
-  writeHostedMemoryMarkdown,
 } from './cas-blobs.ts';
 import { resolveInvokingSessionId } from './core.ts';
-import { ATTUNE_MEMORY_COLUMNS, probeAttuneMemoryLayer } from './db.ts';
 import { isDesktopAppHeartbeatFresh } from './indexer.ts';
 import {
+  isValidMachineId,
   loadOrCreateMachineIdentity,
   updateMachineName,
   type MachineIdentity,
@@ -88,11 +87,9 @@ import {
   type TraceSessionFilter,
 } from './trace-io.ts';
 import { parseTraceText } from './usf-interop.ts';
-import { nodeSqliteTransactionAdapter } from './tx.ts';
 import { preferredUsfCodec, type UsfCompressionCodec } from './usf-codec.ts';
 import type { UsfEnvelope } from './usf-model.ts';
 import { createWatchRunner, type WatchRunner } from './watch-runner.ts';
-import { runRetryableWriteTransaction } from './write-coordinator.ts';
 
 export const DEFAULT_SERVE_HOST = '127.0.0.1';
 export const DEFAULT_SERVE_PORT = 7432;
@@ -100,8 +97,6 @@ const MAX_QUERY_SCRIPT_BYTES = 256 * 1024;
 const MAX_ATTUNE_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_TRACE_IMPORT_BODY_BYTES = 64 * 1024 * 1024;
 const MAX_SMALL_JSON_BODY_BYTES = 64 * 1024;
-const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
-const CJK_TEXT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
 export interface ServerLockRecord {
   readonly pid: number;
@@ -322,334 +317,26 @@ async function readBoundedJson<T = Record<string, unknown>>(
   }
 }
 
-function openAttuneDbAt(dbPath: string): DatabaseSync {
-  if (!existsSync(dbPath)) {
-    throw new Error('Obelisk index is not initialized');
-  }
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA busy_timeout=250');
-  const info = db.prepare('PRAGMA table_info(memories)').all();
-  const columns = new Set(info.map((r) => String(r.name)));
-  const pkColumns = info.filter((r) => Number(r.pk ?? 0) > 0).map((r) => String(r.name));
-  const ok =
-    ATTUNE_MEMORY_COLUMNS.length > 0
-    && ATTUNE_MEMORY_COLUMNS.every((col) => columns.has(col))
-    && pkColumns.length === 1
-    && pkColumns[0] === 'id';
-  if (!ok) {
-    db.close();
-    throw new Error('Obelisk index predates the memory layer');
-  }
-  return db;
-}
-
-function normalizeAttuneAnchors(anchors: unknown): string | null {
-  if (anchors == null) return null;
-  let parsed = anchors;
-  if (typeof anchors === 'string') {
-    const trimmed = anchors.trim();
-    if (!trimmed) return null;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      throw new Error('remember() anchors must be a JSON array');
-    }
-  }
-  if (!Array.isArray(parsed)) throw new Error('remember() anchors must be an array');
-  for (const anchor of parsed) {
-    if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) {
-      throw new Error('remember() anchors entries must be objects');
-    }
-  }
-  return parsed.length ? JSON.stringify(parsed) : null;
-}
-
-function resolveClientFileContent(
-  memoryPath: string,
-  basePath: string | null,
-  clientCwd: string | undefined,
-  clientFiles: Readonly<Record<string, string>>,
-): string | null {
-  if (Object.hasOwn(clientFiles, memoryPath)) {
-    return clientFiles[memoryPath]!;
-  }
-  const normalizedSlashes = memoryPath.replace(/\\/g, '/');
-  if (Object.hasOwn(clientFiles, normalizedSlashes)) {
-    return clientFiles[normalizedSlashes]!;
-  }
-  for (const candidateBase of [basePath, clientCwd]) {
-    if (!candidateBase) continue;
-    const baseUnix = candidateBase.replace(/\\/g, '/');
-    const joined = normalizedSlashes.startsWith('/')
-      ? posix.normalize(normalizedSlashes)
-      : posix.resolve(baseUnix, normalizedSlashes);
-    if (Object.hasOwn(clientFiles, joined)) {
-      return clientFiles[joined]!;
-    }
-  }
-  return null;
-}
-
-function resolveExistingServerMemoryFile(
-  memoryPath: string,
-  dataDir: string,
-  authenticatedMachineId: string,
-  serverMachineId: string,
-  role: RegisteredMachineRole,
-  basePath: string | null,
-  clientCwd: string | undefined,
-): string | null {
-  const candidates: string[] = [];
-  if (isAbsolute(memoryPath)) {
-    candidates.push(normalize(memoryPath));
-  } else if (basePath && isAbsolute(basePath)) {
-    candidates.push(resolve(basePath, memoryPath));
-  } else if (clientCwd && isAbsolute(clientCwd)) {
-    candidates.push(resolve(clientCwd, memoryPath));
-  }
-
-  const memoriesRoot = resolve(dataDir, 'memories');
-  const ownMachineRoot = resolve(memoriesRoot, authenticatedMachineId);
-
-  for (const candidate of candidates) {
-    let st;
-    try {
-      st = statSync(candidate);
-    } catch {
-      continue;
-    }
-    if (!st.isFile()) {
-      throw new Error(`remember() memory path is not a file: ${candidate}`);
-    }
-    // Same-host server machine may reference its own local disk files directly.
-    if (authenticatedMachineId === serverMachineId) {
-      return candidate;
-    }
-    // Remote machines may only reference existing server-hosted files under `<dataDir>/memories/`
-    // (own machine subtree for `ingest-only`; any hosted memory subtree for `full`).
-    const allowedRoot = role === 'full' ? memoriesRoot : ownMachineRoot;
-    const rel = relative(allowedRoot, resolve(candidate));
-    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
-      return resolve(candidate);
-    }
-  }
-  return null;
-}
-
-function executeServerAttuneMutation(params: {
-  readonly dbPath: string;
-  readonly dataDir: string;
-  readonly authenticatedMachineId: string;
-  readonly serverMachineId: string;
-  readonly role: RegisteredMachineRole;
-  readonly clientCwd?: string;
-  readonly clientFiles: Readonly<Record<string, string>>;
-  readonly op: 'remember' | 'forget';
-  readonly input: unknown;
-}): unknown {
-  const db = openAttuneDbAt(params.dbPath);
-  try {
-    const txDb = nodeSqliteTransactionAdapter(db);
-    const runMutation = <T>(work: () => T): T =>
-      runRetryableWriteTransaction(
-        txDb,
-        work,
-        { label: 'serve-attune' },
-        { retryOnBeginBusy: true, budgetMs: 5000, retryDelayMs: 100, maxAttempts: 10 },
-      );
-
-    runMutation(() => probeAttuneMemoryLayer(db));
-
-    if (params.op === 'remember') {
-      const rec = (params.input && typeof params.input === 'object' ? params.input : {}) as {
-        path?: unknown;
-        session_id?: unknown;
-        message_start?: unknown;
-        message_end?: unknown;
-        summary?: unknown;
-        project?: unknown;
-        anchors?: unknown;
-      };
-      const memoryPath = typeof rec.path === 'string' ? rec.path.trim() : '';
-      const summary = typeof rec.summary === 'string' ? rec.summary.trim() : '';
-      if (!memoryPath || !summary) {
-        throw new Error('remember() requires path and summary');
-      }
-      if (CJK_TEXT_RE.test(summary)) {
-        throw new Error(
-          'remember() summary must be written in English; translate user-language terms before using the memory layer',
-        );
-      }
-      const normalizedAnchors = normalizeAttuneAnchors(rec.anchors);
-
-      // Resolve session metadata (checking `<authenticatedMachineId>@<session_id>` first for remote sessions).
-      const rawSid = typeof rec.session_id === 'string' && rec.session_id.trim() ? rec.session_id.trim() : null;
-      let resolvedSessionRow: { id?: unknown; project?: unknown; project_path?: unknown } | undefined;
-      if (rawSid) {
-        if (params.authenticatedMachineId !== params.serverMachineId && !rawSid.startsWith(`${params.authenticatedMachineId}@`)) {
-          resolvedSessionRow = db
-            .prepare('SELECT id, project, project_path FROM sessions WHERE id = ?')
-            .get(`${params.authenticatedMachineId}@${rawSid}`);
-        }
-        if (!resolvedSessionRow) {
-          resolvedSessionRow = db
-            .prepare('SELECT id, project, project_path FROM sessions WHERE id = ?')
-            .get(rawSid);
-        }
-      }
-
-      const effectiveSessionId =
-        typeof resolvedSessionRow?.id === 'string' ? resolvedSessionRow.id : rawSid;
-      const sessionProjectPath =
-        typeof resolvedSessionRow?.project_path === 'string' && resolvedSessionRow.project_path
-          ? resolvedSessionRow.project_path
-          : null;
-      const effectiveProject =
-        (typeof rec.project === 'string' && rec.project.trim() ? rec.project.trim() : null)
-        ?? (typeof resolvedSessionRow?.project === 'string' && resolvedSessionRow.project
-          ? resolvedSessionRow.project
-          : null);
-
-      const resolveMsgAnchor = (rawUuid: unknown): string | null => {
-        if (typeof rawUuid !== 'string' || !rawUuid.trim()) return null;
-        const trimmed = rawUuid.trim();
-        if (effectiveSessionId && !trimmed.startsWith(`${effectiveSessionId}:`)) {
-          const scopedCandidate = `${effectiveSessionId}:${trimmed}`;
-          const existsScoped = db
-            .prepare('SELECT 1 FROM messages WHERE session_id = ? AND uuid = ?')
-            .get(effectiveSessionId, scopedCandidate);
-          if (existsScoped) return scopedCandidate;
-        }
-        return trimmed;
-      };
-      const messageStart = resolveMsgAnchor(rec.message_start);
-      const messageEnd = resolveMsgAnchor(rec.message_end);
-
-      const bundledContent = resolveClientFileContent(
-        memoryPath,
-        sessionProjectPath,
-        params.clientCwd,
-        params.clientFiles,
-      );
-
-      let id = `mem-${randomUUID()}`;
-      let storedPath: string;
-      if (bundledContent !== null) {
-        storedPath = writeHostedMemoryMarkdown({
-          dataDir: params.dataDir,
-          machineId: params.authenticatedMachineId,
-          projectSlug: effectiveProject,
-          memoryId: id,
-          content: bundledContent,
-        });
-      } else {
-        const existingServerFile = resolveExistingServerMemoryFile(
-          memoryPath,
-          params.dataDir,
-          params.authenticatedMachineId,
-          params.serverMachineId,
-          params.role,
-          sessionProjectPath,
-          params.clientCwd,
-        );
-        if (!existingServerFile) {
-          throw new Error(`remember() memory file does not exist: ${memoryPath}`);
-        }
-        storedPath = existingServerFile;
-      }
-
-      const created_at = new Date().toISOString();
-      runMutation(() => {
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          try {
-            db.prepare(
-              'INSERT INTO memories (id, session_id, project, message_start, message_end, path, anchors, summary, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
-            ).run(
-              id,
-              effectiveSessionId,
-              effectiveProject,
-              messageStart,
-              messageEnd,
-              storedPath,
-              normalizedAnchors,
-              summary,
-              created_at,
-            );
-            return;
-          } catch (err) {
-            const errcode = (err as { errcode?: unknown })?.errcode;
-            if (attempt < 2 && errcode === SQLITE_CONSTRAINT_PRIMARYKEY) {
-              id = `mem-${randomUUID()}`;
-              if (bundledContent !== null) {
-                storedPath = writeHostedMemoryMarkdown({
-                  dataDir: params.dataDir,
-                  machineId: params.authenticatedMachineId,
-                  projectSlug: effectiveProject,
-                  memoryId: id,
-                  content: bundledContent,
-                });
-              }
-              continue;
-            }
-            throw err;
-          }
-        }
-      });
-
-      return {
-        id,
-        path: storedPath,
-        project: effectiveProject,
-        anchors: normalizedAnchors,
-        created_at,
-      };
-    }
-
-    // op === 'forget'
-    const rec = (params.input && typeof params.input === 'object' ? params.input : {}) as {
-      id?: unknown;
-      reason?: unknown;
+function waitForDrainOrClose(res: ServerResponse): Promise<boolean> {
+  if (res.destroyed || res.writableEnded) return Promise.resolve(false);
+  return new Promise<boolean>((resolveWait) => {
+    const onDrain = () => {
+      cleanup();
+      resolveWait(!res.destroyed && !res.writableEnded);
     };
-    const targetId = typeof rec.id === 'string' ? rec.id.trim() : '';
-    const deletionReason = typeof rec.reason === 'string' ? rec.reason.trim() : '';
-    if (!targetId || !deletionReason) {
-      throw new Error('forget() requires id and reason');
-    }
-
-    return runMutation(() => {
-      const row = db
-        .prepare('SELECT id, path, deleted_at, deleted_reason FROM memories WHERE id = ?')
-        .get(targetId);
-      if (!row) {
-        throw new Error(`forget() memory not found: ${targetId}`);
-      }
-      if (params.role === 'ingest-only') {
-        const ownPrefix = resolve(params.dataDir, 'memories', params.authenticatedMachineId);
-        const rowPath = typeof row.path === 'string' ? resolve(row.path) : '';
-        const rel = relative(ownPrefix, rowPath);
-        if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
-          throw new Error(`forget() permission denied for ingest-only device on memory "${targetId}"`);
-        }
-      }
-      if (row.deleted_at) {
-        return {
-          id: targetId,
-          deleted_at: row.deleted_at,
-          deleted_reason: row.deleted_reason,
-          already_deleted: true,
-        };
-      }
-      const deleted_at = new Date().toISOString();
-      db.prepare('UPDATE memories SET deleted_at = ?, deleted_reason = ? WHERE id = ?').run(
-        deleted_at,
-        deletionReason,
-        targetId,
-      );
-      return { id: targetId, deleted_at, deleted_reason: deletionReason };
-    });
-  } finally {
-    db.close();
-  }
+    const onEnd = () => {
+      cleanup();
+      resolveWait(false);
+    };
+    const cleanup = () => {
+      res.off('drain', onDrain);
+      res.off('close', onEnd);
+      res.off('error', onEnd);
+    };
+    res.once('drain', onDrain);
+    res.once('close', onEnd);
+    res.once('error', onEnd);
+  });
 }
 
 export async function startObeliskServer(
@@ -694,6 +381,11 @@ export async function startObeliskServer(
     dataDir,
     ...(options.explicitToken !== undefined ? { explicitToken: options.explicitToken } : {}),
     ...(options.rotateToken ? { rotateToken: true } : {}),
+    serverMachine: {
+      machineId: serverMachine.machine_id,
+      machineSecret: serverMachine.machine_secret,
+      machineName: serverMachine.machine_name,
+    },
     defaults: {
       default_host: normalizedHost,
       ...(requestedPort > 0 ? { default_port: requestedPort } : {}),
@@ -1105,11 +797,8 @@ export async function startObeliskServer(
         const result = await queryPool!.runAttune({
           script: body.script,
           onMutation: ({ op, input }) =>
-            executeServerAttuneMutation({
-              dbPath,
-              dataDir,
+            writer!.executeAttuneOp({
               authenticatedMachineId,
-              serverMachineId: serverMachine.machine_id,
               role,
               ...(typeof body.cwd === 'string' ? { clientCwd: body.cwd } : {}),
               clientFiles,
@@ -1155,28 +844,53 @@ export async function startObeliskServer(
       try {
         readDb.exec('PRAGMA busy_timeout=250');
         const selected = selectIndexedSessions(readDb, filter);
+
+        // Identify which selected rows are already self-contained (`usf_sessions.turns_stored = 1`)
+        // vs local external sessions so external provider discovery runs at most ONCE (`O(N)`),
+        // while self-contained sessions stream one-by-one in `O(1)` memory!
+        const selfContainedIds = new Set<string>(
+          readDb
+            .prepare('SELECT session_id FROM usf_sessions WHERE turns_stored = 1')
+            .all()
+            .map((r) => String(r.session_id)),
+        );
+        const externalRows = selected.filter((r) => !selfContainedIds.has(r.id));
+        const preloadedExternal =
+          externalRows.length > 0
+            ? new Map(
+                exportIndexedSessionsAsUsf(readDb, externalRows, {
+                  providerRegistry: registry,
+                  ...(body.allowUnavailable ? { onUnavailable: () => {} } : {}),
+                }).map((env) => [env.session.id, env]),
+              )
+            : null;
+
         setSecurityHeaders(res);
         res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
         res.statusCode = 200;
 
-        for (const sessionRow of selected) {
-          if (res.destroyed) break;
-          const envelopes = exportIndexedSessionsAsUsf(readDb, [sessionRow], {
-            providerRegistry: registry,
-            ...(body.allowUnavailable
-              ? {
-                  onUnavailable: () => {},
-                }
-              : {}),
-          });
+        outer: for (const sessionRow of selected) {
+          if (res.destroyed || res.writableEnded) break;
+          const envelopes = selfContainedIds.has(sessionRow.id)
+            ? exportIndexedSessionsAsUsf(readDb, [sessionRow], {
+                providerRegistry: registry,
+                ...(body.allowUnavailable ? { onUnavailable: () => {} } : {}),
+              })
+            : preloadedExternal?.has(sessionRow.id)
+              ? [preloadedExternal.get(sessionRow.id)!]
+              : [];
           for (const env of envelopes) {
+            if (res.destroyed || res.writableEnded) break outer;
             const line = `${JSON.stringify(env)}\n`;
             if (!res.write(line)) {
-              await new Promise<void>((resolveDrain) => res.once('drain', resolveDrain));
+              const okToContinue = await waitForDrainOrClose(res);
+              if (!okToContinue) break outer;
             }
           }
         }
-        res.end();
+        if (!res.destroyed && !res.writableEnded) {
+          res.end();
+        }
       } catch (err) {
         const e = err instanceof Error ? err : new Error(String(err));
         if (!res.headersSent) {
@@ -1244,6 +958,42 @@ export async function startObeliskServer(
           ? body.machineName.trim()
           : undefined;
 
+      const isForgedMachineId = (candidate: string | undefined): boolean => {
+        if (!candidate) return false;
+        if (
+          candidate === serverMachine.machine_id
+          && authenticatedMachineId !== serverMachine.machine_id
+        ) {
+          return true;
+        }
+        if (isValidMachineId(candidate) && candidate !== authenticatedMachineId) {
+          return true;
+        }
+        return false;
+      };
+
+      if (role === 'full') {
+        if (isForgedMachineId(overrideMachineId)) {
+          sendJson(res, 403, {
+            error: `Cannot claim another machine's machine_id "${overrideMachineId}" during trace-import`,
+            code: 'machine_id_forgery',
+          });
+          return;
+        }
+        if (!overrideMachineId) {
+          for (const env of envelopes) {
+            const envMid = env.origin?.machine_id;
+            if (isForgedMachineId(envMid)) {
+              sendJson(res, 403, {
+                error: `Cannot claim another machine's origin.machine_id "${envMid}" during trace-import`,
+                code: 'machine_id_forgery',
+              });
+              return;
+            }
+          }
+        }
+      }
+
       const prepared = envelopes.map((env) => ({
         ...env,
         origin: {
@@ -1260,10 +1010,7 @@ export async function startObeliskServer(
 
       const committed = await writer!.importTraces({
         envelopes: prepared,
-        authenticatedMachineId:
-          role === 'ingest-only'
-            ? authenticatedMachineId
-            : (overrideMachineId ?? 'imported'),
+        authenticatedMachineId,
         authenticatedMachineName: overrideMachineName ?? authenticatedMachineName,
         scopeRemote: role === 'ingest-only',
       });
@@ -1380,8 +1127,17 @@ export async function startObeliskServer(
           return root ? provider.watchTargets(root) : [];
         });
 
+      let hasParcel = false;
+      try {
+        createRequire(import.meta.url).resolve('@parcel/watcher');
+        hasParcel = true;
+      } catch {
+        hasParcel = false;
+      }
+
       watchRunner = createWatchRunner({
         watchTargets,
+        ...(!hasParcel ? { reconcileMs: 5_000 } : {}),
         canRun: () => !isDesktopAppHeartbeatFresh(dbPath),
         writeHeartbeat: () => writer?.writeHeartbeat(),
         runBatch: ({ changedPaths }) =>

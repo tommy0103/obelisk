@@ -46,6 +46,10 @@ buildNpmPackage {
     export HOME="$TMPDIR/cli-home"
     mkdir -p "$HOME"
     test "$("$out/bin/obelisk" --version)" = "$version"
+    "$out/bin/obelisk" serve --help > /dev/null
+    "$out/bin/obelisk" remote --help > /dev/null
+    test -f "$out/lib/obelisk/dist/core/src/serve-writer-worker.js"
+    test -f "$out/lib/obelisk/dist/core/src/query-worker.js"
     echo "return sql('SELECT COUNT(*) AS count FROM sessions')[0].count" > "$TMPDIR/query.mjs"
     test "$("$out/bin/obelisk" --query "$TMPDIR/query.mjs")" = 0
     "$out/bin/obelisk" trace view --export-static "$TMPDIR/viewer" --no-preload

@@ -96,6 +96,14 @@ export function renderLaunchAgentPlist(params: {
   ];
   const nodeDir = dirname(params.nodePath);
   const safePath = `${nodeDir}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
+  const envEntries: Array<readonly [string, string]> = [['PATH', safePath]];
+  for (const key of ['OBELISK_USE_XDG', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'] as const) {
+    const val = process.env[key]?.trim();
+    if (val) envEntries.push([key, val]);
+  }
+  const envXml = envEntries
+    .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
+    .join('\n');
   const argsXml = argv.map((arg) => `    <string>${escapeXml(arg)}</string>`).join('\n');
 
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -122,8 +130,7 @@ ${argsXml}
   <string>${escapeXml(errLog)}</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key>
-    <string>${escapeXml(safePath)}</string>
+${envXml}
   </dict>
 </dict>
 </plist>
@@ -150,6 +157,11 @@ export function renderSystemdUserService(params: {
     params.kind === 'serve'
       ? 'Obelisk Headless Turn Server (obelisk serve)'
       : 'Obelisk Remote Sync Watcher (obelisk remote)';
+  const envLines: string[] = [];
+  for (const key of ['OBELISK_USE_XDG', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'] as const) {
+    const val = process.env[key]?.trim();
+    if (val) envLines.push(`Environment="${key}=${escapeSystemdArg(val)}"`);
+  }
 
   return `[Unit]
 Description=${desc}
@@ -159,7 +171,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${params.dataDir}
-ExecStart=${execStart}
+${envLines.length > 0 ? `${envLines.join('\n')}\n` : ''}ExecStart=${execStart}
 Restart=always
 RestartSec=3
 
@@ -174,41 +186,100 @@ export function buildWindowsSchtasksCommand(params: {
   readonly nodePath: string;
   readonly cliEntryPath: string;
   readonly extraArgs?: readonly string[];
+  readonly vbsLauncherPath?: string;
 }): {
   readonly taskName: string;
   readonly createArgs: readonly string[];
   readonly runArgs: readonly string[];
   readonly endArgs: readonly string[];
   readonly deleteArgs: readonly string[];
+  readonly vbsContent?: string;
 } {
   const taskName = params.kind === 'serve' ? 'Obelisk\\Serve' : 'Obelisk\\Sync';
   const extra = (params.extraArgs ?? []).map((a) => (/[\s"]/.test(a) ? `"${a}"` : a)).join(' ');
-  const tr = `"${params.nodePath}" --disable-warning=ExperimentalWarning "${params.cliEntryPath}" ${daemonSubcommandForKind(params.kind)}${extra ? ` ${extra}` : ''}`;
+  const nodeCmd = `"${params.nodePath}" --disable-warning=ExperimentalWarning "${params.cliEntryPath}" ${daemonSubcommandForKind(params.kind)}${extra ? ` ${extra}` : ''}`;
+
+  if (params.vbsLauncherPath) {
+    const escapedForVbs = nodeCmd.replaceAll('"', '""');
+    const vbsContent =
+      `Set WshShell = CreateObject("WScript.Shell")\r\n`
+      + `WshShell.Run "${escapedForVbs}", 0, False\r\n`;
+    const tr = `wscript.exe //B //Nologo "${params.vbsLauncherPath}"`;
+    return {
+      taskName,
+      createArgs: ['/Create', '/F', '/SC', 'ONLOGON', '/RL', 'LIMITED', '/TN', taskName, '/TR', tr],
+      runArgs: ['/Run', '/TN', taskName],
+      endArgs: ['/End', '/TN', taskName],
+      deleteArgs: ['/Delete', '/F', '/TN', taskName],
+      vbsContent,
+    };
+  }
+
   return {
     taskName,
-    createArgs: ['/Create', '/F', '/SC', 'ONLOGON', '/RL', 'LIMITED', '/TN', taskName, '/TR', tr],
+    createArgs: ['/Create', '/F', '/SC', 'ONLOGON', '/RL', 'LIMITED', '/TN', taskName, '/TR', nodeCmd],
     runArgs: ['/Run', '/TN', taskName],
     endArgs: ['/End', '/TN', taskName],
     deleteArgs: ['/Delete', '/F', '/TN', taskName],
   };
 }
 
+function normalizeComparableOsPath(p: string): string {
+  const resolved = resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isSubpathOrSame(parentDir: string, candidatePath: string): boolean {
+  const p = normalizeComparableOsPath(parentDir);
+  const c = normalizeComparableOsPath(candidatePath);
+  if (p === c) return true;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  return p.endsWith(sep) ? c.startsWith(p) : c.startsWith(`${p}${sep}`);
+}
+
 /** @internal Exported for tests. */
-export function isIsolatedOrCustomEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
+export function isIsolatedOrCustomEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  explicitDataDir?: string,
+): boolean {
   const forced = env['OBELISK_AUTOSTART_BACKEND']?.trim();
   if (forced === 'daemon') return true;
   if (forced === 'os') return false;
 
   if (env['OBELISK_HOME']?.trim()) return true;
-  if (env['XDG_DATA_HOME']?.trim() || env['XDG_CONFIG_HOME']?.trim()) return true;
   if (env['NODE_TEST_CONTEXT']?.trim()) return true;
 
+  let osAccountHome: string;
   try {
-    const osAccountHome = resolve(userInfo().homedir);
+    osAccountHome = resolve(userInfo().homedir);
     const activeHome = resolve(env['HOME']?.trim() || env['USERPROFILE']?.trim() || homedir());
-    if (activeHome !== osAccountHome) return true;
+    if (normalizeComparableOsPath(activeHome) !== normalizeComparableOsPath(osAccountHome)) {
+      return true;
+    }
   } catch {
     return true;
+  }
+
+  // Standard XDG_CONFIG_HOME / XDG_DATA_HOME inside the user's real HOME (e.g. ~/.config, ~/.local/share)
+  // is normal on Linux desktops; only treat XDG overrides pointing OUTSIDE the user's HOME as isolated!
+  for (const xdgKey of ['XDG_DATA_HOME', 'XDG_CONFIG_HOME'] as const) {
+    const rawXdg = env[xdgKey]?.trim();
+    if (rawXdg && !isSubpathOrSame(osAccountHome, rawXdg)) {
+      return true;
+    }
+  }
+
+  if (explicitDataDir !== undefined) {
+    const defaultDotObelisk = join(osAccountHome, '.obelisk');
+    const xdgDataBase = env['XDG_DATA_HOME']?.trim() || join(osAccountHome, '.local', 'share');
+    const defaultXdgObelisk = join(xdgDataBase, 'obelisk');
+    const normExplicit = normalizeComparableOsPath(explicitDataDir);
+    if (
+      normExplicit !== normalizeComparableOsPath(defaultDotObelisk)
+      && normExplicit !== normalizeComparableOsPath(defaultXdgObelisk)
+    ) {
+      return true;
+    }
   }
 
   if (process.platform === 'linux') {
@@ -496,21 +567,39 @@ function tryInstallOsAutostart(params: {
       rmSync(unitPath, { force: true });
       return { ok: false, backend: 'daemon', servicePath: null };
     }
+    if (!checkLinuxLingerEnabled()) {
+      try {
+        const username = userInfo().username;
+        spawnSync('loginctl', ['enable-linger', username], {
+          stdio: 'ignore',
+          timeout: 2000,
+        });
+      } catch {
+        // Non-fatal: `serve start` prints a tip if linger remains disabled.
+      }
+    }
     return { ok: true, backend: 'systemd', servicePath: unitPath };
   }
 
   if (process.platform === 'win32') {
+    mkdirSync(params.dataDir, { recursive: true });
+    const vbsLauncherPath = join(params.dataDir, `autostart-${params.kind}.vbs`);
     const cmds = buildWindowsSchtasksCommand({
       kind: params.kind,
       nodePath: process.execPath,
       cliEntryPath: params.cliEntryPath,
+      vbsLauncherPath,
       ...(params.extraArgs ? { extraArgs: params.extraArgs } : {}),
     });
+    if (cmds.vbsContent) {
+      writeFileSync(vbsLauncherPath, cmds.vbsContent, { encoding: 'utf8', mode: 0o600 });
+    }
     const created = spawnSync('schtasks.exe', [...cmds.createArgs], {
       stdio: 'pipe',
       windowsHide: true,
     });
     if (created.status !== 0) {
+      rmSync(vbsLauncherPath, { force: true });
       return { ok: false, backend: 'daemon', servicePath: null };
     }
     spawnSync('schtasks.exe', [...cmds.runArgs], { stdio: 'ignore', windowsHide: true });
@@ -520,8 +609,8 @@ function tryInstallOsAutostart(params: {
   return { ok: false, backend: 'daemon', servicePath: null };
 }
 
-function uninstallOsAutostartIfPresent(kind: AutostartServiceKind): void {
-  if (isIsolatedOrCustomEnvironment()) return;
+function uninstallOsAutostartIfPresent(kind: AutostartServiceKind, dataDir: string): void {
+  if (isIsolatedOrCustomEnvironment(process.env, dataDir)) return;
 
   if (process.platform === 'darwin') {
     const plistPath = launchAgentPlistPath(kind);
@@ -553,6 +642,7 @@ function uninstallOsAutostartIfPresent(kind: AutostartServiceKind): void {
     });
     spawnSync('schtasks.exe', [...cmds.endArgs], { stdio: 'ignore', windowsHide: true });
     spawnSync('schtasks.exe', [...cmds.deleteArgs], { stdio: 'ignore', windowsHide: true });
+    rmSync(join(dataDir, `autostart-${kind}.vbs`), { force: true });
   }
 }
 
@@ -573,7 +663,7 @@ export async function stopAutostartService(params: {
   readonly dataDir?: string;
 }): Promise<void> {
   const dataDir = resolve(params.dataDir ?? resolveObeliskPaths().dataDir);
-  uninstallOsAutostartIfPresent(params.kind);
+  uninstallOsAutostartIfPresent(params.kind, dataDir);
 
   const pids = new Set<number>();
   if (params.kind === 'serve') {
@@ -610,7 +700,8 @@ export async function startAutostartService(params: {
 }): Promise<AutostartStatus> {
   const dataDir = resolve(params.dataDir ?? resolveObeliskPaths().dataDir);
   const cliEntryPath = resolve(params.cliEntryPath);
-  const useOsService = params.autostart !== false && !isIsolatedOrCustomEnvironment();
+  const useOsService =
+    params.autostart !== false && !isIsolatedOrCustomEnvironment(process.env, dataDir);
 
   await stopAutostartService({ kind: params.kind, dataDir });
 
@@ -657,6 +748,10 @@ export async function startAutostartService(params: {
       await sleep(40);
     }
     const tail = readErrLogTail('serve', dataDir);
+    if (spawnedPid !== null) {
+      await terminatePid(spawnedPid);
+      removeDaemonPidRecord('serve', spawnedPid, dataDir);
+    }
     throw new Error(
       tail
         ? `Timed out waiting for Obelisk server startup:\n${tail}`
@@ -689,7 +784,7 @@ export function getAutostartStatus(params: {
   readonly dataDir?: string;
 }): AutostartStatus {
   const dataDir = resolve(params.dataDir ?? resolveObeliskPaths().dataDir);
-  const isolated = isIsolatedOrCustomEnvironment();
+  const isolated = isIsolatedOrCustomEnvironment(process.env, dataDir);
   const pidRec = readDaemonPidRecord(params.kind, dataDir);
   const srvLock = params.kind === 'serve' ? readServerLockRecord(dataDir) : null;
 
@@ -755,6 +850,38 @@ export function ensureLazySyncDaemonAlive(params: {
   if (rec && rec.version === params.version && isPidAlive(rec.pid)) {
     return;
   }
+
+  // When an OS login service (`launchd`, `systemd`, `schtasks`) owns `sync`, never spawn an
+  // untracked duplicate detached process alongside the OS supervisor; kick the OS supervisor instead!
+  const status = getAutostartStatus({ kind: 'sync', dataDir });
+  if (status.enabled && status.backend !== 'daemon') {
+    if (status.backend === 'launchd') {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+      if (uid !== null) {
+        spawnSync('launchctl', ['kickstart', '-k', `gui/${uid}/com.obelisk.sync`], {
+          stdio: 'ignore',
+        });
+      }
+    } else if (status.backend === 'systemd') {
+      spawnSync('systemctl', ['--user', 'restart', 'obelisk-sync.service'], {
+        stdio: 'ignore',
+      });
+    } else if (status.backend === 'schtasks') {
+      if (rec && isPidAlive(rec.pid)) {
+        try {
+          process.kill(rec.pid, 'SIGTERM');
+        } catch {
+          // Ignore
+        }
+      }
+      spawnSync('schtasks.exe', ['/Run', '/TN', 'Obelisk\\Sync'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    }
+    return;
+  }
+
   if (rec && isPidAlive(rec.pid)) {
     try {
       process.kill(rec.pid, 'SIGTERM');

@@ -33,6 +33,7 @@ export interface ScriptRunner {
     readonly api: Record<string, unknown>;
     readonly script: string;
     readonly stepTimeoutMs: number;
+    readonly totalTimeoutMs: number;
   }): Promise<unknown>;
 }
 
@@ -48,12 +49,14 @@ export type QueryWorkerJobMessage =
         | string
         | readonly (string | { readonly value: string; readonly strict?: boolean })[];
       readonly stepTimeoutMs: number;
+      readonly totalTimeoutMs: number;
     }
   | {
       readonly id: number;
       readonly type: 'attune';
       readonly script: string;
       readonly stepTimeoutMs: number;
+      readonly totalTimeoutMs: number;
     };
 
 export type QueryWorkerOutboundFrame =
@@ -129,7 +132,7 @@ function createSilentConsole() {
 export function createNativeVmScriptRunner(): ScriptRunner {
   return {
     kind: 'native-vm',
-    async runScript({ api, script, stepTimeoutMs }) {
+    async runScript({ api, script, totalTimeoutMs }) {
       const sandbox = {
         ...api,
         JSON,
@@ -155,7 +158,7 @@ export function createNativeVmScriptRunner(): ScriptRunner {
       };
       const ctx = createContext(sandbox);
       return await runInNewContext(`(async()=>{${script}})()`, ctx, {
-        timeout: Math.max(50, stepTimeoutMs),
+        timeout: Math.max(50, totalTimeoutMs),
       });
     },
   };
@@ -254,10 +257,12 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
 
       let value: unknown;
       try {
+        writeStdoutFrame({ id: job.id, kind: 'step_end' });
         value = await activeRunner.runScript({
           api: instrumentedApi,
           script: job.script,
           stepTimeoutMs: job.stepTimeoutMs,
+          totalTimeoutMs: job.totalTimeoutMs,
         });
       } catch (err) {
         enrichQueryTypoHint(job.script, err);
@@ -299,10 +304,12 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
         forget: (input: unknown) => callHostAttune('forget', input),
       };
 
+      writeStdoutFrame({ id: job.id, kind: 'step_end' });
       const value = await activeRunner.runScript({
         api: attuneApi,
         script: job.script,
         stepTimeoutMs: job.stepTimeoutMs,
+        totalTimeoutMs: job.totalTimeoutMs,
       });
 
       const resultJson = serializeBoundedResult(value);

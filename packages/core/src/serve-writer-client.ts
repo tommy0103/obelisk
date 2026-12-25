@@ -9,6 +9,7 @@ import { Worker } from 'node:worker_threads';
 
 import type { LocalMachineStamp } from './machine-identity.ts';
 import type { SessionStorageMode } from './persist-usf.ts';
+import type { RegisteredMachineRole } from './server-auth.ts';
 import type {
   ServeWriterRequestMessage,
   ServeWriterResponseMessage,
@@ -121,6 +122,14 @@ export interface ServeWriterClient {
     readonly turnsWritten: number;
     readonly turnsReused: number;
   }>;
+  executeAttuneOp(params: {
+    readonly authenticatedMachineId: string;
+    readonly role: RegisteredMachineRole;
+    readonly clientCwd?: string;
+    readonly clientFiles: Readonly<Record<string, string>>;
+    readonly op: 'remember' | 'forget';
+    readonly input: unknown;
+  }): Promise<unknown>;
   close(): Promise<void>;
 }
 
@@ -258,6 +267,18 @@ export function createServeWriterClient(options: ServeWriterClientOptions): Serv
         authenticatedMachineId: params.authenticatedMachineId,
         authenticatedMachineName: params.authenticatedMachineName,
         scopeRemote: params.scopeRemote,
+      }));
+    },
+    async executeAttuneOp(params) {
+      return callWorker((id) => ({
+        id,
+        type: 'attune_op',
+        authenticatedMachineId: params.authenticatedMachineId,
+        role: params.role,
+        ...(params.clientCwd !== undefined ? { clientCwd: params.clientCwd } : {}),
+        clientFiles: params.clientFiles,
+        op: params.op,
+        input: params.input,
       }));
     },
     async close() {

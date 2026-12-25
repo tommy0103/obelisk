@@ -10,10 +10,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import type {
-  AttuneOpReplyFrame,
-  QueryWorkerJobMessage,
-  QueryWorkerOutboundFrame,
+import {
+  MAX_QUERY_RESPONSE_BYTES,
+  type AttuneOpReplyFrame,
+  type QueryWorkerJobMessage,
+  type QueryWorkerOutboundFrame,
 } from './query-worker.ts';
 
 export const DEFAULT_QUERY_CONCURRENCY = 4;
@@ -315,6 +316,15 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
         pooled.stdoutBuffer.length === 0 ? chunk : Buffer.concat([pooled.stdoutBuffer, chunk]);
       while (pooled.stdoutBuffer.length >= 4) {
         const frameLen = pooled.stdoutBuffer.readUInt32BE(0);
+        if (frameLen > MAX_QUERY_RESPONSE_BYTES + 64 * 1024) {
+          destroyWorker(
+            pooled,
+            new QueryExecutionError(
+              `Query worker frame (${frameLen} bytes) exceeded maximum IPC limit`,
+            ),
+          );
+          return;
+        }
         if (pooled.stdoutBuffer.length < 4 + frameLen) break;
         const jsonSlice = pooled.stdoutBuffer.subarray(4, 4 + frameLen).toString('utf8');
         pooled.stdoutBuffer = pooled.stdoutBuffer.subarray(4 + frameLen);
@@ -386,7 +396,16 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
       ...task.payload,
       id: task.id,
     } as QueryWorkerJobMessage;
-    worker.proc.send(msg);
+    try {
+      worker.proc.send(msg);
+    } catch (err) {
+      destroyWorker(
+        worker,
+        new QueryExecutionError(
+          `Failed to dispatch query job to child process: ${(err as Error).message}`,
+        ),
+      );
+    }
   };
 
   const scheduleNext = () => {
@@ -450,6 +469,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
         ...(cwd ? { cwd } : {}),
         ...(invocationNonce !== undefined ? { invocationNonce } : {}),
         stepTimeoutMs,
+        totalTimeoutMs,
       });
     },
     runAttune({ script, onMutation }) {
@@ -459,6 +479,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
           type: 'attune',
           script,
           stepTimeoutMs,
+          totalTimeoutMs,
         },
         onMutation,
       );
