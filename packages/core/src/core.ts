@@ -690,6 +690,7 @@ export function resolveInvokingSessionIdWithWait(
     build = () => buildIndex({
       ignoreRecentBuild: true,
       ignoreDaemonOwnership: true,
+      allowMarkerReplay: false,
       providerRegistry,
       // This freshness build is also a full-inventory pass and the CLI-only
       // user's reconciliation; verify prefixes rather than trusting

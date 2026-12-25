@@ -69,6 +69,10 @@ interface BuildIndexOptions {
   // daemon and CLI cursors in index_state stay consistent. force does NOT
   // imply this; the carve-out is always explicit (ADR 0006 amendment).
   ignoreDaemonOwnership?: boolean;
+  // When false (used by the invocation-nonce incremental recovery build while a
+  // daemon owns index writes), do not escalate a missing provider version marker
+  // into a synchronous provider-wide full replay or write pending markers.
+  allowMarkerReplay?: boolean;
   providerRegistry?: ProviderRegistry;
   sessionStorageMode?: SessionStorageMode;
   localMachine?: LocalMachineStamp;
@@ -274,7 +278,7 @@ function ensureReadableSchema(): { ready: boolean; reason?: string } {
   }
 }
 
-function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, sessionStorageMode, localMachine, changedPaths, readMode = 'normal' }: BuildIndexOptions = {}) {
+function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, allowMarkerReplay = true, providerRegistry, sessionStorageMode, localMachine, changedPaths, readMode = 'normal' }: BuildIndexOptions = {}) {
   const ownership = inspectBuildOwnership({ force, ignoreRecentBuild, ignoreDaemonOwnership });
   if (ownership.skip) return ownership;
   let lease;
@@ -332,7 +336,8 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
         throw indexAccessFailure(error);
       }
       const claudeProvider = registry.get('claude');
-      const shouldReconcileClaude = !claudeProvider?.retired
+      const shouldReconcileClaude = allowMarkerReplay
+        && !claudeProvider?.retired
         && claudeProvider?.indexVersionMarker === CLAUDE_CANONICAL_TRANSCRIPT_MARKER
         && !db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get(CLAUDE_CANONICAL_TRANSCRIPT_MARKER);
       const claudeMigration = shouldReconcileClaude
@@ -366,6 +371,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
       const effectiveLocalMachine = localMachine ?? readExistingMachineStamp(dirname(DB_PATH));
       const providerPlan = createProviderIndexPlan(db, registry, {
         force,
+        allowMarkerReplay,
         ...(changedPaths ? { changedPaths } : {}),
         readMode,
         sessionStorageMode: effectiveStorageMode,

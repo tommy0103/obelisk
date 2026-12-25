@@ -45,7 +45,7 @@ import type { TraceSessionFilter } from '../../core/src/trace-io.ts';
 import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
 import { fileURLToPath } from 'node:url';
 import { checkStaticTarget, exportStaticViewer, serveViewer, tracePreload } from './trace-view.ts';
-import { ensureLazySyncDaemonAlive } from './autostart.ts';
+import { ensureLazyServeDaemonAlive, ensureLazySyncDaemonAlive } from './autostart.ts';
 import { runDaemonServe, runServeCommand } from './serve-cli.ts';
 import { runDaemonSync, runRemoteCommand } from './remote-cli.ts';
 import {
@@ -200,7 +200,15 @@ function maybeReviveBackgroundSync(target: ResolvedRemoteTarget | null): void {
   }
 }
 
+async function maybeReviveLocalServe(): Promise<void> {
+  await ensureLazyServeDaemonAlive({
+    cliEntryPath: CLI_ENTRY_PATH,
+    version: readCliVersion(),
+  });
+}
+
 async function flushAndReviveBeforeRemoteRpc(target: ResolvedRemoteTarget): Promise<void> {
+  await maybeReviveLocalServe();
   await flushFastLaneBeforeQuery({ target });
   maybeReviveBackgroundSync(target);
 }
@@ -612,6 +620,9 @@ async function main() {
   }
   if (args[0] === 'serve') {
     try {
+      if (args[1] === 'status' || args[1] === 'revoke') {
+        await maybeReviveLocalServe();
+      }
       await runServeCommand(args.slice(1), {
         cliEntryPath: CLI_ENTRY_PATH,
         version: readCliVersion(),
@@ -625,6 +636,7 @@ async function main() {
   }
   if (args[0] === 'remote') {
     try {
+      await maybeReviveLocalServe();
       await runRemoteCommand(args.slice(1), {
         cliEntryPath: CLI_ENTRY_PATH,
         version: readCliVersion(),
@@ -642,6 +654,7 @@ async function main() {
       return;
     }
     try {
+      await maybeReviveLocalServe();
       const remoteTarget = resolveTargetOrNull();
       if (remoteTarget !== null) {
         const stats = await runRemoteSyncOnce({ target: remoteTarget, full: true });
@@ -732,6 +745,7 @@ async function main() {
           }),
         );
       } else {
+        await maybeReviveLocalServe();
         emit(searchText(textParts.join(' '), searchOpts, { invocationNonce: nonce }));
       }
     } catch (error) { fail(error); }
@@ -769,6 +783,7 @@ async function main() {
           }),
         );
       } else {
+        await maybeReviveLocalServe();
         emit(await executeQuery(script, { invocationNonce: nonceCandidates }));
       }
     } catch (error) { fail(error); }
@@ -786,6 +801,7 @@ async function main() {
         await flushAndReviveBeforeRemoteRpc(remoteTarget);
         emit(await remoteAttune({ target: remoteTarget, script, cwd: process.cwd() }));
       } else {
+        await maybeReviveLocalServe();
         emit(await executeAttune(script));
       }
     } catch (error) { fail(error); }
