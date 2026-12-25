@@ -91,10 +91,10 @@ function TokenMeter({ composition }: { composition: TraceComposition }) {
   );
 }
 
-/** A clickable line that jumps to the first item it counts. */
-function Note({ dot, onClick, children }: { dot: string; onClick: () => void; children: ReactNode }) {
+/** A clickable line that jumps to the first rolled-back item it counts. */
+function Note({ dot, title, onClick, children }: { dot: string; title: string; onClick: () => void; children: ReactNode }) {
   return (
-    <button type="button" className="ov-note" onClick={onClick}>
+    <button type="button" className="ov-note" title={title} onClick={onClick}>
       <i className={`dot ${dot}`} aria-hidden="true" />
       <span>{children}</span>
       <ChevronRight className="ov-note-chev" />
@@ -191,7 +191,7 @@ export function Overview({
 }) {
   const [chosen, setDimension] = useState<Dimension>('kind');
   const [hovered, setHovered] = useState<string | null>(null);
-  const { slices, columns, dimensions, total, usage, tools, rolledBack, firstRolledBack } = composition;
+  const { slices, columns, dimensions, total, usage, rolledBack, firstRolledBack } = composition;
   // Another profile or session may not have the dimension that was chosen.
   const dimension = dimensions[chosen] ? chosen : 'kind';
   const series = dimensions[dimension] ?? dimensions.kind;
@@ -258,18 +258,11 @@ export function Overview({
         ))}
       </dl>
 
-      {(tools.firstFailed || firstRolledBack) && (
+      {firstRolledBack && (
         <div className="ov-notes">
-          {tools.firstFailed && (
-            <Note dot="tone-err" onClick={() => tools.firstFailed && onPick(tools.firstFailed)}>
-              {tools.failed === 1 ? '1 tool call failed' : `${tools.failed} tool calls failed`}
-            </Note>
-          )}
-          {firstRolledBack && (
-            <Note dot="dot-hatched" onClick={() => onPick(firstRolledBack)}>
-              {rolledBack === 1 ? '1 item rolled back' : `${rolledBack} items rolled back`}
-            </Note>
-          )}
+          <Note dot="dot-hatched" title="Jump to first rolled-back item" onClick={() => onPick(firstRolledBack)}>
+            {rolledBack === 1 ? '1 item rolled back' : `${rolledBack} items rolled back`}
+          </Note>
         </div>
       )}
 

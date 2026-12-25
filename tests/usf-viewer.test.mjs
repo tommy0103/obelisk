@@ -370,7 +370,7 @@ test('the process summary counts steps and subagents and carries the turn durati
   assert.deepEqual(inspector.map((m) => m.process.durationMs), [8400, undefined, undefined, undefined, undefined]);
 
   const reader = metas(toThreadMessages(env.session, 'reader')).filter((m) => m.kind === 'assistant');
-  assert.deepEqual(reader[0].process, { durationMs: 8400, steps: 2, subagents: 1, workflows: 0, thoughts: 1 });
+  assert.deepEqual(reader[0].process, { durationMs: 8400, steps: 2, failed: 1, subagents: 1, workflows: 0, thoughts: 1 });
   assert.equal(reader[0].calls.c2.runs[0].name, 'Bisector', 'nested runs stay reachable from the tool-call part');
 });
 
@@ -660,10 +660,39 @@ test('Reader shows the prompt and the answer, and keeps tool output folded away 
   const html = renderTrace(richText, 'demo.usf.json', 'reader');
   assert.match(html, /Find the flaky test/);
   assert.match(html, /FINAL-ANSWER: commit abc made the test flaky\./);
-  assert.match(html, /<span>Worked for 8\.4s<\/span><span class="process-detail">2 steps, 1 subagent<\/span>/);
+  assert.match(html, /<span>Worked for 8\.4s<\/span><span class="process-detail">2 steps, 1 subagent, 1 failed<\/span>/);
   assert.doesNotMatch(html, /TOOL-OUTPUT-1/, 'tool output is inside the closed process fold');
   assert.doesNotMatch(html, /Abandoned draft answer/);
   assert.doesNotMatch(html, /lt1_/, 'Reader shows no content hashes');
+
+  // Turns without duration show failed count inline only when calls failed; Overview omits tool-call failure banners.
+  const twoTurns = envelope([
+    turn([
+      { type: 'user', id: 'u1', content: 'run' },
+      {
+        type: 'assistant', id: 'a1',
+        content: [
+          { type: 'tool_call', id: 'ok1', name: 'Bash', input: { command: 'ls' }, result: { content: 'ok' } },
+          { type: 'tool_call', id: 'err1', name: 'Bash', input: { command: 'false' }, result: { content: 'fail', error: true } },
+          { type: 'text', text: 'First done.' },
+        ],
+      },
+    ]),
+    turn([
+      { type: 'user', id: 'u2', content: 'again' },
+      {
+        type: 'assistant', id: 'a2',
+        content: [
+          { type: 'tool_call', id: 'ok2', name: 'Bash', input: { command: 'ls' }, result: { content: 'ok' } },
+          { type: 'text', text: 'Second done.' },
+        ],
+      },
+    ]),
+  ]);
+  const twoTurnsHtml = renderTrace(JSON.stringify(twoTurns), 'two.usf.json', 'reader');
+  assert.match(twoTurnsHtml, /<span>2 steps, 1 failed<\/span>/);
+  assert.match(twoTurnsHtml, /<span>1 step<\/span>/);
+  assert.doesNotMatch(twoTurnsHtml, /0 failed/);
 
   const inspector = renderTrace(richText, 'demo.usf.json', 'inspector');
   assert.match(inspector, /Abandoned draft answer/);
@@ -794,6 +823,10 @@ test('overview distinguishes transcript size from cumulative model usage across 
   assert.match(htmlMultiCached, /series-1.*series-2/s, 'multi-model bar stays per-model share');
   assert.match(htmlMultiCached, /<th scope="col">Share<\/th>/);
   assert.doesNotMatch(htmlMultiCached, /\u00b7/);
+
+  const richInspector = renderInspector(richText, 'demo.usf.json', 'local');
+  assert.doesNotMatch(richInspector, /tool calls? failed/, 'Overview leaves tool-call failures to the turn process summary');
+  assert.match(richInspector, /1 item rolled back/, 'rolled-back slices stay explained in Local overview');
 });
 
 test('the head tells machine and working directory only while they exist, and the session id only among the raw records', { timeout: 120_000 }, async () => {
