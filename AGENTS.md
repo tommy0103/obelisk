@@ -55,6 +55,7 @@ in production mode (`!` entries in [knip.jsonc](knip.jsonc), tests excluded).
 | Main process never calls `shell.openPath` | ESLint `no-restricted-properties` |
 | Renderer images never use `loading="lazy"` | `tests/renderer-virtualized-rows.test.mjs` |
 | No new synchronous IO in main-process modules, no new `v-html` | Budgets in `tests/app-source-budgets.test.mjs`; lower them when you remove a use |
+| USF Viewer corners, margins, paddings and gaps use the `--radius-*` and `--space-*` tokens, never a pixel value | `tests/usf-viewer.test.mjs` |
 | Tests make temp directories with `makeTempDir()` (realpath, removed on exit), never `os.tmpdir()` | ESLint `no-restricted-imports`/`no-restricted-properties` on `tests/**`; `tests/temp-dirs.test.mjs` |
 | Tests never read the developer's own sessions: `npm test` preloads `tests/setup-env.mjs`, and a test that spawns a process builds its environment with `isolateEnv()` | `tests/isolated-env.test.mjs` |
 | Every `app/tests/electron-*.mjs` suite runs in `test:electron:all` | `app/tests/run-electron-suites.mjs` discovers suites by name |

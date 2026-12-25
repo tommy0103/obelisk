@@ -309,6 +309,7 @@ function startIndexerService({ buildOnStart = false } = {}) {
         codexDir: paths.codexDir,
         projectsDir: paths.projectsDir,
         dbPath: paths.dbPath,
+        settingsPath: paths.settingsPath,
       });
       if (result?.deferred) {
         if (

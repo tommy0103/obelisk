@@ -1,7 +1,10 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { isValidRetiredProviders } from '../../../packages/core/src/provider-settings.ts';
+import {
+  isValidRetiredProviders,
+  isValidSessionStorageMode,
+} from '../../../packages/core/src/provider-settings.ts';
 import type { ProviderRegistry } from '../../../packages/core/src/providers/registry.ts';
 
 type PersistedSettings = Record<string, unknown> & {
@@ -31,6 +34,9 @@ export function assertValidPersistedSetting(key: string, value: unknown): void {
   if (key === 'retiredProviders' && value !== null && !isValidRetiredProviders(value)) {
     throw new Error('retiredProviders must be an array of non-empty strings');
   }
+  if (key === 'sessionStorageMode' && value !== null && !isValidSessionStorageMode(value)) {
+    throw new Error('sessionStorageMode must be "external" or "self-contained"');
+  }
 }
 
 export function setPersistedSetting(
@@ -54,6 +60,11 @@ export function setPersistedSetting(
   if (key === 'retiredProviders') {
     if (value === null) delete persisted.retiredProviders;
     else persisted.retiredProviders = value;
+    return true;
+  }
+  if (key === 'sessionStorageMode') {
+    if (value === null) delete persisted.sessionStorageMode;
+    else persisted.sessionStorageMode = value;
     return true;
   }
   const providerMatch = /^providerRoots\.(.+)$/.exec(key);

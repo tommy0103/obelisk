@@ -74,6 +74,103 @@ setting.
 `tommy0103/obelisk-skill`. The CLI itself remains daemon-free: each command
 refreshes the local index when write ownership is available, then exits.
 
+### Local session storage mode (`sessionStorageMode`)
+
+By default (`"sessionStorageMode": "external"`), local indexing stores bounded
+10,000-character rows in `obelisk.sqlite` and reads untruncated `raw()` text on
+demand from provider files on disk. Switching to `"self-contained"` stores
+lossless compressed USF turns inside `obelisk.sqlite` so sessions remain
+searchable, inspectable via `raw()`, and exportable via `obelisk trace export`
+even after raw `.jsonl` transcripts are cleaned up on disk:
+
+```bash
+# Inspect or update sessionStorageMode in ~/.obelisk/settings.json
+obelisk config session-storage-mode
+obelisk config session-storage-mode self-contained
+
+# Optional: upgrade readable historical external sessions in bulk
+obelisk --build
+```
+
+- Switching to `self-contained` applies immediately to new and newly appended
+  sessions using cursor-preserving incremental USF turn folding; while a
+  watched transcript still exists on disk, live edits and rewinds continue to
+  sync, and once the raw transcript is removed on disk, the self-contained
+  session is retained across incremental refreshes and `obelisk --build`.
+- Switching back to `external` leaves existing `self-contained` sessions intact.
+
+### Trace interoperability & standalone raw ingestion (`obelisk trace`)
+
+`obelisk trace` exports, converts, imports, and shows lossless sessions across **USF v1**
+(`.usf.json` / `.usf.jsonl`), **Harbor ATIF 1.8** (`.atif.json`),
+**Hugging Face `STS-Format`** (`.sts.jsonl`), and **standalone raw provider
+transcripts** (relocated `.jsonl` / `.json` files, multi-file session
+directories, `.jsonl.zst` / `.jsonl.zstd` compressed archives, or `-` for
+`stdin`) without altering the four-verb agent retrieval contract (`--build`,
+`--search`, `--query`, `--attune`):
+
+```bash
+# Export indexed sessions (defaults to --profile published, stripping host paths & inactive branches)
+obelisk trace export --session-id <id> --out session.atif.json
+obelisk trace export --source claude --after 2026-01-01T00:00:00Z --format sts --out traces.sts.jsonl
+obelisk trace export --all --format atif --out-dir ./atif-traces
+
+# Convert external traces or standalone raw transcripts/directories/archives without touching obelisk.sqlite
+obelisk trace convert ./trajectory.atif.json --to sts --out ./trajectory.sts.jsonl
+obelisk trace convert ./archived-rollout.jsonl.zst --to atif --out ./rollout.atif.json
+cat ./trajectory.sts.jsonl | obelisk trace convert - --to usf --profile local
+
+# Import external USF / ATIF 1.8 / HF STS or relocated raw provider transcripts/directories as self-contained sessions
+obelisk trace import ./trajectory.atif.json
+obelisk trace import ./relocated-claude-session.jsonl
+obelisk trace import ./kimi-session-dir --from kimi
+
+# Read traces in the browser: the 20 most recent indexed sessions, chosen ones, or any trace/raw transcript path
+obelisk trace view
+obelisk trace view --session-id <id>
+obelisk trace view ./trajectory.atif.json
+obelisk trace view ./relocated-claude-session.jsonl
+
+# Write the viewer and the traces to a directory for a static host
+obelisk trace view --session-id <id> --export-static ./site
+```
+
+- `export` reads `'self-contained'` sessions directly from in-DB `usf_turns` and
+  re-parses `'external'` sessions from their provider source without the
+  10,000-character hot-table truncation limit. If an `'external'` session's
+  source artifact is unavailable, export fails closed with a nonzero exit code.
+- `convert`, `import`, and `view` auto-detect USF v1, ATIF 1.8, HF STS, and all
+  13 standalone file/directory built-in providers (`claude`, `codex`, `pi`,
+  `omp`, `deepseek`, `dsbot`, `kimi`, `antigravity`, `antigravity-cli`,
+  `codexhost-antigravity`, `copilot`, `kiro`, `minimax`). Pass `--from <id>`
+  (or `--format <id>` in `trace view`) to select a specific wire-compatible
+  fork (`omp`, `dsbot`, `antigravity-cli`). Multi-session SQLite store
+  providers (`opencode`, `hermes`, `devin`, `zcode`) fail closed on standalone
+  file flags; index the store and run `obelisk trace export --source <id>`
+  instead.
+- `import` respects the desktop daemon's `__app_heartbeat__` ownership and
+  acquires `writer.lock.sqlite` before persisting imported sessions as
+  `'self-contained'` (`origin.machine_id` defaults to `'imported'` unless
+  `--machine-id` is supplied). Importing a relocated backup of an already
+  indexed local `'external'` session upgrades it in-place to `'self-contained'`
+  without creating a duplicate row. Imported sessions are immediately queryable
+  via `sql()`, `--search`, `--query`, `raw()`, and the Desktop app.
+- `view` serves the bundled viewer on `127.0.0.1` until Ctrl+C and opens the
+  browser (`--no-open` only prints the address, `--port <n>` fixes the port).
+  While it runs, any user of this computer can open the address. It takes a
+  trace file, `-` for stdin (`--format` when the format cannot be detected), or
+  the same session filters as `export`. Browsing skips sessions whose source
+  artifact is gone, with a warning; a session named by `--session-id` fails
+  closed as in `export`.
+- `view --export-static <dir>` starts no server. It writes to a new or empty
+  directory and defaults to `--profile published`, which removes machine and
+  source identity, working directories and inactive branches before anything is
+  written. Message and tool text is kept as written, so check it before
+  publishing. Open the result through a web server, not as a `file://` page.
+  `--no-preload` writes the viewer alone, without reading the index.
+- All `obelisk trace` warnings and errors are written to `stderr`, leaving
+  `stdout` empty on failure so pipeline redirects are never polluted.
+
 DeepSeek Harness history defaults to `$DSH_HOME/sessions`, or
 `~/.dsh/sessions` when `DSH_HOME` is unset or blank. Like DSH, Obelisk expands
 bare `~`, `~/` and `~\` home prefixes and resolves relative `DSH_HOME` values

@@ -20,8 +20,12 @@ import { buildIndex, ensureReadableSchema } from './indexer.ts';
 import { coreSchemaNeedsMigration } from './schema-migrations.ts';
 import {
   createConfiguredBuiltinProviderRuntime,
+  isValidSessionStorageMode,
   readPersistedProviderSettings,
+  resolveSessionStorageMode,
+  writePersistedSessionStorageMode,
 } from './provider-settings.ts';
+import { resolveObeliskPaths } from './paths.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
 import { createQueryApi, createAttuneApi } from './query.ts';
@@ -31,23 +35,98 @@ import { runRetryableWriteTransaction } from './write-coordinator.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
 import {
+  getSessionStorageMode,
   persistUsf,
   projectUsfRecords,
+  readSelfContainedMessageText,
   retractUsfSession,
   type PersistUsfOptions,
   type PersistUsfResult,
   type ProjectUsfOptions,
+  type SessionStorageMode,
 } from './persist-usf.ts';
+import {
+  detectTraceFormat,
+  fromAtif,
+  fromHfSts,
+  parseTraceText,
+  serializeTrace,
+  toAtif,
+  toHfSts,
+  toHfStsLines,
+  type AtifTrajectory,
+  type HfStsLine,
+  type ParsedExternalTraces,
+  type TraceExportOptions,
+  type TraceImportReport,
+  type UsfTraceFormat,
+} from './usf-interop.ts';
+import {
+  exportIndexedSessionsAsUsf,
+  importExternalTraceIntoDb,
+  parseTraceInputFormatFlag,
+  parseTraceInputSource,
+  runTraceExportFromDefaultDb,
+  sanitizeTraceFilenameBase,
+  selectIndexedSessions,
+  traceFileExtensionForFormat,
+  writeTextFileAtomic,
+  type IndexedSessionRow,
+  type ParsedTraceInputResult,
+  type StandaloneTraceProviderId,
+  type TraceImportDbResult,
+  type TraceInputFormat,
+  type TraceInputTarget,
+  type TraceSessionFilter,
+} from './trace-io.ts';
 
 export {
   buildIndex,
   DB_PATH,
+  detectTraceFormat,
+  exportIndexedSessionsAsUsf,
+  fromAtif,
+  fromHfSts,
+  getSessionStorageMode,
+  importExternalTraceIntoDb,
+  isValidSessionStorageMode,
+  parseTraceInputFormatFlag,
+  parseTraceInputSource,
+  parseTraceText,
   persistUsf,
   projectUsfRecords,
+  readPersistedProviderSettings,
+  readSelfContainedMessageText,
+  resolveObeliskPaths,
+  resolveSessionStorageMode,
   retractUsfSession,
+  runTraceExportFromDefaultDb,
+  sanitizeTraceFilenameBase,
+  selectIndexedSessions,
+  serializeTrace,
+  toAtif,
+  toHfSts,
+  toHfStsLines,
+  traceFileExtensionForFormat,
+  writePersistedSessionStorageMode,
+  writeTextFileAtomic,
+  type AtifTrajectory,
+  type HfStsLine,
+  type IndexedSessionRow,
+  type ParsedExternalTraces,
+  type ParsedTraceInputResult,
   type PersistUsfOptions,
   type PersistUsfResult,
   type ProjectUsfOptions,
+  type SessionStorageMode,
+  type StandaloneTraceProviderId,
+  type TraceExportOptions,
+  type TraceImportDbResult,
+  type TraceImportReport,
+  type TraceInputFormat,
+  type TraceInputTarget,
+  type TraceSessionFilter,
+  type UsfTraceFormat,
 };
 
 type SandboxApi = Record<string, unknown>;
@@ -118,7 +197,13 @@ function refreshQueryIndex(): { providerRegistry: ProviderRegistry; invocationWa
   // it is their reconciliation: there is no watcher to reconcile against.
   // It therefore verifies prefixes (strict) instead of trusting cooperative
   // append checkpoints (RFC #172).
-  reportIndexIssues(buildIndex({ providerRegistry, readMode: 'strict' }));
+  reportIndexIssues(
+    buildIndex({
+      providerRegistry,
+      readMode: 'strict',
+      sessionStorageMode: resolveSessionStorageMode(settings.settings),
+    }),
+  );
   return { providerRegistry };
 }
 

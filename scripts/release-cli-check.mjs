@@ -32,6 +32,9 @@ try {
   run('npm', ['install', '--global', '--prefix', prefix, '--ignore-scripts', tarball], { stdio: 'inherit' });
   const version = run(join(prefix, 'bin/obelisk'), ['--version']).trim();
   if (version !== manifest.version) throw new Error(`Installed version ${version} does not match ${manifest.version}`);
+  const site = join(temp, 'viewer');
+  run(join(prefix, 'bin/obelisk'), ['trace', 'view', '--export-static', site, '--no-preload']);
+  if (!readdirSync(site).includes('index.html')) throw new Error('Installed CLI is missing the trace viewer');
   console.log(`Verified ${manifest.name}@${version}: ${tarball}`);
 } finally {
   rmSync(temp, { recursive: true, force: true });

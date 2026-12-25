@@ -13,15 +13,16 @@
 // and temporary summary DB locks preserve previously observed metadata.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync, type Stats } from 'node:fs';
 import { exactStatSync, type ExactFileStats } from './exact-stat.ts';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, normalize, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
   normalizeObservedCwd, normalizeTranscriptTimestamp, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson,
+  usageFieldsOf, type UsageFields,
 } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
@@ -84,13 +85,10 @@ interface TranscriptSnapshot extends ConversationMeta {
   readonly lines: readonly string[];
 }
 
-interface Usage {
-  inputTokens: number | null;
-  outputTokens: number | null;
-}
-
-interface MessageOptions extends Partial<Usage> {
+interface MessageOptions {
   harnessKind?: HarnessKind | null;
+  model?: string | null;
+  usage?: UsageFields;
 }
 
 type SummariesReadResult =
@@ -126,14 +124,23 @@ function inside(root: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-// Antigravity reports input_tokens separately from cache_read_tokens;
-// Obelisk stores the total input tokens.
-function usageOf(step: JsonObject): Usage {
-  const input = numberOrNull(step.input_tokens);
-  return {
-    inputTokens: input === null ? null : input + (numberOrNull(step.cache_read_tokens) ?? 0),
-    outputTokens: numberOrNull(step.output_tokens),
-  };
+function nonNegNumberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+// Antigravity reports uncached input_tokens separately from cache_read_tokens;
+// Obelisk stores total input_tokens alongside cached_tokens.
+function usageOf(step: JsonObject): UsageFields {
+  const uncached = nonNegNumberOrNull(step.input_tokens);
+  const cached = nonNegNumberOrNull(step.cache_read_tokens);
+  const input = uncached === null && cached === null ? null : (uncached ?? 0) + (cached ?? 0);
+  return usageFieldsOf({
+    input,
+    cached: step.cache_read_tokens,
+    output: nonNegNumberOrNull(step.output_tokens),
+    reasoning: undefined,
+    hasThinking: false,
+  });
 }
 
 function hasMedia(step: JsonObject): boolean {
@@ -480,14 +487,14 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
     body: string | null,
     contentType: string,
     timestamp: string | null,
-    { harnessKind = null, inputTokens = null, outputTokens = null }: MessageOptions = {},
+    { harnessKind = null, model = null, usage = { input_tokens: null, output_tokens: null } }: MessageOptions = {},
   ): void => {
     const isMeta: 0 | 1 = harnessKind === null || (role === 'user' && harnessKind === 'task') ? 0 : 1;
     const message: MessageRecord = {
       kind: 'message', uuid, session_id: id, type: role, parent_uuid: parent,
       timestamp, role, text: body === null ? null : trunc(escapeNul(body)), content_type: contentType,
       is_meta: isMeta, harness_kind: harnessKind, visibility: 'visible',
-      model: null, is_sidechain: 0, agent_id: null, input_tokens: inputTokens, output_tokens: outputTokens,
+      model, is_sidechain: 0, agent_id: null, ...usage,
       cwd, skill: null, source,
     };
     out.push(message);
@@ -519,11 +526,12 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
 
     if (type === 'PLANNER_RESPONSE') {
       // Suffixes sort in the order the parts are emitted.
-      let usage: Usage = usageOf(step);
-      const takeUsage = (): Usage => {
+      let usage: UsageFields = usageOf(step);
+      const model = text(step.model) || null;
+      const takeUsage = (): MessageOptions => {
         const current = usage;
-        usage = { inputTokens: null, outputTokens: null };
-        return current;
+        usage = { input_tokens: null, output_tokens: null };
+        return { model, usage: current };
       };
       const thinking = text(step.thinking);
       if (thinking) addMessage(`${base}:1-thinking`, 'assistant', thinking, 'thinking', at, takeUsage());
@@ -572,8 +580,8 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
 
     const harnessKind = (type !== null ? HARNESS_STEPS[type] : undefined) ?? 'other';
     const body = text(step.content) ?? text(step.error);
-    const usage = type === 'CHECKPOINT' ? usageOf(step) : {};
-    addMessage(`${base}:${harnessKind}`, 'system', body, body === null ? 'unknown' : 'text', at, { harnessKind, ...usage });
+    const usage = type === 'CHECKPOINT' ? usageOf(step) : undefined;
+    addMessage(`${base}:${harnessKind}`, 'system', body, body === null ? 'unknown' : 'text', at, { harnessKind, ...(usage ? { usage } : {}) });
   }
 
   // Pin workspace even if no visible message projected.
@@ -610,6 +618,28 @@ export function createAntigravityProvider(options: ProviderOptions = {}): Provid
 
 export function createAntigravityCliProvider(options: ProviderOptions = {}): ProviderAdapter {
   return createProvider(CLI, options);
+}
+
+const ANTIGRAVITY_STEP_TYPE_RE = /^CORTEX_STEP_TYPE_[A-Z0-9_]+$|^(?:USER_INPUT|PLANNER_RESPONSE|TOOL_CALL|TOOL_RESPONSE|SYSTEM_MESSAGE|EPHEMERAL_MESSAGE|ERROR|CHECKPOINT|BROWSER_[A-Z0-9_]+|COMMAND_[A-Z0-9_]+|CODE_[A-Z0-9_]+|VIEW_[A-Z0-9_]+|SEARCH_[A-Z0-9_]+|MCP_[A-Z0-9_]+|TASK_[A-Z0-9_]+|MEMORY_[A-Z0-9_]+)$/;
+
+function isStandaloneAntigravityStepLines(lines: readonly string[]): boolean {
+  let stepCount = 0;
+  let sawKnownStep = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let obj: JsonObject | null;
+    try {
+      obj = object(JSON.parse(trimmed));
+    } catch {
+      return false;
+    }
+    if (obj === null || typeof obj.type !== 'string') return false;
+    if (!/^[A-Z][A-Z0-9_]+$/.test(obj.type)) return false;
+    if (ANTIGRAVITY_STEP_TYPE_RE.test(obj.type)) sawKnownStep = true;
+    stepCount++;
+  }
+  return stepCount > 0 && sawKnownStep;
 }
 
 function createProvider(product: Product, {
@@ -720,6 +750,144 @@ function createProvider(product: Product, {
     return units;
   }
 
+  function lookupStandaloneAntigravityMeta(
+    normFile: string,
+    conversationId: string,
+    summaryCache: Map<string, ReadonlyMap<string, ConversationMeta>>,
+    extraRoots: readonly string[] = [],
+  ): ConversationMeta {
+    const d1 = dirname(normFile);
+    const d2 = dirname(d1);
+    const d3 = dirname(d2);
+    const d4 = dirname(d3);
+    const d5 = dirname(d4);
+    const candidateRoots = [...new Set([...extraRoots, d1, d2, d3, d4, d5])];
+    for (const candidateRoot of candidateRoots) {
+      let byConv = summaryCache.get(candidateRoot);
+      if (!byConv) {
+        const dbPath = join(candidateRoot, SUMMARY_DB);
+        try {
+          const st = lstatSync(dbPath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            const res = readSummaries(candidateRoot, openDatabase);
+            byConv = res.ok ? res.summaries : new Map();
+          } else {
+            byConv = new Map();
+          }
+        } catch {
+          byConv = new Map();
+        }
+        summaryCache.set(candidateRoot, byConv);
+      }
+      const hit = byConv.get(conversationId);
+      if (hit) return hit;
+    }
+    return NO_META;
+  }
+
+  function buildStandaloneAntigravityUnit(
+    file: string,
+    summaryCache: Map<string, ReadonlyMap<string, ConversationMeta>>,
+    conversationIdHint?: string,
+    extraRoots: readonly string[] = [],
+  ): IndexUnit | null {
+    if (!file.toLowerCase().endsWith('.jsonl')) return null;
+    let stat: ExactFileStats;
+    try {
+      stat = exactStatSync(file);
+    } catch {
+      return null;
+    }
+    if (!stat.isFile()) return null;
+    let buffer: Buffer;
+    try {
+      buffer = readStablePrefix(file, stat);
+    } catch {
+      return null;
+    }
+    const validation = validateTranscriptBuffer(buffer);
+    if (!validation.ok || !isStandaloneAntigravityStepLines(validation.lines)) return null;
+
+    const normFile = normalize(file);
+    const parentBase = basename(dirname(normFile));
+    const grandParentBase = basename(dirname(dirname(normFile)));
+    const convDirName = parentBase === 'logs' && grandParentBase === '.system_generated'
+      ? basename(dirname(dirname(dirname(normFile))))
+      : undefined;
+    const conversationId = conversationIdHint
+      ?? (convDirName && convDirName.length > 0 ? convDirName : basename(normFile, '.jsonl'));
+    const convMeta = lookupStandaloneAntigravityMeta(normFile, conversationId, summaryCache, extraRoots);
+    const id = `${product.name}:${conversationId}`;
+    const cursor = cursorFor(stat, convMeta, product.cursorTag);
+    const project = projectSlugFromPath(convMeta.cwd);
+    return {
+      key: normFile,
+      sessionId: id,
+      ...(project ? { project } : {}),
+      retractSessionIds: [id],
+      meta: {
+        ...convMeta,
+        conversationId,
+        path: normFile,
+        stat,
+        digest: transcriptDigest(buffer),
+        allowGrowth: true,
+        currentCursor: cursor,
+      } satisfies TranscriptUnitMeta,
+    };
+  }
+
+  function discoverStandalone(targetPath: string): IndexUnit[] | null {
+    const resolved = normalize(targetPath);
+    let st: Stats;
+    try {
+      st = statSync(resolved);
+    } catch {
+      return null;
+    }
+    const summaryCache = new Map<string, ReadonlyMap<string, ConversationMeta>>();
+    if (st.isFile()) {
+      const unit = buildStandaloneAntigravityUnit(resolved, summaryCache);
+      return unit === null ? null : [unit];
+    }
+    if (!st.isDirectory()) return null;
+
+    // Check if target directory itself is a single Antigravity conversation dir
+    const directFile = transcriptPath(resolved, () => {});
+    if (directFile !== null) {
+      const unit = buildStandaloneAntigravityUnit(directFile, summaryCache, basename(resolved), [resolved, dirname(resolved)]);
+      if (unit !== null) return [unit];
+    }
+
+    const units: IndexUnit[] = [];
+    const stack = [resolved];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      const convTranscript = cur === resolved ? null : transcriptPath(cur, () => {});
+      if (convTranscript !== null) {
+        const unit = buildStandaloneAntigravityUnit(convTranscript, summaryCache, basename(cur), [resolved]);
+        if (unit !== null) units.push(unit);
+        continue;
+      }
+      let entries;
+      try {
+        entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const full = join(cur, entry.name);
+        if (entry.isDirectory()) stack.push(full);
+        else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
+          const unit = buildStandaloneAntigravityUnit(full, summaryCache, undefined, [resolved]);
+          if (unit !== null) units.push(unit);
+        }
+      }
+    }
+    return units.length > 0 ? units : null;
+  }
+
   function* parse(unit: IndexUnit, _cursor: Cursor): Generator<TranscriptRecord, Cursor> {
     const meta = unit.meta as TranscriptUnitMeta;
     const before = transcriptStat(meta.path);
@@ -787,6 +955,7 @@ function createProvider(product: Product, {
       { kind: 'file', path: join(configuredRoot, `${SUMMARY_DB}-wal`) },
     ],
     discover,
+    discoverStandalone,
     parse,
     raw,
   };

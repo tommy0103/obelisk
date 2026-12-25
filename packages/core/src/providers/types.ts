@@ -164,7 +164,12 @@ export interface MessageRecord {
   agent_id: string | null;
   /** Provider-normalized total input, including provider-reported cached input. */
   input_tokens: number | null;
+  /** Optional subset of `input_tokens` served from prompt cache (`0 <= cached_tokens <= input_tokens`). */
+  cached_tokens?: number | null;
+  /** Provider-normalized total generated output, including reasoning/thinking tokens. */
   output_tokens: number | null;
+  /** Optional subset of `output_tokens` spent on reasoning/thinking (`0 <= reasoning_tokens <= output_tokens`). */
+  reasoning_tokens?: number | null;
   cwd: string | null;
   skill: string | null;
   source: string;
@@ -204,7 +209,12 @@ export interface SummaryRecord {
   visibility?: MessageVisibility;
   /** Provider-normalized total input, including provider-reported cached input. */
   input_tokens?: number | null;
+  /** Optional subset of `input_tokens` served from prompt cache (`0 <= cached_tokens <= input_tokens`). */
+  cached_tokens?: number | null;
+  /** Provider-normalized total generated output, including reasoning/thinking tokens. */
   output_tokens?: number | null;
+  /** Optional subset of `output_tokens` spent on reasoning/thinking (`0 <= reasoning_tokens <= output_tokens`). */
+  reasoning_tokens?: number | null;
 }
 
 // One codex subagent. Like workflow_agent, a row can be contributed by more than
@@ -391,6 +401,12 @@ export interface ProviderAdapter extends Provider {
    * Files may be absent temporarily (for example, a checkpointed WAL).
    */
   watchHints?(unitKey: string): readonly string[];
+  /**
+   * Inspect a standalone file or directory outside configured roots and return
+   * self-contained `IndexUnit`s ready for `parse(unit, null)` when it matches
+   * this provider's wire format, or `null` when the target is not recognized.
+   */
+  discoverStandalone?(targetPath: string): IndexUnit[] | null;
   watchTargets(configuredRoot: string): WatchTarget[];
   raw(input: RawLookup): RawRecord | null;
 }

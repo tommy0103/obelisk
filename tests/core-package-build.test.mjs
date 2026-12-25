@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -76,4 +77,62 @@ test('build:core emits an importable package with its schema resource', async ()
   const watchRunnerJs = readFileSync(join(coreDist, 'watch-runner.js'), 'utf8');
   assert.equal(watchRunnerJs.includes('adaptive-watcher/src/'), false, 'compiled watch-runner.js must not leak source-tree adaptive-watcher paths');
   assert.ok(watchRunnerJs.includes('./_adaptive-watcher/index.js'), 'compiled watch-runner.js must import vendored _adaptive-watcher');
+
+  // @obelisk/core/usf-interop must have zero transitive node:* imports for browser reuse (Module 2c).
+  const usfInterop = await import('@obelisk/core/usf-interop');
+  const traceIo = await import('@obelisk/core/trace-io');
+  assert.equal(typeof traceIo.selectIndexedSessions, 'function');
+  assert.equal(typeof traceIo.exportIndexedSessionsAsUsf, 'function');
+  assert.equal(typeof traceIo.importExternalTraceIntoDb, 'function');
+  assert.equal(typeof usfInterop.toAtif, 'function');
+  assert.equal(typeof usfInterop.fromAtif, 'function');
+  assert.equal(typeof usfInterop.toHfSts, 'function');
+  assert.equal(typeof usfInterop.fromHfSts, 'function');
+  assert.equal(typeof usfInterop.detectTraceFormat, 'function');
+  assert.equal(typeof usfInterop.parseTraceText, 'function');
+  assert.equal(typeof usfInterop.serializeTrace, 'function');
+
+  const interopEntry = join(coreDist, 'usf-interop.js');
+  assert.ok(existsSync(interopEntry), 'compiled Core is missing dist/usf-interop.js');
+  const visited = new Set();
+  const nodeImports = [];
+  const importPattern = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g;
+  const walkModuleGraph = (filePath) => {
+    const resolved = resolve(filePath);
+    if (visited.has(resolved)) return;
+    visited.add(resolved);
+    const content = readFileSync(resolved, 'utf8');
+    for (const match of content.matchAll(importPattern)) {
+      const spec = match[1] ?? match[2];
+      if (!spec) continue;
+      if (spec.startsWith('node:')) {
+        nodeImports.push(`${resolved} -> ${spec}`);
+      } else if (spec.startsWith('.')) {
+        walkModuleGraph(resolve(dirname(resolved), spec));
+      }
+    }
+  };
+  walkModuleGraph(interopEntry);
+  assert.ok(visited.size >= 3, 'module graph walk must traverse usf-interop.js, usf-hash.js, and usf-model.js');
+  assert.deepEqual(nodeImports, [], 'dist/usf-interop.js transitive graph must contain zero node:* imports');
+
+  // Verify pure-JS SHA-256 directly on exact 55/56/63/64/65/119/120/128-byte UTF-8 boundaries, astral emoji, and >1MB.
+  const usfHash = await import(`${pathToFileURL(join(coreDist, 'usf-hash.js')).href}?test=${Date.now()}`);
+  for (const text of [
+    '',
+    'a'.repeat(55),
+    'b'.repeat(56),
+    'c'.repeat(63),
+    'd'.repeat(64),
+    'e'.repeat(65),
+    'f'.repeat(119),
+    'g'.repeat(120),
+    'h'.repeat(128),
+    '🚀'.repeat(14), // 56 UTF-8 bytes
+    'Obelisk USF v1 🚀 多字节 Emoji 校验 — 𝔘𝔫𝔦𝔠𝔬𝔡𝔢',
+    'x'.repeat(1_050_000),
+  ]) {
+    const expectedHex = createHash('sha256').update(text, 'utf8').digest('hex');
+    assert.equal(usfHash.sha256Hex(text), expectedHex);
+  }
 });

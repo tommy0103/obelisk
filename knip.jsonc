@@ -17,8 +17,9 @@
       "entry": ["tests/*.test.mjs", "scripts/*.mjs", "packaging/*.mjs", ".github/scripts/*.mjs"],
       "project": ["tests/**/*.{mjs,js}", "!tests/fixtures/**", "scripts/**/*.mjs", "packaging/**/*.mjs"],
       // Root tests load the app's native and renderer dependencies and the DSH
-      // runtime installed for packages/dsh-plugin.
-      "ignoreDependencies": ["better-sqlite3", "vue", "@tanstack/vue-virtual", "@deepseek-ai/.+"]
+      // runtime installed for packages/dsh-plugin, and render packages/usf-viewer
+      // with its Vite and React.
+      "ignoreDependencies": ["better-sqlite3", "vue", "@tanstack/vue-virtual", "@deepseek-ai/.+", "vite", "react-dom"]
     },
     "app": {
       // Runtime entries only: the main process, the indexer worker (started by
@@ -52,6 +53,8 @@
       // Exercised by the root DSH plugin tests, not by the plugin source.
       "ignoreDependencies": ["@deepseek-ai/.+"]
     },
-    "packages/adaptive-watcher": { "project": ["src/**/*.ts!"] }
+    "packages/adaptive-watcher": { "project": ["src/**/*.ts!"] },
+    // index.html and vite.config.ts are found by knip's Vite plugin.
+    "packages/usf-viewer": { "project": ["src/**/*.{ts,tsx}!"] }
   }
 }

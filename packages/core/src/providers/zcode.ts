@@ -46,7 +46,7 @@ import { homedir } from 'node:os';
 import { statSync } from 'node:fs';
 import { isAbsolute, join, normalize, sep } from 'node:path';
 
-import { normalizeObservedCwd, projectSlugFromPath, trunc, truncJson } from '../parsing.ts';
+import { normalizeObservedCwd, projectSlugFromPath, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
 
 import type {
@@ -574,6 +574,18 @@ function outputTokens(tokens: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+/** ZCode copies the provider's counts: `output` includes `reasoning`, as `input` includes `cache.read`. */
+function messageUsage(tokens: unknown, hasThinking: boolean): UsageFields {
+  const { cache, reasoning } = isRecord(tokens) ? tokens : {};
+  return usageFieldsOf({
+    input: totalInputTokens(tokens),
+    cached: isRecord(cache) ? cache.read : undefined,
+    output: outputTokens(tokens),
+    reasoning,
+    hasThinking,
+  });
+}
+
 /** Tool result content: state.output when completed, state.error when failed. */
 function toolResultContent(state: Record<string, unknown>): { content: string; isError: 0 | 1 } {
   const status = str(state.status);
@@ -856,8 +868,7 @@ function* parse(unit: IndexUnit, _cursor: Cursor, opener: ZcodeDatabaseOpener): 
         model,
         is_sidechain: isSubagent ? 1 : 0,
         agent_id: isSubagent ? sessionId : null,
-        input_tokens: role === 'assistant' ? totalInputTokens(data.tokens) : null,
-        output_tokens: role === 'assistant' ? outputTokens(data.tokens) : null,
+        ...(role === 'assistant' ? messageUsage(data.tokens, thinkingIndex > 0) : { input_tokens: null, output_tokens: null }),
         cwd: role === 'assistant' && isRecord(data.path) ? str((data.path as Record<string, unknown>).cwd) : null,
         skill: null,
         source: name,
