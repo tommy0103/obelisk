@@ -202,10 +202,146 @@ function withVisibility(row: DbRow): DbRow {
 // Subagent total tokens (ADR-0010): a provider-stored value wins; when the
 // provider did not store one (deepseek's incremental adapter cannot), derive
 // it from the sidechain messages' usage as a presentation-layer null-fill.
-function deriveSubagentTokens(db: SqliteDb, agentId: unknown): number | null {
+function deriveSubagentTokensFromStatement(stmt: SqliteStatement, agentId: unknown): number | null {
   // Null only means "no usage-bearing messages"; a legitimate 0 stays 0.
-  const row = db.prepare('SELECT SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) AS t, COUNT(*) AS n FROM messages WHERE agent_id=? AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)').get(agentId);
+  const row = stmt.get(agentId);
   return row && typeof row.n === 'number' && row.n > 0 && typeof row.t === 'number' ? row.t : null;
+}
+
+const SUBAGENT_TOKENS_SQL =
+  'SELECT SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) AS t, COUNT(*) AS n FROM messages WHERE agent_id=? AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)';
+
+function deriveSubagentTokens(db: SqliteDb, agentId: unknown): number | null {
+  return deriveSubagentTokensFromStatement(db.prepare(SUBAGENT_TOKENS_SQL), agentId);
+}
+
+const FTS5_USING_RE = /\busing\s+fts5\s*\(/i;
+const MESSAGES_FTS_CONTENT_OPT_RE = /^content\s*=\s*(?:'messages'|"messages"|`messages`|\[messages\]|messages)$/i;
+const MESSAGES_FTS_ROWID_OPT_RE = /^content_rowid\s*=\s*(?:'rowid'|"rowid"|`rowid`|\[rowid\]|rowid)$/i;
+const WITHOUT_ROWID_RE = /\bwithout\s+rowid\b/i;
+
+function stripSqlComments(sql: string): string {
+  let out = '';
+  for (let i = 0; i < sql.length;) {
+    const ch = sql[i]!;
+    if (ch === "'" || ch === '"' || ch === '`') {
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] === ch) {
+          if (sql[j + 1] === ch) {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += sql.slice(i, j);
+      i = j;
+    } else if (ch === '[') {
+      const end = sql.indexOf(']', i + 1);
+      const j = end === -1 ? sql.length : end + 1;
+      out += sql.slice(i, j);
+      i = j;
+    } else if (ch === '-' && sql[i + 1] === '-') {
+      const end = sql.indexOf('\n', i + 2);
+      out += ' ';
+      i = end === -1 ? sql.length : end + 1;
+    } else if (ch === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      out += ' ';
+      i = end === -1 ? sql.length : end + 2;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function hasWithoutRowidOption(strippedTableSql: string): boolean {
+  const closeParen = strippedTableSql.lastIndexOf(')');
+  return closeParen !== -1 && WITHOUT_ROWID_RE.test(strippedTableSql.slice(closeParen + 1));
+}
+
+function parseFts5TopLevelArgs(strippedFtsSql: string): string[] {
+  const match = FTS5_USING_RE.exec(strippedFtsSql);
+  if (match === null) return [];
+  const args: string[] = [];
+  let start = match.index + match[0].length;
+  let depth = 0;
+  for (let i = start; i < strippedFtsSql.length;) {
+    const ch = strippedFtsSql[i]!;
+    if (ch === "'" || ch === '"' || ch === '`') {
+      let j = i + 1;
+      while (j < strippedFtsSql.length) {
+        if (strippedFtsSql[j] === ch) {
+          if (strippedFtsSql[j + 1] === ch) {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+    } else if (ch === '[') {
+      const end = strippedFtsSql.indexOf(']', i + 1);
+      i = end === -1 ? strippedFtsSql.length : end + 1;
+    } else if (ch === '(') {
+      depth += 1;
+      i += 1;
+    } else if (ch === ')') {
+      if (depth === 0) {
+        const token = strippedFtsSql.slice(start, i).trim();
+        if (token.length > 0) args.push(token);
+        return args;
+      }
+      depth -= 1;
+      i += 1;
+    } else if (ch === ',' && depth === 0) {
+      const token = strippedFtsSql.slice(start, i).trim();
+      if (token.length > 0) args.push(token);
+      start = i + 1;
+      i += 1;
+    } else {
+      i += 1;
+    }
+  }
+  return [];
+}
+
+/**
+ * Use the integer primary-key rowid join only when `messages_fts` is proven to
+ * be an external-content FTS5 table backed by `messages(rowid)` in `main` (not
+ * shadowed in `temp`, no standalone `_content` shadow table) and `messages` is
+ * a rowid table; legacy/standalone FTS layouts fall back to `m.uuid = mf.uuid`.
+ */
+function messagesFtsJoinOn(db: SqliteDb): 'm.rowid = mf.rowid' | 'm.uuid = mf.uuid' {
+  const tempShadow = db.prepare(
+    "SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name IN ('messages', 'messages_fts') LIMIT 1",
+  ).get();
+  if (tempShadow !== undefined) return 'm.uuid = mf.uuid';
+  const rows = db.prepare(
+    "SELECT name, sql FROM main.sqlite_master WHERE type = 'table' AND name IN ('messages', 'messages_fts', 'messages_fts_content')",
+  ).all();
+  let messagesSql = '';
+  let ftsSql = '';
+  let hasContentShadow = false;
+  for (const row of rows) {
+    if (row.name === 'messages' && typeof row.sql === 'string') messagesSql = stripSqlComments(row.sql);
+    if (row.name === 'messages_fts' && typeof row.sql === 'string') ftsSql = stripSqlComments(row.sql);
+    if (row.name === 'messages_fts_content') hasContentShadow = true;
+  }
+  const ftsArgs = ftsSql.length > 0 ? parseFts5TopLevelArgs(ftsSql) : [];
+  const compatible = messagesSql.length > 0
+    && !hasContentShadow
+    && !hasWithoutRowidOption(messagesSql)
+    && ftsArgs.some(arg => MESSAGES_FTS_CONTENT_OPT_RE.test(arg))
+    && ftsArgs.some(arg => MESSAGES_FTS_ROWID_OPT_RE.test(arg));
+  return compatible ? 'm.rowid = mf.rowid' : 'm.uuid = mf.uuid';
 }
 
 function isQueryableMessage(
@@ -448,6 +584,30 @@ function createQueryApi(
     return optsOrScalar;
   };
 
+  let cachedMessagesFtsJoinOn:
+    | { mainVersion: number; tempVersion: number; joinOn: 'm.rowid = mf.rowid' | 'm.uuid = mf.uuid' }
+    | undefined;
+  let readMainSchemaVersion: SqliteStatement | undefined;
+  let readTempSchemaVersion: SqliteStatement | undefined;
+  const resolveMessagesFtsJoinOn = (): 'm.rowid = mf.rowid' | 'm.uuid = mf.uuid' => {
+    const mainVersion = (readMainSchemaVersion ??= db.prepare('PRAGMA main.schema_version')).get()?.schema_version;
+    const tempVersion = (readTempSchemaVersion ??= db.prepare('PRAGMA temp.schema_version')).get()?.schema_version;
+    if (
+      typeof mainVersion === 'number'
+      && typeof tempVersion === 'number'
+      && cachedMessagesFtsJoinOn !== undefined
+      && cachedMessagesFtsJoinOn.mainVersion === mainVersion
+      && cachedMessagesFtsJoinOn.tempVersion === tempVersion
+    ) {
+      return cachedMessagesFtsJoinOn.joinOn;
+    }
+    const joinOn = messagesFtsJoinOn(db);
+    if (typeof mainVersion === 'number' && typeof tempVersion === 'number') {
+      cachedMessagesFtsJoinOn = { mainVersion, tempVersion, joinOn };
+    }
+    return joinOn;
+  };
+
   const search = (text: string, opts: QueryOptions = {}) => {
     try {
     assertSupportedOptions('search', queryOptionNames(opts));
@@ -475,7 +635,7 @@ function createQueryApi(
     }
     let where = 'WHERE mf.text MATCH ?';
     const filterParams: any[] = [];
-    if (sessionId) { where += ' AND mf.session_id=?'; filterParams.push(sessionId); }
+    if (sessionId) { where += ' AND m.session_id=?'; filterParams.push(sessionId); }
     if (project)   { where += ' AND s.project LIKE ?'; filterParams.push(project); }
     if (projectPath) { where += ' AND s.project_path=?'; filterParams.push(projectPath); }
     if (after)     { where += ' AND m.timestamp>?';    filterParams.push(after); }
@@ -485,6 +645,7 @@ function createQueryApi(
     if (!includeMeta) where += ' AND COALESCE(m.is_meta,0)=0';
     where += ` AND ${visibilitySql('m', includeInactive)}`;
     const hitText = snippetTokens === undefined ? 'm.text' : `snippet(messages_fts, 2, '', '', '…', ${snippetTokens})`;
+    const joinOn = resolveMessagesFtsJoinOn();
     const stmt = db.prepare(`
       SELECT m.uuid,m.session_id,${hitText} AS text,
              ${snippetTokens === undefined ? 'NULL' : 'length(m.text)'} AS text_length,
@@ -493,7 +654,7 @@ function createQueryApi(
              s.id as s_id,s.title as s_title,s.project as s_project,s.started_at as s_started,
              s.source as s_source,
              rank
-      FROM messages_fts mf JOIN messages m ON m.uuid=mf.uuid LEFT JOIN sessions s ON s.id=m.session_id
+      FROM messages_fts mf CROSS JOIN messages m ON ${joinOn} LEFT JOIN sessions s ON s.id=m.session_id
       ${where} ORDER BY rank LIMIT ?`);
     const runMatch = (matchText: string): DbRow[] => stmt.all(matchText, ...filterParams, limit);
     // Honor raw FTS5 syntax when the query is valid, but never crash on ordinary
@@ -814,9 +975,17 @@ function createQueryApi(
     const { where, params } = buildWhere(opts, { sessionId: 'sa.session_id', project: 's.project', timestamp: firstMessageAt, timestampAfter: lastMessageAt, timestampBefore: firstMessageAt, branch: 's.git_branch', source: 's.source' });
     params.push(limit);
     const join = needsJoin ? 'LEFT JOIN sessions s ON s.id=sa.session_id' : '';
-    return db.prepare(`SELECT sa.* FROM subagents sa ${join} WHERE ${where} LIMIT ?`).all(...params).map((r: DbRow) => {
-      const c = db.prepare('SELECT COUNT(*) as c FROM messages WHERE agent_id=?').get(r.agent_id);
-      return { ...r, messageCount: c?.c || 0, total_tokens: r.total_tokens ?? deriveSubagentTokens(db, r.agent_id) };
+    const rows = db.prepare(`SELECT sa.* FROM subagents sa ${join} WHERE ${where} LIMIT ?`).all(...params);
+    if (rows.length === 0) return [];
+    const countByAgent = db.prepare('SELECT COUNT(*) as c FROM messages WHERE agent_id=?');
+    let tokensByAgent: SqliteStatement | undefined;
+    return rows.map((r: DbRow) => {
+      const c = countByAgent.get(r.agent_id);
+      const totalTokens = r.total_tokens ?? deriveSubagentTokensFromStatement(
+        tokensByAgent ??= db.prepare(SUBAGENT_TOKENS_SQL),
+        r.agent_id,
+      );
+      return { ...r, messageCount: c?.c || 0, total_tokens: totalTokens };
     });
   };
 
@@ -842,8 +1011,12 @@ function createQueryApi(
     if (!wf) return null;
     let result = null;
     try { result = JSON.parse(wf.result_json); } catch { /* keep the raw result nullable */ }
-    const agents = db.prepare('SELECT * FROM workflow_agents WHERE run_id=?').all(runId).map((a: DbRow) => {
-      const mc = db.prepare('SELECT COUNT(*) as c FROM messages WHERE agent_id=?').get(a.agent_id);
+    const agentRows = db.prepare('SELECT * FROM workflow_agents WHERE run_id=?').all(runId);
+    const countByAgent = agentRows.length > 0
+      ? db.prepare('SELECT COUNT(*) as c FROM messages WHERE agent_id=?')
+      : undefined;
+    const agents = agentRows.map((a: DbRow) => {
+      const mc = countByAgent!.get(a.agent_id);
       return { ...a, messageCount: mc?.c || 0 };
     });
     return { ...wf, result, agents };
@@ -919,18 +1092,23 @@ function createQueryApi(
       ORDER BY rm.timestamp DESC
       LIMIT ?
     `).all(...allParams);
-    return rows.map((r: DbRow) => {
-      const tc = db.prepare('SELECT * FROM tool_calls WHERE id=?').get(r.tool_use_id);
-      const session = db.prepare('SELECT * FROM sessions WHERE id=?').get(r.session_id);
-      const rmRow = db.prepare('SELECT * FROM messages WHERE uuid=?').get(r.message_uuid);
-      const rm = rmRow === undefined ? undefined : withVisibility(rmRow);
-      const next = rm?.timestamp ? db.prepare(`
+    if (rows.length === 0) return [];
+    const getToolCall = db.prepare('SELECT * FROM tool_calls WHERE id=?');
+    const getSession = db.prepare('SELECT * FROM sessions WHERE id=?');
+    const getMessage = db.prepare('SELECT * FROM messages WHERE uuid=?');
+    const getNextMessages = db.prepare(`
         SELECT * FROM messages
         WHERE session_id=? AND timestamp>?
           AND ${visibilitySql('messages', includeInactive)}
         ORDER BY timestamp
         LIMIT 3
-      `).all(r.session_id, rm.timestamp).map(withVisibility) : [];
+      `);
+    return rows.map((r: DbRow) => {
+      const tc = getToolCall.get(r.tool_use_id);
+      const session = getSession.get(r.session_id);
+      const rmRow = getMessage.get(r.message_uuid);
+      const rm = rmRow === undefined ? undefined : withVisibility(rmRow);
+      const next = rm?.timestamp ? getNextMessages.all(r.session_id, rm.timestamp).map(withVisibility) : [];
       return {
         toolCall: tc,
         result: withVisibility(r),
@@ -1053,7 +1231,7 @@ function createQueryApi(
       return null;
     };
 
-    const projects = db.prepare(`
+    const projectRows = db.prepare(`
       WITH names AS (
         SELECT project FROM sessions WHERE project IS NOT NULL GROUP BY project
         UNION
@@ -1089,15 +1267,17 @@ function createQueryApi(
       LEFT JOIN memory_stats ms ON ms.project = n.project
       ORDER BY COALESCE(ss.last_session_at, ms.last_memory_at) DESC
       LIMIT ?
-    `).all(projectLimit).map((row: DbRow) => {
-      const branches = db.prepare(`
+    `).all(projectLimit);
+    const branchesByProject = projectRows.length > 0 ? db.prepare(`
         SELECT git_branch
         FROM sessions
         WHERE project = ? AND git_branch IS NOT NULL AND git_branch != ''
         GROUP BY git_branch
         ORDER BY MAX(COALESCE(ended_at, started_at)) DESC
         LIMIT 5
-      `).all(row.project).map((r: DbRow) => r.git_branch);
+      `) : undefined;
+    const projects = projectRows.map((row: DbRow) => {
+      const branches = branchesByProject!.all(row.project).map((r: DbRow) => r.git_branch);
       return { ...row, recent_branches: branches };
     });
 
@@ -1419,5 +1599,5 @@ function createAttuneApi(db: SqliteDb, runMutation: <T>(work: () => T) => T = (w
   return { remember, forget };
 }
 
-export { createQueryApi, createAttuneApi };
+export { createQueryApi, createAttuneApi, messagesFtsJoinOn };
 export type { MessageQueryOptions };

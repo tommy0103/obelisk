@@ -28,7 +28,7 @@ import {
 import { resolveObeliskPaths } from './paths.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
-import { createQueryApi, createAttuneApi } from './query.ts';
+import { createQueryApi, createAttuneApi, messagesFtsJoinOn } from './query.ts';
 import type { SqliteDb } from './sqlite-types.ts';
 import { nodeSqliteTransactionAdapter } from './tx.ts';
 import { runRetryableWriteTransaction } from './write-coordinator.ts';
@@ -311,9 +311,10 @@ function resolveSingleInvocationNonce(
     .map(token => `"${token}"`)
     .join(' ');
   if (ftsQuery && indexedTables.has('messages_fts') && indexedTables.has('messages')) {
+    const joinOn = messagesFtsJoinOn(db);
     const rows = db.prepare(`
       SELECT m.session_id AS session_id, m.text AS text, m.timestamp AS timestamp
-      FROM messages_fts mf JOIN messages m ON m.uuid = mf.uuid
+      FROM messages_fts mf CROSS JOIN messages m ON ${joinOn}
       WHERE mf.text MATCH ? AND m.timestamp >= ?
     `).all(ftsQuery, cutoff);
     for (const row of rows) {
