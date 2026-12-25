@@ -48,7 +48,7 @@
     "packages/cli": { "entry": ["src/obelisk.ts!", "scripts/*.mjs"], "project": ["src/**/*.ts!"] },
     "packages/core": {
       // Worker thread / child-process entrypoints spawned by URL from serve-writer-client.ts and query-pool.ts.
-      "entry": ["src/serve-writer-worker.ts!"],
+      "entry": ["src/serve-writer-worker.ts!", "src/query-worker.ts!"],
       "project": ["src/**/*.ts!"]
     },
     "packages/dsh-plugin": {
