@@ -854,8 +854,25 @@ function createQueryApi(
     assertSupportedOptions('fileHistory', queryOptionNames(opts));
     const { limit = 200, after, before, source, includeInactive = false } = opts;
     assertNonNegativeLimit(limit, 'fileHistory() limit');
-    let where = `tc.file_path=? AND ${visibilitySql('m', includeInactive)}`;
+    let fileClause = 'tc.file_path=?';
     const params: any[] = [fp];
+    if (typeof fp === 'string' && /^[A-Za-z]:[\\/]/.test(fp)) {
+      const restBack = fp.slice(2).replace(/[\\/]+/g, '\\');
+      const restFwd = restBack.replace(/\\/g, '/');
+      const upper = fp[0]!.toUpperCase();
+      const lower = fp[0]!.toLowerCase();
+      const variants = [...new Set([
+        fp,
+        `${upper}:${restBack}`,
+        `${lower}:${restBack}`,
+        `${upper}:${restFwd}`,
+        `${lower}:${restFwd}`,
+      ])];
+      fileClause = `tc.file_path IN (${variants.map(() => '?').join(',')})`;
+      params.length = 0;
+      params.push(...variants);
+    }
+    let where = `${fileClause} AND ${visibilitySql('m', includeInactive)}`;
     if (after)  { where += ' AND m.timestamp > ?'; params.push(after); }
     if (before) { where += ' AND m.timestamp < ?'; params.push(before); }
     if (source && source !== 'all') { where += " AND COALESCE(s.source, 'claude') = ?"; params.push(source); }
