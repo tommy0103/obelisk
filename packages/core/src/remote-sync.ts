@@ -1,0 +1,841 @@
+// Copyright (C) 2026 tommy0103 and contributors.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Lightweight client sync cursor store (`<dataDir>/sync-state.sqlite` with 24h
+// hot tail turn pruning) and Dual-Lane Stateful Sync Engine:
+//   - Fast Lane (< 512 KiB): low-latency pre-query flush (1500ms budget) & live watch
+//   - Bulk Lane (>= 512 KiB): progressive 4–8 MiB turn-prefix chunking + CAS blob spill
+//   - Preserves remote history on local `.jsonl` tombstone cleanup (ADR-0019 §3)
+
+import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import {
+  CAS_COMPRESSED_TURN_SPILL_BYTES,
+  CAS_RAW_TURN_SPILL_BYTES,
+} from './cas-blobs.ts';
+import { loadOrCreateMachineIdentity } from './machine-identity.ts';
+import { withTextLimit } from './parsing.ts';
+import { resolveObeliskPaths } from './paths.ts';
+import {
+  createConfiguredBuiltinProviderRuntime,
+  readPersistedProviderSettings,
+} from './provider-settings.ts';
+import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
+import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
+import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import type { ProviderRegistry } from './providers/registry.ts';
+import type {
+  Cursor,
+  IndexedSession,
+  IndexUnit,
+  ProviderAdapter,
+  TranscriptRecord,
+} from './providers/types.ts';
+import { ensureRemoteCasBlob, remotePushSync } from './remote-client.ts';
+import type { ResolvedRemoteTarget } from './remote-config.ts';
+import {
+  computeUsfHeadId,
+  type SyncSessionPatch,
+  type SyncTurnInput,
+} from './sync-protocol.ts';
+import { configureConnection } from './tx.ts';
+import { assembleUsf } from './usf.ts';
+import {
+  canonicalizeUsfJson,
+  encodeUsfTurnPayload,
+  preferredUsfCodec,
+  type UsfCompressionCodec,
+} from './usf-codec.ts';
+import { isProviderTombstoneUnit } from './usf-incremental.ts';
+import type { UsfTurn } from './usf-model.ts';
+import { createWatchRunner, type WatchRunner } from './watch-runner.ts';
+
+export const FAST_LANE_MAX_BYTES = 512 * 1024;
+export const DEFAULT_FAST_FLUSH_BUDGET_MS = 1500;
+export const DEFAULT_BULK_CHUNK_TARGET_BYTES = 4 * 1024 * 1024;
+export const HOT_TAIL_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+const SYNC_STATE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS sync_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_cursors (
+  unit_key TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  cursor TEXT,
+  mtime REAL NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS synced_sessions (
+  session_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  unit_key TEXT NOT NULL,
+  jsonl_path TEXT,
+  head_id TEXT,
+  turn_ids_json TEXT NOT NULL,
+  hot_turns_blob BLOB,
+  hot_codec TEXT,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sync_cursors_provider ON sync_cursors(provider);
+CREATE INDEX IF NOT EXISTS idx_synced_sessions_provider ON synced_sessions(provider);
+`;
+
+export interface RemoteSyncStats {
+  readonly sessionsSynced: number;
+  readonly turnsWritten: number;
+  readonly turnsReused: number;
+  readonly chunksPushed: number;
+  readonly casBlobsUploaded: number;
+  readonly deletionsSent: number;
+  readonly budgetReached: boolean;
+}
+
+export interface RunRemoteSyncOptions {
+  readonly target: ResolvedRemoteTarget;
+  readonly dataDir?: string;
+  readonly settingsPath?: string;
+  readonly homeDir?: string;
+  readonly providerRegistry?: ProviderRegistry;
+  readonly changedPaths?: readonly string[];
+  readonly full?: boolean;
+  readonly lane?: 'all' | 'fast-only';
+  readonly budgetMs?: number;
+  readonly signal?: AbortSignal;
+  readonly fastLaneMaxBytes?: number;
+  readonly bulkChunkTargetBytes?: number;
+  readonly casRawTurnSpillBytes?: number;
+  readonly casCompressedTurnSpillBytes?: number;
+}
+
+function openSyncStateDb(
+  dataDir: string,
+  remoteUrl: string,
+  machineId: string,
+  nowMs = Date.now(),
+): DatabaseSync {
+  const syncDbPath = join(dataDir, 'sync-state.sqlite');
+  mkdirSync(dirname(syncDbPath), { recursive: true });
+  const db = new DatabaseSync(syncDbPath);
+  configureConnection(db, { busyTimeoutMs: 1000 });
+  db.exec(SYNC_STATE_SCHEMA);
+
+  const prevUrl = db.prepare("SELECT value FROM sync_meta WHERE key = 'remote_url'").get()?.value;
+  const prevMachine = db.prepare("SELECT value FROM sync_meta WHERE key = 'machine_id'").get()?.value;
+  if (
+    (typeof prevUrl === 'string' && prevUrl !== remoteUrl)
+    || (typeof prevMachine === 'string' && prevMachine !== machineId)
+  ) {
+    db.exec('DELETE FROM sync_cursors; DELETE FROM synced_sessions;');
+  }
+  db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('remote_url', ?)").run(remoteUrl);
+  db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('machine_id', ?)").run(machineId);
+
+  // Prune hot tail turn snapshots older than 24h while keeping head_id + turn_ids_json!
+  db.prepare(
+    'UPDATE synced_sessions SET hot_turns_blob = NULL, hot_codec = NULL WHERE hot_turns_blob IS NOT NULL AND updated_at < ?',
+  ).run(nowMs - HOT_TAIL_RETENTION_MS);
+
+  return db;
+}
+
+export function readSyncStateSummary(dataDir = resolveObeliskPaths().dataDir): {
+  readonly trackedSessions: number;
+  readonly trackedCursors: number;
+  readonly lastSyncedAt: number | null;
+} {
+  const syncDbPath = join(dataDir, 'sync-state.sqlite');
+  try {
+    const db = new DatabaseSync(syncDbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout=250');
+      const sCount = Number(db.prepare('SELECT COUNT(*) AS c FROM synced_sessions').get()?.c ?? 0);
+      const cCount = Number(db.prepare('SELECT COUNT(*) AS c FROM sync_cursors').get()?.c ?? 0);
+      const maxTs = db.prepare('SELECT MAX(updated_at) AS m FROM synced_sessions').get()?.m;
+      return {
+        trackedSessions: sCount,
+        trackedCursors: cCount,
+        lastSyncedAt: typeof maxTs === 'number' ? maxTs : null,
+      };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return { trackedSessions: 0, trackedCursors: 0, lastSyncedAt: null };
+  }
+}
+
+function drainUnitRecordsFull(
+  provider: ProviderAdapter,
+  unit: IndexUnit,
+): { readonly records: TranscriptRecord[]; readonly cursor: Cursor } {
+  return withTextLimit(Infinity, () => {
+    const gen = provider.parse(unit, null);
+    const records: TranscriptRecord[] = [];
+    let step: IteratorResult<TranscriptRecord, Cursor> | undefined;
+    try {
+      step = gen.next();
+      while (!step.done) {
+        records.push(step.value);
+        step = gen.next();
+      }
+    } finally {
+      if (step && !step.done) {
+        try {
+          gen.return?.(undefined as unknown as Cursor);
+        } catch {
+          // Preserve primary exception.
+        }
+      }
+    }
+    return { records, cursor: step.value };
+  });
+}
+
+function parseCursorMtime(cursor: Cursor): number {
+  if (typeof cursor !== 'string') return 0;
+  const first = Number(cursor.split(':')[0]);
+  return Number.isFinite(first) ? first : 0;
+}
+
+interface PreparedTurnWireItem {
+  readonly turnId: string;
+  readonly wireInput: SyncTurnInput;
+  readonly wireJsonBytes: number;
+  readonly casUploaded: boolean;
+}
+
+async function prepareTurnForWire(params: {
+  readonly turn: UsfTurn;
+  readonly codec: UsfCompressionCodec;
+  readonly target: ResolvedRemoteTarget;
+  readonly dataDir: string;
+  readonly rawSpillBytes: number;
+  readonly compressedSpillBytes: number;
+  readonly signal?: AbortSignal;
+}): Promise<PreparedTurnWireItem> {
+  const jcsText = canonicalizeUsfJson(params.turn);
+  const rawBytes = Buffer.byteLength(jcsText, 'utf8');
+  let compressed: Buffer | null = null;
+  const getCompressed = (): Buffer => {
+    if (compressed === null) {
+      compressed = encodeUsfTurnPayload(params.turn, params.codec);
+    }
+    return compressed;
+  };
+
+  const needsCas =
+    rawBytes > params.rawSpillBytes
+    || (rawBytes > Math.floor(params.compressedSpillBytes / 2)
+      && getCompressed().byteLength > params.compressedSpillBytes);
+
+  if (needsCas) {
+    const comp = getCompressed();
+    const sha256 = createHash('sha256').update(comp).digest('hex');
+    const up = await ensureRemoteCasBlob({
+      target: params.target,
+      dataDir: params.dataDir,
+      sha256,
+      codec: params.codec,
+      payload: comp,
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    const wireInput: SyncTurnInput = {
+      cas_ref: {
+        turn_id: params.turn.id,
+        sha256,
+        codec: params.codec,
+        bytes: comp.byteLength,
+      },
+    };
+    return {
+      turnId: params.turn.id,
+      wireInput,
+      wireJsonBytes: 180,
+      casUploaded: up.uploaded,
+    };
+  }
+
+  return {
+    turnId: params.turn.id,
+    wireInput: params.turn,
+    wireJsonBytes: rawBytes,
+    casUploaded: false,
+  };
+}
+
+export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<RemoteSyncStats> {
+  const paths = resolveObeliskPaths();
+  const dataDir = options.dataDir ?? paths.dataDir;
+  const settingsPath = options.settingsPath ?? join(dataDir, 'settings.json');
+  const homeDir = options.homeDir ?? homedir();
+  const lane = options.lane ?? 'all';
+  const full = options.full === true;
+  const fastLaneMaxBytes = options.fastLaneMaxBytes ?? FAST_LANE_MAX_BYTES;
+  const bulkChunkTargetBytes = options.bulkChunkTargetBytes ?? DEFAULT_BULK_CHUNK_TARGET_BYTES;
+  const casRawSpill = options.casRawTurnSpillBytes ?? CAS_RAW_TURN_SPILL_BYTES;
+  const casCompSpill = options.casCompressedTurnSpillBytes ?? CAS_COMPRESSED_TURN_SPILL_BYTES;
+  const deadline =
+    options.budgetMs !== undefined ? Date.now() + Math.max(50, options.budgetMs) : Infinity;
+
+  const identity = loadOrCreateMachineIdentity({ dataDir });
+  const codec = preferredUsfCodec();
+
+  let registry = options.providerRegistry;
+  if (!registry) {
+    const settingsRead = readPersistedProviderSettings(settingsPath);
+    registry = createConfiguredBuiltinProviderRuntime(
+      settingsRead.ok ? settingsRead.settings : {},
+      {
+        homeDir,
+        openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+        openHermesStore: openHermesStoreWithNodeSqlite,
+        openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+      },
+    ).registry;
+  }
+
+  const syncDb = openSyncStateDb(dataDir, options.target.url, identity.machine_id);
+  let sessionsSynced = 0;
+  let turnsWritten = 0;
+  let turnsReused = 0;
+  let chunksPushed = 0;
+  let casBlobsUploaded = 0;
+  let deletionsSent = 0;
+  let budgetReached = false;
+
+  try {
+    const readCursorStmt = syncDb.prepare('SELECT cursor FROM sync_cursors WHERE unit_key = ?');
+    const upsertCursorStmt = syncDb.prepare(
+      'INSERT OR REPLACE INTO sync_cursors (unit_key, provider, session_id, cursor, mtime, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const deleteCursorStmt = syncDb.prepare('DELETE FROM sync_cursors WHERE unit_key = ?');
+    const readSyncedSessionStmt = syncDb.prepare(
+      'SELECT session_id, head_id, turn_ids_json, jsonl_path FROM synced_sessions WHERE session_id = ?',
+    );
+    const upsertSyncedSessionStmt = syncDb.prepare(`
+      INSERT OR REPLACE INTO synced_sessions (
+        session_id, provider, unit_key, jsonl_path, head_id, turn_ids_json, hot_turns_blob, hot_codec, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const deleteSyncedSessionStmt = syncDb.prepare('DELETE FROM synced_sessions WHERE session_id = ?');
+    const listProviderSessionsStmt = syncDb.prepare(
+      'SELECT session_id, jsonl_path, unit_key FROM synced_sessions WHERE provider = ?',
+    );
+
+    const readStoredCursor = (key: string): Cursor => {
+      const row = readCursorStmt.get(key);
+      return typeof row?.cursor === 'string' ? row.cursor : null;
+    };
+
+    interface DiscoveredSessionWork {
+      readonly provider: ProviderAdapter;
+      readonly sessionId: string;
+      readonly units: IndexUnit[];
+      readonly newestHint: number;
+    }
+
+    const workBySession = new Map<string, DiscoveredSessionWork>();
+    const explicitDeletions = new Set<string>();
+
+    for (const provider of registry.list()) {
+      if (provider.retired) continue;
+      const indexedSessions: IndexedSession[] = listProviderSessionsStmt
+        .all(provider.name)
+        .map((r) => ({
+          sessionId: String(r.session_id),
+          jsonlPath:
+            typeof r.jsonl_path === 'string' && r.jsonl_path
+              ? r.jsonl_path
+              : String(r.unit_key),
+        }));
+
+      let units: IndexUnit[];
+      try {
+        units = provider.discover({
+          force: full,
+          readMode: 'normal',
+          snapshotRequired: full,
+          lastCursor: full ? () => null : (key) => readStoredCursor(key),
+          previousCursor: (key) => readStoredCursor(key),
+          ...(full || !options.changedPaths
+            ? {}
+            : { changedPaths: [...options.changedPaths] }),
+          indexedSessions: () => indexedSessions,
+        });
+      } catch {
+        continue;
+      }
+
+      for (const unit of units) {
+        if (isProviderTombstoneUnit(unit)) {
+          // ADR-0019 §3: local transcript file deletion/expiry cleans up local cursor only
+          // and NEVER deletes the session from the remote central store!
+          deleteCursorStmt.run(unit.key);
+          continue;
+        }
+
+        // Non-tombstone explicit provider retractions (e.g. guardian retraction / alias supersede).
+        for (const retId of unit.retractSessionIds ?? []) {
+          if (retId && retId !== unit.sessionId) {
+            explicitDeletions.add(retId);
+          }
+        }
+
+        if (!unit.sessionId) {
+          // Observation-only unit: advance cursor immediately.
+          const { cursor } = drainUnitRecordsFull(provider, unit);
+          upsertCursorStmt.run(
+            unit.key,
+            provider.name,
+            '',
+            cursor,
+            parseCursorMtime(cursor),
+            Date.now(),
+          );
+          continue;
+        }
+
+        const mapKey = `${provider.name}\0${unit.sessionId}`;
+        const existing = workBySession.get(mapKey);
+        if (existing) {
+          existing.units.push(unit);
+        } else {
+          workBySession.set(mapKey, {
+            provider,
+            sessionId: unit.sessionId,
+            units: [unit],
+            newestHint: workBySession.size,
+          });
+        }
+      }
+    }
+
+    // For Claude multi-file sessions (main + subagents + workflows), include all sibling units of the modified session.
+    for (const work of workBySession.values()) {
+      if (work.provider.name !== 'claude') continue;
+      try {
+        const allClaudeUnits = work.provider.discover({
+          force: true,
+          readMode: 'normal',
+          snapshotRequired: false,
+          lastCursor: () => null,
+          previousCursor: (k) => readStoredCursor(k),
+          indexedSessions: () => [],
+        });
+        const existingKeys = new Set(work.units.map((u) => u.key));
+        for (const candidate of allClaudeUnits) {
+          if (candidate.sessionId === work.sessionId && !existingKeys.has(candidate.key)) {
+            work.units.push(candidate);
+            existingKeys.add(candidate.key);
+          }
+        }
+      } catch {
+        // Proceed with discovered units.
+      }
+    }
+
+    if (explicitDeletions.size > 0) {
+      const delIds = [...explicitDeletions];
+      const delRes = await remotePushSync({
+        target: options.target,
+        dataDir,
+        request: { patches: [], deletions: delIds },
+        preferredCodec: codec,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      deletionsSent += delRes.deleted.length;
+      for (const delId of delIds) {
+        deleteSyncedSessionStmt.run(delId);
+      }
+    }
+
+    const workItems = [...workBySession.values()];
+
+    for (const work of workItems) {
+      if (Date.now() >= deadline) {
+        budgetReached = true;
+        break;
+      }
+
+      const allRecords: TranscriptRecord[] = [];
+      const unitCursors = new Map<string, Cursor>();
+      let skipWork = false;
+
+      for (const unit of work.units) {
+        try {
+          const { records, cursor } = drainUnitRecordsFull(work.provider, unit);
+          unitCursors.set(unit.key, cursor);
+          for (const rec of records) {
+            if (rec.kind === 'delete-session' && rec.sessionId !== work.sessionId) {
+              explicitDeletions.add(rec.sessionId);
+            } else if (rec.kind !== 'delete-session') {
+              allRecords.push(rec);
+            }
+          }
+        } catch {
+          skipWork = true;
+          break;
+        }
+      }
+      if (skipWork) continue;
+
+      const assembled = assembleUsf(allRecords);
+      const hit =
+        assembled.sessions.find((s) => s.session.id === work.sessionId)
+        ?? assembled.sessions[0];
+
+      const primaryUnitKey = work.units[0]!.key;
+      if (!hit) {
+        const now = Date.now();
+        for (const [uKey, uCur] of unitCursors) {
+          upsertCursorStmt.run(
+            uKey,
+            work.provider.name,
+            work.sessionId,
+            uCur,
+            parseCursorMtime(uCur),
+            now,
+          );
+        }
+        continue;
+      }
+
+      const turns = hit.session.turns;
+      const nextTurnIds = turns.map((t) => t.id);
+      const nextHeadId = computeUsfHeadId(nextTurnIds);
+
+      const prevRow = readSyncedSessionStmt.get(work.sessionId) as
+        | { head_id?: unknown; turn_ids_json?: unknown; jsonl_path?: unknown }
+        | undefined;
+      const prevHeadId =
+        typeof prevRow?.head_id === 'string' && prevRow.head_id ? prevRow.head_id : null;
+      const prevTurnIds: string[] =
+        prevRow && typeof prevRow.turn_ids_json === 'string'
+          ? (JSON.parse(prevRow.turn_ids_json) as string[])
+          : [];
+
+      if (!full && prevRow !== undefined && prevHeadId === nextHeadId) {
+        const now = Date.now();
+        for (const [uKey, uCur] of unitCursors) {
+          upsertCursorStmt.run(
+            uKey,
+            work.provider.name,
+            work.sessionId,
+            uCur,
+            parseCursorMtime(uCur),
+            now,
+          );
+        }
+        continue;
+      }
+
+      let replaceFrom = 0;
+      if (!full) {
+        const minLen = Math.min(prevTurnIds.length, nextTurnIds.length);
+        while (replaceFrom < minLen && prevTurnIds[replaceFrom] === nextTurnIds[replaceFrom]) {
+          replaceFrom++;
+        }
+      }
+
+      // Estimate delta size before CAS upload to decide Fast Lane vs Bulk Lane during `fast-only` pre-query flush.
+      const deltaTurns = turns.slice(replaceFrom);
+      let estimatedDeltaBytes = 0;
+      for (const dt of deltaTurns) {
+        estimatedDeltaBytes += Buffer.byteLength(JSON.stringify(dt), 'utf8');
+      }
+
+      if (lane === 'fast-only' && estimatedDeltaBytes >= fastLaneMaxBytes) {
+        // Leave cursor untouched so background Bulk Lane syncs this large session without blocking live queries!
+        continue;
+      }
+
+      const preparedDelta: PreparedTurnWireItem[] = [];
+      for (const dt of deltaTurns) {
+        const prep = await prepareTurnForWire({
+          turn: dt,
+          codec,
+          target: options.target,
+          dataDir,
+          rawSpillBytes: casRawSpill,
+          compressedSpillBytes: casCompSpill,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        if (prep.casUploaded) casBlobsUploaded++;
+        preparedDelta.push(prep);
+      }
+
+      const sourceRef = hit.source_ref ?? primaryUnitKey;
+      const baseMeta = {
+        session_id: hit.session.id,
+        origin: {
+          machine_name: identity.machine_name,
+          ...(sourceRef ? { source_ref: sourceRef } : {}),
+        },
+        ...(hit.workspace ? { workspace: hit.workspace } : {}),
+        harness: hit.session.harness,
+        ...(hit.session.title ? { title: hit.session.title } : {}),
+        ...(hit.session.started_by ? { started_by: hit.session.started_by } : {}),
+      };
+
+      // Slice `preparedDelta` along turn boundaries into progressive chunks (`<= bulkChunkTargetBytes` in Bulk Lane).
+      const chunks: PreparedTurnWireItem[][] = [];
+      let currentChunk: PreparedTurnWireItem[] = [];
+      let currentChunkBytes = 0;
+      const effectiveChunkTarget =
+        estimatedDeltaBytes < fastLaneMaxBytes ? fastLaneMaxBytes : bulkChunkTargetBytes;
+
+      for (const item of preparedDelta) {
+        if (
+          currentChunk.length > 0
+          && currentChunkBytes + item.wireJsonBytes > effectiveChunkTarget
+        ) {
+          chunks.push(currentChunk);
+          currentChunk = [];
+          currentChunkBytes = 0;
+        }
+        currentChunk.push(item);
+        currentChunkBytes += item.wireJsonBytes;
+      }
+      if (currentChunk.length > 0 || preparedDelta.length === 0) {
+        chunks.push(currentChunk);
+      }
+
+      let activeHead: string | null = full ? null : prevHeadId;
+      let activePrefixLen = full ? 0 : replaceFrom;
+      let selfHealed = false;
+      let sessionFailed = false;
+
+      for (const chunk of chunks) {
+        const patch: SyncSessionPatch = full && activePrefixLen === 0
+          ? {
+              ...baseMeta,
+              mode: 'envelope',
+              turns: chunk.map((c) => c.wireInput),
+            }
+          : {
+              ...baseMeta,
+              mode: 'patch',
+              previous_head: activeHead,
+              replace_from: activePrefixLen,
+              turns: chunk.map((c) => c.wireInput),
+            };
+
+        const pushRes = await remotePushSync({
+          target: options.target,
+          dataDir,
+          request: { patches: [patch] },
+          preferredCodec: codec,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        chunksPushed++;
+
+        const single = pushRes.results[0];
+        if (!single) {
+          sessionFailed = true;
+          break;
+        }
+
+        if (single.ok) {
+          turnsWritten += single.turns_written;
+          turnsReused += single.turns_reused;
+          activePrefixLen += chunk.length;
+          activeHead = single.head_id;
+
+          // Checkpoint progressive prefix immediately so interrupted Bulk Lane backfills resume cleanly!
+          const prefixTurnIds = nextTurnIds.slice(0, activePrefixLen);
+          const tailTurn = turns[Math.max(0, activePrefixLen - 1)];
+          const hotBlob = tailTurn ? encodeUsfTurnPayload(tailTurn, codec) : null;
+          upsertSyncedSessionStmt.run(
+            work.sessionId,
+            work.provider.name,
+            primaryUnitKey,
+            sourceRef,
+            activeHead,
+            JSON.stringify(prefixTurnIds),
+            hotBlob,
+            hotBlob ? codec : null,
+            Date.now(),
+          );
+          continue;
+        }
+
+        // Self-healing on `previous_head_not_found` or `missing_turn_refs` via `mode: "envelope"`!
+        if (
+          (single.code === 'previous_head_not_found' || single.code === 'missing_turn_refs')
+          && !selfHealed
+        ) {
+          selfHealed = true;
+          const serverKnown = new Set(single.known_turn_ids ?? []);
+          const healTurns: SyncTurnInput[] = [];
+          for (const fullTurn of turns) {
+            if (serverKnown.has(fullTurn.id)) {
+              healTurns.push({ ref: fullTurn.id });
+            } else {
+              const prep = await prepareTurnForWire({
+                turn: fullTurn,
+                codec,
+                target: options.target,
+                dataDir,
+                rawSpillBytes: casRawSpill,
+                compressedSpillBytes: casCompSpill,
+                ...(options.signal ? { signal: options.signal } : {}),
+              });
+              if (prep.casUploaded) casBlobsUploaded++;
+              healTurns.push(prep.wireInput);
+            }
+          }
+
+          const healRes = await remotePushSync({
+            target: options.target,
+            dataDir,
+            request: {
+              patches: [
+                {
+                  ...baseMeta,
+                  mode: 'envelope',
+                  turns: healTurns,
+                },
+              ],
+            },
+            preferredCodec: codec,
+            ...(options.signal ? { signal: options.signal } : {}),
+          });
+          chunksPushed++;
+          const healed = healRes.results[0];
+          if (healed?.ok) {
+            turnsWritten += healed.turns_written;
+            turnsReused += healed.turns_reused;
+            activeHead = healed.head_id;
+            activePrefixLen = nextTurnIds.length;
+            const tailTurn = turns[turns.length - 1];
+            const hotBlob = tailTurn ? encodeUsfTurnPayload(tailTurn, codec) : null;
+            upsertSyncedSessionStmt.run(
+              work.sessionId,
+              work.provider.name,
+              primaryUnitKey,
+              sourceRef,
+              activeHead,
+              JSON.stringify(nextTurnIds),
+              hotBlob,
+              hotBlob ? codec : null,
+              Date.now(),
+            );
+            break;
+          }
+        }
+
+        sessionFailed = true;
+        break;
+      }
+
+      if (!sessionFailed) {
+        sessionsSynced++;
+        const now = Date.now();
+        for (const [uKey, uCur] of unitCursors) {
+          upsertCursorStmt.run(
+            uKey,
+            work.provider.name,
+            work.sessionId,
+            uCur,
+            parseCursorMtime(uCur),
+            now,
+          );
+        }
+      }
+    }
+  } finally {
+    syncDb.close();
+  }
+
+  return {
+    sessionsSynced,
+    turnsWritten,
+    turnsReused,
+    chunksPushed,
+    casBlobsUploaded,
+    deletionsSent,
+    budgetReached,
+  };
+}
+
+export async function flushFastLaneBeforeQuery(options: {
+  readonly target: ResolvedRemoteTarget;
+  readonly dataDir?: string;
+  readonly settingsPath?: string;
+  readonly budgetMs?: number;
+}): Promise<void> {
+  const budgetMs = Math.max(100, options.budgetMs ?? DEFAULT_FAST_FLUSH_BUDGET_MS);
+  try {
+    await runRemoteSyncOnce({
+      target: options.target,
+      ...(options.dataDir ? { dataDir: options.dataDir } : {}),
+      ...(options.settingsPath ? { settingsPath: options.settingsPath } : {}),
+      lane: 'fast-only',
+      budgetMs,
+      signal: AbortSignal.timeout(budgetMs),
+    });
+  } catch {
+    // Do not mask the primary remote RPC response/error: if the remote server is
+    // unreachable or credentials were revoked, the immediately following RPC call
+    // surfaces the authoritative Tier 1 error cleanly.
+  }
+}
+
+export function createRemoteSyncWatchRunner({
+  target,
+  dataDir = resolveObeliskPaths().dataDir,
+  settingsPath = join(dataDir, 'settings.json'),
+  homeDir = homedir(),
+  onError,
+}: {
+  readonly target: ResolvedRemoteTarget;
+  readonly dataDir?: string;
+  readonly settingsPath?: string;
+  readonly homeDir?: string;
+  readonly onError?: (err: unknown) => void;
+}): WatchRunner {
+  const settingsRead = readPersistedProviderSettings(settingsPath);
+  const { roots, registry } = createConfiguredBuiltinProviderRuntime(
+    settingsRead.ok ? settingsRead.settings : {},
+    {
+      homeDir,
+      openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+      openHermesStore: openHermesStoreWithNodeSqlite,
+      openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+    },
+  );
+  const watchTargets = registry
+    .list()
+    .filter((provider) => !provider.retired)
+    .flatMap((provider) => {
+      const root = roots[provider.name] ?? provider.descriptor.defaultRoot;
+      return root ? provider.watchTargets(root) : [];
+    });
+
+  return createWatchRunner({
+    watchTargets,
+    runBatch: async ({ changedPaths }) => {
+      try {
+        await runRemoteSyncOnce({
+          target,
+          dataDir,
+          settingsPath,
+          homeDir,
+          providerRegistry: registry,
+          ...(changedPaths ? { changedPaths } : {}),
+        });
+        return { complete: true };
+      } catch (err) {
+        onError?.(err);
+        return { deferred: true };
+      }
+    },
+  });
+}
