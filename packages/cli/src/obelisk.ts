@@ -43,7 +43,11 @@ import {
 } from '../../core/src/core.ts';
 import type { TraceSessionFilter } from '../../core/src/trace-io.ts';
 import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
+import { fileURLToPath } from 'node:url';
 import { checkStaticTarget, exportStaticViewer, serveViewer, tracePreload } from './trace-view.ts';
+import { ensureLazySyncDaemonAlive } from './autostart.ts';
+import { runDaemonServe, runServeCommand } from './serve-cli.ts';
+import { runDaemonSync, runRemoteCommand } from './remote-cli.ts';
 import {
   CONFIG_HELP,
   CONFIG_SESSION_STORAGE_MODE_HELP,
@@ -177,6 +181,29 @@ function extractLocalFlag(rawArgs: readonly string[]): {
 }
 
 const VIEW_DEFAULT_LIMIT = 20;
+const CLI_ENTRY_PATH = resolve(process.argv[1] ?? fileURLToPath(import.meta.url));
+
+function readCliVersion(): string {
+  const packageJson = JSON.parse(
+    readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
+  ) as { version?: string };
+  if (typeof packageJson.version === 'string') return packageJson.version;
+  return '0.5.0';
+}
+
+function maybeReviveBackgroundSync(target: ResolvedRemoteTarget | null): void {
+  if (target !== null && target.source === 'file' && target.autostart) {
+    ensureLazySyncDaemonAlive({
+      cliEntryPath: CLI_ENTRY_PATH,
+      version: readCliVersion(),
+    });
+  }
+}
+
+async function flushAndReviveBeforeRemoteRpc(target: ResolvedRemoteTarget): Promise<void> {
+  await flushFastLaneBeforeQuery({ target });
+  maybeReviveBackgroundSync(target);
+}
 
 /** The sessions `trace view` was asked for, newest first, with the name and format they came from. */
 async function readTracesToView(
@@ -201,7 +228,7 @@ async function readTracesToView(
   };
 
   if (remoteTarget !== null) {
-    await flushFastLaneBeforeQuery({ target: remoteTarget });
+    await flushAndReviveBeforeRemoteRpc(remoteTarget);
     const envelopes = await remoteTraceExport({
       target: remoteTarget,
       filter: effectiveFilter,
@@ -361,7 +388,7 @@ async function runTraceCommand(
           'trace export requires at least one filter (--session-id, --project-path, --source, --after, --before, --limit) or --all',
         );
       }
-      await flushFastLaneBeforeQuery({ target: remoteTarget });
+      await flushAndReviveBeforeRemoteRpc(remoteTarget);
       envelopes = await remoteTraceExport({ target: remoteTarget, filter });
     } else {
       envelopes = runTraceExportFromDefaultDb(filter);
@@ -459,6 +486,9 @@ async function runTraceCommand(
     }
 
     if (!inputTarget) throw new Error('trace import requires <input-path | ->');
+    if (remoteTarget !== null) {
+      maybeReviveBackgroundSync(remoteTarget);
+    }
     const res =
       remoteTarget !== null
         ? await remoteTraceImport({
@@ -551,10 +581,59 @@ async function main() {
     return;
   }
   if (args[0] === '--version' || args[0] === '-v') {
-    const packageJson = JSON.parse(
-      readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
-    ) as { version: string };
-    process.stdout.write(`${packageJson.version}\n`);
+    process.stdout.write(`${readCliVersion()}\n`);
+    return;
+  }
+  if (args[0] === '__daemon-serve') {
+    try {
+      await runDaemonServe(args.slice(1), {
+        cliEntryPath: CLI_ENTRY_PATH,
+        version: readCliVersion(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args[0] === '__daemon-sync') {
+    try {
+      await runDaemonSync({
+        cliEntryPath: CLI_ENTRY_PATH,
+        version: readCliVersion(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args[0] === 'serve') {
+    try {
+      await runServeCommand(args.slice(1), {
+        cliEntryPath: CLI_ENTRY_PATH,
+        version: readCliVersion(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args[0] === 'remote') {
+    try {
+      await runRemoteCommand(args.slice(1), {
+        cliEntryPath: CLI_ENTRY_PATH,
+        version: readCliVersion(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
     return;
   }
   if (args[0] === '--build') {
@@ -566,6 +645,7 @@ async function main() {
       const remoteTarget = resolveTargetOrNull();
       if (remoteTarget !== null) {
         const stats = await runRemoteSyncOnce({ target: remoteTarget, full: true });
+        maybeReviveBackgroundSync(remoteTarget);
         process.stdout.write(
           JSON.stringify({
             ok: true,
@@ -642,7 +722,7 @@ async function main() {
       if (!textParts.length) throw new Error('--search requires text');
       const remoteTarget = resolveTargetOrNull();
       if (remoteTarget !== null) {
-        await flushFastLaneBeforeQuery({ target: remoteTarget });
+        await flushAndReviveBeforeRemoteRpc(remoteTarget);
         emit(
           await remoteSearch({
             target: remoteTarget,
@@ -679,7 +759,7 @@ async function main() {
         : [args[1]];
       const remoteTarget = resolveTargetOrNull();
       if (remoteTarget !== null) {
-        await flushFastLaneBeforeQuery({ target: remoteTarget });
+        await flushAndReviveBeforeRemoteRpc(remoteTarget);
         emit(
           await remoteQuery({
             target: remoteTarget,
@@ -703,7 +783,7 @@ async function main() {
       const script = readFileSync(resolve(args[1]), 'utf8');
       const remoteTarget = resolveTargetOrNull();
       if (remoteTarget !== null) {
-        await flushFastLaneBeforeQuery({ target: remoteTarget });
+        await flushAndReviveBeforeRemoteRpc(remoteTarget);
         emit(await remoteAttune({ target: remoteTarget, script, cwd: process.cwd() }));
       } else {
         emit(await executeAttune(script));

@@ -17,9 +17,9 @@ import type {
 } from './query-worker.ts';
 
 export const DEFAULT_QUERY_CONCURRENCY = 4;
-export const DEFAULT_QUERY_STEP_TIMEOUT_MS = 30_000;
+const DEFAULT_QUERY_STEP_TIMEOUT_MS = 30_000;
 export const DEFAULT_QUERY_TOTAL_TIMEOUT_SEC = 120;
-export const DEFAULT_QUERY_IDLE_REAP_MS = 60_000;
+const DEFAULT_QUERY_IDLE_REAP_MS = 60_000;
 
 export function parseQueryConcurrency(value: string | number | undefined): number {
   if (value === undefined) return DEFAULT_QUERY_CONCURRENCY;

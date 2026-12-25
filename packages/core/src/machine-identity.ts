@@ -60,7 +60,7 @@ function generateMachineSecret(): string {
   return randomBytes(32).toString('base64url');
 }
 
-export function detectSystemHostUuid(): string | null {
+function detectSystemHostUuid(): string | null {
   if (cachedSystemHostUuid !== undefined) return cachedSystemHostUuid;
   try {
     if (process.platform === 'linux') {

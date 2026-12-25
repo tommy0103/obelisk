@@ -10,11 +10,13 @@ export const SHORT_USAGE = `Usage:
   obelisk --version | -v
   obelisk install [skills options]
   obelisk config session-storage-mode [external | self-contained]
-  obelisk trace <export | convert | import | view> [options]
-  obelisk --build
-  obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]
-  obelisk --query <file.js>
-  obelisk --attune <file.js>
+  obelisk serve [start | stop | status | revoke] [options]
+  obelisk remote <set | status | clear | sync> [options]
+  obelisk trace <export | convert | import | view> [--local] [options]
+  obelisk [--local] --build
+  obelisk [--local] --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]
+  obelisk [--local] --query <file.js>
+  obelisk [--local] --attune <file.js>
 `;
 
 export const TOP_LEVEL_HELP = `Obelisk CLI — local coding-agent session index, retrieval runtime, and trace tools.
@@ -23,9 +25,14 @@ ${SHORT_USAGE}
 Commands & Options:
   --help, -h               Show this help message and exit
   --version, -v            Print installed CLI version
+  --local                  Force local ~/.obelisk/obelisk.sqlite even when a remote server is configured
   install [options]        Install the Obelisk agent skill (forwards options to "npx skills add")
   config <setting>         Inspect or update local Obelisk settings in ~/.obelisk/settings.json
                            Run "obelisk config --help" for available settings
+  serve [subcommand]       Run or manage the headless multi-machine Obelisk server (loopback / Tailscale / LAN)
+                           Run "obelisk serve --help" for server options and autostart commands
+  remote <subcommand>      Connect this machine to a remote Obelisk server with automatic background sync
+                           Run "obelisk remote --help" for remote primary configuration
   trace <subcommand>       Export, convert, import, or view agent traces (USF v1, ATIF 1.8, HF STS,
                            or standalone raw provider transcripts)
                            Run "obelisk trace --help" or "obelisk trace <subcommand> --help"
@@ -196,4 +203,68 @@ Settings:
 Options:
   --help, -h  Show help for "obelisk config" or a specific setting
 `;
+
+export const SERVE_HELP = `Usage:
+  obelisk serve [options]
+  obelisk serve start [options]
+  obelisk serve stop
+  obelisk serve status [--json]
+  obelisk serve revoke <machine_id>
+
+Run a headless stateful Obelisk turn server over loopback (127.0.0.1), Tailscale
+(100.64.0.0/10 or fd7a:115c:a1e0::/48), or a private LAN interface. Refuses
+wildcard (0.0.0.0 / ::) and public Internet binds in Layer 1.
+
+Subcommands:
+  (none)               Run the server in the foreground until Ctrl+C
+  start                Install & start background user-level autostart service (LaunchAgent /
+                       systemd --user / Windows Task Scheduler, or isolated daemon)
+  stop                 Stop the background server and remove its autostart registration
+  status [--json]      Show live server health, autostart state, and registered client machines
+  revoke <machine_id>  Immediately revoke a registered client machine (m_<32-hex>)
+
+Server Options:
+  --tailscale                        Auto-detect and bind to the active Tailscale interface IP
+  --host <ip>                        Bind to a specific loopback, Tailscale, or RFC1918/ULA IP (default: 127.0.0.1)
+  --port <0..65535>                  TCP port to listen on (default: 7432; 0 selects an ephemeral free port)
+  --query-concurrency <n|low|medium|high>
+                                     Read-only query worker pool concurrency (low=2, medium=4, high=8, or 1..32)
+  --query-timeout <sec>              Hard wall-clock timeout per remote --query script (default: 120)
+  --token <secret>                   Set an explicit >= 24-char Bearer token (stored only as SHA-256 in server.json)
+  --rotate-token                     Generate and activate a new 256-bit Bearer token
+  --disable-remote-query             Accept sync/search/attune while disabling remote --query script execution
+  --machine-name <name>              Set this server's human-readable machine name in machine.json
+  --no-local-watch                   Disable local provider file watching on the server host
+  --no-autostart                     With "serve start", run a background daemon without registering OS login autostart
+  --json                             With "serve start" or "serve status", emit machine-readable JSON
+  --help, -h                         Show this help message and exit
+`;
+
+export const REMOTE_HELP = `Usage:
+  obelisk remote set <url> --token <token> [--name <machine_name>] [--no-autostart] [--allow-insecure-http]
+  obelisk remote status [--json]
+  obelisk remote sync [--full]
+  obelisk remote clear
+
+Configure this machine as a remote-primary client of an "obelisk serve" host.
+Once set, existing agent commands (--search, --query, --attune, --build, trace)
+transparently flush recent turns and execute against the remote store while a
+zero-root background watcher continuously syncs local transcripts. Pass --local
+to any command to query or build local ~/.obelisk/obelisk.sqlite instead.
+
+Subcommands:
+  set <url>            Verify health, register this machine, persist ~/.obelisk/remote.json (0600),
+                       and start automatic background transcript sync
+  status [--json]      Inspect remote connectivity, local machine_id, sync cursors, and daemon PID
+  sync [--full]        Run an explicit foreground sync pass (--full re-verifies all local sessions)
+  clear                Stop background sync, remove ~/.obelisk/remote.json, and revert to local mode
+
+Options for "remote set":
+  --token <token>          Server Bearer token printed by "obelisk serve start"
+  --name <machine_name>    Human-readable name for this client machine (default: OS hostname)
+  --no-autostart           Do not register/start the background sync watcher daemon
+  --allow-insecure-http    Permit plaintext http:// to a non-private hostname (testing/tunnels only)
+  --help, -h               Show this help message and exit
+`;
+
 

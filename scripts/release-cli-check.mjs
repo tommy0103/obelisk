@@ -29,7 +29,7 @@ try {
   const packedManifest = JSON.parse(run('tar', ['-xOf', tarball, 'package/package.json']));
   if (packedManifest.name !== manifest.name || packedManifest.version !== manifest.version) throw new Error('Packed manifest does not match CLI manifest');
   const prefix = join(temp, 'install');
-  run('npm', ['install', '--global', '--prefix', prefix, '--ignore-scripts', tarball], { stdio: 'inherit' });
+  run('npm', ['install', '--global', '--prefix', prefix, '--ignore-scripts', '--omit=optional', tarball], { stdio: 'inherit' });
   const version = run(join(prefix, 'bin/obelisk'), ['--version']).trim();
   if (version !== manifest.version) throw new Error(`Installed version ${version} does not match ${manifest.version}`);
   const site = join(temp, 'viewer');

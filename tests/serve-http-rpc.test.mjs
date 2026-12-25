@@ -8,9 +8,9 @@ import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { parseQueryConcurrency } from '../packages/core/src/query-pool.ts';
 import {
   ObeliskServerAlreadyRunningError,
-  parseQueryConcurrency,
   startObeliskServer,
 } from '../packages/core/src/serve-http.ts';
 import { encodeSyncPushBody } from '../packages/core/src/sync-protocol.ts';
