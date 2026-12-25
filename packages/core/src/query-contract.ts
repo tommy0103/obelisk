@@ -24,4 +24,4 @@ export const QUERY_CONTRACT = {
   overview: { signature: 'overview(optsOrProjectOrLimit?)', options: ['project', 'limit', 'projectLimit', 'memoryLimit'], returns: '{ current, current_project, projects, totals }' },
 };
 
-export const PUBLIC_TABLES = ['sessions', 'messages', 'tool_calls', 'tool_results', 'subagents', 'workflows', 'workflow_agents', 'summaries', 'memories', 'index_state', 'messages_fts', 'memories_fts'];
+export const PUBLIC_TABLES = ['sessions', 'messages', 'tool_calls', 'tool_results', 'subagents', 'workflows', 'workflow_agents', 'summaries', 'memories', 'index_state', 'messages_fts', 'memories_fts', 'tool_errors_fts'];

@@ -628,6 +628,39 @@ const examples = sql(`
 return { groups, examples };
 ```
 
+## Search Failed Tool Output
+
+When error text appears only in failed `tool_results` (`is_error = 1`) and not
+in `messages.text`, query `tool_errors_fts` directly through `sql()` with a
+session-scoped join and visible/non-meta message filter. Successful tool output
+is excluded from `tool_errors_fts`.
+
+```js
+const hits = sql(`
+  SELECT
+    tr.tool_use_id,
+    tc.name AS tool_name,
+    s.id AS session_id,
+    s.title AS session_title,
+    m.timestamp,
+    snippet(tool_errors_fts, 2, '', '', '…', 24) AS error_snippet,
+    tef.rank
+  FROM tool_errors_fts tef
+  JOIN tool_results tr ON tr.rowid = tef.rowid
+  LEFT JOIN tool_calls tc ON tc.id = tr.tool_use_id
+  JOIN messages m ON m.uuid = tr.message_uuid
+  JOIN sessions s ON s.id = tr.session_id
+  WHERE tool_errors_fts MATCH ?
+    AND s.project LIKE ?
+    AND COALESCE(m.visibility, 'visible') = 'visible'
+    AND COALESCE(m.is_meta, 0) = 0
+  ORDER BY tef.rank
+  LIMIT 12
+`, '"ENOENT"', '%quiet-zero%');
+
+return { hits };
+```
+
 ## Advanced Workflow Investigation
 
 For workflow-specific metadata and trees, see

@@ -11,11 +11,17 @@ import { inferProjectPath, normalizeTranscriptTimestamp } from './parsing.ts';
 import type { SqliteDb, SqliteRow } from './sqlite-types.ts';
 
 const FTS_TRIGGERS_READY_MARKER = '__fts_triggers_ready__';
+const TOOL_ERRORS_FTS_READY_MARKER = '__tool_errors_fts_ready__';
 const PROJECT_PATH_BACKFILL_MARKER = '__project_path_backfill_v1__';
 const MESSAGE_FTS_TRIGGERS = [
   'messages_fts_ai',
   'messages_fts_ad',
   'messages_fts_au',
+] as const;
+const TOOL_ERRORS_FTS_TRIGGERS = [
+  'tool_errors_fts_ai',
+  'tool_errors_fts_ad',
+  'tool_errors_fts_au',
 ] as const;
 
 /** Remove message FTS triggers before a caller-owned bulk replacement. */
@@ -25,25 +31,61 @@ export function dropMessageFtsTriggers(db: SqliteDb): void {
   }
 }
 
+/** Remove tool-error FTS triggers before a caller-owned bulk replacement. */
+export function dropToolErrorsFtsTriggers(db: SqliteDb): void {
+  for (const trigger of TOOL_ERRORS_FTS_TRIGGERS) {
+    db.exec(`DROP TRIGGER IF EXISTS ${trigger}`);
+  }
+}
+
+/**
+ * Repopulate the contentful `tool_errors_fts` table from failed `tool_results`
+ * rows (`is_error = 1`) once on upgrade or whenever a force repair runs. Never
+ * invoke FTS5 `'rebuild'` on this table because it stores its own filtered
+ * content rather than mirroring every row of `tool_results`. Runs inside the
+ * caller's transaction so an interrupted backfill rolls back readiness.
+ */
+export function ensureToolErrorsFtsReady(db: SqliteDb, { force = false }: { force?: boolean } = {}): boolean {
+  const ready = db.prepare('SELECT jsonl_path FROM index_state WHERE jsonl_path = ?')
+    .get(TOOL_ERRORS_FTS_READY_MARKER);
+  if (ready && !force) return false;
+  db.exec('DELETE FROM tool_errors_fts');
+  db.exec(`
+    INSERT INTO tool_errors_fts(rowid, tool_use_id, session_id, content)
+    SELECT rowid, tool_use_id, session_id, content
+    FROM tool_results
+    WHERE is_error = 1
+  `);
+  db.prepare(
+    'INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES (?, ?, 0)',
+  ).run(TOOL_ERRORS_FTS_READY_MARKER, Date.now());
+  return true;
+}
+
 /**
  * Rebuild both external-content FTS indexes only when the index has not yet
  * recorded trigger readiness, or when a force snapshot explicitly requests a
  * complete repair. Trigger-only maintenance is safe because persist writes
- * messages with INSERT ... ON CONFLICT DO UPDATE (fires messages_fts_au) and
- * removes them with plain DELETE (fires messages_fts_ad); it never uses
- * INSERT OR REPLACE for messages. The marker is written by the caller's
- * transaction after both rebuilds succeed.
+ * messages and tool results with INSERT ... ON CONFLICT DO UPDATE (fires `_au`)
+ * and removes them with plain DELETE (fires `_ad`); it never uses INSERT OR
+ * REPLACE for those tables. `tool_errors_fts` uses its own readiness marker so
+ * existing databases backfill failed tool output once without rebuilding
+ * `messages_fts` or replaying providers.
  */
 export function ensureFtsReady(db: SqliteDb, { force = false }: { force?: boolean } = {}): boolean {
+  let rebuilt = false;
   const ready = db.prepare('SELECT jsonl_path FROM index_state WHERE jsonl_path = ?')
     .get(FTS_TRIGGERS_READY_MARKER);
-  if (ready && !force) return false;
-  db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')");
-  db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')");
-  db.prepare(
-    'INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES (?, ?, 0)',
-  ).run(FTS_TRIGGERS_READY_MARKER, Date.now());
-  return true;
+  if (!ready || force) {
+    db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')");
+    db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')");
+    db.prepare(
+      'INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES (?, ?, 0)',
+    ).run(FTS_TRIGGERS_READY_MARKER, Date.now());
+    rebuilt = true;
+  }
+  if (ensureToolErrorsFtsReady(db, { force })) rebuilt = true;
+  return rebuilt;
 }
 
 /**
@@ -330,4 +372,4 @@ export function backfillUnresolvedSessionProjectPathsOnce(db: SqliteDb): boolean
   return true;
 }
 
-export { FTS_TRIGGERS_READY_MARKER, PROJECT_PATH_BACKFILL_MARKER };
+export { FTS_TRIGGERS_READY_MARKER, TOOL_ERRORS_FTS_READY_MARKER, PROJECT_PATH_BACKFILL_MARKER };

@@ -281,7 +281,8 @@ not duplicated in this docs-only skill. Common safe joins:
 - Prefer SQL-side `GROUP BY`, `COUNT`, `MAX`, `ORDER BY`, and `LIMIT` over hand-counting in the final answer.
 
 Tables: `sessions`, `messages`, `tool_calls`, `tool_results`, `summaries`,
-`memories`, `subagents`, `workflows`, `workflow_agents`, `messages_fts`.
+`memories`, `subagents`, `workflows`, `workflow_agents`, `messages_fts`,
+`tool_errors_fts`.
 
 ## Structured Helpers
 
