@@ -4347,6 +4347,83 @@ function rawCodex(
     : { text: raw, totalLength: raw.length, offset: 0, limit: raw.length, hasMore: false, messageText };
 }
 
+function buildStandaloneCodexUnit(filePath: string): IndexUnit | null {
+  const normPath = normalize(filePath);
+  const lower = normPath.toLowerCase();
+  if (!lower.endsWith('.jsonl') && !lower.endsWith('.jsonl.zst')) return null;
+  const inspected = inspectCodexPath(normPath, { noFollow: true });
+  if (inspected.status !== 'ok' || !inspected.stat.isFile()) return null;
+
+  let info: ReturnType<typeof readCodexRolloutInfo>;
+  try {
+    info = readCodexRolloutInfo(normPath);
+  } catch {
+    return null;
+  }
+  if (info.meta === null || info.guardian !== null) return null;
+  const rawId = codexRawId(info.meta.id);
+  if (rawId === null) return null;
+  const parentId = codexParentThreadId(info.meta);
+  const sessionId = codexDbId(parentId || rawId, null);
+  if (!sessionId) return null;
+
+  return {
+    key: normPath,
+    sessionId,
+    meta: {
+      source: 'codex',
+      guardian: false,
+      parentThreadId: parentId,
+      threadRawId: rawId,
+      rootScope: null,
+      legacyGuardian: undefined,
+      sessionIndexChanged: false,
+      guardChildProjection: false,
+    },
+  };
+}
+
+function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
+  const resolved = normalize(targetPath);
+  const inspected = inspectCodexPath(resolved, { noFollow: true });
+  if (inspected.status !== 'ok') return null;
+
+  if (inspected.stat.isFile()) {
+    const unit = buildStandaloneCodexUnit(resolved);
+    return unit === null ? null : [unit];
+  }
+  if (!inspected.stat.isDirectory()) return null;
+
+  const units: IndexUnit[] = [];
+  const stack = [resolved];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = join(cur, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile()) {
+        const u = buildStandaloneCodexUnit(full);
+        if (u !== null) units.push(u);
+      }
+    }
+  }
+  if (units.length === 0) return null;
+  units.sort((a, b) => {
+    const aChild = (a.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
+    const bChild = (b.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
+    return aChild - bChild || a.key.localeCompare(b.key);
+  });
+  return units;
+}
+
 export function createCodexProvider({
   rootDir,
   roots,
@@ -5016,6 +5093,7 @@ export function createCodexProvider({
         return aIsChild - bIsChild;
       }));
     },
+    discoverStandalone: discoverStandaloneCodex,
     *parse(unit, cursor, metrics?: CodexParseMetrics, testHooks?: CodexParseTestHooks) {
       if (parseCodexStore(cursor).status === 'invalid') {
         throw new RetryableSourceReadError(unit.key, 'Codex store checkpoint is invalid');

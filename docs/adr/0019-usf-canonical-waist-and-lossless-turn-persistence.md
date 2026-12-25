@@ -76,52 +76,82 @@ two-table lossless turn store inside `obelisk.sqlite`:
      colliding child primary keys isolate algebraically as
      `<storedSessionId>:<rawId>` (reversible without a sidecar key-map table).
 
-3. **USF ownership fence across local `buildIndex`.**
-   - Every `session_id` present in `usf_sessions` is owned by the USF persistence
-     funnel: `readProviderSessionProvenance()`, `repairOrphanedSessionMetadata()`,
-     and full-table `refreshSessionProjectPaths(db, null)` exclude it, and
-     `createProviderIndexPlan(..., { force: true })` (including Electron Desktop
-     `preserveDbPath` replacement builds and `snapshot.ts`) automatically
-     retains `usf_sessions` and `usf_turns` rows so missing remote `source_ref`
-     paths are never tombstoned or overwritten by passive local indexing.
+3. **Provenance-aware USF ownership and deleted-source retention across `buildIndex`.**
+   - `usf_sessions` separates sessions ingested through explicit import or remote
+     push (`sessions.machine_id IS NOT NULL` or synthetic `usf://...` `jsonl_path`)
+     from locally watched `'self-contained'` sessions (`sessions.machine_id IS NULL`
+     with a host filesystem `jsonl_path`):
+     - Imported and remote sessions stay strictly fenced from passive local
+       provider discovery (`readProviderSessionProvenance()`,
+       `repairOrphanedSessionMetadata()`, and full-table
+       `refreshSessionProjectPaths(db, null)` exclude them).
+     - Locally watched `'self-contained'` sessions participate in live provider
+       discovery while their backing file or session directory exists on disk so
+       in-place edits, compactions, and active rewinds continue to reconcile, and
+       are automatically retained (suppressing `delete-session` tombstones and
+       preserving `usf_sessions` + `usf_turns` across incremental refreshes,
+       `obelisk --build`, and Desktop `preserveDbPath` replacement snapshots) once
+       their backing raw transcript is deleted from disk.
 
-4. **Explicit `SessionStorageMode` (`'self-contained' | 'external'`) and strict two-way full-text dispatch.**
+4. **Explicit `SessionStorageMode` (`'self-contained' | 'external'`), local mode switch, and `O(\text{delta} + |T_{\text{affected}}|)` incremental write path.**
    - `getSessionStorageMode(db, sessionId)` classifies each indexed session into
      `'self-contained'` (`usf_sessions.turns_stored = 1`) or `'external'`
      (`turns_stored = 0` or absent from `usf_sessions`), decoupling per-session
      storage truth from how the session was ingested or what global indexing
      mode is currently active.
+   - `~/.obelisk/settings.json` exposes `"sessionStorageMode": "external" | "self-contained"`
+     (default `"external"`, managed via `obelisk config session-storage-mode`):
+     - `"external"` keeps local indexing on the lightweight `persist()` hot-table
+       path with zero `usf_turns` BLOB storage overhead.
+     - `"self-contained"` routes local indexing through `persistSelfContainedUnit()`
+       (`@obelisk/core/usf-incremental`), running `provider.parse(unit, prevCursor)`
+       under `withTextLimit(Infinity)` and folding delta records against a tiny
+       `index_state` tail checkpoint (`__usf_tail__:<unit.key>`) so steady-state
+       appends touch only the active tail turn and non-causal background subagent
+       or workflow updates patch only affected interior turns in
+       `O(|T_j|)` without rewriting suffix turns or changing `PUBLIC_TABLES`.
+     - Importing a relocated raw backup of an already indexed local `'external'`
+       session matches its opening causal message identity in
+       `resolveCollisionScopedSessionId()` and upgrades the session in-place to
+       `'self-contained'` without minting a duplicate `<machine_id>:<id>` row.
    - `query.raw(id, opts)` (maintaining `{ text, totalLength, offset, limit, hasMore, visibility } | null`),
      Electron Desktop `db:getMessageFullText`, and `obelisk trace export`
      dispatch strictly on `getSessionStorageMode(db, sessionId)`:
      - `'self-contained'` sessions read exclusively from in-DB `usf_turns`
        (covering `messages.uuid`, `:think` rows, `tool_use_id`, and
-       `summaries.id`), never falling through to probe `sessions.jsonl_path` on
-       the local filesystem or spawning Desktop store-reader workers.
+       `summaries.id`, plus cross-session child subagent turn stitching on
+       export), never falling through to probe `sessions.jsonl_path` on the local
+       filesystem or spawning Desktop store-reader workers.
      - `'external'` sessions skip `usf_turns` and read their external provider
        transcript file or store (`providerRegistry.raw()` / targeted
        `withTextLimit(Infinity)` unit re-parse).
 
-5. **Browser-pure external trace interoperability (`@obelisk/core/usf-interop`) and lossless CLI trace I/O (`@obelisk/core/trace-io`).**
+5. **Browser-pure external trace interoperability (`@obelisk/core/usf-interop`), standalone raw transcript discovery (`ProviderAdapter.discoverStandalone`), and lossless CLI trace I/O (`@obelisk/core/trace-io`).**
    - Pure RFC 8785 JCS + synchronous FIPS 180-4 SHA-256 (`usf-hash.ts`) and USF
      model/validation (`usf-model.ts`) have zero `node:*` imports so
      `@obelisk/core/usf-interop` (`toAtif`/`fromAtif` for Harbor `ATIF-v1.8` and
      `toHfSts`/`fromHfSts` for Hugging Face streaming `STS-Format`) bundles
      directly in browser viewers as well as Node and Electron.
-   - `obelisk trace <export | convert | import>` provides lossless export
-     (default `published` profile, `--profile local` opt-in, strict fail-closed
-     when an `'external'` session's source artifact is missing), DB-free format
-     conversion, and writer-lease / `__app_heartbeat__`-arbitrated import that
-     mints `'self-contained'` sessions (`origin.machine_id` defaulting to
-     `'imported'`) immediately queryable through `sql()`, `--search`, `--query`,
-     `raw()`, and the Desktop UI.
-   - `obelisk trace view` shows traces in the static viewer
-     (`packages/usf-viewer`), which bundles `usf-interop` and has no backend. It
-     is built into `@obelisk-apps/cli` at `dist/viewer/`, so the CLI gains no
-     runtime dependency. The command serves it on `127.0.0.1` only, answers a
-     fixed set of paths, and refuses other `Host` names, because what it serves
-     is the `local` profile. `--export-static` writes the `published` profile by
-     default, applied before writing rather than hidden by the page.
+   - All 13 file- and directory-backed built-in providers (`claude`, `codex`,
+     `pi`, `omp`, `deepseek`, `dsbot`, `kimi`, `antigravity`, `antigravity-cli`,
+     `codexhost-antigravity`, `copilot`, `kiro`, `minimax`) implement optional
+     `ProviderAdapter.discoverStandalone(targetPath)` inside their respective
+     provider modules (including sibling Claude `<id>/subagents/` and
+     `<id>/workflows/`, Codex `.jsonl.zst` and parent/child rollouts, DeepSeek
+     multi-frame `.jsonl.zstd`, Kimi `state.json` + `agents/*/wire.jsonl`, Kiro
+     sidecars, and MiniMax compaction `snapshots/`). The four multi-session
+     SQLite store providers (`opencode`, `hermes`, `devin`, `zcode`) omit
+     `discoverStandalone` and fail closed on standalone file flags with guidance
+     to index the store and run `obelisk trace export --source <id>`.
+   - `obelisk trace <export | convert | import | view>` supports both external
+     interchange formats (`usf`, `atif`, `sts`) and standalone raw provider
+     targets (files, session directories, compressed archives, and `stdin (-)`),
+     with deterministic `auto` signature detection (defaulting unhinted
+     wire-identical clone pairs to upstream `pi`, `deepseek`, and `antigravity`,
+     honoring `.omp` / `.dsbot` / `antigravity-cli` path hints, and allowing
+     explicit `--from` / `--format` overrides). All non-query CLI additions are
+     self-documented via layered `--help` / `-h` without expanding the agent
+     retrieval `SKILL.md` surface.
 
 **Consequences.** A single `obelisk.sqlite` file is now self-contained for both
 fast `10,000`-char FTS/relational queries and lossless on-demand `raw()`

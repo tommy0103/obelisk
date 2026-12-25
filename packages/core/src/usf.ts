@@ -141,7 +141,62 @@ export interface UsfAssembly {
   readonly notCarried: Record<string, number>;
 }
 
-type ListedRecord = MessageRecord | ToolCallRecord | ToolResultRecord | SummaryRecord;
+export type UsfListedRecord = MessageRecord | ToolCallRecord | ToolResultRecord | SummaryRecord;
+type ListedRecord = UsfListedRecord;
+
+export interface UsfRawUsageAccumulator {
+  input?: number;
+  cached?: number;
+  output?: number;
+  reasoning?: number;
+}
+
+export type UsfStreamTailState =
+  | {
+      readonly kind: 'assistant';
+      readonly callId: string | null;
+      readonly itemId: string;
+      readonly selfUuids: readonly string[];
+      readonly pureReasoning: boolean;
+      readonly visibility: string;
+      readonly rawUsage: UsfRawUsageAccumulator;
+    }
+  | {
+      readonly kind: 'user';
+      readonly itemId: string;
+      readonly lastRawUuid: string;
+      readonly at?: string;
+      readonly state?: UsfState;
+    }
+  | {
+      readonly kind: 'other';
+    };
+
+export interface BuildUsfItemsOptions {
+  readonly top: boolean;
+  readonly agentStarted: boolean;
+  readonly initialCwd?: string;
+  readonly initialPrevCausalId?: string | null;
+  readonly initialCausalCount?: number;
+  readonly initialHasExplicitParents?: boolean;
+  readonly initialEmittedCausalIdByMsgUuid?: ReadonlyMap<string, string>;
+  readonly resolveExternalParentCausalId?: (rawParentUuid: string) => string | undefined;
+  readonly resolveSpawnedRuns?: (toolUseId: string) => UsfRun[];
+  readonly knownExistingToolCallIds?: ReadonlySet<string>;
+  readonly stats?: UsfAssemblyStats;
+  readonly joined?: string[];
+  readonly mainUuidToItemId?: Map<string, string>;
+}
+
+export interface BuildUsfItemsResult {
+  readonly items: UsfItem[];
+  readonly emittedCausalIdByMsgUuid: Map<string, string>;
+  readonly prevCausalId: string | null;
+  readonly causalCount: number;
+  readonly activeCwd: string | undefined;
+  readonly hasExplicitParents: boolean;
+  readonly tailState: UsfStreamTailState;
+}
 
 interface AgentRecords {
   agentId: string;
@@ -402,7 +457,18 @@ function nonNegSafeToken(value: number | null | undefined): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function clampSubsetUsage(
+export function accumulateRawMaxUsage(acc: UsfRawUsageAccumulator, record: RecordUsageFields): void {
+  const inTok = nonNegSafeToken(record.input_tokens);
+  const cacheTok = nonNegSafeToken(record.cached_tokens);
+  const outTok = nonNegSafeToken(record.output_tokens);
+  const reasonTok = nonNegSafeToken(record.reasoning_tokens);
+  if (inTok !== undefined) acc.input = acc.input === undefined ? inTok : Math.max(acc.input, inTok);
+  if (cacheTok !== undefined) acc.cached = acc.cached === undefined ? cacheTok : Math.max(acc.cached, cacheTok);
+  if (outTok !== undefined) acc.output = acc.output === undefined ? outTok : Math.max(acc.output, outTok);
+  if (reasonTok !== undefined) acc.reasoning = acc.reasoning === undefined ? reasonTok : Math.max(acc.reasoning, reasonTok);
+}
+
+export function clampSubsetUsage(
   input: number | undefined,
   cached: number | undefined,
   output: number | undefined,
@@ -432,33 +498,15 @@ function usageOf(record: RecordUsageFields): UsfUsage | undefined {
   );
 }
 
-function mergeMaxUsage(records: readonly RecordUsageFields[]): UsfUsage | undefined {
-  let input: number | undefined;
-  let cached: number | undefined;
-  let output: number | undefined;
-  let reasoning: number | undefined;
-  for (const r of records) {
-    const inTok = nonNegSafeToken(r.input_tokens);
-    const cacheTok = nonNegSafeToken(r.cached_tokens);
-    const outTok = nonNegSafeToken(r.output_tokens);
-    const reasonTok = nonNegSafeToken(r.reasoning_tokens);
-    if (inTok !== undefined) input = input === undefined ? inTok : Math.max(input, inTok);
-    if (cacheTok !== undefined) cached = cached === undefined ? cacheTok : Math.max(cached, cacheTok);
-    if (outTok !== undefined) output = output === undefined ? outTok : Math.max(output, outTok);
-    if (reasonTok !== undefined) reasoning = reasoning === undefined ? reasonTok : Math.max(reasoning, reasonTok);
-  }
-  return clampSubsetUsage(input, cached, output, reasoning);
-}
-
-function stateOf(visibility: string | null | undefined): { state?: UsfState } {
+export function stateOf(visibility: string | null | undefined): { state?: UsfState } {
   return visibility === 'inactive' || visibility === 'hidden' ? { state: visibility } : {};
 }
 
-function toContentParts(content: UsfContent): UsfContentPart[] {
+export function toContentParts(content: UsfContent): UsfContentPart[] {
   return typeof content === 'string' ? [{ type: 'text', text: content }] : [...content];
 }
 
-function usfProjectSlugFromPath(projectPath: string | null | undefined): string | null {
+export function usfProjectSlugFromPath(projectPath: string | null | undefined): string | null {
   const normalized = normalizeUsfCwd(projectPath);
   if (!normalized) return null;
   return '-' + normalized.replace(/^[\\/]+/, '').replace(/[\\/]+/g, '-');
@@ -473,13 +521,556 @@ function firstDetectedCwd(records: readonly ListedRecord[]): string | undefined 
   return undefined;
 }
 
-function parseJsonOrRaw(rawJson: string | null | undefined): { value: unknown; raw?: true } {
+export function parseJsonOrRaw(rawJson: string | null | undefined): { value: unknown; raw?: true } {
   if (rawJson == null) return { value: null };
   try {
     return { value: JSON.parse(rawJson) };
   } catch {
     return { value: rawJson, raw: true };
   }
+}
+
+export function placeUsfItemByTime(items: UsfItem[], item: UsfItem): void {
+  const itemAt = item.at;
+  const before = itemAt === undefined
+    ? -1
+    : items.findIndex((other) => other.at !== undefined && Date.parse(other.at) > Date.parse(itemAt));
+  items.splice(before < 0 ? items.length : before, 0, item);
+}
+
+export function isPlainUsfAssistantRecord(r: MessageRecord): boolean {
+  return (
+    r.role === 'assistant'
+    && !r.is_meta
+    && (r.harness_kind ?? null) === null
+    && r.content_type !== 'tool_result'
+  );
+}
+
+export function buildUsfItemsFromRecords(
+  records: readonly ListedRecord[],
+  options: BuildUsfItemsOptions,
+): BuildUsfItemsResult {
+  const stats: UsfAssemblyStats = options.stats ?? {
+    resultsWithoutCall: 0,
+    textOnResultMessage: 0,
+    runsWithoutCall: 0,
+    emptyContent: 0,
+    notATime: 0,
+    partsJoined: 0,
+  };
+  const joined = options.joined;
+  const mainUuidToItemId = options.mainUuidToItemId;
+  const { top, agentStarted } = options;
+  const time = (value: string | null | undefined): string | undefined => {
+    if (value == null) return undefined;
+    if (isUsfTime(value)) return value;
+    stats.notATime++;
+    return undefined;
+  };
+
+  const messages = new Map<string, MessageRecord>();
+  const results = new Map<string, ToolResultRecord>();
+  const brought = new Map<string, ToolResultRecord[]>();
+  const calls = new Set<string>(options.knownExistingToolCallIds);
+  const callsOf = new Map<string, ToolCallRecord[]>();
+
+  for (const record of records) {
+    if (record.kind === 'message') messages.set(record.uuid, record);
+  }
+  for (const record of records) {
+    if (record.kind === 'tool_call') {
+      calls.add(record.id);
+      if (messages.has(record.message_uuid)) {
+        const bucket = callsOf.get(record.message_uuid);
+        if (bucket) bucket.push(record);
+        else callsOf.set(record.message_uuid, [record]);
+      }
+    } else if (record.kind === 'tool_result') {
+      results.set(record.tool_use_id, record);
+      const bucket = brought.get(record.message_uuid);
+      if (bucket) bucket.push(record);
+      else brought.set(record.message_uuid, [record]);
+    }
+  }
+
+  // Antecedent `:think` / `:thinking` blocks (ZCode / Devin) whose parent_uuid points
+  // forward to their owning assistant response record.
+  const antecedentThinkingOf = new Map<string, MessageRecord[]>();
+  const foldedThinkingUuids = new Set<string>();
+  for (const record of records) {
+    if (record.kind !== 'message' || !isPlainUsfAssistantRecord(record) || record.content_type !== 'thinking') {
+      continue;
+    }
+    if (typeof record.parent_uuid !== 'string') continue;
+    const target = messages.get(record.parent_uuid);
+    if (
+      !target
+      || !isPlainUsfAssistantRecord(target)
+      || target.content_type === 'thinking'
+      || target.visibility !== record.visibility
+      || !record.uuid.startsWith(`${target.uuid}:think`)
+    ) {
+      continue;
+    }
+    const bucket = antecedentThinkingOf.get(target.uuid);
+    if (bucket) bucket.push(record);
+    else antecedentThinkingOf.set(target.uuid, [record]);
+    foldedThinkingUuids.add(record.uuid);
+  }
+
+  const hasExplicitParents =
+    Boolean(options.initialHasExplicitParents)
+    || records.some((r) => r.kind === 'message' && r.parent_uuid !== null);
+  const emittedCausalIdByMsgUuid = new Map<string, string>(options.initialEmittedCausalIdByMsgUuid);
+  let prevCausalId: string | null = options.initialPrevCausalId ?? null;
+  let causalCount = options.initialCausalCount ?? 0;
+  let activeCwd: string | undefined = options.initialCwd;
+  let tailState: UsfStreamTailState = { kind: 'other' };
+
+  const resolveCausalTargetId = (
+    rawParentUuid: string | null,
+    selfUuids: ReadonlySet<string>,
+  ): string | null | undefined => {
+    if (rawParentUuid === null) return null;
+    const seen = new Set<string>(selfUuids);
+    let cursor: string | null = rawParentUuid;
+    while (cursor !== null) {
+      if (seen.has(cursor)) return undefined;
+      seen.add(cursor);
+      const mapped = emittedCausalIdByMsgUuid.get(cursor);
+      if (mapped !== undefined) return mapped;
+      const rawMsg = messages.get(cursor);
+      if (rawMsg) {
+        cursor = rawMsg.parent_uuid;
+        continue;
+      }
+      const ext = options.resolveExternalParentCausalId?.(cursor);
+      if (ext !== undefined) return ext;
+      return undefined;
+    }
+    return null;
+  };
+
+  const resolveParentTarget = (rawParentUuid: string | null, selfUuids: ReadonlySet<string>): string | null | undefined => {
+    if (!hasExplicitParents) return undefined;
+    const resolved = resolveCausalTargetId(rawParentUuid, selfUuids);
+    if (resolved === undefined) return undefined;
+    if (resolved === null) return causalCount === 0 ? undefined : null;
+    return resolved === prevCausalId ? undefined : resolved;
+  };
+
+  const nextSparseCwd = (rawCwd: string | null | undefined): string | undefined => {
+    if (typeof rawCwd !== 'string' || !rawCwd.trim()) return undefined;
+    const normalized = normalizeUsfCwd(rawCwd) ?? rawCwd;
+    if (normalized === activeCwd) return undefined;
+    activeCwd = normalized;
+    return normalized;
+  };
+
+  const buildToolCallPart = (record: ToolCallRecord): UsfToolCallPart => {
+    const result = results.get(record.id);
+    const parsed = parseJsonOrRaw(record.input_json);
+    const file = record.file_path ?? result?.file_path ?? undefined;
+    const childRuns = options.resolveSpawnedRuns?.(record.id) ?? [];
+    const resAt = result ? time(messages.get(result.message_uuid)?.timestamp) : undefined;
+    return {
+      type: 'tool_call',
+      id: record.id,
+      name: record.name,
+      input: parsed.value,
+      ...(parsed.raw ? { raw: true as const } : {}),
+      ...(file ? { file } : {}),
+      ...(record.presentation === 'skill' ? { skill: true as const } : {}),
+      ...(result
+        ? {
+            result: {
+              ...(resAt ? { at: resAt } : {}),
+              content: result.content ?? '',
+              ...(result.is_error ? { error: true as const } : {}),
+            },
+          }
+        : {}),
+      ...(childRuns.length > 0 ? { runs: childRuns } : {}),
+    };
+  };
+
+  const items: UsfItem[] = [];
+  let lastUser: { item: UsfUserItem; uuid: string } | null = null;
+
+  for (let idx = 0; idx < records.length; idx++) {
+    const record = records[idx];
+    if (record.kind === 'message') {
+      if (foldedThinkingUuids.has(record.uuid)) continue;
+
+      const kind = record.harness_kind ?? null;
+      const carried = brought.get(record.uuid) ?? [];
+      const recordAt = time(record.timestamp);
+
+      if (record.content_type === 'tool_result') {
+        const text = record.text ?? '';
+        const selfSet = new Set([record.uuid]);
+        if (text.trim() && !carried.some((r) => (r.content ?? '').trim() === text.trim())) {
+          if (carried.length) stats.textOnResultMessage++;
+          const parent = resolveParentTarget(record.parent_uuid, selfSet);
+          const cwd = nextSparseCwd(record.cwd);
+          const sysItem: UsfSystemItem = {
+            type: 'system',
+            id: record.uuid,
+            ...(recordAt ? { at: recordAt } : {}),
+            ...(parent !== undefined ? { parent } : {}),
+            ...stateOf(record.visibility),
+            ...(cwd ? { cwd } : {}),
+            ...(record.skill ? { skill: record.skill } : {}),
+            kind: mapSystemKind(kind, false),
+            ...(record.is_meta ? { meta: true as const } : {}),
+            content: text,
+          };
+          items.push(sysItem);
+          emittedCausalIdByMsgUuid.set(record.uuid, sysItem.id);
+          if (top) mainUuidToItemId?.set(record.uuid, sysItem.id);
+          prevCausalId = sysItem.id;
+          causalCount++;
+        } else {
+          const forwarded = resolveCausalTargetId(record.parent_uuid, selfSet);
+          if (typeof forwarded === 'string') {
+            emittedCausalIdByMsgUuid.set(record.uuid, forwarded);
+          }
+        }
+        lastUser = null;
+        tailState = { kind: 'other' };
+      } else if (record.role === 'user') {
+        const text = record.text ?? '';
+        const person = top
+          && !agentStarted
+          && kind === null
+          && !record.is_meta
+          && !record.is_sidechain
+          && (!record.agent_id || record.agent_id === record.session_id);
+        if (!text) stats.emptyContent++;
+        const itemAt = recordAt;
+        const itemState = stateOf(record.visibility).state;
+        const last = items[items.length - 1];
+        if (
+          person
+          && lastUser
+          && last === lastUser.item
+          && itemAt !== undefined
+          && itemAt === lastUser.item.at
+          && itemState === lastUser.item.state
+          && record.parent_uuid === lastUser.uuid
+        ) {
+          (lastUser.item as { content: UsfContent }).content = [
+            ...toContentParts(lastUser.item.content),
+            { type: 'text', text },
+          ];
+          lastUser.uuid = record.uuid;
+          joined?.push(record.uuid);
+          emittedCausalIdByMsgUuid.set(record.uuid, lastUser.item.id);
+          if (top) mainUuidToItemId?.set(record.uuid, lastUser.item.id);
+          stats.partsJoined++;
+          tailState = {
+            kind: 'user',
+            itemId: lastUser.item.id,
+            lastRawUuid: lastUser.uuid,
+            ...(lastUser.item.at ? { at: lastUser.item.at } : {}),
+            ...(lastUser.item.state ? { state: lastUser.item.state } : {}),
+          };
+        } else if (person) {
+          const selfSet = new Set([record.uuid]);
+          const parent = resolveParentTarget(record.parent_uuid, selfSet);
+          const cwd = nextSparseCwd(record.cwd);
+          const userItem: UsfUserItem = {
+            type: 'user',
+            id: record.uuid,
+            ...(itemAt ? { at: itemAt } : {}),
+            ...(parent !== undefined ? { parent } : {}),
+            ...(itemState ? { state: itemState } : {}),
+            ...(cwd ? { cwd } : {}),
+            content: text,
+          };
+          items.push(userItem);
+          emittedCausalIdByMsgUuid.set(record.uuid, userItem.id);
+          if (top) mainUuidToItemId?.set(record.uuid, userItem.id);
+          prevCausalId = userItem.id;
+          causalCount++;
+          lastUser = { item: userItem, uuid: record.uuid };
+          tailState = {
+            kind: 'user',
+            itemId: userItem.id,
+            lastRawUuid: record.uuid,
+            ...(userItem.at ? { at: userItem.at } : {}),
+            ...(userItem.state ? { state: userItem.state } : {}),
+          };
+        } else {
+          const selfSet = new Set([record.uuid]);
+          const parent = resolveParentTarget(record.parent_uuid, selfSet);
+          const cwd = nextSparseCwd(record.cwd);
+          const sysKind = mapSystemKind(kind, (!top || agentStarted) && !record.is_meta);
+          const skillVal = record.skill ?? (kind === 'skill' ? '' : undefined);
+          const sysItem: UsfSystemItem = {
+            type: 'system',
+            id: record.uuid,
+            ...(itemAt ? { at: itemAt } : {}),
+            ...(parent !== undefined ? { parent } : {}),
+            ...(itemState ? { state: itemState } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(skillVal !== undefined ? { skill: skillVal } : {}),
+            kind: sysKind,
+            ...(record.is_meta ? { meta: true as const } : {}),
+            ...(record.model ? { model: record.model } : {}),
+            ...(usageOf(record) ? { usage: usageOf(record) } : {}),
+            content: text,
+          };
+          items.push(sysItem);
+          emittedCausalIdByMsgUuid.set(record.uuid, sysItem.id);
+          if (top) mainUuidToItemId?.set(record.uuid, sysItem.id);
+          prevCausalId = sysItem.id;
+          causalCount++;
+          lastUser = null;
+          tailState = { kind: 'other' };
+        }
+      } else if (isPlainUsfAssistantRecord(record)) {
+        // Group consecutive plain assistant records sharing a non-empty `call_id`
+        // and matching `visibility`, plus any attached antecedent `:think` records.
+        const group: MessageRecord[] = [record];
+        const callId = typeof record.call_id === 'string' && record.call_id.length > 0 ? record.call_id : null;
+        if (callId !== null) {
+          while (idx + 1 < records.length) {
+            let probe = idx + 1;
+            while (
+              probe < records.length
+              && records[probe].kind === 'tool_call'
+              && messages.has((records[probe] as ToolCallRecord).message_uuid)
+            ) {
+              probe++;
+            }
+            if (probe >= records.length) break;
+            const nextRec = records[probe];
+            if (
+              nextRec.kind === 'message'
+              && !foldedThinkingUuids.has(nextRec.uuid)
+              && isPlainUsfAssistantRecord(nextRec)
+              && nextRec.call_id === callId
+              && nextRec.visibility === record.visibility
+            ) {
+              group.push(nextRec);
+              idx = probe;
+            } else {
+              break;
+            }
+          }
+        }
+
+        const primary = group.find((r) => r.content_type !== 'thinking') ?? group[0];
+        const allRecordsForCall: MessageRecord[] = [];
+        const selfUuids = new Set<string>();
+        for (const g of group) {
+          selfUuids.add(g.uuid);
+          for (const th of antecedentThinkingOf.get(g.uuid) ?? []) {
+            selfUuids.add(th.uuid);
+            allRecordsForCall.push(th);
+          }
+          allRecordsForCall.push(g);
+        }
+
+        let externalParentUuid: string | null = group[0].parent_uuid;
+        for (const g of group) {
+          if (g.parent_uuid === null || !selfUuids.has(g.parent_uuid)) {
+            externalParentUuid = g.parent_uuid;
+            break;
+          }
+        }
+        const parent = resolveParentTarget(externalParentUuid, selfUuids);
+
+        let groupCwd: string | undefined;
+        for (const g of group) {
+          const c = nextSparseCwd(g.cwd);
+          if (c !== undefined) groupCwd = c;
+        }
+
+        const partsOut: UsfAssistantPart[] = [];
+        let hasToolOrReasoning = false;
+        const groupHasNonEmptySibling = group.length > 1
+          && group.some((other) => other.content_type !== 'thinking' || Boolean(other.text) || (callsOf.get(other.uuid)?.length ?? 0) > 0);
+        for (const g of group) {
+          const antecedentThinking = antecedentThinkingOf.get(g.uuid) ?? [];
+          for (const th of antecedentThinking) {
+            hasToolOrReasoning = true;
+            partsOut.push({ type: 'reasoning', text: th.text ?? '' });
+          }
+          const gCalls = callsOf.get(g.uuid) ?? [];
+          if (g.content_type === 'thinking') {
+            if (!g.text && gCalls.length === 0 && antecedentThinking.length === 0 && groupHasNonEmptySibling) {
+              continue;
+            }
+            hasToolOrReasoning = true;
+            if (g.text == null && gCalls.length === 0 && antecedentThinking.length === 0) stats.emptyContent++;
+            partsOut.push({ type: 'reasoning', text: g.text ?? '' });
+          } else if (gCalls.length > 0 || antecedentThinking.length > 0) {
+            hasToolOrReasoning = true;
+            if (g.text != null && g.text.length > 0) {
+              partsOut.push({ type: 'text', text: g.text });
+            }
+          } else {
+            if (g.text == null) stats.emptyContent++;
+            partsOut.push({ type: 'text', text: g.text ?? '' });
+          }
+          for (const tc of gCalls) {
+            hasToolOrReasoning = true;
+            partsOut.push(buildToolCallPart(tc));
+          }
+        }
+
+        const content: string | readonly UsfAssistantPart[] =
+          !hasToolOrReasoning && partsOut.length === 1 && partsOut[0].type === 'text'
+            ? partsOut[0].text
+            : partsOut;
+
+        const itemAt = (primary === record ? recordAt : time(primary.timestamp))
+          ?? group.map((g) => (g === record ? recordAt : time(g.timestamp))).find((t) => t !== undefined);
+        const model = group.find((g) => g.model)?.model ?? undefined;
+        const skill = group.find((g) => g.skill)?.skill ?? undefined;
+        const rawUsageAcc: UsfRawUsageAccumulator = {};
+        for (const r of allRecordsForCall) accumulateRawMaxUsage(rawUsageAcc, r);
+        const usage = clampSubsetUsage(
+          rawUsageAcc.input,
+          rawUsageAcc.cached,
+          rawUsageAcc.output,
+          rawUsageAcc.reasoning,
+        );
+        const itemState = stateOf(primary.visibility).state;
+
+        const assistantItem: UsfAssistantItem = {
+          type: 'assistant',
+          id: primary.uuid,
+          ...(itemAt ? { at: itemAt } : {}),
+          ...(parent !== undefined ? { parent } : {}),
+          ...(itemState ? { state: itemState } : {}),
+          ...(groupCwd ? { cwd: groupCwd } : {}),
+          ...(skill ? { skill } : {}),
+          ...(model ? { model } : {}),
+          ...(usage ? { usage } : {}),
+          content,
+        };
+        items.push(assistantItem);
+        for (const uid of selfUuids) {
+          emittedCausalIdByMsgUuid.set(uid, assistantItem.id);
+          if (top) mainUuidToItemId?.set(uid, assistantItem.id);
+        }
+        prevCausalId = assistantItem.id;
+        causalCount++;
+        lastUser = null;
+        tailState = {
+          kind: 'assistant',
+          callId,
+          itemId: assistantItem.id,
+          selfUuids: [...selfUuids],
+          pureReasoning: allRecordsForCall.every((r) => r.content_type === 'thinking') && !group.some((g) => (callsOf.get(g.uuid)?.length ?? 0) > 0),
+          visibility: primary.visibility ?? 'visible',
+          rawUsage: rawUsageAcc,
+        };
+      } else {
+        // System/harness message (including assistant-role notices/errors with harness_kind or is_meta).
+        const itemAt = recordAt;
+        const itemState = stateOf(record.visibility).state;
+        const selfSet = new Set([record.uuid]);
+        const parent = resolveParentTarget(record.parent_uuid, selfSet);
+        const cwd = nextSparseCwd(record.cwd);
+        const skillVal = record.skill ?? (kind === 'skill' ? '' : undefined);
+        const sysItem: UsfSystemItem = {
+          type: 'system',
+          id: record.uuid,
+          ...(itemAt ? { at: itemAt } : {}),
+          ...(parent !== undefined ? { parent } : {}),
+          ...(itemState ? { state: itemState } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(skillVal !== undefined ? { skill: skillVal } : {}),
+          kind: mapSystemKind(kind, false),
+          ...(record.is_meta ? { meta: true as const } : {}),
+          ...(record.model ? { model: record.model } : {}),
+          ...(usageOf(record) ? { usage: usageOf(record) } : {}),
+          content: record.text ?? '',
+        };
+        items.push(sysItem);
+        emittedCausalIdByMsgUuid.set(record.uuid, sysItem.id);
+        if (top) mainUuidToItemId?.set(record.uuid, sysItem.id);
+        prevCausalId = sysItem.id;
+        causalCount++;
+        lastUser = null;
+        tailState = { kind: 'other' };
+      }
+
+      // Orphan tool results attached to a carrier message whose call record is missing.
+      const msgAt = recordAt;
+      const msgState = stateOf(record.visibility).state;
+      for (const res of carried) {
+        if (calls.has(res.tool_use_id)) continue;
+        stats.resultsWithoutCall++;
+        items.push({
+          type: 'tool_result',
+          id: res.tool_use_id,
+          ...(msgAt ? { at: msgAt } : {}),
+          ...(msgState ? { state: msgState } : {}),
+          ...(res.is_error ? { error: true as const } : {}),
+          ...(res.file_path ? { file: res.file_path } : {}),
+          content: res.content ?? '',
+        });
+        tailState = { kind: 'other' };
+      }
+    } else if (record.kind === 'tool_call') {
+      if (!messages.has(record.message_uuid)) {
+        const orphanAssistant: UsfAssistantItem = {
+          type: 'assistant',
+          id: record.id,
+          content: [buildToolCallPart(record)],
+        };
+        items.push(orphanAssistant);
+        prevCausalId = orphanAssistant.id;
+        causalCount++;
+        lastUser = null;
+        tailState = { kind: 'other' };
+      }
+    } else if (
+      record.kind === 'tool_result'
+      && !messages.has(record.message_uuid)
+      && !calls.has(record.tool_use_id)
+    ) {
+      stats.resultsWithoutCall++;
+      items.push({
+        type: 'tool_result',
+        id: record.tool_use_id,
+        ...(record.is_error ? { error: true as const } : {}),
+        ...(record.file_path ? { file: record.file_path } : {}),
+        content: record.content ?? '',
+      });
+      tailState = { kind: 'other' };
+    } else if (record.kind === 'summary') {
+      const sumAt = time(record.timestamp);
+      const sumState = stateOf(record.visibility).state;
+      const usage = usageOf(record);
+      items.push({
+        type: 'summary',
+        id: record.id,
+        ...(sumAt ? { at: sumAt } : {}),
+        ...(sumState ? { state: sumState } : {}),
+        kind: record.source || 'compaction',
+        ...(usage ? { usage } : {}),
+        content: record.content ?? '',
+      });
+      tailState = { kind: 'other' };
+    }
+  }
+
+  return {
+    items,
+    emittedCausalIdByMsgUuid,
+    prevCausalId,
+    causalCount,
+    activeCwd,
+    hasExplicitParents,
+    tailState,
+  };
 }
 
 function assembleSession(input: SessionRecords): {
@@ -611,467 +1202,30 @@ function assembleSession(input: SessionRecords): {
     owner: string,
     initialCwd: string | undefined,
   ): UsfItem[] => {
-    const messages = new Map<string, MessageRecord>();
-    const results = new Map<string, ToolResultRecord>();
-    const brought = new Map<string, ToolResultRecord[]>();
-    const calls = new Set<string>();
-    const callsOf = new Map<string, ToolCallRecord[]>();
-
-    for (const record of records) {
-      if (record.kind === 'message') messages.set(record.uuid, record);
-    }
-    for (const record of records) {
-      if (record.kind === 'tool_call') {
-        calls.add(record.id);
-        if (messages.has(record.message_uuid)) {
-          const bucket = callsOf.get(record.message_uuid);
-          if (bucket) bucket.push(record);
-          else callsOf.set(record.message_uuid, [record]);
-        }
-      } else if (record.kind === 'tool_result') {
-        results.set(record.tool_use_id, record);
-        const bucket = brought.get(record.message_uuid);
-        if (bucket) bucket.push(record);
-        else brought.set(record.message_uuid, [record]);
-      }
-    }
-
-    const isPlainAssistantRecord = (r: MessageRecord): boolean =>
-      r.role === 'assistant'
-      && !r.is_meta
-      && (r.harness_kind ?? null) === null
-      && r.content_type !== 'tool_result';
-
-    // Antecedent `:think` / `:thinking` blocks (ZCode / Devin) whose parent_uuid points
-    // forward to their owning assistant response record.
-    const antecedentThinkingOf = new Map<string, MessageRecord[]>();
-    const foldedThinkingUuids = new Set<string>();
-    for (const record of records) {
-      if (record.kind !== 'message' || !isPlainAssistantRecord(record) || record.content_type !== 'thinking') {
-        continue;
-      }
-      if (typeof record.parent_uuid !== 'string') continue;
-      const target = messages.get(record.parent_uuid);
-      if (
-        !target
-        || !isPlainAssistantRecord(target)
-        || target.content_type === 'thinking'
-        || target.visibility !== record.visibility
-        || !record.uuid.startsWith(`${target.uuid}:think`)
-      ) {
-        continue;
-      }
-      const bucket = antecedentThinkingOf.get(target.uuid);
-      if (bucket) bucket.push(record);
-      else antecedentThinkingOf.set(target.uuid, [record]);
-      foldedThinkingUuids.add(record.uuid);
-    }
-
-    const hasExplicitParents = records.some((r) => r.kind === 'message' && r.parent_uuid !== null);
-    const emittedCausalIdByMsgUuid = new Map<string, string>();
-    let prevCausalId: string | null = null;
-    let causalCount = 0;
-    let activeCwd: string | undefined = initialCwd;
-
-    const resolveParentTarget = (rawParentUuid: string | null, selfUuids: ReadonlySet<string>): string | null | undefined => {
-      if (!hasExplicitParents) return undefined;
-      if (rawParentUuid === null) {
-        return causalCount === 0 ? undefined : null;
-      }
-      const seen = new Set<string>(selfUuids);
-      let cursor: string | null = rawParentUuid;
-      while (cursor !== null) {
-        if (seen.has(cursor)) return undefined;
-        seen.add(cursor);
-        const mapped = emittedCausalIdByMsgUuid.get(cursor);
-        if (mapped !== undefined) {
-          return mapped === prevCausalId ? undefined : mapped;
-        }
-        const rawMsg = messages.get(cursor);
-        if (!rawMsg) return undefined;
-        cursor = rawMsg.parent_uuid;
-      }
-      return causalCount === 0 ? undefined : null;
-    };
-
-    const nextSparseCwd = (rawCwd: string | null | undefined): string | undefined => {
-      if (typeof rawCwd !== 'string' || !rawCwd.trim()) return undefined;
-      const normalized = normalizeUsfCwd(rawCwd) ?? rawCwd;
-      if (normalized === activeCwd) return undefined;
-      activeCwd = normalized;
-      return normalized;
-    };
-
-    const buildToolCallPart = (record: ToolCallRecord): UsfToolCallPart => {
-      const result = results.get(record.id);
-      const parsed = parseJsonOrRaw(record.input_json);
-      const file = record.file_path ?? result?.file_path ?? undefined;
-      const childRuns: UsfRun[] = [];
-      for (const child of startedBy.get(record.id) ?? []) {
-        if (child.kind === 'agent') {
-          if (placed.has(child.agent.agentId)) continue;
-          placed.add(child.agent.agentId);
-          childRuns.push(buildAgentRun(child.agent));
-        } else {
-          if (placedWorkflows.has(child.wf.workflow.run_id)) continue;
-          placedWorkflows.add(child.wf.workflow.run_id);
-          childRuns.push(buildWorkflowRun(child.wf));
-        }
-      }
-      const resAt = result ? time(messages.get(result.message_uuid)?.timestamp) : undefined;
-      return {
-        type: 'tool_call',
-        id: record.id,
-        name: record.name,
-        input: parsed.value,
-        ...(parsed.raw ? { raw: true as const } : {}),
-        ...(file ? { file } : {}),
-        ...(record.presentation === 'skill' ? { skill: true as const } : {}),
-        ...(result
-          ? {
-              result: {
-                ...(resAt ? { at: resAt } : {}),
-                content: result.content ?? '',
-                ...(result.is_error ? { error: true as const } : {}),
-              },
-            }
-          : {}),
-        ...(childRuns.length > 0 ? { runs: childRuns } : {}),
-      };
-    };
-
-    const placeByTime = (items: UsfItem[], item: UsfItem): void => {
-      const itemAt = item.at;
-      const before = itemAt === undefined
-        ? -1
-        : items.findIndex((other) => other.at !== undefined && Date.parse(other.at) > Date.parse(itemAt));
-      items.splice(before < 0 ? items.length : before, 0, item);
-    };
-
-    const items: UsfItem[] = [];
-    let lastUser: { item: UsfUserItem; uuid: string } | null = null;
-
-    for (let idx = 0; idx < records.length; idx++) {
-      const record = records[idx];
-      if (record.kind === 'message') {
-        if (foldedThinkingUuids.has(record.uuid)) continue;
-
-        const kind = record.harness_kind ?? null;
-        const carried = brought.get(record.uuid) ?? [];
-        const recordAt = time(record.timestamp);
-
-        if (record.content_type === 'tool_result') {
-          const text = record.text ?? '';
-          if (text.trim() && !carried.some((r) => (r.content ?? '').trim() === text.trim())) {
-            if (carried.length) stats.textOnResultMessage++;
-            const selfSet = new Set([record.uuid]);
-            const parent = resolveParentTarget(record.parent_uuid, selfSet);
-            const cwd = nextSparseCwd(record.cwd);
-            const sysItem: UsfSystemItem = {
-              type: 'system',
-              id: record.uuid,
-              ...(recordAt ? { at: recordAt } : {}),
-              ...(parent !== undefined ? { parent } : {}),
-              ...stateOf(record.visibility),
-              ...(cwd ? { cwd } : {}),
-              ...(record.skill ? { skill: record.skill } : {}),
-              kind: mapSystemKind(kind, false),
-              ...(record.is_meta ? { meta: true as const } : {}),
-              content: text,
-            };
-            items.push(sysItem);
-            emittedCausalIdByMsgUuid.set(record.uuid, sysItem.id);
-            if (top) mainUuidToItemId.set(record.uuid, sysItem.id);
-            prevCausalId = sysItem.id;
-            causalCount++;
-            lastUser = null;
-          }
-        } else if (record.role === 'user') {
-          const text = record.text ?? '';
-          const person = top
-            && !agentStarted
-            && kind === null
-            && !record.is_meta
-            && !record.is_sidechain
-            && (!record.agent_id || record.agent_id === record.session_id);
-          if (!text) stats.emptyContent++;
-          const itemAt = recordAt;
-          const itemState = stateOf(record.visibility).state;
-          const last = items[items.length - 1];
-          if (
-            person
-            && lastUser
-            && last === lastUser.item
-            && itemAt !== undefined
-            && itemAt === lastUser.item.at
-            && itemState === lastUser.item.state
-            && record.parent_uuid === lastUser.uuid
-          ) {
-            (lastUser.item as { content: UsfContent }).content = [
-              ...toContentParts(lastUser.item.content),
-              { type: 'text', text },
-            ];
-            lastUser.uuid = record.uuid;
-            joined.push(record.uuid);
-            emittedCausalIdByMsgUuid.set(record.uuid, lastUser.item.id);
-            if (top) mainUuidToItemId.set(record.uuid, lastUser.item.id);
-            stats.partsJoined++;
-          } else if (person) {
-            const selfSet = new Set([record.uuid]);
-            const parent = resolveParentTarget(record.parent_uuid, selfSet);
-            const cwd = nextSparseCwd(record.cwd);
-            const userItem: UsfUserItem = {
-              type: 'user',
-              id: record.uuid,
-              ...(itemAt ? { at: itemAt } : {}),
-              ...(parent !== undefined ? { parent } : {}),
-              ...(itemState ? { state: itemState } : {}),
-              ...(cwd ? { cwd } : {}),
-              content: text,
-            };
-            items.push(userItem);
-            emittedCausalIdByMsgUuid.set(record.uuid, userItem.id);
-            if (top) mainUuidToItemId.set(record.uuid, userItem.id);
-            prevCausalId = userItem.id;
-            causalCount++;
-            lastUser = { item: userItem, uuid: record.uuid };
+    const built = buildUsfItemsFromRecords(records, {
+      top,
+      agentStarted,
+      initialCwd,
+      stats,
+      joined,
+      mainUuidToItemId,
+      resolveSpawnedRuns: (toolUseId) => {
+        const childRuns: UsfRun[] = [];
+        for (const child of startedBy.get(toolUseId) ?? []) {
+          if (child.kind === 'agent') {
+            if (placed.has(child.agent.agentId)) continue;
+            placed.add(child.agent.agentId);
+            childRuns.push(buildAgentRun(child.agent));
           } else {
-            const selfSet = new Set([record.uuid]);
-            const parent = resolveParentTarget(record.parent_uuid, selfSet);
-            const cwd = nextSparseCwd(record.cwd);
-            const sysKind = mapSystemKind(kind, (!top || agentStarted) && !record.is_meta);
-            const skillVal = record.skill ?? (kind === 'skill' ? '' : undefined);
-            const sysItem: UsfSystemItem = {
-              type: 'system',
-              id: record.uuid,
-              ...(itemAt ? { at: itemAt } : {}),
-              ...(parent !== undefined ? { parent } : {}),
-              ...(itemState ? { state: itemState } : {}),
-              ...(cwd ? { cwd } : {}),
-              ...(skillVal !== undefined ? { skill: skillVal } : {}),
-              kind: sysKind,
-              ...(record.is_meta ? { meta: true as const } : {}),
-              ...(record.model ? { model: record.model } : {}),
-              ...(usageOf(record) ? { usage: usageOf(record) } : {}),
-              content: text,
-            };
-            items.push(sysItem);
-            emittedCausalIdByMsgUuid.set(record.uuid, sysItem.id);
-            if (top) mainUuidToItemId.set(record.uuid, sysItem.id);
-            prevCausalId = sysItem.id;
-            causalCount++;
-            lastUser = null;
+            if (placedWorkflows.has(child.wf.workflow.run_id)) continue;
+            placedWorkflows.add(child.wf.workflow.run_id);
+            childRuns.push(buildWorkflowRun(child.wf));
           }
-        } else if (isPlainAssistantRecord(record)) {
-          // Group consecutive plain assistant records sharing a non-empty `call_id`
-          // and matching `visibility`, plus any attached antecedent `:think` records.
-          const group: MessageRecord[] = [record];
-          const callId = typeof record.call_id === 'string' && record.call_id.length > 0 ? record.call_id : null;
-          if (callId !== null) {
-            while (idx + 1 < records.length) {
-              let probe = idx + 1;
-              while (
-                probe < records.length
-                && records[probe].kind === 'tool_call'
-                && messages.has((records[probe] as ToolCallRecord).message_uuid)
-              ) {
-                probe++;
-              }
-              if (probe >= records.length) break;
-              const nextRec = records[probe];
-              if (
-                nextRec.kind === 'message'
-                && !foldedThinkingUuids.has(nextRec.uuid)
-                && isPlainAssistantRecord(nextRec)
-                && nextRec.call_id === callId
-                && nextRec.visibility === record.visibility
-              ) {
-                group.push(nextRec);
-                idx = probe;
-              } else {
-                break;
-              }
-            }
-          }
-
-          const primary = group.find((r) => r.content_type !== 'thinking') ?? group[0];
-          const allRecordsForCall: MessageRecord[] = [];
-          const selfUuids = new Set<string>();
-          for (const g of group) {
-            selfUuids.add(g.uuid);
-            for (const th of antecedentThinkingOf.get(g.uuid) ?? []) {
-              selfUuids.add(th.uuid);
-              allRecordsForCall.push(th);
-            }
-            allRecordsForCall.push(g);
-          }
-
-          let externalParentUuid: string | null = group[0].parent_uuid;
-          for (const g of group) {
-            if (g.parent_uuid === null || !selfUuids.has(g.parent_uuid)) {
-              externalParentUuid = g.parent_uuid;
-              break;
-            }
-          }
-          const parent = resolveParentTarget(externalParentUuid, selfUuids);
-
-          let groupCwd: string | undefined;
-          for (const g of group) {
-            const c = nextSparseCwd(g.cwd);
-            if (c !== undefined) groupCwd = c;
-          }
-
-          const partsOut: UsfAssistantPart[] = [];
-          let hasToolOrReasoning = false;
-          const groupHasNonEmptySibling = group.length > 1
-            && group.some((other) => other.content_type !== 'thinking' || Boolean(other.text) || (callsOf.get(other.uuid)?.length ?? 0) > 0);
-          for (const g of group) {
-            const antecedentThinking = antecedentThinkingOf.get(g.uuid) ?? [];
-            for (const th of antecedentThinking) {
-              hasToolOrReasoning = true;
-              partsOut.push({ type: 'reasoning', text: th.text ?? '' });
-            }
-            const gCalls = callsOf.get(g.uuid) ?? [];
-            if (g.content_type === 'thinking') {
-              if (!g.text && gCalls.length === 0 && antecedentThinking.length === 0 && groupHasNonEmptySibling) {
-                continue;
-              }
-              hasToolOrReasoning = true;
-              if (g.text == null && gCalls.length === 0 && antecedentThinking.length === 0) stats.emptyContent++;
-              partsOut.push({ type: 'reasoning', text: g.text ?? '' });
-            } else if (gCalls.length > 0 || antecedentThinking.length > 0) {
-              hasToolOrReasoning = true;
-              if (g.text != null && g.text.length > 0) {
-                partsOut.push({ type: 'text', text: g.text });
-              }
-            } else {
-              if (g.text == null) stats.emptyContent++;
-              partsOut.push({ type: 'text', text: g.text ?? '' });
-            }
-            for (const tc of gCalls) {
-              hasToolOrReasoning = true;
-              partsOut.push(buildToolCallPart(tc));
-            }
-          }
-
-          const content: string | readonly UsfAssistantPart[] =
-            !hasToolOrReasoning && partsOut.length === 1 && partsOut[0].type === 'text'
-              ? partsOut[0].text
-              : partsOut;
-
-          const itemAt = (primary === record ? recordAt : time(primary.timestamp))
-            ?? group.map((g) => (g === record ? recordAt : time(g.timestamp))).find((t) => t !== undefined);
-          const model = group.find((g) => g.model)?.model ?? undefined;
-          const skill = group.find((g) => g.skill)?.skill ?? undefined;
-          const usage = mergeMaxUsage(allRecordsForCall);
-          const itemState = stateOf(primary.visibility).state;
-
-          const assistantItem: UsfAssistantItem = {
-            type: 'assistant',
-            id: primary.uuid,
-            ...(itemAt ? { at: itemAt } : {}),
-            ...(parent !== undefined ? { parent } : {}),
-            ...(itemState ? { state: itemState } : {}),
-            ...(groupCwd ? { cwd: groupCwd } : {}),
-            ...(skill ? { skill } : {}),
-            ...(model ? { model } : {}),
-            ...(usage ? { usage } : {}),
-            content,
-          };
-          items.push(assistantItem);
-          for (const uid of selfUuids) {
-            emittedCausalIdByMsgUuid.set(uid, assistantItem.id);
-            if (top) mainUuidToItemId.set(uid, assistantItem.id);
-          }
-          prevCausalId = assistantItem.id;
-          causalCount++;
-          lastUser = null;
-        } else {
-          // System/harness message (including assistant-role notices/errors with harness_kind or is_meta).
-          const itemAt = recordAt;
-          const itemState = stateOf(record.visibility).state;
-          const selfSet = new Set([record.uuid]);
-          const parent = resolveParentTarget(record.parent_uuid, selfSet);
-          const cwd = nextSparseCwd(record.cwd);
-          const skillVal = record.skill ?? (kind === 'skill' ? '' : undefined);
-          const sysItem: UsfSystemItem = {
-            type: 'system',
-            id: record.uuid,
-            ...(itemAt ? { at: itemAt } : {}),
-            ...(parent !== undefined ? { parent } : {}),
-            ...(itemState ? { state: itemState } : {}),
-            ...(cwd ? { cwd } : {}),
-            ...(skillVal !== undefined ? { skill: skillVal } : {}),
-            kind: mapSystemKind(kind, false),
-            ...(record.is_meta ? { meta: true as const } : {}),
-            ...(record.model ? { model: record.model } : {}),
-            ...(usageOf(record) ? { usage: usageOf(record) } : {}),
-            content: record.text ?? '',
-          };
-          items.push(sysItem);
-          emittedCausalIdByMsgUuid.set(record.uuid, sysItem.id);
-          if (top) mainUuidToItemId.set(record.uuid, sysItem.id);
-          prevCausalId = sysItem.id;
-          causalCount++;
-          lastUser = null;
         }
-
-        // Orphan tool results attached to a carrier message whose call record is missing.
-        const msgAt = recordAt;
-        const msgState = stateOf(record.visibility).state;
-        for (const res of carried) {
-          if (calls.has(res.tool_use_id)) continue;
-          stats.resultsWithoutCall++;
-          items.push({
-            type: 'tool_result',
-            id: res.tool_use_id,
-            ...(msgAt ? { at: msgAt } : {}),
-            ...(msgState ? { state: msgState } : {}),
-            ...(res.is_error ? { error: true as const } : {}),
-            ...(res.file_path ? { file: res.file_path } : {}),
-            content: res.content ?? '',
-          });
-        }
-      } else if (record.kind === 'tool_call') {
-        if (!messages.has(record.message_uuid)) {
-          const orphanAssistant: UsfAssistantItem = {
-            type: 'assistant',
-            id: record.id,
-            content: [buildToolCallPart(record)],
-          };
-          items.push(orphanAssistant);
-          prevCausalId = orphanAssistant.id;
-          causalCount++;
-          lastUser = null;
-        }
-      } else if (
-        record.kind === 'tool_result'
-        && !messages.has(record.message_uuid)
-        && !calls.has(record.tool_use_id)
-      ) {
-        stats.resultsWithoutCall++;
-        items.push({
-          type: 'tool_result',
-          id: record.tool_use_id,
-          ...(record.is_error ? { error: true as const } : {}),
-          ...(record.file_path ? { file: record.file_path } : {}),
-          content: record.content ?? '',
-        });
-      } else if (record.kind === 'summary') {
-        const sumAt = time(record.timestamp);
-        const sumState = stateOf(record.visibility).state;
-        const usage = usageOf(record);
-        items.push({
-          type: 'summary',
-          id: record.id,
-          ...(sumAt ? { at: sumAt } : {}),
-          ...(sumState ? { state: sumState } : {}),
-          kind: record.source || 'compaction',
-          ...(usage ? { usage } : {}),
-          content: record.content ?? '',
-        });
-      }
-    }
+        return childRuns;
+      },
+    });
+    const items = built.items;
 
     for (const agent of input.agents) {
       if (placed.has(agent.agentId)) continue;
@@ -1086,7 +1240,7 @@ function assembleSession(input: SessionRecords): {
         ...(firstAt ? { at: firstAt } : {}),
         run,
       };
-      placeByTime(items, runItem);
+      placeUsfItemByTime(items, runItem);
     }
 
     if (top) {
@@ -1103,7 +1257,7 @@ function assembleSession(input: SessionRecords): {
           ...(firstAt ? { at: firstAt } : {}),
           run: wfRun,
         };
-        placeByTime(items, runItem);
+        placeUsfItemByTime(items, runItem);
       }
     }
 

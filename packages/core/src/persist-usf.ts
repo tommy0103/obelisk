@@ -52,6 +52,7 @@ export interface PersistUsfOptions {
   readonly textLimit?: number;
   readonly codec?: UsfCompressionCodec;
   readonly storeTurns?: boolean;
+  readonly localSourceRef?: string;
 }
 
 export interface ProjectUsfOptions {
@@ -180,7 +181,7 @@ function getStatements(db: SqliteDb): PreparedStatements {
     waOwner: db.prepare('SELECT session_id FROM workflow_agents WHERE agent_id = ?'),
     sumOwner: db.prepare('SELECT session_id FROM summaries WHERE id = ?'),
     findSessionMsg: db.prepare(
-      'SELECT uuid, cwd FROM messages WHERE session_id = ? AND (uuid = ? OR uuid = ?) LIMIT 1',
+      'SELECT uuid, cwd, role, timestamp, substr(text, 1, 200) AS text_prefix, parent_uuid FROM messages WHERE session_id = ? AND (uuid = ? OR uuid = ?) LIMIT 1',
     ),
     upsertMsg: db.prepare(`
       INSERT INTO messages (
@@ -1308,7 +1309,7 @@ export function projectUsfRecords(
     version: envelope.session.harness.version ?? null,
     message_count: messageCount,
     countMode: 'total',
-    jsonl_path: envelope.origin?.source_ref ?? '',
+    jsonl_path: envelope.origin?.source_ref ?? `usf://${envelope.origin?.machine_id || 'local'}/${storedSessionId}`,
     source,
     ...(envelope.session.started_by ? { started_by: envelope.session.started_by } : {}),
   };
@@ -1332,6 +1333,48 @@ export function projectUsfRecords(
   return out;
 }
 
+interface OpeningCausalFingerprint {
+  readonly id: string;
+  readonly role: 'user' | 'assistant' | 'system';
+  readonly timestamp: string | null;
+  readonly textPrefix: string | null;
+}
+
+function firstOpeningCausalFingerprint(turns: readonly UsfTurnInput[]): OpeningCausalFingerprint | null {
+  for (const entry of turns) {
+    if (isTurnRef(entry)) continue;
+    for (const item of entry.items) {
+      if (item.type === 'user') {
+        const { text } = projectContentText(item.content, 200, false);
+        return { id: item.id, role: 'user', timestamp: normalizeAt(item.at), textPrefix: text };
+      }
+      if (item.type === 'assistant') {
+        let textPrefix: string | null = null;
+        if (typeof item.content === 'string') {
+          textPrefix = sliceText(item.content, 200);
+        } else {
+          const texts = item.content.filter((p) => p.type === 'text').map((p) => p.text);
+          const thinks = item.content.filter((p) => p.type === 'reasoning').map((p) => p.text);
+          const calls = item.content.filter((p) => p.type === 'tool_call');
+          if (thinks.length > 0 && texts.length === 0 && calls.length === 0) {
+            textPrefix = sliceText(thinks.join('\n\n'), 200);
+          } else if (texts.length > 0) {
+            textPrefix = sliceText(texts.join('\n'), 200);
+          }
+        }
+        return { id: item.id, role: 'assistant', timestamp: normalizeAt(item.at), textPrefix };
+      }
+      if (item.type === 'system') {
+        const isSkill = item.kind === 'context' && item.skill !== undefined;
+        const { text } = projectContentText(item.content, 200, isSkill);
+        const role = item.kind === 'error' ? 'assistant' : item.kind === 'event' ? 'system' : 'user';
+        return { id: item.id, role, timestamp: normalizeAt(item.at), textPrefix: text };
+      }
+    }
+  }
+  return null;
+}
+
 function resolveCollisionScopedSessionId(
   st: PreparedStatements,
   envelope: UsfEnvelope,
@@ -1352,6 +1395,7 @@ function resolveCollisionScopedSessionId(
     : isTurnRef(firstEntry)
       ? firstEntry.ref
       : firstEntry.id;
+  const incomingOpening = firstOpeningCausalFingerprint(envelope.session.turns);
 
   const baseCandidates = machineId && machineId.length > 0
     ? [rawId, `${machineId}:${rawId}`, `${machineId}:${source}:${rawId}`]
@@ -1416,9 +1460,34 @@ function resolveCollisionScopedSessionId(
       return null;
     }
 
+    let matchingFirstMessage = false;
+    if (incomingOpening !== null) {
+      const existingOpening = st.findSessionMsg.get(
+        candidate,
+        `${candidate}:${incomingOpening.id}`,
+        incomingOpening.id,
+      );
+      if (existingOpening !== undefined) {
+        const existingParent = typeof existingOpening.parent_uuid === 'string' && existingOpening.parent_uuid.length > 0
+          ? existingOpening.parent_uuid
+          : null;
+        const existingRole = typeof existingOpening.role === 'string' ? existingOpening.role : null;
+        const existingTs = typeof existingOpening.timestamp === 'string' && existingOpening.timestamp.length > 0
+          ? existingOpening.timestamp
+          : null;
+        const existingText = typeof existingOpening.text_prefix === 'string' ? existingOpening.text_prefix : null;
+        const tsMatches = existingTs === incomingOpening.timestamp;
+        const textMatches = existingText === incomingOpening.textPrefix;
+        matchingFirstMessage =
+          existingParent === null
+          && existingRole === incomingOpening.role
+          && tsMatches
+          && textMatches;
+      }
+    }
     const sameLocalTranscript =
       prevSource === source
-      && (machineId === null || matchingSourceRef);
+      && (machineId === null || matchingSourceRef || matchingFirstMessage);
     if (sameLocalTranscript) {
       return {
         storedSessionId: candidate,
@@ -1598,10 +1667,12 @@ export function persistUsf(
     }
 
     // Verify turn-boundary leading active user invariant on any { ref } placed at i > 0.
+    // Any turn previously stored at an index > 0 in `prevTurnIds` already satisfied this invariant.
+    const prevNonZeroTurnIds = new Set(prevTurnIds.slice(1));
     for (let i = 1; i < envelope.session.turns.length; i++) {
       const entry = envelope.session.turns[i];
       if (!isTurnRef(entry)) continue;
-      if (i < commonPrefixLen && prevTurnIds[i] === entry.ref) continue;
+      if (prevNonZeroTurnIds.has(entry.ref)) continue;
       const row = st.getUsfTurn.get(storedSessionId, entry.ref);
       if (row) {
         const decoded = decodeUsfTurnPayload(
@@ -1632,6 +1703,7 @@ export function persistUsf(
     let turnsWritten = 0;
     let turnsReused: number;
     let turnsDeleted = 0;
+    let skippedSuffixLen = 0;
 
     if (isFastAppend) {
       const initialPrevMsgUuid = prevTurnIds.length > 0 && prevUsf
@@ -1695,13 +1767,18 @@ export function persistUsf(
       const droppedTurnIds = prevTurnIds.filter((id) => !nextTurnIdSet.has(id));
       turnsDeleted = droppedTurnIds.length;
 
+      const decodedTurnCache = new Map<string, UsfTurn>();
       const decodeStoredTurn = (turnId: string): UsfTurn | null => {
+        const hit = decodedTurnCache.get(turnId);
+        if (hit !== undefined) return hit;
         const row = st.getUsfTurn.get(storedSessionId, turnId);
         if (!row) return null;
-        return decodeUsfTurnPayload(
+        const decoded = decodeUsfTurnPayload(
           row.payload as Uint8Array,
           String(row.codec) as UsfCompressionCodec,
         );
+        decodedTurnCache.set(turnId, decoded);
+        return decoded;
       };
 
       // Recover causal boundary at effectivePrefix - 1 by inflating at most the last causal prefix turn.
@@ -1729,21 +1806,122 @@ export function persistUsf(
         boundaryCwd = envelope.workspace?.cwd ?? null;
       }
 
-      const suffixTurns: UsfTurn[] = envelope.session.turns.slice(startIdx).map((entry) => {
-        if (!isTurnRef(entry)) return entry;
-        const decoded = decodeStoredTurn(entry.ref);
-        if (!decoded) throw new Error(`Cannot decode USF turn ref "${entry.ref}" during replace`);
-        return decoded;
-      });
+      // Check whether an interior turn update (e.g. non-causal subagent/workflow append at j < k)
+      // leaves all trailing `{ ref }` suffix turns causally invariant so j+1..k need zero decompression.
+      let candidateSuffixLen = 0;
+      if (prevTurnsStored && storeTurns && !takingOverLocalSession) {
+        while (
+          startIdx + candidateSuffixLen < prevTurnIds.length
+          && startIdx + candidateSuffixLen < nextTurnIds.length
+          && prevTurnIds[prevTurnIds.length - 1 - candidateSuffixLen] === nextTurnIds[nextTurnIds.length - 1 - candidateSuffixLen]
+          && isTurnRef(envelope.session.turns[envelope.session.turns.length - 1 - candidateSuffixLen]!)
+        ) {
+          candidateSuffixLen++;
+        }
+      }
 
-      const projected = projectTurns(suffixTurns, {
-        storedSessionId,
-        source,
-        textLimit,
-        initialPrevMsgUuid: boundaryPrevMsgUuid,
-        initialCwd: boundaryCwd,
-        scoper,
-      });
+      let activeTurns: UsfTurn[];
+      let projected: ProjectedTurnsOutput;
+      let preservePrevSessionTail = false;
+
+      if (candidateSuffixLen > 0) {
+        const oldWindowIds = prevTurnIds.slice(startIdx, prevTurnIds.length - candidateSuffixLen);
+        const oldWindowTurns: UsfTurn[] = [];
+        let oldWindowDecodedAll = true;
+        for (const oldId of oldWindowIds) {
+          const decoded = decodeStoredTurn(oldId);
+          if (!decoded) {
+            oldWindowDecodedAll = false;
+            break;
+          }
+          oldWindowTurns.push(decoded);
+        }
+
+        const newWindowEntries = envelope.session.turns.slice(
+          startIdx,
+          envelope.session.turns.length - candidateSuffixLen,
+        );
+        const newWindowTurns: UsfTurn[] = newWindowEntries.map((entry) => {
+          if (!isTurnRef(entry)) return entry;
+          const decoded = decodeStoredTurn(entry.ref);
+          if (!decoded) throw new Error(`Cannot decode USF turn ref "${entry.ref}" during replace`);
+          return decoded;
+        });
+
+        const newWindowProjected = projectTurns(newWindowTurns, {
+          storedSessionId,
+          source,
+          textLimit,
+          initialPrevMsgUuid: boundaryPrevMsgUuid,
+          initialCwd: boundaryCwd,
+          scoper,
+        });
+
+        if (oldWindowDecodedAll) {
+          const oldWindowProjected = projectTurns(oldWindowTurns, {
+            storedSessionId,
+            source,
+            textLimit,
+            initialPrevMsgUuid: boundaryPrevMsgUuid,
+            initialCwd: boundaryCwd,
+            scoper,
+          });
+          if (
+            oldWindowProjected.tailMsgUuid === newWindowProjected.tailMsgUuid
+            && oldWindowProjected.tailCwd === newWindowProjected.tailCwd
+          ) {
+            skippedSuffixLen = candidateSuffixLen;
+            activeTurns = newWindowTurns;
+            projected = newWindowProjected;
+            preservePrevSessionTail = true;
+          } else {
+            activeTurns = envelope.session.turns.slice(startIdx).map((entry) => {
+              if (!isTurnRef(entry)) return entry;
+              const decoded = decodeStoredTurn(entry.ref);
+              if (!decoded) throw new Error(`Cannot decode USF turn ref "${entry.ref}" during replace`);
+              return decoded;
+            });
+            projected = projectTurns(activeTurns, {
+              storedSessionId,
+              source,
+              textLimit,
+              initialPrevMsgUuid: boundaryPrevMsgUuid,
+              initialCwd: boundaryCwd,
+              scoper,
+            });
+          }
+        } else {
+          activeTurns = envelope.session.turns.slice(startIdx).map((entry) => {
+            if (!isTurnRef(entry)) return entry;
+            const decoded = decodeStoredTurn(entry.ref);
+            if (!decoded) throw new Error(`Cannot decode USF turn ref "${entry.ref}" during replace`);
+            return decoded;
+          });
+          projected = projectTurns(activeTurns, {
+            storedSessionId,
+            source,
+            textLimit,
+            initialPrevMsgUuid: boundaryPrevMsgUuid,
+            initialCwd: boundaryCwd,
+            scoper,
+          });
+        }
+      } else {
+        activeTurns = envelope.session.turns.slice(startIdx).map((entry) => {
+          if (!isTurnRef(entry)) return entry;
+          const decoded = decodeStoredTurn(entry.ref);
+          if (!decoded) throw new Error(`Cannot decode USF turn ref "${entry.ref}" during replace`);
+          return decoded;
+        });
+        projected = projectTurns(activeTurns, {
+          storedSessionId,
+          source,
+          textLimit,
+          initialPrevMsgUuid: boundaryPrevMsgUuid,
+          initialCwd: boundaryCwd,
+          scoper,
+        });
+      }
 
       if (!prevTurnsStored && startIdx === 0) {
         // Previous state stored no turn blobs; wipe session child tables and write fresh projection.
@@ -1762,7 +1940,7 @@ export function persistUsf(
           st.deleteUsfTurn.run(storedSessionId, droppedId);
         }
 
-        // Subtract any keys still produced by the new suffix turns (or surviving prefix subagents/workflows).
+        // Subtract any keys still produced by the replaced window (or surviving untouched turns).
         const liveMsgUuids = new Set(projected.messages.map((m) => m.uuid));
         const liveTcIds = new Set(projected.toolCalls.map((t) => t.id));
         const liveTrIds = new Set(projected.toolResults.map((t) => t.tool_use_id));
@@ -1771,24 +1949,30 @@ export function persistUsf(
         const liveWaIds = new Set(projected.workflowAgents.map((w) => w.agent_id));
         const liveSumIds = new Set(projected.summaries.map((s) => s.id));
 
-        if (
-          startIdx > 0
-          && (droppedKeys.subagents.size > 0 || droppedKeys.workflows.size > 0 || droppedKeys.workflowAgents.size > 0)
-        ) {
-          const prefixKeys = createEmptyKeySet();
+        const hasRemovedSharedRunKey =
+          [...droppedKeys.subagents].some((k) => !liveSubIds.has(k) && !liveSubIds.has(`${storedSessionId}:${k}`))
+          || [...droppedKeys.workflows].some((k) => !liveWfIds.has(k) && !liveWfIds.has(`${storedSessionId}:${k}`))
+          || [...droppedKeys.workflowAgents].some((k) => !liveWaIds.has(k) && !liveWaIds.has(`${storedSessionId}:${k}`));
+
+        if ((startIdx > 0 || skippedSuffixLen > 0) && hasRemovedSharedRunKey) {
+          const survivingKeys = createEmptyKeySet();
           for (let i = 0; i < startIdx; i++) {
             const pt = decodeStoredTurn(nextTurnIds[i]);
-            if (pt) collectRawTurnKeys(pt, prefixKeys);
+            if (pt) collectRawTurnKeys(pt, survivingKeys);
           }
-          for (const k of prefixKeys.subagents) {
+          for (let i = nextTurnIds.length - skippedSuffixLen; i < nextTurnIds.length; i++) {
+            const stTurn = decodeStoredTurn(nextTurnIds[i]);
+            if (stTurn) collectRawTurnKeys(stTurn, survivingKeys);
+          }
+          for (const k of survivingKeys.subagents) {
             liveSubIds.add(k);
             liveSubIds.add(`${storedSessionId}:${k}`);
           }
-          for (const k of prefixKeys.workflows) {
+          for (const k of survivingKeys.workflows) {
             liveWfIds.add(k);
             liveWfIds.add(`${storedSessionId}:${k}`);
           }
-          for (const k of prefixKeys.workflowAgents) {
+          for (const k of survivingKeys.workflowAgents) {
             liveWaIds.add(k);
             liveWaIds.add(`${storedSessionId}:${k}`);
           }
@@ -1817,9 +2001,9 @@ export function persistUsf(
         deleteScopedCandidates(droppedKeys.summaries, liveSumIds, st.delSum);
       }
 
-      turnsReused = startIdx;
+      turnsReused = startIdx + skippedSuffixLen;
       if (storeTurns) {
-        for (const turn of suffixTurns) {
+        for (const turn of activeTurns) {
           const existed = Boolean(st.hasUsfTurn.get(storedSessionId, turn.id));
           if (!existed) {
             const { minAt, maxAt } = computeTurnTimeSpan(turn);
@@ -1832,15 +2016,20 @@ export function persistUsf(
         }
       } else {
         st.deleteAllUsfTurns.run(storedSessionId);
-        for (const turn of suffixTurns) {
+        for (const turn of activeTurns) {
           if (prevTurnIdSet.has(turn.id)) turnsReused++;
           else turnsWritten++;
         }
       }
 
       writeProjectedRows(st, projected);
-      tailMsgUuid = projected.tailMsgUuid;
-      tailCwd = projected.tailCwd;
+      if (preservePrevSessionTail && prevUsf) {
+        tailMsgUuid = typeof prevUsf.tail_msg_uuid === 'string' ? prevUsf.tail_msg_uuid : projected.tailMsgUuid;
+        tailCwd = typeof prevUsf.tail_cwd === 'string' ? prevUsf.tail_cwd : projected.tailCwd;
+      } else {
+        tailMsgUuid = projected.tailMsgUuid;
+        tailCwd = projected.tailCwd;
+      }
     }
 
     st.upsertUsfSession.run(
@@ -1866,22 +2055,34 @@ export function persistUsf(
 
     const project = envelope.workspace?.project
       ?? (typeof prevSession?.project === 'string' ? prevSession.project : null);
-    const cwds = st.sessionCwds.all(storedSessionId).map((r) => String(r.cwd));
-    const byPath = new Map<string, { path: string; count: number; first: number }>();
-    for (const rawCwd of cwds) {
-      const normalized = normalizeUsfCwd(rawCwd);
-      if (!normalized) continue;
-      const current = byPath.get(normalized) ?? { path: normalized, count: 0, first: byPath.size };
-      current.count++;
-      byPath.set(normalized, current);
+    const existingProjectPath =
+      typeof prevSession?.project_path === 'string' && prevSession.project_path.length > 0
+        ? prevSession.project_path
+        : null;
+    let projectPath: string | null;
+    if (
+      !takingOverLocalSession
+      && prevTurnIds.length > 0
+      && existingProjectPath !== null
+      && (isFastAppend || skippedSuffixLen > 0)
+    ) {
+      projectPath = existingProjectPath;
+    } else {
+      const cwds = st.sessionCwds.all(storedSessionId).map((r) => String(r.cwd));
+      const byPath = new Map<string, { path: string; count: number; first: number }>();
+      for (const rawCwd of cwds) {
+        const normalized = normalizeUsfCwd(rawCwd);
+        if (!normalized) continue;
+        const current = byPath.get(normalized) ?? { path: normalized, count: 0, first: byPath.size };
+        current.count++;
+        byPath.set(normalized, current);
+      }
+      const inferredCwd = [...byPath.values()].sort((a, b) => b.count - a.count || a.first - b.first)[0]?.path ?? null;
+      const explicitWorkspaceCwd = envelope.workspace?.cwd
+        ? (normalizeUsfCwd(envelope.workspace.cwd) ?? envelope.workspace.cwd)
+        : null;
+      projectPath = inferredCwd ?? explicitWorkspaceCwd ?? existingProjectPath;
     }
-    const inferredCwd = [...byPath.values()].sort((a, b) => b.count - a.count || a.first - b.first)[0]?.path ?? null;
-    const explicitWorkspaceCwd = envelope.workspace?.cwd
-      ? (normalizeUsfCwd(envelope.workspace.cwd) ?? envelope.workspace.cwd)
-      : null;
-    const projectPath = explicitWorkspaceCwd
-      ?? inferredCwd
-      ?? (typeof prevSession?.project_path === 'string' ? prevSession.project_path : null);
 
     st.upsertSession.run(
       storedSessionId,
@@ -1895,8 +2096,11 @@ export function persistUsf(
       envelope.session.harness.version
         ?? (typeof prevSession?.version === 'string' ? prevSession.version : null),
       messageCount,
-      envelope.origin?.source_ref
-        ?? (typeof prevSession?.jsonl_path === 'string' ? prevSession.jsonl_path : ''),
+      options.localSourceRef
+        ?? envelope.origin?.source_ref
+        ?? (typeof prevSession?.jsonl_path === 'string' && prevSession.jsonl_path.length > 0
+          ? prevSession.jsonl_path
+          : `usf://${envelope.origin?.machine_id || 'local'}/${storedSessionId}`),
       source,
       envelope.session.started_by ?? null,
       envelope.origin?.machine_id

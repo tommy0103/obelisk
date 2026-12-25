@@ -431,10 +431,12 @@ test('obelisk --help and obelisk trace [subcommand] --help document options on s
     { args: ['trace', '-h'], tokens: ['Usage:', 'export', 'convert', 'import'] },
     { args: ['trace', 'export', '--help'], tokens: ['obelisk trace export', '--session-id', '--project-path', '--source', '--after', '--before', '--limit', '--all', '--format', '--profile', '--out', '--out-dir'] },
     { args: ['trace', 'export', '--format', 'atif', '-h'], tokens: ['obelisk trace export', '--profile'] },
-    { args: ['trace', 'convert', '--help'], tokens: ['obelisk trace convert', '--to', '--from', '--profile', '--out', '--out-dir'] },
+    { args: ['trace', 'convert', '--help'], tokens: ['obelisk trace convert', '--to', '--from', '--profile', '--out', '--out-dir', 'claude', 'codex'] },
     { args: ['trace', 'convert', '-h'], tokens: ['obelisk trace convert', '--to'] },
-    { args: ['trace', 'import', '--help'], tokens: ['obelisk trace import', '--from', '--machine-id', '--machine-name'] },
+    { args: ['trace', 'import', '--help'], tokens: ['obelisk trace import', '--from', '--machine-id', '--machine-name', 'claude', 'opencode'] },
     { args: ['trace', 'import', '-h'], tokens: ['obelisk trace import', '--machine-id'] },
+    { args: ['config', '--help'], tokens: ['obelisk config', 'session-storage-mode'] },
+    { args: ['config', 'session-storage-mode', '--help'], tokens: ['external', 'self-contained', 'obelisk --build'] },
   ];
 
   for (const { args, tokens } of cases) {

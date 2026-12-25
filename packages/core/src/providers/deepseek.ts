@@ -75,7 +75,7 @@
 // the projection's `default:` branch. The lifted message-level `isError`
 // supplements the released wrapper flag and optional `data.error` metadata.
 
-import { closeSync, existsSync, openSync, readFileSync, realpathSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, readdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { exactFstatSync } from './exact-stat.ts';
 import { homedir } from 'node:os';
@@ -1830,6 +1830,212 @@ function deepseekSessionsRoot(homeDir = homedir()): string {
   return join(resolve(expanded), 'sessions');
 }
 
+const PI_ONLY_BODY_TYPES = new Set([
+  'message',
+  'custom_message',
+  'model_change',
+  'thinking_level_change',
+  'title',
+  'session_info',
+  'branch_summary',
+]);
+
+function inspectStandaloneDshFile(filePath: string): DshHeader | null {
+  const lower = filePath.toLowerCase();
+  const isZstd = lower.endsWith('.jsonl.zstd');
+  if (!isZstd && !lower.endsWith('.jsonl')) return null;
+  let st;
+  try {
+    st = statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+
+  let header: DshHeader | null;
+  try {
+    header = readDshHeader(filePath);
+  } catch {
+    return null;
+  }
+  if (!header || typeof header.id !== 'string' || header.id.length === 0) return null;
+  if (typeof (header as Record<string, unknown>).harness === 'string') return null;
+
+  const formatVersion = header.version === undefined ? 0 : header.version;
+  if (
+    typeof formatVersion !== 'number'
+    || !Number.isSafeInteger(formatVersion)
+    || formatVersion < MIN_FORMAT_VERSION
+    || formatVersion > MAX_FORMAT_VERSION
+    || (header.cwd !== undefined && typeof header.cwd !== 'string')
+    || (header.parentSession !== undefined && typeof header.parentSession !== 'string')
+  ) {
+    return null;
+  }
+
+  if (isZstd) return header;
+
+  // Plain `.jsonl`: verify DSH slash-namespaced body events (`user/message`, `assistant/message`, etc.)
+  // Read only a bounded 256 KB prefix rather than loading multi-hundred-MB transcripts twice.
+  try {
+    const fd = openSync(filePath, 'r');
+    let text: string;
+    try {
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      text = buf.subarray(0, n).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+    let sawSlashEvent = false;
+    let bodyCount = 0;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      let obj: unknown;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isRecord(obj) || typeof obj.type !== 'string') continue;
+      if (obj.type === 'session') continue;
+      bodyCount++;
+      if (PI_ONLY_BODY_TYPES.has(obj.type)) return null;
+      if (obj.type.includes('/')) sawSlashEvent = true;
+      if (bodyCount >= 32 && sawSlashEvent) break;
+    }
+    const hasPathHint = /(?:^|[\\/])\.(?:dsh|dsbot)(?:[\\/]|$)/i.test(filePath);
+    if (!sawSlashEvent && !(bodyCount === 0 && hasPathHint)) return null;
+  } catch {
+    return null;
+  }
+
+  return header;
+}
+
+function discoverStandaloneDsh(targetPath: string, sourceName: string): IndexUnit[] | null {
+  const resolved = normalize(targetPath);
+  let st;
+  try {
+    st = statSync(resolved);
+  } catch {
+    return null;
+  }
+
+  const headerByPath = new Map<string, DshHeader>();
+  const candidatePaths: string[] = [];
+  if (st.isFile()) {
+    const mainHeader = inspectStandaloneDshFile(resolved);
+    if (mainHeader === null) return null;
+    headerByPath.set(resolved, mainHeader);
+    candidatePaths.push(resolved);
+    // Also inspect direct sibling files in the same directory so parent/subagent DSH trees stay connected
+    try {
+      for (const entry of readdirSync(dirname(resolved), { withFileTypes: true })) {
+        if (entry.isSymbolicLink() || !entry.isFile()) continue;
+        const sib = normalize(join(dirname(resolved), entry.name));
+        if (sib === resolved) continue;
+        const sibHeader = inspectStandaloneDshFile(sib);
+        if (
+          sibHeader
+          && (sibHeader.parentSession === mainHeader.id
+            || mainHeader.parentSession === sibHeader.id
+            || (mainHeader.parentSession && sibHeader.parentSession === mainHeader.parentSession))
+        ) {
+          headerByPath.set(sib, sibHeader);
+          candidatePaths.push(sib);
+        }
+      }
+    } catch {
+      // Single-file fallback
+    }
+  } else if (st.isDirectory()) {
+    const stack = [resolved];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      let entries;
+      try {
+        entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const full = normalize(join(cur, entry.name));
+        if (entry.isDirectory()) stack.push(full);
+        else if (entry.isFile()) {
+          const h = inspectStandaloneDshFile(full);
+          if (h !== null) {
+            headerByPath.set(full, h);
+            candidatePaths.push(full);
+          }
+        }
+      }
+    }
+  } else {
+    return null;
+  }
+
+  if (candidatePaths.length === 0) return null;
+
+  const rawIdByPath = new Map<string, string>();
+  const headersByScopedId = new Map<string, DshHeader>();
+  for (const p of candidatePaths) {
+    const h = headerByPath.get(p) ?? inspectStandaloneDshFile(p);
+    if (!h || typeof h.id !== 'string') continue;
+    headerByPath.set(p, h);
+    rawIdByPath.set(p, h.id);
+    headersByScopedId.set(`${projectScope(h.cwd)}\0${h.id}`, h);
+  }
+
+  const membersByRootKey = new Map<string, { scope: string; rootRawId: string; paths: string[] }>();
+  for (const [p, rawId] of rawIdByPath) {
+    const h = headerByPath.get(p)!;
+    const scope = projectScope(h.cwd);
+    const rootRawId = resolveRootRawId(rawId, h, headersByScopedId);
+    const key = `${scope}\0${rootRawId}`;
+    const g = membersByRootKey.get(key) ?? { scope, rootRawId, paths: [] };
+    g.paths.push(p);
+    membersByRootKey.set(key, g);
+  }
+
+  const units: IndexUnit[] = [];
+  for (const group of membersByRootKey.values()) {
+    const rootPath = group.paths.find((p) => rawIdByPath.get(p) === group.rootRawId) ?? group.paths[0]!;
+    const sessionId = canonicalDeepseekTreeSessionId(group.rootRawId, group.scope, sourceName);
+    const members: TreeMember[] = [...group.paths]
+      .sort((a, b) => (a === rootPath ? -1 : b === rootPath ? 1 : a.localeCompare(b)))
+      .map((p) => {
+        const h = headerByPath.get(p)!;
+        const rawId = rawIdByPath.get(p)!;
+        const isSubagent = p !== rootPath && typeof h.parentSession === 'string' && h.parentSession.length > 0;
+        return {
+          path: p,
+          rawId,
+          dbId: canonicalDeepseekTreeSessionId(rawId, group.scope, sourceName),
+          agentId: isSubagent ? canonicalDeepseekTreeSessionId(rawId, group.scope, sourceName) : null,
+          isSubagent,
+          header: h,
+        };
+      });
+    const rootHeader = headerByPath.get(rootPath)!;
+    units.push({
+      key: rootPath,
+      sessionId,
+      project: projectSlugFromPath(typeof rootHeader.cwd === 'string' ? rootHeader.cwd : null) ?? undefined,
+      meta: {
+        kind: 'session-tree',
+        scope: group.scope,
+        rootRawId: group.rootRawId,
+        members,
+        snapshotRequired: true,
+      } satisfies TreeUnitMeta,
+    });
+  }
+  return units.length > 0 ? units : null;
+}
+
 export function createDshProvider({
   rootDir,
   config,
@@ -1849,6 +2055,7 @@ export function createDshProvider({
     indexVersionMarker: config.indexVersionMarker,
     watchTargets: (configuredRoot) => [{ kind: 'tree', path: configuredRoot, filter: TRANSCRIPT_FILE_FILTER }],
     discover: (ctx) => discoverAt(rootDir, ctx, config.source),
+    discoverStandalone: (targetPath) => discoverStandaloneDsh(targetPath, config.source),
     parse: (unit, cursor) => parse(unit, cursor, config.source),
     raw: (input) => rawDeepseek(rootDir, input, config.source),
   };

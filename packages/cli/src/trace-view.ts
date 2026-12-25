@@ -11,7 +11,7 @@ import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { serializeTrace, type UsfTraceFormat } from '../../core/src/core.ts';
+import { serializeTrace, type TraceInputFormat } from '../../core/src/core.ts';
 import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
 
 const VIEWER_DIR = fileURLToPath(new URL('../../viewer/', import.meta.url));
@@ -54,7 +54,7 @@ function makeWritable(root: string): void {
 /** Every envelope goes through the profile here, so nothing it removes is served or written. */
 export function tracePreload(
   envelopes: readonly UsfEnvelope[],
-  { filename, format, profile }: { readonly filename: string; readonly format: UsfTraceFormat; readonly profile: UsfProfile },
+  { filename, format, profile }: { readonly filename: string; readonly format: TraceInputFormat; readonly profile: UsfProfile },
 ): string {
   const sessions = envelopes.map((env) => serializeTrace([env], { format: 'usf', profile, pretty: false }).trimEnd());
   return `{"filename":${JSON.stringify(filename)},"format":${JSON.stringify(format)},"envelopes":[${sessions.join(',')}]}\n`;

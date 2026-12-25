@@ -4,7 +4,21 @@
 // Lossless USF session extraction from `obelisk.sqlite` / local provider sources,
 // cross-platform safe trace file naming, and writer-arbitrated external trace import.
 
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -17,20 +31,29 @@ import { readProviderSessionProvenance, storedRawCursor } from './provider-index
 import {
   createConfiguredBuiltinProviderRuntime,
   readPersistedProviderSettings,
+  resolveSessionStorageMode,
 } from './provider-settings.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import { createBuiltinProviderRegistry } from './providers/builtins.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
-import type { TranscriptRecord } from './providers/types.ts';
+import type { IndexUnit, ProviderAdapter, TranscriptRecord } from './providers/types.ts';
 import type { SqliteDb, SqliteRow } from './sqlite-types.ts';
 import { nodeSqliteTransactionAdapter } from './tx.ts';
-import { assembleUsf } from './usf.ts';
+import {
+  assembleUsf,
+  placeUsfItemByTime,
+  type UsfAgentRun,
+  type UsfAssistantPart,
+  type UsfItem,
+  type UsfRunItem,
+} from './usf.ts';
 import { decodeUsfTurnPayload, type UsfCompressionCodec } from './usf-codec.ts';
 import { computeUsfTurnId, sha256Hex } from './usf-hash.ts';
 import {
+  detectTraceFormat,
   parseTraceText,
-  type TraceImportReport,
   type UsfTraceFormat,
 } from './usf-interop.ts';
 import {
@@ -81,15 +104,471 @@ export interface IndexedSessionRow {
   readonly repo: string | null;
 }
 
+const STANDALONE_TRACE_PROVIDER_IDS = [
+  'claude',
+  'codex',
+  'pi',
+  'omp',
+  'deepseek',
+  'dsbot',
+  'kimi',
+  'antigravity',
+  'antigravity-cli',
+  'codexhost-antigravity',
+  'copilot',
+  'kiro',
+  'minimax',
+] as const;
+
+export type StandaloneTraceProviderId = (typeof STANDALONE_TRACE_PROVIDER_IDS)[number];
+
+export type TraceInputFormat = UsfTraceFormat | StandaloneTraceProviderId;
+
+export type TraceInputTarget =
+  | { readonly kind: 'path'; readonly path: string }
+  | { readonly kind: 'stdin'; readonly bytes: Uint8Array };
+
+export interface ParsedTraceInputResult {
+  readonly envelopes: UsfEnvelope[];
+  readonly report: {
+    readonly format: TraceInputFormat;
+    readonly warnings: string[];
+    readonly droppedFields: string[];
+  };
+}
+
+const STANDALONE_TRACE_PROVIDER_SET = new Set<string>(STANDALONE_TRACE_PROVIDER_IDS);
+const SQLITE_ONLY_TRACE_PROVIDER_SET = new Set<string>(['opencode', 'hermes', 'devin', 'zcode']);
+
+/** Validate `--from` / `--format` values for `trace convert`, `trace import`, and `trace view`. */
+export function parseTraceInputFormatFlag(raw: string, flagName: string): TraceInputFormat | 'auto' {
+  if (raw === 'auto' || raw === 'usf' || raw === 'atif' || raw === 'sts') {
+    return raw;
+  }
+  if (STANDALONE_TRACE_PROVIDER_SET.has(raw)) {
+    return raw as StandaloneTraceProviderId;
+  }
+  if (SQLITE_ONLY_TRACE_PROVIDER_SET.has(raw)) {
+    throw new Error(
+      `Provider "${raw}" stores multi-session history in a SQLite database rather than standalone transcript files; index it and run "obelisk trace export --source ${raw}" instead`,
+    );
+  }
+  throw new Error(
+    `Invalid ${flagName} "${raw}"; expected auto, usf, atif, sts, or a standalone provider ID (${STANDALONE_TRACE_PROVIDER_IDS.join(', ')})`,
+  );
+}
+
 export interface TraceImportDbResult {
   readonly ok: true;
   readonly db: string;
-  readonly format: UsfTraceFormat;
+  readonly format: TraceInputFormat;
   readonly importedSessions: string[];
   readonly turnsWritten: number;
   readonly turnsReused: number;
   readonly warnings: string[];
   readonly droppedFields: string[];
+}
+
+function createStandaloneProviderRegistry(): ProviderRegistry {
+  return createBuiltinProviderRegistry({}, { dedupeDsbotRoot: false });
+}
+
+function readHeadBytes(filePath: string, maxBytes = 256 * 1024): Buffer {
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Distinct wire-format families for directory `auto` probing (collapsing wire-identical
+ * clone pairs `pi`/`omp`, `deepseek`/`dsbot`, and `antigravity`/`antigravity-cli` to their
+ * path-hinted or primary representative so mixed multi-provider directories fail closed).
+ */
+function distinctStandaloneFamiliesForDirectory(pathHint: string): StandaloneTraceProviderId[] {
+  const preferOmp = /(?:^|[\\/])\.omp(?:[\\/]|$)/i.test(pathHint);
+  const preferDsbot = /(?:^|[\\/])\.dsbot(?:[\\/]|$)/i.test(pathHint);
+  const preferAgCli = /(?:^|[\\/._-])antigravity-cli(?:[\\/._-]|$)/i.test(pathHint);
+
+  return [
+    'claude',
+    'codex',
+    'kimi',
+    'minimax',
+    'kiro',
+    'copilot',
+    'codexhost-antigravity',
+    preferAgCli ? 'antigravity-cli' : 'antigravity',
+    preferDsbot ? 'dsbot' : 'deepseek',
+    preferOmp ? 'omp' : 'pi',
+  ];
+}
+function hasZstdMagic(bytes: Uint8Array): boolean {
+  if (bytes.length < 4) return false;
+  return (
+    (bytes[0] === 0x28 && bytes[1] === 0xb5 && bytes[2] === 0x2f && bytes[3] === 0xfd)
+    || ((bytes[0]! & 0xf0) === 0x50 && bytes[1] === 0x2a && bytes[2] === 0x4d && bytes[3] === 0x18)
+  );
+}
+
+function orderedStandaloneProvidersForPath(pathHint?: string): StandaloneTraceProviderId[] {
+  const hint = pathHint ?? '';
+  const preferOmp = /(?:^|[\\/])\.omp(?:[\\/]|$)/i.test(hint);
+  const preferDsbot = /(?:^|[\\/])\.dsbot(?:[\\/]|$)/i.test(hint);
+  const preferAgCli = /(?:^|[\\/._-])antigravity-cli(?:[\\/._-]|$)/i.test(hint);
+
+  const agPair: StandaloneTraceProviderId[] = preferAgCli
+    ? ['antigravity-cli', 'antigravity']
+    : ['antigravity', 'antigravity-cli'];
+  const dsPair: StandaloneTraceProviderId[] = preferDsbot
+    ? ['dsbot', 'deepseek']
+    : ['deepseek', 'dsbot'];
+  const piPair: StandaloneTraceProviderId[] = preferOmp
+    ? ['omp', 'pi']
+    : ['pi', 'omp'];
+
+  return [
+    'claude',
+    'codex',
+    'kimi',
+    'minimax',
+    'kiro',
+    'copilot',
+    'codexhost-antigravity',
+    ...agPair,
+    ...dsPair,
+    ...piPair,
+  ];
+}
+
+function assembleStandaloneUnits(
+  provider: ProviderAdapter,
+  units: readonly IndexUnit[],
+  options: { readonly allowSourceRef: boolean; readonly fallbackSourceRef?: string },
+): ParsedTraceInputResult {
+  const records: TranscriptRecord[] = withTextLimit(Infinity, () => {
+    const collected: TranscriptRecord[] = [];
+    for (const unit of units) {
+      for (const rec of provider.parse(unit, null)) {
+        collected.push(rec);
+      }
+    }
+    return collected;
+  });
+  const assembled = assembleUsf(records);
+  const envelopes: UsfEnvelope[] = assembled.sessions.map((item) => {
+    const sourceRef = options.allowSourceRef
+      ? (item.source_ref ?? options.fallbackSourceRef)
+      : undefined;
+    return {
+      ...(sourceRef ? { origin: { machine_id: 'imported', source_ref: sourceRef } } : {}),
+      ...(item.workspace ? { workspace: item.workspace } : {}),
+      session: item.session,
+    };
+  });
+  return {
+    envelopes,
+    report: {
+      format: provider.name as StandaloneTraceProviderId,
+      warnings: [],
+      droppedFields: [],
+    },
+  };
+}
+
+function probeProvidersOnBytes(
+  bytes: Uint8Array,
+  candidates: readonly StandaloneTraceProviderId[],
+  registry: ProviderRegistry,
+  sourceOpts: { readonly allowSourceRef: boolean; readonly fallbackSourceRef?: string },
+): ParsedTraceInputResult | null {
+  if (bytes.length === 0) return null;
+  const isZstd = hasZstdMagic(bytes);
+  const digest12 = createHash('sha256').update(bytes).digest('hex').slice(0, 12);
+  const stem = `stdin-${digest12}`;
+  const stageDir = mkdtempSync(join(tmpdir(), 'obelisk-trace-stdin-'));
+  try {
+    let stagedJsonl: string | null = null;
+    let stagedJson: string | null = null;
+    let stagedZst: string | null = null;
+    let stagedZstd: string | null = null;
+
+    const getStagedPathFor = (pid: StandaloneTraceProviderId): string | null => {
+      if (isZstd) {
+        if (pid === 'codex') {
+          if (stagedZst === null) {
+            stagedZst = join(stageDir, `${stem}.jsonl.zst`);
+            writeFileSync(stagedZst, bytes);
+          }
+          return stagedZst;
+        }
+        if (pid === 'deepseek' || pid === 'dsbot') {
+          if (stagedZstd === null) {
+            stagedZstd = join(stageDir, `${stem}.jsonl.zstd`);
+            writeFileSync(stagedZstd, bytes);
+          }
+          return stagedZstd;
+        }
+        return null;
+      }
+      if (pid === 'codexhost-antigravity') {
+        if (stagedJson === null) {
+          stagedJson = join(stageDir, `${stem}.json`);
+          writeFileSync(stagedJson, bytes);
+        }
+        return stagedJson;
+      }
+      if (stagedJsonl === null) {
+        stagedJsonl = join(stageDir, `${stem}.jsonl`);
+        writeFileSync(stagedJsonl, bytes);
+      }
+      return stagedJsonl;
+    };
+
+    for (const pid of candidates) {
+      const provider = registry.get(pid);
+      if (!provider?.discoverStandalone) continue;
+      const stagedPath = getStagedPathFor(pid);
+      if (stagedPath === null) continue;
+      const units = provider.discoverStandalone(stagedPath);
+      if (units && units.length > 0) {
+        return assembleStandaloneUnits(provider, units, sourceOpts);
+      }
+    }
+    return null;
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Parse a trace input target (regular file, compressed `.jsonl.zst`/`.jsonl.zstd`,
+ * multi-file session directory, or `stdin (-)`) across external interchange formats
+ * (`usf`, `atif`, `sts`) and all 13 standalone file/directory built-in providers.
+ */
+export function parseTraceInputSource(
+  target: TraceInputTarget,
+  options: {
+    readonly format?: TraceInputFormat | 'auto';
+    readonly providerRegistry?: ProviderRegistry;
+  } = {},
+): ParsedTraceInputResult {
+  const requestedFormat = options.format !== undefined
+    ? parseTraceInputFormatFlag(options.format, '--from')
+    : 'auto';
+
+  if (requestedFormat === 'usf' || requestedFormat === 'atif' || requestedFormat === 'sts') {
+    if (target.kind === 'path') {
+      const absPath = resolve(target.path);
+      const st = statSync(absPath);
+      if (st.isDirectory()) {
+        throw new Error(
+          `Cannot parse directory "${absPath}" as ${requestedFormat.toUpperCase()}; expected a JSON or JSONL file`,
+        );
+      }
+      const bytes = readFileSync(absPath);
+      if (hasZstdMagic(bytes)) {
+        throw new Error(
+          `Cannot parse Zstandard-compressed input "${absPath}" as ${requestedFormat.toUpperCase()}; use --from auto, codex, or deepseek`,
+        );
+      }
+      return parseTraceText(bytes.toString('utf8'), { format: requestedFormat, filenameHint: absPath });
+    }
+    if (hasZstdMagic(target.bytes)) {
+      throw new Error(
+        `Cannot parse Zstandard-compressed stdin as ${requestedFormat.toUpperCase()}; use --from auto, codex, or deepseek`,
+      );
+    }
+    return parseTraceText(Buffer.from(target.bytes).toString('utf8'), { format: requestedFormat });
+  }
+
+  const registry = options.providerRegistry ?? createStandaloneProviderRegistry();
+
+  if (requestedFormat !== 'auto') {
+    const provider = registry.get(requestedFormat);
+    if (!provider?.discoverStandalone) {
+      throw new Error(`Standalone discovery is unavailable for provider "${requestedFormat}"`);
+    }
+    if (target.kind === 'path') {
+      const absPath = resolve(target.path);
+      const st = statSync(absPath);
+      const directUnits = provider.discoverStandalone(absPath);
+      if (directUnits && directUnits.length > 0) {
+        return assembleStandaloneUnits(provider, directUnits, {
+          allowSourceRef: true,
+          fallbackSourceRef: absPath,
+        });
+      }
+      if (st.isFile()) {
+        const bytes = readFileSync(absPath);
+        if (hasZstdMagic(bytes)) {
+          const zstdHit = probeProvidersOnBytes(bytes, [requestedFormat], registry, {
+            allowSourceRef: true,
+            fallbackSourceRef: absPath,
+          });
+          if (zstdHit) return zstdHit;
+        }
+      }
+      throw new Error(
+        `Input "${absPath}" is not a recognized ${requestedFormat} standalone transcript or session directory`,
+      );
+    }
+    if (target.bytes.length === 0) {
+      throw new Error('Invalid JSON trace input: input is empty');
+    }
+    const stdinHit = probeProvidersOnBytes(target.bytes, [requestedFormat], registry, {
+      allowSourceRef: false,
+    });
+    if (!stdinHit) {
+      throw new Error(`Stdin input is not a recognized ${requestedFormat} standalone transcript`);
+    }
+    return stdinHit;
+  }
+
+  // `auto` detection across directories, Zstandard archives, external interchange formats, and 13 providers
+  if (target.kind === 'path') {
+    const absPath = resolve(target.path);
+    const st = statSync(absPath);
+    const orderedProviders = orderedStandaloneProvidersForPath(absPath);
+
+    if (st.isDirectory()) {
+      const families = distinctStandaloneFamiliesForDirectory(absPath);
+      const matches: { readonly provider: ProviderAdapter; readonly units: readonly IndexUnit[] }[] = [];
+      for (const pid of families) {
+        const provider = registry.get(pid);
+        const units = provider?.discoverStandalone?.(absPath);
+        if (provider && units && units.length > 0) {
+          matches.push({ provider, units });
+        }
+      }
+      if (matches.length > 1) {
+        throw new Error(
+          `Directory "${absPath}" contains transcripts from multiple providers (${matches.map((m) => m.provider.name).join(', ')}); pass --from <provider> to select one`,
+        );
+      }
+      if (matches.length === 1) {
+        return assembleStandaloneUnits(matches[0]!.provider, matches[0]!.units, {
+          allowSourceRef: true,
+          fallbackSourceRef: absPath,
+        });
+      }
+      throw new Error(
+        `No supported standalone provider session transcripts were found in directory "${absPath}"`,
+      );
+    }
+
+    const head = readHeadBytes(absPath);
+    if (hasZstdMagic(head)) {
+      for (const pid of orderedProviders) {
+        const provider = registry.get(pid);
+        const units = provider?.discoverStandalone?.(absPath);
+        if (provider && units && units.length > 0) {
+          return assembleStandaloneUnits(provider, units, {
+            allowSourceRef: true,
+            fallbackSourceRef: absPath,
+          });
+        }
+      }
+      const bytes = readFileSync(absPath);
+      const stagedZstdHit = probeProvidersOnBytes(bytes, orderedProviders, registry, {
+        allowSourceRef: true,
+        fallbackSourceRef: absPath,
+      });
+      if (stagedZstdHit) return stagedZstdHit;
+      throw new Error(
+        `Unsupported Zstandard-compressed trace file "${absPath}"; expected Codex (.jsonl.zst) or DeepSeek (.jsonl.zstd)`,
+      );
+    }
+
+    // Sniff external interchange format from bounded 256 KB head first (only reading full file into a V8 string
+    // if it matches `usf`/`atif`/`sts` or is a <=32 MB multi-line JSON document).
+    const headEnd = head.length === 256 * 1024 ? head.lastIndexOf(0x0a) : head.length;
+    const headText = (headEnd > 0 ? head.subarray(0, headEnd) : head).toString('utf8');
+    let detectedExternal: UsfTraceFormat | null = null;
+    let detectError: unknown = null;
+    try {
+      detectedExternal = detectTraceFormat(headText, absPath);
+    } catch (err) {
+      if (head.length < st.size && st.size <= 32 * 1024 * 1024 && err instanceof Error && err.message.startsWith('Invalid JSON trace input:')) {
+        try {
+          detectedExternal = detectTraceFormat(readFileSync(absPath, 'utf8'), absPath);
+        } catch (fullErr) {
+          detectError = fullErr;
+        }
+      } else {
+        detectError = err;
+      }
+    }
+    if (detectedExternal !== null) {
+      return parseTraceText(readFileSync(absPath, 'utf8'), { format: detectedExternal, filenameHint: absPath });
+    }
+    if (st.size === 0 || !headText.trim()) {
+      throw detectError instanceof Error ? detectError : new Error('Invalid JSON trace input: input is empty');
+    }
+
+    for (const pid of orderedProviders) {
+      const provider = registry.get(pid);
+      const units = provider?.discoverStandalone?.(absPath);
+      if (provider && units && units.length > 0) {
+        return assembleStandaloneUnits(provider, units, {
+          allowSourceRef: true,
+          fallbackSourceRef: absPath,
+        });
+      }
+    }
+
+    if (detectError instanceof Error && detectError.message.startsWith('Invalid JSON trace input:')) {
+      throw detectError;
+    }
+    throw new Error(
+      'Unsupported or ambiguous trace format; expected USF v1, Harbor ATIF-v1.x, Hugging Face STS-Format, or a supported standalone provider transcript',
+    );
+  }
+
+  // `auto` on `stdin (-)`
+  const orderedStdinProviders = orderedStandaloneProvidersForPath();
+  if (hasZstdMagic(target.bytes)) {
+    const zstdStdinHit = probeProvidersOnBytes(target.bytes, orderedStdinProviders, registry, {
+      allowSourceRef: false,
+    });
+    if (zstdStdinHit) return zstdStdinHit;
+    throw new Error(
+      'Unsupported Zstandard-compressed stdin stream; expected Codex (.jsonl.zst) or DeepSeek (.jsonl.zstd)',
+    );
+  }
+
+  const stdinText = Buffer.from(target.bytes).toString('utf8');
+  let detectedStdinExternal: UsfTraceFormat | null = null;
+  let stdinDetectError: unknown = null;
+  try {
+    detectedStdinExternal = detectTraceFormat(stdinText);
+  } catch (err) {
+    stdinDetectError = err;
+  }
+  if (detectedStdinExternal !== null) {
+    return parseTraceText(stdinText, { format: detectedStdinExternal });
+  }
+  if (!stdinText.trim()) {
+    throw stdinDetectError instanceof Error
+      ? stdinDetectError
+      : new Error('Invalid JSON trace input: input is empty');
+  }
+
+  const rawStdinHit = probeProvidersOnBytes(target.bytes, orderedStdinProviders, registry, {
+    allowSourceRef: false,
+  });
+  if (rawStdinHit) return rawStdinHit;
+
+  if (stdinDetectError instanceof Error && stdinDetectError.message.startsWith('Invalid JSON trace input:')) {
+    throw stdinDetectError;
+  }
+  throw new Error(
+    'Unsupported or ambiguous trace format; expected USF v1, Harbor ATIF-v1.x, Hugging Face STS-Format, or a supported standalone provider transcript',
+  );
 }
 
 function createDefaultProviderRegistry(): ProviderRegistry {
@@ -282,26 +761,56 @@ function buildOriginFromRow(row: IndexedSessionRow, fallbackSourceRef?: string):
   };
 }
 
-function exportSelfContainedSession(db: SqliteDb, row: IndexedSessionRow): UsfEnvelope {
-  const usfMeta = db.prepare('SELECT turn_ids_json FROM usf_sessions WHERE session_id = ?').get(row.id);
+function collectPlacedRunIdsInExportTurns(turns: readonly UsfTurn[]): Set<string> {
+  const placed = new Set<string>();
+  const visit = (items: readonly UsfItem[]) => {
+    for (const item of items) {
+      if (item.type === 'run') {
+        placed.add(item.run.id);
+        if (item.run.kind === 'agent') visit(item.run.items);
+        else for (const ag of item.run.agents) { placed.add(ag.id); visit(ag.items); }
+      } else if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call' && part.runs) {
+            for (const r of part.runs) {
+              placed.add(r.id);
+              if (r.kind === 'agent') visit(r.items);
+              else for (const ag of r.agents) { placed.add(ag.id); visit(ag.items); }
+            }
+          }
+        }
+      }
+    }
+  };
+  for (const turn of turns) visit(turn.items);
+  return placed;
+}
+
+function decodeSelfContainedTurnsWithChildren(
+  db: SqliteDb,
+  sessionId: string,
+  seen: Set<string>,
+): UsfTurn[] {
+  seen.add(sessionId);
+  const usfMeta = db.prepare('SELECT turn_ids_json FROM usf_sessions WHERE session_id = ?').get(sessionId);
   if (!usfMeta || typeof usfMeta.turn_ids_json !== 'string') {
     throw new Error(
-      `Cannot export self-contained session "${row.id}": missing usf_sessions manifest in obelisk.sqlite`,
+      `Cannot export self-contained session "${sessionId}": missing usf_sessions manifest in obelisk.sqlite`,
     );
   }
   const turnIds = JSON.parse(usfMeta.turn_ids_json) as unknown;
   if (!Array.isArray(turnIds)) {
-    throw new Error(`Cannot export self-contained session "${row.id}": invalid turn_ids_json manifest`);
+    throw new Error(`Cannot export self-contained session "${sessionId}": invalid turn_ids_json manifest`);
   }
 
   const getTurnStmt = db.prepare('SELECT codec, payload FROM usf_turns WHERE session_id = ? AND turn_id = ?');
-  const turns: UsfTurn[] = [];
+  let turns: UsfTurn[] = [];
   for (const rawTurnId of turnIds) {
     const turnId = String(rawTurnId);
-    const turnRow = getTurnStmt.get(row.id, turnId);
+    const turnRow = getTurnStmt.get(sessionId, turnId);
     if (!turnRow) {
       throw new Error(
-        `Cannot export self-contained session "${row.id}": missing stored turn "${turnId}" in usf_turns`,
+        `Cannot export self-contained session "${sessionId}": missing stored turn "${turnId}" in usf_turns`,
       );
     }
     turns.push(
@@ -309,6 +818,137 @@ function exportSelfContainedSession(db: SqliteDb, row: IndexedSessionRow): UsfEn
     );
   }
 
+  const hasSubagents = Boolean(
+    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'subagents'").get(),
+  );
+  if (!hasSubagents) return turns;
+
+  const crossChildren = db
+    .prepare(`
+      SELECT agent_id, parent_tool_use_id, agent_type, description, duration_ms, total_tokens
+      FROM subagents
+      WHERE session_id = ? AND agent_id != session_id
+      ORDER BY rowid ASC
+    `)
+    .all(sessionId);
+  if (crossChildren.length === 0) return turns;
+
+  const placedIds = collectPlacedRunIdsInExportTurns(turns);
+  for (const childRow of crossChildren) {
+    const childId = typeof childRow.agent_id === 'string' ? childRow.agent_id : '';
+    if (!childId || placedIds.has(childId) || seen.has(childId)) continue;
+    if (getSessionStorageMode(db, childId) !== 'self-contained') continue;
+
+    const childTurns = decodeSelfContainedTurnsWithChildren(db, childId, seen);
+    const childItems = childTurns.flatMap((t) => t.items);
+    const agentType = typeof childRow.agent_type === 'string' && childRow.agent_type ? childRow.agent_type : undefined;
+    const description = typeof childRow.description === 'string' && childRow.description ? childRow.description : undefined;
+    const durationMs = typeof childRow.duration_ms === 'number' && Number.isSafeInteger(childRow.duration_ms) && childRow.duration_ms >= 0
+      ? childRow.duration_ms
+      : undefined;
+    const totalTokens = typeof childRow.total_tokens === 'number' && Number.isSafeInteger(childRow.total_tokens) && childRow.total_tokens >= 0
+      ? childRow.total_tokens
+      : undefined;
+
+    const agentRun: UsfAgentRun = {
+      kind: 'agent',
+      id: childId,
+      ...(agentType ? { name: agentType } : {}),
+      ...(description ? { description } : {}),
+      ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+      ...(totalTokens !== undefined ? { tokens: totalTokens } : {}),
+      items: childItems,
+    };
+    placedIds.add(childId);
+
+    const parentTcId = typeof childRow.parent_tool_use_id === 'string' && childRow.parent_tool_use_id
+      ? childRow.parent_tool_use_id
+      : null;
+
+    let attachedToToolCall = false;
+    if (parentTcId) {
+      for (let tIdx = 0; tIdx < turns.length; tIdx++) {
+        const turn = turns[tIdx]!;
+        let hitTurn = false;
+        const nextItems = turn.items.map((item): UsfItem => {
+          if (item.type !== 'assistant' || !Array.isArray(item.content)) return item;
+          let hitItem = false;
+          const nextParts = item.content.map((part): UsfAssistantPart => {
+            if (part.type !== 'tool_call' || part.id !== parentTcId) return part;
+            hitItem = true;
+            hitTurn = true;
+            return { ...part, runs: [...(part.runs ?? []), agentRun] };
+          });
+          return hitItem ? { ...item, content: nextParts } : item;
+        });
+        if (hitTurn) {
+          const draft = {
+            items: nextItems,
+            ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
+          };
+          const updatedTurn: UsfTurn = {
+            id: computeUsfTurnId(draft, 'local'),
+            ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
+            items: nextItems,
+          };
+          turns = turns.map((t, idx) => (idx === tIdx ? updatedTurn : t));
+          attachedToToolCall = true;
+          break;
+        }
+      }
+    }
+
+    if (!attachedToToolCall) {
+      const firstAt = childItems.find((it) => it.at !== undefined)?.at;
+      const runItem: UsfRunItem = {
+        type: 'run',
+        id: childId,
+        ...(firstAt ? { at: firstAt } : {}),
+        run: agentRun,
+      };
+      if (turns.length === 0) {
+        const draft = { items: [runItem] };
+        turns = [{ id: computeUsfTurnId(draft, 'local'), items: draft.items }];
+      } else {
+        let targetIdx = turns.length - 1;
+        if (firstAt !== undefined) {
+          const firstMs = Date.parse(firstAt);
+          for (let i = turns.length - 1; i >= 0; i--) {
+            const leadAt = turns[i]!.items.find((it) => it.at !== undefined)?.at;
+            if (leadAt !== undefined && Date.parse(leadAt) <= firstMs) {
+              targetIdx = i;
+              break;
+            }
+          }
+        }
+        const targetTurn = turns[targetIdx]!;
+        const nextItems = [...targetTurn.items];
+        if (targetIdx > 0 && nextItems.length > 0 && nextItems[0]!.type === 'user' && !nextItems[0]!.state) {
+          const rest = nextItems.slice(1);
+          placeUsfItemByTime(rest, runItem);
+          nextItems.splice(1, nextItems.length - 1, ...rest);
+        } else {
+          placeUsfItemByTime(nextItems, runItem);
+        }
+        const draft = {
+          items: nextItems,
+          ...(targetTurn.duration_ms !== undefined ? { duration_ms: targetTurn.duration_ms } : {}),
+        };
+        const updatedTurn: UsfTurn = {
+          id: computeUsfTurnId(draft, 'local'),
+          ...(targetTurn.duration_ms !== undefined ? { duration_ms: targetTurn.duration_ms } : {}),
+          items: nextItems,
+        };
+        turns = turns.map((t, idx) => (idx === targetIdx ? updatedTurn : t));
+      }
+    }
+  }
+
+  return turns;
+}
+
+function exportSelfContainedSession(db: SqliteDb, row: IndexedSessionRow): UsfEnvelope {
+  const turns = decodeSelfContainedTurnsWithChildren(db, row.id, new Set<string>());
   const workspace = buildWorkspaceFromRow(row);
   const origin = buildOriginFromRow(row);
 
@@ -536,7 +1176,11 @@ export function runTraceExportFromDefaultDb(
 
   if (settings.ok) {
     try {
-      buildIndex({ providerRegistry: registry, readMode: 'strict' });
+      buildIndex({
+        providerRegistry: registry,
+        readMode: 'strict',
+        sessionStorageMode: resolveSessionStorageMode(settings.settings),
+      });
     } catch {
       // Read-only sandboxes or daemon-owned indexes fall back to exporting the current snapshot.
     }
@@ -585,24 +1229,56 @@ function assertDaemonNotOwningWritesReadOnly(dbPath: string, nowMs = Date.now())
 }
 
 /**
- * Parse an external trace (`usf` / `atif` / `sts`), verify write ownership (`__app_heartbeat__`
- * read-only check + `writer.lock.sqlite` lease), and persist all sessions as `'self-contained'`
- * (`storeTurns: true`) into `obelisk.sqlite`.
+ * Parse an external trace (`usf` / `atif` / `sts`) or standalone raw harness transcript
+ * (file, directory, `.jsonl.zst`/`.jsonl.zstd`, or `stdin`), verify write ownership
+ * (`__app_heartbeat__` read-only check + `writer.lock.sqlite` lease), and persist all
+ * sessions as `'self-contained'` (`storeTurns: true`) into `obelisk.sqlite`.
  */
 export function importExternalTraceIntoDb(
-  text: string,
+  input: string | TraceInputTarget,
   options: {
-    readonly format?: UsfTraceFormat;
+    readonly format?: TraceInputFormat | 'auto';
     readonly filenameHint?: string;
     readonly machineId?: string;
     readonly machineName?: string;
+    readonly providerRegistry?: ProviderRegistry;
   } = {},
 ): TraceImportDbResult {
-  const parsed = parseTraceText(text, {
-    ...(options.format ? { format: options.format } : {}),
-    ...(options.filenameHint ? { filenameHint: options.filenameHint } : {}),
-  });
-  const report: TraceImportReport = parsed.report;
+  let parsed: ParsedTraceInputResult;
+  if (typeof input === 'string') {
+    const requested = options.format !== undefined
+      ? parseTraceInputFormatFlag(options.format, '--from')
+      : 'auto';
+    if (requested === 'usf' || requested === 'atif' || requested === 'sts') {
+      const extParsed = parseTraceText(input, {
+        format: requested,
+        ...(options.filenameHint ? { filenameHint: options.filenameHint } : {}),
+      });
+      parsed = { envelopes: extParsed.envelopes, report: extParsed.report };
+    } else if (requested === 'auto' && !options.filenameHint) {
+      parsed = parseTraceInputSource(
+        { kind: 'stdin', bytes: Buffer.from(input, 'utf8') },
+        { format: 'auto', ...(options.providerRegistry ? { providerRegistry: options.providerRegistry } : {}) },
+      );
+    } else {
+      parsed = parseTraceInputSource(
+        options.filenameHint && existsSync(options.filenameHint)
+          ? { kind: 'path', path: options.filenameHint }
+          : { kind: 'stdin', bytes: Buffer.from(input, 'utf8') },
+        {
+          format: requested,
+          ...(options.providerRegistry ? { providerRegistry: options.providerRegistry } : {}),
+        },
+      );
+    }
+  } else {
+    parsed = parseTraceInputSource(input, {
+      ...(options.format !== undefined ? { format: options.format } : {}),
+      ...(options.providerRegistry ? { providerRegistry: options.providerRegistry } : {}),
+    });
+  }
+  const report: { readonly format: TraceInputFormat; readonly warnings: string[]; readonly droppedFields: string[] } =
+    parsed.report;
 
   // Validate and normalize every envelope up front before acquiring locks or mutating SQLite
   const preparedEnvelopes: {

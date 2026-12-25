@@ -6,6 +6,7 @@ import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
 import { RetryableSourceReadError } from './providers/source-read-error.ts';
 import { persist } from './persist.ts';
+import { getSessionStorageMode, type SessionStorageMode } from './persist-usf.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import type {
   Cursor,
@@ -15,6 +16,11 @@ import type {
   ProviderAdapter,
 } from './providers/types.ts';
 import type { SqliteDb, SqliteStatement } from './sqlite-types.ts';
+import {
+  isLocalBackingPathMissing,
+  isProviderTombstoneUnit,
+  persistSelfContainedUnit,
+} from './usf-incremental.ts';
 
 export interface ProviderSessionProvenance extends IndexedSession {
   readonly source: string;
@@ -58,6 +64,8 @@ export interface ProviderIndexPlan {
    * not inventory: they never withhold a provider marker or a force publish.
    */
   readonly skippedArtifacts: readonly ProviderInventoryIssue[];
+  readonly sessionStorageMode?: SessionStorageMode;
+  readonly preExistingSelfContainedIds?: ReadonlySet<string>;
 }
 
 export interface ProviderIndexResult {
@@ -319,35 +327,83 @@ export function storedSessionCursor(
     : storedProviderCursor(db, unitKey);
 }
 
-export function readUsfRetainedSessions(
+export function classifyUsfSessions(
   db: SqliteDb,
   schema: 'main' | 'previous_obelisk' = 'main',
-): RetainedSession[] {
+): {
+  readonly fencedRetained: RetainedSession[];
+  readonly liveLocalSelfContained: RetainedSession[];
+} {
   const hasUsfSessions = Boolean(
     db.prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type='table' AND name='usf_sessions'`).get(),
   );
-  if (!hasUsfSessions) return [];
+  if (!hasUsfSessions) return { fencedRetained: [], liveLocalSelfContained: [] };
   const hasSessions = Boolean(
     db.prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type='table' AND name='sessions'`).get(),
   );
   if (!hasSessions) {
-    return db.prepare(`SELECT session_id FROM ${schema}.usf_sessions`).all().map((row) => ({
+    const fencedRetained = db.prepare(`SELECT session_id FROM ${schema}.usf_sessions`).all().map((row) => ({
       source: 'usf',
       sessionId: String(row.session_id),
       unitKey: `__usf__:${String(row.session_id)}`,
     }));
+    return { fencedRetained, liveLocalSelfContained: [] };
   }
-  const hasSource = db.prepare(`PRAGMA ${schema}.table_info(sessions)`).all().some(column => column.name === 'source');
-  return db.prepare(`
+
+  const sessionColumns = new Set(
+    db.prepare(`PRAGMA ${schema}.table_info(sessions)`).all().map((column) => String(column.name)),
+  );
+  const hasSource = sessionColumns.has('source');
+  const hasMachineId = sessionColumns.has('machine_id');
+  const hasJsonlPath = sessionColumns.has('jsonl_path');
+
+  const rows = db.prepare(`
     SELECT u.session_id AS session_id,
-           ${hasSource ? "COALESCE(s.source, 'claude')" : "'claude'"} AS source
+           u.turns_stored AS turns_stored,
+           CASE WHEN s.id IS NULL THEN 0 ELSE 1 END AS has_session,
+           ${hasSource ? "COALESCE(s.source, 'claude')" : "'claude'"} AS source,
+           ${hasMachineId ? 's.machine_id' : 'NULL'} AS machine_id,
+           ${hasJsonlPath ? 's.jsonl_path' : 'NULL'} AS jsonl_path
     FROM ${schema}.usf_sessions u
     LEFT JOIN ${schema}.sessions s ON s.id = u.session_id
-  `).all().map((row) => ({
-    source: String(row.source),
-    sessionId: String(row.session_id),
-    unitKey: `__usf__:${String(row.session_id)}`,
-  }));
+  `).all();
+
+  const fencedRetained: RetainedSession[] = [];
+  const liveLocalSelfContained: RetainedSession[] = [];
+
+  for (const row of rows) {
+    const sessionId = String(row.session_id);
+    const entry: RetainedSession = {
+      source: String(row.source),
+      sessionId,
+      unitKey: `__usf__:${sessionId}`,
+    };
+    const hasSession = Number(row.has_session) === 1;
+    const turnsStored = Number(row.turns_stored) === 1;
+    const machineId = typeof row.machine_id === 'string' ? row.machine_id : '';
+    const jsonlPath = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';
+
+    if (
+      !hasSession
+      || !turnsStored
+      || machineId.length > 0
+      || jsonlPath.length === 0
+      || isLocalBackingPathMissing(jsonlPath)
+    ) {
+      fencedRetained.push(entry);
+    } else {
+      liveLocalSelfContained.push(entry);
+    }
+  }
+
+  return { fencedRetained, liveLocalSelfContained };
+}
+
+export function readUsfRetainedSessions(
+  db: SqliteDb,
+  schema: 'main' | 'previous_obelisk' = 'main',
+): RetainedSession[] {
+  return classifyUsfSessions(db, schema).fencedRetained;
 }
 
 export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'previous_obelisk' = 'main'): ProviderSessionProvenance[] {
@@ -377,25 +433,21 @@ export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'pr
     }
   }
   const hasSource = db.prepare(`PRAGMA ${schema}.table_info(sessions)`).all().some(column => column.name === 'source');
-  const hasUsfSessions = Boolean(
-    db.prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type='table' AND name='usf_sessions'`).get(),
-  );
-  const usfFilter = hasUsfSessions
-    ? `AND id NOT IN (SELECT session_id FROM ${schema}.usf_sessions)`
-    : '';
+  const fencedIds = new Set(readUsfRetainedSessions(db, schema).map((session) => session.sessionId));
   return db.prepare(`
     SELECT id, jsonl_path, ${hasSource ? "COALESCE(source, 'claude')" : "'claude'"} AS source
     FROM ${schema}.sessions
     WHERE jsonl_path IS NOT NULL
       AND jsonl_path != ''
-      ${usfFilter}
-  `).all().map((row) => ({
-    source: String(row.source),
-    sessionId: String(row.id),
-    jsonlPath: String(row.jsonl_path),
-    memberSessionIds: members.get(String(row.id)) ?? [],
-    linkOnlyMemberSessionIds: links.get(String(row.id)),
-  }));
+  `).all()
+    .filter((row) => !fencedIds.has(String(row.id)))
+    .map((row) => ({
+      source: String(row.source),
+      sessionId: String(row.id),
+      jsonlPath: String(row.jsonl_path),
+      memberSessionIds: members.get(String(row.id)) ?? [],
+      linkOnlyMemberSessionIds: links.get(String(row.id)),
+    }));
 }
 
 export function createProviderIndexPlan(
@@ -406,15 +458,19 @@ export function createProviderIndexPlan(
     changedPaths,
     priorSessions,
     priorUsfSessions,
+    priorLiveLocalSelfContained,
     priorIndexState,
     readMode = 'normal',
+    sessionStorageMode = 'external',
   }: {
     force?: boolean;
     changedPaths?: string[];
     priorSessions?: readonly ProviderSessionProvenance[];
     priorUsfSessions?: readonly RetainedSession[];
+    priorLiveLocalSelfContained?: readonly RetainedSession[];
     priorIndexState?: ReadonlyMap<string, StoredProviderState>;
     readMode?: ProviderReadMode;
+    sessionStorageMode?: SessionStorageMode;
   } = {},
 ): ProviderIndexPlan {
   const items: ProviderIndexItem[] = [];
@@ -424,7 +480,17 @@ export function createProviderIndexPlan(
   const incompleteProviders = new Set<string>();
   const inventoryIssues: ProviderInventoryIssue[] = [];
   const skippedArtifacts: ProviderInventoryIssue[] = [];
-  const usfSessions = priorUsfSessions ?? readUsfRetainedSessions(db);
+  const classifiedUsf = priorUsfSessions
+    ? {
+        fencedRetained: [...priorUsfSessions],
+        liveLocalSelfContained: [...(priorLiveLocalSelfContained ?? [])],
+      }
+    : classifyUsfSessions(db);
+  const preExistingSelfContainedIds = new Set<string>([
+    ...classifiedUsf.fencedRetained.map((s) => s.sessionId),
+    ...classifiedUsf.liveLocalSelfContained.map((s) => s.sessionId),
+  ]);
+  const usfSessions = classifiedUsf.fencedRetained;
   const usfManagedIds = new Set(usfSessions.map((session) => session.sessionId));
   if (force) {
     retainedSessions.push(...usfSessions);
@@ -534,7 +600,31 @@ export function createProviderIndexPlan(
       });
     }
   }
-  return { items, retainedSessions, pendingMarkers, replayKeys, incompleteProviders, inventoryIssues, skippedArtifacts };
+  if (force && classifiedUsf.liveLocalSelfContained.length > 0) {
+    const discoveredLiveSessionIds = new Set(
+      items
+        .filter(({ unit }) => unit.sessionId !== '' && !isProviderTombstoneUnit(unit))
+        .map(({ unit }) => unit.sessionId),
+    );
+    const alreadyRetainedIds = new Set(retainedSessions.map((s) => s.sessionId));
+    for (const localSc of classifiedUsf.liveLocalSelfContained) {
+      if (!discoveredLiveSessionIds.has(localSc.sessionId) && !alreadyRetainedIds.has(localSc.sessionId)) {
+        retainedSessions.push(localSc);
+        alreadyRetainedIds.add(localSc.sessionId);
+      }
+    }
+  }
+  return {
+    items,
+    retainedSessions,
+    pendingMarkers,
+    replayKeys,
+    incompleteProviders,
+    inventoryIssues,
+    skippedArtifacts,
+    sessionStorageMode,
+    preExistingSelfContainedIds,
+  };
 }
 
 export function indexProviderPlan({
@@ -594,7 +684,20 @@ export function indexProviderPlan({
               throw new RetryableSourceReadError(item.unit.key, `Source observation prerequisite was not committed: ${required.key}`);
             }
           }
-          const nextCursor = persist(db, item.unit, item.provider.parse(item.unit, item.cursor));
+          const preExistingSc = plan.preExistingSelfContainedIds;
+          const useSelfContained =
+            item.unit.sessionId !== ''
+            && (
+              plan.sessionStorageMode === 'self-contained'
+              || (preExistingSc?.has(item.unit.sessionId) ?? false)
+              || getSessionStorageMode(db, item.unit.sessionId) === 'self-contained'
+              || (item.unit.retractSessionIds?.some(
+                (id) => (preExistingSc?.has(id) ?? false) || getSessionStorageMode(db, id) === 'self-contained',
+              ) ?? false)
+            );
+          const nextCursor = useSelfContained
+            ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor)
+            : persist(db, item.unit, item.provider.parse(item.unit, item.cursor));
           onPersisted(item, nextCursor);
           return nextCursor;
         });
