@@ -28,10 +28,12 @@ function percent(part: number, whole: number): string {
  * much each model took, or with one model how much came from the cache.
  */
 function TokenMeter({ composition }: { composition: TraceComposition }) {
-  const { usage, models, cacheReported } = composition;
+  const { usage, calls, models, cacheReported } = composition;
   const whole = usage.input + usage.output;
   const several = models.length > 1;
   const thinks = models.some((model) => model.thinking && model.thinking.tokens > 0);
+  const callCount = `${calls} ${calls === 1 ? 'call' : 'calls'}`;
+  const aside = cacheReported ? `${callCount}, ${percent(usage.cached, usage.input)} cached` : callCount;
   const fills = several
     ? models.map((model) => ({ tone: model.tone, grow: model.input + model.output, title: `${model.label}, ${percent(model.input + model.output, whole)}` }))
     : cacheReported
@@ -43,11 +45,13 @@ function TokenMeter({ composition }: { composition: TraceComposition }) {
   return (
     <div className="meter">
       <div className="meter-head">
-        <span className="meter-label">
-          Model tokens
+        <span className="meter-label" title="Sum of model-reported input and output across every call">
+          Model usage
           <b>{formatTokens(whole)}</b>
         </span>
-        {cacheReported && <span className="meter-aside">{percent(usage.cached, usage.input)} of input cached</span>}
+        <span className="meter-aside" title={cacheReported ? `${percent(usage.cached, usage.input)} of input served from cache` : undefined}>
+          {aside}
+        </span>
       </div>
       {fills.length > 0 && (
         <div className="meter-track">
@@ -58,8 +62,8 @@ function TokenMeter({ composition }: { composition: TraceComposition }) {
         <thead>
           <tr>
             <th scope="col"><span className="sr-only">Model</span></th>
-            <th scope="col">In</th>
-            <th scope="col">Out</th>
+            <th scope="col" title="Total input across all calls, including cache reads">In</th>
+            <th scope="col" title="Total output across all calls">Out</th>
             {thinks && <th scope="col" className="is-thinking" title="Part of out">Thinking</th>}
             {several && <th scope="col">Share</th>}
           </tr>
@@ -198,9 +202,9 @@ export function Overview({
   return (
     <section className="part overview" aria-label="Session overview">
       <div className="ov-head">
-        <div className="ov-figure">
+        <div className="ov-figure" title="Estimated from the text in this trace, counted once">
           <span className="ov-number">≈ {formatTokens(total)}</span>
-          <span className="ov-unit">content tokens</span>
+          <span className="ov-unit">in transcript</span>
         </div>
         <div className="seg" role="group" aria-label="Profile">
           <button type="button" aria-pressed={profile === 'local'} onClick={() => onProfile('local')}>

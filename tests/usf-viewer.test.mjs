@@ -494,6 +494,7 @@ test('a session breaks down by the model that wrote it and by what its tools did
     { id: 't2', items: [{ type: 'user', id: 'u2', content: 'go on' }, say('a3', 'vendor/other', 'done', { input: 2000, output: 20 }), say('a4', '<synthetic>', 'cut off')] },
   ] });
   assert.deepEqual(c.usage, { input: 3300, cached: 0, output: 33 }, 'a call counts once, and so does a subagent');
+  assert.equal(c.calls, 3, 'two main-agent calls (one recorded across two items) plus one subagent call');
   assert.deepEqual(c.models.map((m) => [m.label, m.input, m.output]), [['other', 2000, 20], ['big', 1000, 10], ['small', 300, 3]]);
   assert.deepEqual(c.dimensions.model.map((s) => s.label), ['big', 'small', 'other', 'Model not recorded', 'Prompts and context']);
   assert.deepEqual(c.dimensions.action.map((s) => s.label), ['Commands', 'Search and web', 'Other tools', 'Not tool calls']);
@@ -559,6 +560,27 @@ test('cached tokens the trace does not mention are unknown, not zero', () => {
   const session = (usage) => ({ usf: 1, id: 's', harness: { name: 'x' }, turns: [{ id: 't', items: [{ type: 'assistant', id: 'a', content: 'hi', usage }] }] });
   assert.equal(traceComposition(session({ input: 10, output: 1 })).cacheReported, false);
   assert.equal(traceComposition(session({ input: 10, cached: 0, output: 1 })).cacheReported, true);
+});
+
+test('model call count deduplicates split items, skips zero-token stubs, and counts separate turns', () => {
+  const session = {
+    usf: 1, id: 's', harness: { name: 'x' },
+    turns: [
+      { id: 't1', items: [
+        { type: 'user', id: 'u1', content: 'first' },
+        { type: 'assistant', id: 'a1', model: 'm', content: [{ type: 'reasoning', text: 'think' }], usage: { input: 500, cached: 400, output: 20 } },
+        { type: 'assistant', id: 'a2', model: 'm', content: 'reply', usage: { input: 500, cached: 400, output: 20 } },
+        { type: 'assistant', id: 'a3', model: 'm', content: 'stub', usage: { input: 0, output: 0 } },
+      ] },
+      { id: 't2', items: [
+        { type: 'user', id: 'u2', content: 'second' },
+        { type: 'assistant', id: 'a4', model: 'm', content: 'same usage on a new turn', usage: { input: 500, cached: 400, output: 20 } },
+      ] },
+    ],
+  };
+  const c = traceComposition(session);
+  assert.equal(c.calls, 2);
+  assert.deepEqual(c.usage, { input: 1000, cached: 800, output: 40 });
 });
 
 test('token counts stay short at every size', () => {
@@ -737,6 +759,41 @@ test('the page separates facts with space and commas, never a middle dot', { tim
       assert.doesNotMatch(html, /\u00b7/, `${sample.filename} renders a middle dot`);
     }
   }
+});
+
+test('overview distinguishes transcript size from cumulative model usage across single and multi-model traces', { timeout: 120_000 }, async () => {
+  const { renderInspector } = await renderer();
+  const singleCached = envelope([turn([
+    { type: 'user', id: 'u1', content: 'hi' },
+    { type: 'assistant', id: 'a1', model: 'gemini-4-neon-xhigh', content: 'done', usage: { input: 1000, cached: 950, output: 50 } },
+  ])]);
+  const htmlSingleCached = renderInspector(JSON.stringify(singleCached), 'single-cached.usf.json', 'local');
+  assert.match(htmlSingleCached, /class="ov-unit">in transcript</);
+  assert.match(htmlSingleCached, /Model usage<b>1\.1k<\/b>/);
+  assert.match(htmlSingleCached, /class="meter-aside"[^>]*>1 call, 95% cached</);
+  assert.match(htmlSingleCached, /tone-cached/);
+  assert.doesNotMatch(htmlSingleCached, /\u00b7/);
+
+  const singleUncached = envelope([turn([
+    { type: 'user', id: 'u1', content: 'hi' },
+    { type: 'assistant', id: 'a1', model: 'm1', content: 'one', usage: { input: 1000, output: 50 } },
+    { type: 'assistant', id: 'a2', model: 'm1', content: 'two', usage: { input: 2000, output: 50 } },
+  ])]);
+  const htmlSingleUncached = renderInspector(JSON.stringify(singleUncached), 'single-uncached.usf.json', 'local');
+  assert.match(htmlSingleUncached, /class="meter-aside"[^>]*>2 calls</);
+  assert.doesNotMatch(htmlSingleUncached, /meter-track/, 'single model without cache reporting keeps no bar');
+
+  const multiCached = envelope([turn([
+    { type: 'user', id: 'u1', content: 'hi' },
+    { type: 'assistant', id: 'a1', model: 'claude-opus-4-5', content: 'main', usage: { input: 8000, cached: 7600, output: 200, reasoning: 100 } },
+    { type: 'assistant', id: 'a2', model: 'claude-haiku-4-5', content: 'helper', usage: { input: 2000, cached: 1800, output: 50 } },
+  ])]);
+  const htmlMultiCached = renderInspector(JSON.stringify(multiCached), 'multi-cached.usf.json', 'local');
+  assert.match(htmlMultiCached, /Model usage<b>10\.3k<\/b>/);
+  assert.match(htmlMultiCached, /class="meter-aside"[^>]*>2 calls, 94% cached</);
+  assert.match(htmlMultiCached, /series-1.*series-2/s, 'multi-model bar stays per-model share');
+  assert.match(htmlMultiCached, /<th scope="col">Share<\/th>/);
+  assert.doesNotMatch(htmlMultiCached, /\u00b7/);
 });
 
 test('the head tells machine and working directory only while they exist, and the session id only among the raw records', { timeout: 120_000 }, async () => {
