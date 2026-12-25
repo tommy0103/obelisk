@@ -1410,3 +1410,158 @@ test('recent() keeps default limit 10 while accepting sessions() option grammar'
   );
   db.close();
 });
+
+test('search(projectPath) and overview() match Windows drive-letter case variants without relaxing POSIX case', (t) => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  const insertSession = db.prepare(`
+    INSERT INTO sessions (id, title, project, project_path, started_at, ended_at, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  insertSession.run('win-upper', 'Upper drive session', '-D:-Myfile-repo', 'D:\\Myfile\\repo', '2026-06-10T10:00:00Z', '2026-06-10T11:00:00Z', 'antigravity');
+  insertSession.run('win-lower', 'Lower drive session', '-d:-Myfile-repo', 'd:\\Myfile\\repo', '2026-06-10T12:00:00Z', '2026-06-10T13:00:00Z', 'codex');
+  insertSession.run('win-slash-trail', 'Slash and trailing sep', '-d:-Myfile-repo', 'd:/Myfile/repo/', '2026-06-10T12:30:00Z', '2026-06-10T13:30:00Z', 'codex');
+  insertSession.run('win-trailing-only', 'Trailing root only', '-D:-Myfile-trail', 'D:\\Myfile\\trail\\', '2026-06-10T10:00:00Z', '2026-06-10T11:00:00Z', 'codex');
+  insertSession.run('win-sibling', 'Sibling prefix session', '-D:-Myfile-repo-extra', 'D:\\Myfile\\repo-extra', '2026-06-10T14:00:00Z', '2026-06-10T15:00:00Z', 'codex');
+  insertSession.run('posix-upper', 'POSIX upper', 'Repo', '/tmp/Repo', '2026-06-10T10:00:00Z', '2026-06-10T11:00:00Z', 'claude');
+  insertSession.run('posix-lower', 'POSIX lower', 'repo', '/tmp/repo', '2026-06-10T12:00:00Z', '2026-06-10T13:00:00Z', 'claude');
+  insertSession.run('win-msg-only', 'Message cwd only', '-D:-Myfile-msgonly', null, '2026-06-10T10:00:00Z', '2026-06-10T11:00:00Z', 'codex');
+
+  const insertMsg = db.prepare(`
+    INSERT INTO messages (uuid, session_id, type, timestamp, role, text, content_type, cwd, visibility, is_meta)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'visible', 0)
+  `);
+  insertMsg.run('m-win-upper', 'win-upper', 'assistant', '2026-06-10T10:05:00Z', 'assistant', 'drivecase_token upper', 'text', 'D:\\Myfile\\repo');
+  insertMsg.run('m-win-lower', 'win-lower', 'assistant', '2026-06-10T12:05:00Z', 'assistant', 'drivecase_token lower', 'text', 'd:\\Myfile\\repo');
+  insertMsg.run('m-win-slash', 'win-slash-trail', 'assistant', '2026-06-10T12:35:00Z', 'assistant', 'drivecase_token slash', 'text', 'd:/Myfile/repo/');
+  insertMsg.run('m-win-sib', 'win-sibling', 'assistant', '2026-06-10T14:05:00Z', 'assistant', 'drivecase_token sibling', 'text', 'D:\\Myfile\\repo-extra');
+  insertMsg.run('m-posix-upper', 'posix-upper', 'assistant', '2026-06-10T10:05:00Z', 'assistant', 'drivecase_token posix', 'text', '/tmp/Repo');
+  insertMsg.run('m-posix-lower', 'posix-lower', 'assistant', '2026-06-10T12:05:00Z', 'assistant', 'drivecase_token posix', 'text', '/tmp/repo');
+  insertMsg.run('m-win-only', 'win-msg-only', 'assistant', '2026-06-10T10:05:00Z', 'assistant', 'msgonly', 'text', 'D:\\Myfile\\msgonly');
+
+  const api = createQueryApi(db);
+  for (const variant of ['d:\\Myfile\\repo', 'D:\\Myfile\\repo', 'd:/Myfile/repo', 'D:\\Myfile\\repo\\']) {
+    const hits = api.search('drivecase_token', { projectPath: variant, contextLimit: 0 });
+    assert.deepEqual(hits.map(h => h.session.id).sort(), ['win-lower', 'win-slash-trail', 'win-upper'], variant);
+  }
+
+  const posixOnly = api.search('drivecase_token', { projectPath: '/tmp/repo', contextLimit: 0 });
+  assert.deepEqual(posixOnly.map(h => h.session.id), ['posix-lower']);
+
+  for (const nestedCwd of ['d:\\Myfile\\repo\\nested', 'd:/Myfile/repo/nested']) {
+    const cwdMock = t.mock.method(process, 'cwd', () => nestedCwd);
+    try {
+      const view = api.overview({ limit: 5 });
+      assert.equal(view.current.project?.source, 'cwd_project_path', nestedCwd);
+      assert.equal(view.current.project?.confidence, 'exact', nestedCwd);
+      assert.equal(view.current.project?.project_path?.replaceAll('/', '\\').replace(/\\+$/, '').toUpperCase(), 'D:\\MYFILE\\REPO', nestedCwd);
+    } finally {
+      cwdMock.mock.restore();
+    }
+  }
+
+  // Root equality when stored project_path has a trailing separator and cwd does not.
+  const trailMock = t.mock.method(process, 'cwd', () => 'd:\\Myfile\\trail');
+  try {
+    const view = api.overview({ limit: 5 });
+    assert.equal(view.current.project?.source, 'cwd_project_path');
+    assert.equal(view.current.project?.project, '-D:-Myfile-trail');
+  } finally {
+    trailMock.mock.restore();
+  }
+
+  const cwdMsgMock = t.mock.method(process, 'cwd', () => 'd:/Myfile/msgonly/');
+  try {
+    const view = api.overview({ limit: 5 });
+    assert.equal(view.current.project?.source, 'cwd_messages');
+    assert.equal(view.current.project?.project, '-D:-Myfile-msgonly');
+  } finally {
+    cwdMsgMock.mock.restore();
+  }
+
+  db.close();
+});
+
+test('overview() sorts Windows project roots by normalized length and SQL drive-root matching excludes drive-relative paths', (t) => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  const insertSession = db.prepare(`
+    INSERT INTO sessions (id, title, project, project_path, started_at, ended_at, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  // Older trailing-slash path (raw length 12) must NOT outrank newer canonical equivalent (raw length 11).
+  insertSession.run('tie-old', 'Older slash', '-d:-tie-repo', 'd:/tie/repo/', '2026-06-01T10:00:00Z', '2026-06-01T11:00:00Z', 'codex');
+  insertSession.run('tie-new', 'Newer canonical', '-D:-tie-repo', 'D:\\tie\\repo', '2026-06-20T10:00:00Z', '2026-06-20T11:00:00Z', 'codex');
+  // Padded parent with redundant trailing slashes (raw length 17) must NOT outrank child (raw length 16).
+  insertSession.run('parent-padded', 'Padded parent', '-d:-tie2-repo', 'd:/tie2/repo/////', '2026-06-20T10:00:00Z', '2026-06-20T11:00:00Z', 'codex');
+  insertSession.run('child-nested', 'Nested child', '-D:-tie2-repo-sub', 'D:\\tie2\\repo\\sub', '2026-06-10T10:00:00Z', '2026-06-10T11:00:00Z', 'codex');
+  // Drive roots vs drive-relative paths (`d:` / `D:` must NEVER match `D:\`).
+  insertSession.run('root-bs', 'Root backslash', '-D:-root', 'D:\\', '2026-06-10T10:00:00Z', '2026-06-10T11:00:00Z', 'codex');
+  insertSession.run('root-fs', 'Root forward', '-d:-root', 'd:/', '2026-06-10T10:05:00Z', '2026-06-10T11:05:00Z', 'codex');
+  insertSession.run('root-multi', 'Root multi-sep', '-D:-root-multi', 'D:\\\\\\', '2026-06-10T10:10:00Z', '2026-06-10T11:10:00Z', 'codex');
+  insertSession.run('drive-rel-lower', 'Bare drive lower', '-d:-rel', 'd:', '2026-06-10T10:15:00Z', '2026-06-10T11:15:00Z', 'codex');
+  insertSession.run('drive-rel-upper', 'Bare drive upper', '-D:-rel', 'D:', '2026-06-10T10:20:00Z', '2026-06-10T11:20:00Z', 'codex');
+  insertSession.run('msg-root-only', 'Msg root only', '-E:-root-msg', null, '2026-06-10T10:00:00Z', '2026-06-10T11:00:00Z', 'codex');
+  insertSession.run('msg-rel-only', 'Msg bare drive', '-F:-rel-msg', null, '2026-06-10T10:00:00Z', '2026-06-10T11:00:00Z', 'codex');
+
+  const insertMsg = db.prepare(`
+    INSERT INTO messages (uuid, session_id, type, timestamp, role, text, content_type, cwd, visibility, is_meta)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'visible', 0)
+  `);
+  insertMsg.run('m-root-bs', 'root-bs', 'assistant', '2026-06-10T10:01:00Z', 'assistant', 'driveroot_token bs', 'text', 'D:\\');
+  insertMsg.run('m-root-fs', 'root-fs', 'assistant', '2026-06-10T10:06:00Z', 'assistant', 'driveroot_token fs', 'text', 'd:/');
+  insertMsg.run('m-root-multi', 'root-multi', 'assistant', '2026-06-10T10:11:00Z', 'assistant', 'driveroot_token multi', 'text', 'D:\\\\\\');
+  insertMsg.run('m-rel-lower', 'drive-rel-lower', 'assistant', '2026-06-10T10:16:00Z', 'assistant', 'driveroot_token rel-l', 'text', 'd:');
+  insertMsg.run('m-rel-upper', 'drive-rel-upper', 'assistant', '2026-06-10T10:21:00Z', 'assistant', 'driveroot_token rel-u', 'text', 'D:');
+  insertMsg.run('m-msg-root', 'msg-root-only', 'assistant', '2026-06-10T10:01:00Z', 'assistant', 'e-root', 'text', 'e:/');
+  insertMsg.run('m-msg-rel', 'msg-rel-only', 'assistant', '2026-06-10T10:01:00Z', 'assistant', 'f-rel', 'text', 'f:');
+
+  const api = createQueryApi(db);
+
+  // Normalized-length tie-break: newer canonical wins over older trailing-slash variant.
+  const tieMock = t.mock.method(process, 'cwd', () => 'D:\\tie\\repo\\nested');
+  try {
+    const view = api.overview({ limit: 5 });
+    assert.equal(view.current.project?.project, '-D:-tie-repo');
+    assert.equal(view.current.project?.project_path, 'D:\\tie\\repo');
+  } finally {
+    tieMock.mock.restore();
+  }
+
+  // Normalized-length specificity: nested child wins over slash-padded parent.
+  const nestedMock = t.mock.method(process, 'cwd', () => 'D:\\tie2\\repo\\sub\\deep');
+  try {
+    const view = api.overview({ limit: 5 });
+    assert.equal(view.current.project?.project, '-D:-tie2-repo-sub');
+    assert.equal(view.current.project?.project_path, 'D:\\tie2\\repo\\sub');
+  } finally {
+    nestedMock.mock.restore();
+  }
+
+  // Drive roots match all root variants and strictly exclude drive-relative `d:` / `D:`.
+  for (const rootVariant of ['D:\\', 'd:/', 'D:\\\\\\', 'd:\\foo\\..']) {
+    const hits = api.search('driveroot_token', { projectPath: rootVariant, contextLimit: 0 });
+    assert.deepEqual(hits.map(h => h.session.id).sort(), ['root-bs', 'root-fs', 'root-multi'], rootVariant);
+  }
+  const bareDriveHits = api.search('driveroot_token', { projectPath: 'd:', contextLimit: 0 });
+  assert.deepEqual(bareDriveHits.map(h => h.session.id), ['drive-rel-lower']);
+
+  // overview() cwd_messages fallback matches drive root `E:\` -> `e:/` and rejects bare `f:` for `F:\`.
+  const eRootMock = t.mock.method(process, 'cwd', () => 'E:\\');
+  try {
+    const view = api.overview({ limit: 5 });
+    assert.equal(view.current.project?.source, 'cwd_messages');
+    assert.equal(view.current.project?.project, '-E:-root-msg');
+  } finally {
+    eRootMock.mock.restore();
+  }
+  const fRootMock = t.mock.method(process, 'cwd', () => 'F:\\');
+  try {
+    const view = api.overview({ limit: 5 });
+    assert.equal(view.current.project, null);
+  } finally {
+    fRootMock.mock.restore();
+  }
+
+  db.close();
+});

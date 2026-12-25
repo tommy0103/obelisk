@@ -507,6 +507,13 @@ function legacyProjectPathFromSlug(project: string | null | undefined): string |
   return '/' + project.replace(/-/g, '/').replace(/^\//, '');
 }
 
+const WINDOWS_DRIVE_PREFIX_RE = /^([a-zA-Z]):(?=[\\/])/;
+
+/** Canonicalize a Windows drive-letter prefix (`d:\repo` -> `D:\repo`) without affecting POSIX paths. */
+function canonicalizeWindowsDrivePath(value: string): string {
+  return value.replace(WINDOWS_DRIVE_PREFIX_RE, (_, drive: string) => `${drive.toUpperCase()}:`);
+}
+
 function normalizeObservedCwd(cwd: unknown): string | null {
   if (typeof cwd !== 'string' || !cwd.trim() || !isAbsolute(cwd)) return null;
   return normalize(cwd);
@@ -532,14 +539,15 @@ function normalizeTranscriptTimestamp(value: unknown): string | null {
 function projectSlugFromPath(projectPath: string | null): string | null {
   const normalized = normalizeObservedCwd(projectPath);
   if (!normalized) return null;
-  return '-' + normalized.replace(/^[\\/]+/, '').replace(/[\\/]+/g, '-');
+  return '-' + canonicalizeWindowsDrivePath(normalized).replace(/^[\\/]+/, '').replace(/[\\/]+/g, '-');
 }
 
 function inferProjectPath(project: string | null | undefined, observedCwds: unknown[] = []): string | null {
   const byPath = new Map<string, { path: string; count: number; first: number }>();
   for (const cwd of observedCwds) {
-    const normalized = normalizeObservedCwd(cwd);
-    if (!normalized) continue;
+    const rawNormalized = normalizeObservedCwd(cwd);
+    if (!rawNormalized) continue;
+    const normalized = canonicalizeWindowsDrivePath(rawNormalized);
     const current = byPath.get(normalized) || { path: normalized, count: 0, first: byPath.size };
     current.count++;
     byPath.set(normalized, current);
@@ -948,7 +956,7 @@ export {
   CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, TRANSCRIPT_FILE_FILTER, getTextLimit, setTextLimit, withTextLimit, sliceText,
   trunc, truncJson, extractText, extractContentType, extractHarnessKind, extractMessageIsMeta, isSkillInstructions, filePath, isDir, readLines, readLinesIter, tryRealpath,
   isCodexCompressedPath, isCodexTranscriptPath, readZstdLines, readCodexBufferLines, readCodexLines,
-  normalizeObservedCwd, projectSlugFromPath, inferProjectPath,
+  normalizeObservedCwd, canonicalizeWindowsDrivePath, projectSlugFromPath, inferProjectPath,
   discoverJsonlFiles, discoverCodexJsonlFiles, sourceInventoryIssue, normalizeTranscriptTimestamp,
   codexDbId, codexRawId, codexLineUuid, codexCallId, codexParentThreadId, codexIsGuardianThread,
   readCodexRolloutInfo, codexAgentNickname, codexAgentRole,
