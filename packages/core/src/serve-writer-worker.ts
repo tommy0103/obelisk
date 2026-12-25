@@ -58,6 +58,7 @@ export interface ServeWriterWorkerInit {
   readonly dataDir: string;
   readonly dbPath: string;
   readonly settingsPath?: string;
+  readonly homeDir?: string;
   readonly serverMachine: LocalMachineStamp;
 }
 
@@ -346,6 +347,7 @@ function processLocalIndex(msg: Extract<ServeWriterRequestMessage, { type: 'loca
       } else {
         const mode = msg.sessionStorageMode ?? resolveSessionStorageMode(settingsRead.settings);
         const { registry } = createConfiguredBuiltinProviderRuntime(settingsRead.settings, {
+          ...(init.homeDir ? { homeDir: init.homeDir } : {}),
           openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
           openHermesStore: openHermesStoreWithNodeSqlite,
           openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
@@ -946,43 +948,95 @@ function clearServeHeartbeatOnShutdown(): void {
   }
 }
 
+let drainScheduled = false;
+let portClosed = false;
+
+function scheduleDrain(): void {
+  if (drainScheduled || draining || portClosed || queue.length === 0) return;
+  drainScheduled = true;
+  setImmediate(drainQueue);
+}
+
+function takeMatchingMessages<T extends ServeWriterRequestMessage['type']>(
+  type: T,
+): Extract<ServeWriterRequestMessage, { type: T }>[] {
+  const out: Extract<ServeWriterRequestMessage, { type: T }>[] = [];
+  let writeIdx = 0;
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i]!;
+    if (item.type === type) {
+      out.push(item as Extract<ServeWriterRequestMessage, { type: T }>);
+    } else {
+      queue[writeIdx++] = item;
+    }
+  }
+  queue.length = writeIdx;
+  return out;
+}
+
+function takeFirstByPredicate(
+  pred: (msg: ServeWriterRequestMessage) => boolean,
+): ServeWriterRequestMessage | null {
+  const idx = queue.findIndex(pred);
+  if (idx < 0) return null;
+  const [item] = queue.splice(idx, 1);
+  return item ?? null;
+}
+
 function drainQueue(): void {
-  if (draining) return;
+  drainScheduled = false;
+  if (draining || portClosed || queue.length === 0) return;
   draining = true;
   try {
-    while (queue.length > 0) {
-      const head = queue[0]!;
-      if (head.type === 'push') {
-        const batch: Extract<ServeWriterRequestMessage, { type: 'push' }>[] = [];
-        while (queue.length > 0 && queue[0]!.type === 'push') {
-          batch.push(queue.shift() as Extract<ServeWriterRequestMessage, { type: 'push' }>);
-        }
-        processGroupPushBatch(batch);
-        continue;
-      }
+    // Priority 0: coalesce all pending remote `/v1/sync/push` requests first so
+    // active clients never starve behind background local provider scans.
+    const pushBatch = takeMatchingMessages('push');
+    if (pushBatch.length > 0) {
+      processGroupPushBatch(pushBatch);
+      return;
+    }
 
-      queue.shift();
-      if (head.type === 'heartbeat') {
-        processHeartbeat(head);
-      } else if (head.type === 'local_index') {
-        processLocalIndex(head);
-      } else if (head.type === 'trace_import') {
-        processTraceImport(head);
-      } else if (head.type === 'attune_op') {
-        processAttuneOp(head);
-      } else if (head.type === 'shutdown') {
+    // Priority 1: foreground RPC mutations (`attune_op`, `trace_import`) and graceful `shutdown`.
+    const foreground = takeFirstByPredicate(
+      (m) => m.type === 'attune_op' || m.type === 'trace_import' || m.type === 'shutdown',
+    );
+    if (foreground !== null) {
+      if (foreground.type === 'trace_import') {
+        processTraceImport(foreground);
+      } else if (foreground.type === 'attune_op') {
+        processAttuneOp(foreground);
+      } else if (foreground.type === 'shutdown') {
         clearServeHeartbeatOnShutdown();
-        sendOk(head.id, { closed: true });
+        sendOk(foreground.id, { closed: true });
+        portClosed = true;
         port!.close();
-        return;
       }
+      return;
+    }
+
+    // Priority 2: lightweight server heartbeat ahead of heavy local provider scans.
+    const hb = takeFirstByPredicate((m) => m.type === 'heartbeat');
+    if (hb !== null && hb.type === 'heartbeat') {
+      processHeartbeat(hb);
+      return;
+    }
+
+    // Priority 3: background server-local `WatchRunner` indexing (`local_index`).
+    const next = queue.shift();
+    if (next?.type === 'local_index') {
+      processLocalIndex(next);
     }
   } finally {
     draining = false;
+    // Yield one event-loop turn between batches so newly arrived `push` messages
+    // on `port` enter `queue` and preempt any queued background `local_index`!
+    if (!portClosed && queue.length > 0) {
+      scheduleDrain();
+    }
   }
 }
 
 port.on('message', (msg: ServeWriterRequestMessage) => {
   queue.push(msg);
-  setImmediate(drainQueue);
+  scheduleDrain();
 });

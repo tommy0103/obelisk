@@ -209,8 +209,8 @@ async function maybeReviveLocalServe(): Promise<void> {
 
 async function flushAndReviveBeforeRemoteRpc(target: ResolvedRemoteTarget): Promise<void> {
   await maybeReviveLocalServe();
-  await flushFastLaneBeforeQuery({ target });
   maybeReviveBackgroundSync(target);
+  await flushFastLaneBeforeQuery({ target });
 }
 
 /** The sessions `trace view` was asked for, newest first, with the name and format they came from. */

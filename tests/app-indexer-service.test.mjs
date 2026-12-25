@@ -312,6 +312,70 @@ test('incomplete inventory retries back off to ten minutes and reset after recov
   await runner.stop();
 });
 
+test('watch-triggered path builds stay targeted without cancelling an active incomplete-inventory backoff timer', async () => {
+  const timers = manualTimers();
+  const calls = [];
+  const runner = createWatchRunner({
+    runBatch: async (args) => {
+      calls.push(args);
+      return {
+        complete: false,
+        inventoryIssues: [{
+          provider: 'codex',
+          path: '/tmp/codex/rollout.jsonl',
+          error: 'Codex rollout no longer matches its historical source after a device change',
+        }],
+      };
+    },
+    writeHeartbeat: () => {},
+    logger: { warn() {} },
+    timers,
+    debounceMs: 250,
+    maxWaitMs: 1500,
+    heartbeatMs: 120_000,
+    stabilityMs: 0,
+  });
+
+  await runner.runBuildNow('startup');
+  assert.deepEqual(timers.delays, [120_000]);
+
+  // While the 120s incomplete-inventory backoff timer is pending, ordinary single-file
+  // watch events arrive at t=2s and t=4s: they MUST run as targeted `paths` batches
+  // without cancelling or double-advancing the 120s full-inventory retry!
+  runner.scheduleBuild('watch', ['/tmp/antigravity/live-1.pb']);
+  timers.tick(2_000);
+  await runner.idle();
+
+  runner.scheduleBuild('watch', ['/tmp/antigravity/live-2.pb']);
+  timers.tick(2_000);
+  await runner.idle();
+
+  assert.deepEqual(calls, [
+    { reason: 'startup', batch: { kind: 'full' }, changedPaths: undefined },
+    {
+      reason: 'watch',
+      batch: { kind: 'paths', paths: ['/tmp/antigravity/live-1.pb'] },
+      changedPaths: ['/tmp/antigravity/live-1.pb'],
+    },
+    {
+      reason: 'watch',
+      batch: { kind: 'paths', paths: ['/tmp/antigravity/live-2.pb'] },
+      changedPaths: ['/tmp/antigravity/live-2.pb'],
+    },
+  ]);
+
+  // Now advance past t=120s: the original incomplete-inventory full retry fires on schedule!
+  timers.tick(120_000);
+  await runner.idle();
+  assert.deepEqual(calls.at(-1), {
+    reason: 'incomplete-inventory',
+    batch: { kind: 'full' },
+    changedPaths: undefined,
+  });
+
+  await runner.stop();
+});
+
 test('a failed unit does not promote its changed-path build to a full retry', async () => {
   const timers = manualTimers();
   const calls = [];

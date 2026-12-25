@@ -80,7 +80,16 @@ export function isLocalBackingPathMissing(jsonlPath: string): boolean {
     return false;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ENOTDIR';
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') return false;
+    if (code === 'ENOENT' && backing.endsWith('.jsonl')) {
+      try {
+        statSync(`${backing}.zst`);
+        return false;
+      } catch {
+        // Neither plain `.jsonl` nor in-place `.jsonl.zst` archive exists.
+      }
+    }
+    return true;
   }
 }
 

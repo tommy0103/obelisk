@@ -155,6 +155,7 @@ export function createServeWriterClient(options: ServeWriterClientOptions): Serv
     dataDir: options.dataDir,
     dbPath: options.dbPath,
     ...(options.settingsPath ? { settingsPath: options.settingsPath } : {}),
+    ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     serverMachine: options.serverMachine as LocalMachineStamp,
   };
 
