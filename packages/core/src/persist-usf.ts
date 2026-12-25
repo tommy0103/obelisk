@@ -404,9 +404,21 @@ function inputTokensOf(usage: UsfUsage | undefined): number | null {
   return null;
 }
 
+function cachedTokensOf(usage: UsfUsage | undefined): number | null {
+  if (!usage || typeof usage.cached !== 'number') return null;
+  return usage.cached;
+}
+
 function outputTokensOf(usage: UsfUsage | undefined): number | null {
-  if (!usage || typeof usage.output !== 'number') return null;
-  return usage.output;
+  if (!usage) return null;
+  if (typeof usage.output === 'number') return usage.output;
+  if (typeof usage.reasoning === 'number') return usage.reasoning;
+  return null;
+}
+
+function reasoningTokensOf(usage: UsfUsage | undefined): number | null {
+  if (!usage || typeof usage.reasoning !== 'number') return null;
+  return usage.reasoning;
 }
 
 function minStr(a: string | null, b: string | null): string | null {
@@ -835,7 +847,9 @@ function combineUsfState(
         if (item.cwd) currentCwd = item.cwd;
         const parentUuid = resolveParent(item.parent);
         const inputTokens = inputTokensOf(item.usage);
+        const cachedTokens = cachedTokensOf(item.usage);
         const outputTokens = outputTokensOf(item.usage);
+        const reasoningTokens = reasoningTokensOf(item.usage);
 
         if (typeof item.content === 'string') {
           const uuid = scoper.scopeMsg(item.id);
@@ -855,7 +869,9 @@ function combineUsfState(
             is_sidechain: isSidechain,
             agent_id: agentId,
             input_tokens: inputTokens,
+            ...(cachedTokens !== null ? { cached_tokens: cachedTokens } : {}),
             output_tokens: outputTokens,
+            ...(reasoningTokens !== null ? { reasoning_tokens: reasoningTokens } : {}),
             cwd: currentCwd,
             skill: item.skill ?? null,
             turn_duration_ms: null,
@@ -906,7 +922,9 @@ function combineUsfState(
             is_sidechain: isSidechain,
             agent_id: agentId,
             input_tokens: inputTokens,
+            ...(cachedTokens !== null ? { cached_tokens: cachedTokens } : {}),
             output_tokens: outputTokens,
+            ...(reasoningTokens !== null ? { reasoning_tokens: reasoningTokens } : {}),
             cwd: currentCwd,
             skill: item.skill ?? null,
             turn_duration_ms: null,
@@ -1016,7 +1034,9 @@ function combineUsfState(
           is_sidechain: isSidechain,
           agent_id: agentId,
           input_tokens: inputTokensOf(item.usage),
+          ...(cachedTokensOf(item.usage) !== null ? { cached_tokens: cachedTokensOf(item.usage) } : {}),
           output_tokens: outputTokensOf(item.usage),
+          ...(reasoningTokensOf(item.usage) !== null ? { reasoning_tokens: reasoningTokensOf(item.usage) } : {}),
           cwd: currentCwd,
           skill: item.skill && item.skill.length > 0 ? item.skill : null,
           turn_duration_ms: null,
@@ -1037,7 +1057,9 @@ function combineUsfState(
           content: flattenContentString(item.content, textLimit),
           visibility,
           input_tokens: inputTokensOf(item.usage),
+          ...(cachedTokensOf(item.usage) !== null ? { cached_tokens: cachedTokensOf(item.usage) } : {}),
           output_tokens: outputTokensOf(item.usage),
+          ...(reasoningTokensOf(item.usage) !== null ? { reasoning_tokens: reasoningTokensOf(item.usage) } : {}),
         });
       } else if (item.type === 'tool_result') {
         const tcId = scoper.scopeTool(item.id);
@@ -1924,4 +1946,262 @@ export function retractUsfSession(
     }
     return false;
   });
+}
+
+// ── Explicit SessionStorageMode ('self-contained' | 'external') & in-DB lossless readers ──
+
+export type SessionStorageMode = 'self-contained' | 'external';
+export type UsfRawLookupKind = 'message' | 'tool' | 'summary';
+
+function plainTextOfUsfContent(content: UsfContent): string {
+  if (typeof content === 'string') return content;
+  return content.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+}
+
+/**
+ * Determine whether an indexed session is `'self-contained'` (lossless turns stored inside
+ * `obelisk.sqlite` `usf_turns`, authoritative without disk dependency) or `'external'`
+ * (raw transcript lives in an external provider file/store).
+ */
+export function getSessionStorageMode(db: SqliteDb, sessionId: string): SessionStorageMode {
+  if (!sessionId) return 'external';
+  const hasUsf = Boolean(
+    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'usf_sessions'").get()
+    && db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'usf_turns'").get(),
+  );
+  if (!hasUsf) return 'external';
+  const meta = db.prepare('SELECT turns_stored FROM usf_sessions WHERE session_id = ?').get(sessionId);
+  return meta && Number(meta.turns_stored) === 1 ? 'self-contained' : 'external';
+}
+
+function scanSelfContainedTurns<T>(
+  db: SqliteDb,
+  sessionId: string,
+  timestamp: string | null,
+  visitor: (turn: UsfTurn) => T | null,
+): T | null {
+  const checkedTurnIds = new Set<string>();
+  const tryRows = (rows: readonly SqliteRow[]): T | null => {
+    for (const row of rows) {
+      const turnId = String(row.turn_id);
+      if (checkedTurnIds.has(turnId)) continue;
+      checkedTurnIds.add(turnId);
+      const turn = decodeUsfTurnPayload(
+        row.payload as Uint8Array,
+        String(row.codec) as UsfCompressionCodec,
+      );
+      const hit = visitor(turn);
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
+
+  if (timestamp !== null) {
+    const narrowed = db.prepare(`
+      SELECT turn_id, codec, payload
+      FROM usf_turns
+      WHERE session_id = ? AND min_at <= ? AND max_at >= ?
+      ORDER BY rowid
+    `).all(sessionId, timestamp, timestamp);
+    const hit = tryRows(narrowed);
+    if (hit !== null) return hit;
+  }
+
+  const remaining = db.prepare(`
+    SELECT turn_id, codec, payload
+    FROM usf_turns
+    WHERE session_id = ?
+    ORDER BY rowid
+  `).all(sessionId);
+  return tryRows(remaining);
+}
+
+function candidateKeysForSession(sessionId: string, lookupId: string): string[] {
+  const prefix = `${sessionId}:`;
+  return lookupId.startsWith(prefix) && lookupId.length > prefix.length
+    ? [lookupId.slice(prefix.length), lookupId]
+    : [lookupId];
+}
+
+function extractUsfRawJsonFromTurn(
+  turn: UsfTurn,
+  kind: UsfRawLookupKind,
+  candidates: readonly string[],
+): string | null {
+  const candidateSet = new Set(candidates);
+  const thinkBases = new Set<string>();
+  const orphanTrBases = new Set<string>();
+  if (kind === 'message') {
+    for (const c of candidates) {
+      if (c.endsWith(':think') && c.length > ':think'.length) {
+        thinkBases.add(c.slice(0, -':think'.length));
+      }
+      if (c.startsWith('tr:') && c.length > 3) {
+        orphanTrBases.add(c.slice(3));
+      }
+    }
+  }
+
+  const searchRun = (run: UsfRun): string | null => {
+    if (run.kind === 'agent') return searchItems(run.items);
+    for (const agent of run.agents) {
+      const hit = searchItems(agent.items);
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
+
+  const searchItems = (items: readonly UsfItem[]): string | null => {
+    for (const item of items) {
+      if (kind === 'message') {
+        if ((item.type === 'user' || item.type === 'assistant' || item.type === 'system') && candidateSet.has(item.id)) {
+          return JSON.stringify(item);
+        }
+        if (item.type === 'assistant' && thinkBases.has(item.id) && Array.isArray(item.content)) {
+          const reasoning = item.content.filter((p) => p.type === 'reasoning');
+          if (reasoning.length > 0) {
+            return JSON.stringify({
+              type: 'reasoning',
+              id: `${item.id}:think`,
+              parent: item.id,
+              ...(item.at ? { at: item.at } : {}),
+              content: reasoning.map((p) => p.text).join('\n\n'),
+            });
+          }
+        }
+        if (item.type === 'tool_result' && orphanTrBases.has(item.id)) {
+          return JSON.stringify(item);
+        }
+      } else if (kind === 'tool') {
+        if (item.type === 'assistant' && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (part.type === 'tool_call' && candidateSet.has(part.id)) {
+              return JSON.stringify(part);
+            }
+          }
+        } else if (item.type === 'tool_result' && candidateSet.has(item.id)) {
+          return JSON.stringify(item);
+        }
+      } else if (kind === 'summary') {
+        if (item.type === 'summary' && candidateSet.has(item.id)) {
+          return JSON.stringify(item);
+        }
+      }
+
+      if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call' && part.runs) {
+            for (const r of part.runs) {
+              const hit = searchRun(r);
+              if (hit !== null) return hit;
+            }
+          }
+        }
+      } else if (item.type === 'run') {
+        const hit = searchRun(item.run);
+        if (hit !== null) return hit;
+      }
+    }
+    return null;
+  };
+
+  return searchItems(turn.items);
+}
+
+function extractUsfMessageTextFromTurn(
+  turn: UsfTurn,
+  candidates: readonly string[],
+): string | null {
+  const candidateSet = new Set(candidates);
+  const thinkBases = new Set<string>();
+  const orphanTrBases = new Set<string>();
+  for (const c of candidates) {
+    if (c.endsWith(':think') && c.length > ':think'.length) {
+      thinkBases.add(c.slice(0, -':think'.length));
+    }
+    if (c.startsWith('tr:') && c.length > 3) {
+      orphanTrBases.add(c.slice(3));
+    }
+  }
+
+  const searchRun = (run: UsfRun): string | null => {
+    if (run.kind === 'agent') return searchItems(run.items);
+    for (const agent of run.agents) {
+      const hit = searchItems(agent.items);
+      if (hit !== null) return hit;
+    }
+    return null;
+  };
+
+  const searchItems = (items: readonly UsfItem[]): string | null => {
+    for (const item of items) {
+      if ((item.type === 'user' || item.type === 'system') && candidateSet.has(item.id)) {
+        return plainTextOfUsfContent(item.content);
+      }
+      if (item.type === 'assistant') {
+        if (thinkBases.has(item.id) && Array.isArray(item.content)) {
+          const reasoning = item.content.filter((p) => p.type === 'reasoning').map((p) => p.text);
+          if (reasoning.length > 0) return reasoning.join('\n\n');
+        }
+        if (candidateSet.has(item.id)) {
+          if (typeof item.content === 'string') return item.content;
+          const textParts = item.content.filter((p) => p.type === 'text').map((p) => p.text);
+          const reasoningParts = item.content.filter((p) => p.type === 'reasoning').map((p) => p.text);
+          const calls = item.content.filter((p) => p.type === 'tool_call');
+          const pureReasoning = reasoningParts.length > 0 && textParts.length === 0 && calls.length === 0;
+          if (pureReasoning) return reasoningParts.join('\n\n');
+          return textParts.length > 0 ? textParts.join('\n') : '';
+        }
+      }
+      if (item.type === 'tool_result' && orphanTrBases.has(item.id)) {
+        return plainTextOfUsfContent(item.content);
+      }
+
+      if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call' && part.runs) {
+            for (const r of part.runs) {
+              const hit = searchRun(r);
+              if (hit !== null) return hit;
+            }
+          }
+        }
+      } else if (item.type === 'run') {
+        const hit = searchRun(item.run);
+        if (hit !== null) return hit;
+      }
+    }
+    return null;
+  };
+
+  return searchItems(turn.items);
+}
+
+/** Read serialized USF item/tool/summary JSON from `usf_turns` for a `'self-contained'` session. */
+export function readSelfContainedRawPayload(
+  db: SqliteDb,
+  sessionId: string,
+  lookupId: string,
+  kind: UsfRawLookupKind,
+  timestamp: string | null = null,
+): string | null {
+  if (getSessionStorageMode(db, sessionId) !== 'self-contained') return null;
+  const candidates = candidateKeysForSession(sessionId, lookupId);
+  return scanSelfContainedTurns(db, sessionId, timestamp, (turn) =>
+    extractUsfRawJsonFromTurn(turn, kind, candidates),
+  );
+}
+
+/** Read untruncated plain message/reasoning text from `usf_turns` for a `'self-contained'` session. */
+export function readSelfContainedMessageText(
+  db: SqliteDb,
+  sessionId: string,
+  messageUuid: string,
+  timestamp: string | null = null,
+): string | null {
+  if (getSessionStorageMode(db, sessionId) !== 'self-contained') return null;
+  const candidates = candidateKeysForSession(sessionId, messageUuid);
+  return scanSelfContainedTurns(db, sessionId, timestamp, (turn) =>
+    extractUsfMessageTextFromTurn(turn, candidates),
+  );
 }

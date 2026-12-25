@@ -228,3 +228,10 @@ harness_kind: 'other'`) unless `role === 'kickoff'`, `silent === true`, or
 `__deepseek_canonical_transcript_v5__` to `__deepseek_canonical_transcript_v6__`
 so previously indexed DSH plugin sessions replay their `is_meta` 1 → 0 rows
 while keeping the v2 cursor encoding unchanged.
+
+**Amendment (2026-12-23): usage includes cache writes (v7).** DSH's
+`TokenUsage` counts are disjoint, so `input_tokens` is now `inputTokens +
+cacheReadTokens + cacheWriteTokens`; cache writes were missing before. The
+markers advance to `__deepseek_canonical_transcript_v7__` and
+`__dsbot_canonical_transcript_v2__` so stored totals are replayed. The records
+also carry `cached_tokens` and `reasoning_tokens` when the session has them.

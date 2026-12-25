@@ -471,14 +471,24 @@ function assembleTranscriptRecords(records: Iterable<TranscriptRecord>): Session
           ),
         } as WorkflowAgentRecord);
         break;
-      case 'summary':
+      case 'summary': {
         if (canonicalVisibility(record.visibility) !== 'visible') break;
+        const {
+          kind: _kind,
+          cached_tokens: _cachedTokens,
+          reasoning_tokens: _reasoningTokens,
+          ...summaryRest
+        } = record;
+        void _kind;
+        void _cachedTokens;
+        void _reasoningTokens;
         summaries.push({
-          ...withoutKind(record),
+          ...summaryRest,
           input_tokens: record.input_tokens ?? null,
           output_tokens: record.output_tokens ?? null,
         });
         break;
+      }
       case 'message-turn-duration': {
         const message = messagesByUuid.get(record.uuid);
         if (message) message.turn_duration_ms = record.turn_duration_ms;

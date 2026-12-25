@@ -74,6 +74,39 @@ setting.
 `tommy0103/obelisk-skill`. The CLI itself remains daemon-free: each command
 refreshes the local index when write ownership is available, then exits.
 
+### External trace interoperability (`obelisk trace`)
+
+`obelisk trace` exports, converts, and imports lossless sessions across **USF v1**
+(`.usf.json` / `.usf.jsonl`), **Harbor ATIF 1.8** (`.atif.json`), and
+**Hugging Face `STS-Format`** (`.sts.jsonl`) without altering the four-verb
+agent retrieval contract (`--build`, `--search`, `--query`, `--attune`):
+
+```bash
+# Export indexed sessions (defaults to --profile published, stripping host paths & inactive branches)
+obelisk trace export --session-id <id> --out session.atif.json
+obelisk trace export --source claude --after 2026-01-01T00:00:00Z --format sts --out traces.sts.jsonl
+obelisk trace export --all --format atif --out-dir ./atif-traces
+
+# Convert trace files or stdin (-) without touching obelisk.sqlite
+obelisk trace convert ./trajectory.atif.json --to sts --out ./trajectory.sts.jsonl
+cat ./trajectory.sts.jsonl | obelisk trace convert - --to usf --profile local
+
+# Import external USF / ATIF 1.8 / HF STS traces into obelisk.sqlite as self-contained sessions
+obelisk trace import ./trajectory.atif.json
+```
+
+- `export` reads `'self-contained'` sessions directly from in-DB `usf_turns` and
+  re-parses `'external'` sessions from their provider source without the
+  10,000-character hot-table truncation limit. If an `'external'` session's
+  source artifact is unavailable, export fails closed with a nonzero exit code.
+- `import` respects the desktop daemon's `__app_heartbeat__` ownership and
+  acquires `writer.lock.sqlite` before persisting imported sessions as
+  `'self-contained'` (`origin.machine_id` defaults to `'imported'` unless
+  `--machine-id` is supplied). Imported sessions are immediately queryable via
+  `sql()`, `--search`, `--query`, `raw()`, and the Desktop app.
+- All `obelisk trace` warnings and errors are written to `stderr`, leaving
+  `stdout` empty on failure so pipeline redirects are never polluted.
+
 DeepSeek Harness history defaults to `$DSH_HOME/sessions`, or
 `~/.dsh/sessions` when `DSH_HOME` is unset or blank. Like DSH, Obelisk expands
 bare `~`, `~/` and `~\` home prefixes and resolves relative `DSH_HOME` values

@@ -65,7 +65,7 @@ function rootFrames() {
           { type: 'text', text: 'doing it' },
           { type: 'tool-call', id: 'call-1', name: 'read', arguments: '{"file_path":"/tmp/dsh-project/a.ts"}' },
         ], source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-flash' }, id: 'msg-2' },
-        usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 3 },
+        usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 3, cacheWriteTokens: 6, reasoningTokens: 2 },
       } },
     ],
     // A packed chunk row between the assistant message and the durable call.
@@ -362,12 +362,15 @@ test('projects a whole tree into canonical records with correct linkage', () => 
   // child messages fold into the root session
   assert.ok(messages.filter((m) => m.is_sidechain === 1).every((m) => m.session_id === ROOT_ID && m.agent_id === CHILD_ID));
 
-  // usage counted once, cacheRead included
+  // usage counted once, on the visible message, cache reads and writes included
   const doing = messages.find((m) => m.text === 'doing it');
-  assert.equal(doing.input_tokens, 13);
+  assert.equal(doing.input_tokens, 19);
+  assert.equal(doing.cached_tokens, 3);
   assert.equal(doing.output_tokens, 4);
+  assert.equal(doing.reasoning_tokens, 2);
   const thinking = messages.find((m) => m.content_type === 'thinking' && m.text === 'think step');
   assert.equal(thinking.input_tokens, null);
+  assert.equal(thinking.reasoning_tokens, undefined);
 
   // tool linkage: lowercase file tools get file_path; anchors exist
   const calls = byKind('tool_call');
@@ -567,6 +570,8 @@ test('parses the real sanitized dsh artifacts end to end', () => {
   const { values } = drain(provider.parse(unit, null));
   const kinds = new Set(values.map((record) => record.kind));
   assert.ok(kinds.has('session') && kinds.has('message') && kinds.has('tool_call') && kinds.has('tool_result') && kinds.has('subagent'));
+  const billed = values.find((record) => record.kind === 'message' && record.output_tokens === 312);
+  assert.deepEqual([billed.input_tokens, billed.cached_tokens, billed.reasoning_tokens], [4104 + 7552, 7552, 166]);
   const uuids = new Set(values.filter((r) => r.kind === 'message').map((r) => r.uuid));
   for (const record of values) {
     if (record.kind === 'tool_call' || record.kind === 'tool_result') assert.ok(uuids.has(record.message_uuid));
@@ -2249,7 +2254,7 @@ test('bumping deepseek canonical transcript marker from v5 to v6 re-parses exist
   }
 
   const current = createDeepseekProvider({ rootDir: sessionsDir });
-  assert.equal(current.indexVersionMarker, '__deepseek_canonical_transcript_v6__');
+  assert.equal(current.indexVersionMarker, '__deepseek_canonical_transcript_v7__');
   const legacy = {
     ...current,
     indexVersionMarker: '__deepseek_canonical_transcript_v5__',
@@ -2283,9 +2288,9 @@ test('bumping deepseek canonical transcript marker from v5 to v6 re-parses exist
 
   const dbAfter = new DatabaseSync(dbPath, { readOnly: true });
   const apiAfter = createQueryApi(dbAfter);
-  assert.equal(apiAfter.search('relay_backfill_token').length, 1, 'v6 marker bump re-parses relay into searchable text');
-  assert.equal(apiAfter.search('kickoff_marker_token').length, 0, 'kickoff remains meta/reminder after v6 re-parse');
+  assert.equal(apiAfter.search('relay_backfill_token').length, 1, 'a marker bump re-parses relay into searchable text');
+  assert.equal(apiAfter.search('kickoff_marker_token').length, 0, 'kickoff remains meta/reminder after the re-parse');
   assert.equal(apiAfter.search('kickoff_marker_token', { includeMeta: true }).length, 1);
-  assert.ok(dbAfter.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__deepseek_canonical_transcript_v6__'));
+  assert.ok(dbAfter.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__deepseek_canonical_transcript_v7__'));
   dbAfter.close();
 });

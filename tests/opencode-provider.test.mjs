@@ -564,6 +564,14 @@ test('canonical token accounting: V2 input+cache, output+reasoning; V1 step-fini
     type: 'step-finish',
     tokens: { input: 20, output: 8, reasoning: 2, cache: { read: 50, write: 5 } }
   }));
+  // OpenCode writes 0 when the model reported no reasoning count.
+  db.prepare(`
+    INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run('msg_v2_unreported', 'ses_v2_tokens', 'assistant', 2, 1001, 1001, JSON.stringify({
+    content: [{ type: 'reasoning', text: 'weigh it' }, { type: 'text', text: 'unreported' }],
+    tokens: { input: 1, output: 9, reasoning: 0, cache: { read: 0, write: 0 } },
+  }));
   db.close();
 
   const provider = createOpencodeProvider({ rootDir: dir, homeDir: home, openDatabase: openDb });
@@ -574,6 +582,11 @@ test('canonical token accounting: V2 input+cache, output+reasoning; V1 step-fini
   const v2Msg = v2Vals.find(r => r.kind === 'message');
   assert.equal(v2Msg.input_tokens, 100 + 300 + 40, 'input + cache.read + cache.write');
   assert.equal(v2Msg.output_tokens, 50 + 25, 'output + reasoning');
+  assert.equal(v2Msg.cached_tokens, 300);
+  assert.equal(v2Msg.reasoning_tokens, 25);
+  const unreported = v2Vals.find(r => r.kind === 'message' && r.text === 'unreported');
+  assert.equal(unreported.output_tokens, 9);
+  assert.equal('reasoning_tokens' in unreported, false, '0 beside thinking is unknown, not none');
 
   const uV1 = units.find(u => u.sessionId.includes('ses_v1_tokens'));
   const { values: v1Vals } = drain(provider.parse(uV1, null));
@@ -583,6 +596,7 @@ test('canonical token accounting: V2 input+cache, output+reasoning; V1 step-fini
   assert.equal(v1Msgs[0].output_tokens, 5);
   assert.equal(v1Msgs[1].input_tokens, 20 + 50 + 5);
   assert.equal(v1Msgs[1].output_tokens, 8 + 2);
+  assert.deepEqual(v1Msgs.map(m => [m.cached_tokens, m.reasoning_tokens]), [[0, 0], [50, 2]]);
 });
 
 test('parse() handles V1 revert boundary and part-level undo', () => {

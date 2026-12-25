@@ -38,7 +38,7 @@ jobs:
         if: runner.os == 'Linux'
         run: npm test
       - name: Verify CLI package and runtime contract
-        run: node --experimental-test-module-mocks --test tests/cli-package.test.mjs tests/runtime-cli-envelope.test.mjs tests/runtime.test.mjs tests/codex-index.test.mjs
+        run: node --experimental-test-module-mocks --test tests/cli-package.test.mjs tests/runtime-cli-envelope.test.mjs tests/runtime.test.mjs tests/codex-index.test.mjs tests/trace-cli.test.mjs
 
       - name: Verify DSH plugin package
         run: |
@@ -55,7 +55,7 @@ jobs:
         run: node --test tests/app-ensure-electron.test.mjs
 
       - name: Verify shared persistence idempotency
-        run: node --experimental-strip-types --experimental-sqlite --experimental-test-module-mocks --test tests/persist-idempotency.test.mjs tests/persist-replay-probes.test.mjs tests/persist.test.mjs tests/indexer-upsert-drift.test.mjs tests/usf.test.mjs tests/persist-usf.test.mjs
+        run: node --experimental-strip-types --experimental-sqlite --experimental-test-module-mocks --test tests/persist-idempotency.test.mjs tests/persist-replay-probes.test.mjs tests/persist.test.mjs tests/indexer-upsert-drift.test.mjs tests/usf.test.mjs tests/usf-interop.test.mjs tests/persist-usf.test.mjs
 
       - name: Verify adaptive watcher package
         run: |

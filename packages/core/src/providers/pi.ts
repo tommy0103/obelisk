@@ -20,6 +20,8 @@ import {
   projectSlugFromPath,
   trunc,
   truncJson,
+  usageFieldsOf,
+  type UsageFields,
 } from '../parsing.ts';
 import type {
   Cursor,
@@ -983,21 +985,28 @@ function physicalUserTitle(message: JsonRecord): string | null {
   return title.length > 0 ? title : null;
 }
 
-function usageFields(message: JsonRecord): { input: number | null; output: number | null } {
+/**
+ * The usage columns of one model call. `output` already includes the reasoning
+ * count, which Pi calls `reasoning` and OMP calls `reasoningTokens`.
+ */
+function usageFields(message: JsonRecord, hasThinking = false): UsageFields {
   const usage = message.usage;
   if (usage === null || typeof usage !== 'object' || Array.isArray(usage)) {
-    return { input: null, output: null };
+    return { input_tokens: null, output_tokens: null };
   }
   const numeric = (field: string): number | null => (
     typeof usage[field] === 'number' && Number.isFinite(usage[field]) ? usage[field] : null
   );
   const inputs = [numeric('input'), numeric('cacheRead'), numeric('cacheWrite')];
-  return {
+  return usageFieldsOf({
     input: inputs.some((value) => value !== null)
       ? inputs.reduce<number>((sum, value) => sum + (value ?? 0), 0)
       : null,
+    cached: usage.cacheRead,
     output: numeric('output'),
-  };
+    reasoning: usage.reasoning ?? usage.reasoningTokens,
+    hasThinking,
+  });
 }
 
 function messageUuid(
@@ -1237,20 +1246,14 @@ function projectSession(
       }
       if (emitted.length === 0) emit(0, 'unknown', null, 'assistant', 'assistant', 0, model);
       if (accountUsage) {
-        const usage = usageFields(message);
-        emitted.at(-1)!.input_tokens = usage.input;
-        emitted.at(-1)!.output_tokens = usage.output;
+        Object.assign(emitted.at(-1)!, usageFields(message, emitted.some((record) => record.content_type === 'thinking')));
       }
     } else if (role === 'toolResult') {
       const nativeCallId = String(message.toolCallId);
       const occurrence = findToolOccurrence(currentToolScope, nativeCallId, visibility);
       const content = contentText(message.content);
       const uuid = emit(0, 'tool_result', trunc(content), 'user', 'toolResult');
-      if (accountUsage) {
-        const usage = usageFields(message);
-        emitted.at(-1)!.input_tokens = usage.input;
-        emitted.at(-1)!.output_tokens = usage.output;
-      }
+      if (accountUsage) Object.assign(emitted.at(-1)!, usageFields(message));
       if (occurrence !== null) {
         records.push({
           kind: 'tool_result',
@@ -1281,7 +1284,6 @@ function projectSession(
       visibility = originalVisibility;
     } else if (role === 'branchSummary' || role === 'compactionSummary') {
       if (typeof message.summary === 'string') {
-        const usage = accountUsage ? usageFields(message) : { input: null, output: null };
         const retainedIdentity = tailIndex === undefined
           ? ''
           : `:tail:${String(tailIndex).padStart(BLOCK_PAD, '0')}`;
@@ -1293,8 +1295,7 @@ function projectSession(
           source: role === 'branchSummary' ? `${sourceName}:branch_summary` : `${sourceName}:compaction`,
           content: trunc(message.summary),
           visibility,
-          input_tokens: usage.input,
-          output_tokens: usage.output,
+          ...(accountUsage ? usageFields(message) : { input_tokens: null, output_tokens: null }),
         });
       }
     } else {
@@ -1362,7 +1363,6 @@ function projectSession(
       toolScopeByEntry.set(source.id, projected.toolScope);
     } else if (source.type === 'compaction' || source.type === 'branch_summary') {
       if (typeof source.summary !== 'string') throw new Error(`Malformed Pi summary at line ${entry.line}`);
-      const usage = usageFields(source);
       records.push({
         kind: 'summary',
         id: `${sessionId}:entry:${entry.ordinal}:summary:${source.type}`,
@@ -1371,8 +1371,7 @@ function projectSession(
         source: source.type === 'compaction' ? `${sourceName}:compaction` : `${sourceName}:branch_summary`,
         content: trunc(source.summary),
         visibility,
-        input_tokens: usage.input,
-        output_tokens: usage.output,
+        ...usageFields(source),
       });
       if (source.type === 'compaction' && checkpoints.has(source.id) && inContext) {
         let tail = inheritedTail;

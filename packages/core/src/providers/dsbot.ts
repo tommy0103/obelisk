@@ -8,7 +8,8 @@ import { createDshProvider } from './deepseek.ts';
 import type { ProviderAdapter } from './types.ts';
 
 const SOURCE = 'dsbot';
-const DSBOT_CANONICAL_TRANSCRIPT_MARKER = '__dsbot_canonical_transcript_v1__';
+// v2 replays usage: cache writes were missing from `input_tokens`.
+const DSBOT_CANONICAL_TRANSCRIPT_MARKER = '__dsbot_canonical_transcript_v2__';
 
 export function createDsBotProvider({
   homeDir = homedir(),
