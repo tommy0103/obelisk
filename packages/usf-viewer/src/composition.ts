@@ -76,6 +76,8 @@ export interface TraceComposition {
   readonly total: number;
   /** Model-reported usage; `cached` is the part of `input` served from cache. */
   readonly usage: { readonly input: number; readonly cached: number; readonly output: number };
+  /** Number of model calls that reported non-zero usage (subagents included). */
+  readonly calls: number;
   /** The same usage by model, largest first. */
   readonly models: readonly ModelUsage[];
   /** Whether the trace says anything about the cache; without it `cached` is unknown, not zero. */
@@ -225,6 +227,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
   /** What reported thinking adds to the estimates from its text; that text is often a summary, or missing. */
   let unseen: Record<Dimension, Breakdown> = { kind: emptyBreakdown(), model: emptyBreakdown(), action: emptyBreakdown() };
   const usage = { input: 0, cached: 0, output: 0 };
+  let calls = 0;
   const usageBy = new Map<string, { input: number; output: number; reasoning: number; reported: number; unreported: number }>();
   const tools: { total: number; failed: number; firstFailed?: ItemRef } = { total: 0, failed: 0 };
   let cacheReported = false;
@@ -233,16 +236,19 @@ export function traceComposition(session: UsfSession): TraceComposition {
   let firstRolledBack: ItemRef | undefined;
 
   const count = (reported: UsfUsage, model: string) => {
-    usage.input += reported.input ?? 0;
+    const input = reported.input ?? 0;
+    const output = reported.output ?? 0;
+    if (input + output > 0) calls++;
+    usage.input += input;
     usage.cached += reported.cached ?? 0;
-    usage.output += reported.output ?? 0;
+    usage.output += output;
     cacheReported ||= reported.cached !== undefined;
     const own = usageBy.get(model) ?? { input: 0, output: 0, reasoning: 0, reported: 0, unreported: 0 };
-    own.input += reported.input ?? 0;
-    own.output += reported.output ?? 0;
+    own.input += input;
+    own.output += output;
     own.reasoning += reported.reasoning ?? 0;
     if (reported.reasoning !== undefined) own.reported++;
-    else if (reported.output) own.unreported++;
+    else if (output) own.unreported++;
     usageBy.set(model, own);
   };
 
@@ -395,6 +401,7 @@ export function traceComposition(session: UsfSession): TraceComposition {
     totals,
     total: sumOf(totals, Object.keys(totals)),
     usage,
+    calls,
     models,
     cacheReported,
     tools,

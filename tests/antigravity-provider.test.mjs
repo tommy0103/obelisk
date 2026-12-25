@@ -24,6 +24,7 @@ import { createProviderRegistry } from '../packages/core/src/providers/registry.
 import { RetryableSourceReadError } from '../packages/core/src/providers/source-read-error.ts';
 import { createProviderIndexPlan, indexProviderPlan } from '../packages/core/src/provider-indexing.ts';
 import { ensureFtsReady, refreshSessionProjectPaths } from '../packages/core/src/index-finalize.ts';
+import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -260,5 +261,71 @@ test('antigravity-cli keeps the cursor and marker it persisted before the parser
   assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(transcript).cursor, legacyCursor);
   assert.ok(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__antigravity_cli_canonical_transcript_v1__'));
   assert.equal(runIndex(db, [provider]).items.length, 0);
+  db.close();
+});
+
+test('Antigravity preserves cache_read_tokens as cached_tokens through USF export and handles edge cases', () => {
+  const rootDir = makeTempDir('obelisk-ag-cache-tokens-');
+  const convId = '0c0c0c0c-1111-4222-8333-444444444444';
+  const logsDir = join(rootDir, 'brain', convId, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  const lines = [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-01T10:00:00Z', content: '<USER_REQUEST>\nCheck cache accounting\n</USER_REQUEST>' },
+    // Explicit 0 cache read (cold first step): cached_tokens must stay 0 so cache reporting is known.
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T10:00:01Z', model: 'gemini-4-neon-xhigh', input_tokens: 200, cache_read_tokens: 0, output_tokens: 10, content: 'Cold start.' },
+    // Normal cache hit: input_tokens = uncached + cached, cached_tokens = cache_read_tokens.
+    { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T10:00:02Z', model: 'gemini-4-neon-xhigh', input_tokens: 30, cache_read_tokens: 270, output_tokens: 15, thinking: 'Cached thought.', content: 'Warm step.' },
+    // Omitted input_tokens with valid cache_read_tokens: total input promotes from cache_read_tokens.
+    { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T10:00:03Z', model: 'gemini-4-neon-xhigh', cache_read_tokens: 500, output_tokens: 12, content: 'Full cache.' },
+    // Absent cache_read_tokens: cached_tokens must be omitted.
+    { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T10:00:04Z', model: 'gemini-4-neon-xhigh', input_tokens: 40, output_tokens: 8, content: 'No cache field.' },
+    // Malformed negative cache_read_tokens: ignored without reducing input_tokens.
+    { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T10:00:05Z', model: 'gemini-4-neon-xhigh', input_tokens: 50, cache_read_tokens: -10, output_tokens: 6, content: 'Bad cache.' },
+  ];
+  writeFileSync(join(logsDir, 'transcript_full.jsonl'), lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
+
+  const provider = createAntigravityProvider({ rootDir });
+  const [unit] = provider.discover({ lastCursor: () => null });
+  const records = [...provider.parse(unit, null)];
+  assertHarnessConformance(records);
+
+  const byText = (prefix) => records.find((r) => r.kind === 'message' && typeof r.text === 'string' && r.text.startsWith(prefix));
+  assert.deepEqual(
+    [byText('Cold start.').input_tokens, byText('Cold start.').cached_tokens, byText('Cold start.').output_tokens],
+    [200, 0, 10],
+  );
+  assert.deepEqual(
+    [byText('Cached thought.').input_tokens, byText('Cached thought.').cached_tokens, byText('Cached thought.').output_tokens],
+    [300, 270, 15],
+  );
+  assert.equal(byText('Warm step.').cached_tokens, undefined, 'sibling part of the same step does not duplicate cached_tokens');
+  assert.deepEqual(
+    [byText('Full cache.').input_tokens, byText('Full cache.').cached_tokens, byText('Full cache.').output_tokens],
+    [500, 500, 12],
+  );
+  assert.deepEqual(
+    [byText('No cache field.').input_tokens, byText('No cache field.').cached_tokens, byText('No cache field.').output_tokens],
+    [40, undefined, 8],
+  );
+  assert.deepEqual(
+    [byText('Bad cache.').input_tokens, byText('Bad cache.').cached_tokens, byText('Bad cache.').output_tokens],
+    [50, undefined, 6],
+  );
+
+  // Verify end-to-end USF export (the exact path obelisk trace view uses).
+  const db = new DatabaseSync(':memory:');
+  db.exec(INDEX_SCHEMA);
+  const registry = createProviderRegistry([provider]);
+  runIndex(db, [provider]);
+  const selected = selectIndexedSessions(db, { sessionIds: [antigravitySessionId(convId)] });
+  const [usfEnv] = exportIndexedSessionsAsUsf(db, selected, { providerRegistry: registry });
+  const usages = usfEnv.session.turns.flatMap((t) => t.items).filter((it) => 'usage' in it && it.usage).map((it) => it.usage);
+  assert.deepEqual(usages, [
+    { input: 200, cached: 0, output: 10 },
+    { input: 300, cached: 270, output: 15 },
+    { input: 500, cached: 500, output: 12 },
+    { input: 40, output: 8 },
+    { input: 50, output: 6 },
+  ]);
   db.close();
 });
