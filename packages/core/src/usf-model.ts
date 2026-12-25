@@ -439,9 +439,15 @@ export function validateUsf(
     }
   };
 
+  const MAX_JSON_DEPTH = 512;
   const ancestors = new Set<object>();
   let nonJson = false;
-  const checkJsonModel = (where: string, v: unknown): void => {
+  const checkJsonModel = (where: string, v: unknown, depth = 0): void => {
+    if (depth > MAX_JSON_DEPTH) {
+      nonJson = true;
+      bad(where, `JSON nesting depth exceeds limit (${MAX_JSON_DEPTH})`);
+      return;
+    }
     if (typeof v === 'number') {
       if (!Number.isFinite(v)) {
         nonJson = true;
@@ -457,7 +463,7 @@ export function validateUsf(
       }
       ancestors.add(v);
       if (Array.isArray(v)) {
-        for (let i = 0; i < v.length; i++) checkJsonModel(`${where}[${i}]`, v[i]);
+        for (let i = 0; i < v.length; i++) checkJsonModel(`${where}[${i}]`, v[i], depth + 1);
       } else {
         const proto = Object.getPrototypeOf(v);
         if (proto !== Object.prototype && proto !== null) {
@@ -466,7 +472,7 @@ export function validateUsf(
         }
         for (const [key, entry] of Object.entries(v)) {
           if (LONE_SURROGATE.test(key)) bad(where, 'key is not well-formed Unicode');
-          checkJsonModel(`${where}.${key}`, entry);
+          checkJsonModel(`${where}.${key}`, entry, depth + 1);
         }
       }
       ancestors.delete(v);
@@ -541,10 +547,15 @@ export function validateUsf(
     }
   };
 
+  const MAX_USF_RUN_DEPTH = 64;
   const seenItemIds = new Set<unknown>();
   const seenToolIds = new Set<unknown>();
 
-  const checkRun = (where: string, v: unknown, requireAgentOnly = false): void => {
+  const checkRun = (where: string, v: unknown, requireAgentOnly = false, depth = 1): void => {
+    if (depth > MAX_USF_RUN_DEPTH) {
+      bad(where, `nested run depth exceeds limit (${MAX_USF_RUN_DEPTH})`);
+      return;
+    }
     const fields = object(v);
     if (fields.kind === 'agent') {
       only(
@@ -557,7 +568,7 @@ export function validateUsf(
       if (Object.hasOwn(fields, 'duration_ms')) nonNegInt(where, 'duration_ms', fields.duration_ms);
       if (Object.hasOwn(fields, 'tokens')) nonNegInt(where, 'tokens', fields.tokens);
       if (Object.hasOwn(fields, 'tool_calls')) nonNegInt(where, 'tool_calls', fields.tool_calls);
-      checkItems(`${where}.items`, fields.items, false);
+      checkItems(`${where}.items`, fields.items, false, depth);
     } else if (!requireAgentOnly && fields.kind === 'workflow') {
       only(
         where,
@@ -572,7 +583,7 @@ export function validateUsf(
       if (!Array.isArray(fields.agents)) {
         bad(where, '"agents" is not a list');
       } else {
-        fields.agents.forEach((agent, idx) => checkRun(`${where}.agents[${idx}]`, agent, true));
+        fields.agents.forEach((agent, idx) => checkRun(`${where}.agents[${idx}]`, agent, true, depth + 1));
       }
     } else {
       bad(where, `unknown run kind ${JSON.stringify(fields.kind)}`);
@@ -597,7 +608,7 @@ export function validateUsf(
     }
   };
 
-  const checkItems = (where: string, list: unknown, top: boolean): void => {
+  const checkItems = (where: string, list: unknown, top: boolean, depth = 0): void => {
     if (!Array.isArray(list)) {
       bad(where, 'items is not a list');
       return;
@@ -606,7 +617,7 @@ export function validateUsf(
       const at = `${where}[${i}]`;
       const item = object(entry);
       if (typeof item.id !== 'string' || item.id.length === 0) bad(at, '"id" must be non-empty text');
-      if (seenItemIds.has(item.id)) bad(at, `id "${String(item.id)}" is used twice`);
+      if (seenItemIds.has(item.id) || seenToolIds.has(item.id)) bad(at, `id "${String(item.id)}" is used twice`);
       seenItemIds.add(item.id);
       optTime(at, item);
 
@@ -666,7 +677,7 @@ export function validateUsf(
                   if (!Array.isArray(part.runs) || part.runs.length === 0) {
                     bad(`${pAt}.runs`, '"runs" must be a non-empty list when present');
                   } else {
-                    part.runs.forEach((r, rIdx) => checkRun(`${pAt}.runs[${rIdx}]`, r));
+                    part.runs.forEach((r, rIdx) => checkRun(`${pAt}.runs[${rIdx}]`, r, false, depth + 1));
                   }
                 }
               } else {
@@ -701,7 +712,7 @@ export function validateUsf(
       } else if (item.type === 'run') {
         only(at, entry, ['type', 'id', 'run'], ['at', 'state']);
         checkCommonStateAndCwd(at, item, false);
-        checkRun(`${at}.run`, item.run);
+        checkRun(`${at}.run`, item.run, false, depth + 1);
       } else if (item.type === 'tool_result') {
         only(at, entry, ['type', 'id', 'content'], ['at', 'state', 'error', 'file']);
         textFields(at, entry, [], ['file']);

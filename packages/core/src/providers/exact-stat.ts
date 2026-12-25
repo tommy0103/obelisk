@@ -107,7 +107,7 @@ export function exactFstatSync(fd: number): ExactFileStats {
 export function isUntaggedUnsafeStatId(stored: string): boolean {
   if (!/^\d+$/.test(stored)) return false;
   if (stored.length < 16) return false;
-  return stored.length > 16 || BigInt(stored) > MAX_SAFE_BIGINT;
+  return BigInt(stored) > MAX_SAFE_BIGINT;
 }
 
 /**
