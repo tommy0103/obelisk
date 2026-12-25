@@ -56,19 +56,20 @@ export type ParcelSubscribe = (
 ) => Promise<{ unsubscribe(): Promise<void> }>;
 
 export type FileSignature = {
-  dev: number;
-  ino: number;
+  dev: number | bigint;
+  ino: number | bigint;
   size: number;
   mtimeMs: number;
   isDirectory?: boolean;
 };
 
-/** Real fs.Stats exposes isDirectory() as a method; test fakes may use a plain boolean. */
+/** Real fs.Stats / fs.BigIntStats exposes isDirectory() as a method; test fakes may use a plain boolean. */
 export type StatProbeResult = {
-  dev: number;
-  ino: number;
-  size: number;
-  mtimeMs: number;
+  dev: number | bigint;
+  ino: number | bigint;
+  size: number | bigint;
+  mtimeMs: number | bigint;
+  mtimeNs?: bigint;
   isDirectory?: boolean | (() => boolean);
 };
 

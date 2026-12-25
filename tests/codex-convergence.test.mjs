@@ -96,13 +96,16 @@ function writeJsonl(path, lines) {
 }
 
 function assertNormalAppendReads(metrics, sourceStat, suffixBytes, expectedPlan) {
-  const usableIdentity = Number.isSafeInteger(sourceStat.dev) && sourceStat.dev > 0
-    && Number.isSafeInteger(sourceStat.ino) && sourceStat.ino > 0;
+  const usableIdentity = typeof sourceStat.ino === 'bigint'
+    ? sourceStat.dev > 0n && sourceStat.ino > 0n
+    : Number.isSafeInteger(sourceStat.dev) && sourceStat.dev > 0
+      && Number.isSafeInteger(sourceStat.ino) && sourceStat.ino > 0;
   const plan = expectedPlan ?? (usableIdentity ? 'cooperative-append' : 'verified-append');
   const cooperative = plan === 'cooperative-append';
+  const size = Number(sourceStat.size);
   assert.equal(metrics.plan, plan, `normal append read plan (dev=${sourceStat.dev}, ino=${sourceStat.ino})`);
   assert.equal(metrics.suffixBytesRead, suffixBytes * 2, 'pre-scan and emit each read the suffix once');
-  assert.equal(metrics.sourceBytesRead, suffixBytes * 2 + (cooperative ? 0 : sourceStat.size),
+  assert.equal(metrics.sourceBytesRead, suffixBytes * 2 + (cooperative ? 0 : size),
     'verified append adds exactly one complete fingerprint pass to the two suffix reads');
 }
 
@@ -300,7 +303,7 @@ test('real sanitized Codex prefix plus append selects the identity-gated read pl
   const metrics = createCodexParseMetrics();
   persist(dbSplit, { key: path, sessionId: '', meta: { source: 'codex', guardian: false } }, parse({ key: path, sessionId: '', meta: { source: 'codex', guardian: false } }, cursor, metrics));
 
-  assertNormalAppendReads(metrics, statSync(path), suffixBytes);
+  assertNormalAppendReads(metrics, statSync(path, { bigint: true }), suffixBytes);
   assert.equal(metrics.jsonLinesParsed, suffixLines.length * 2, 'only suffix records are parsed in pre-scan and emit');
   assert.deepEqual(dumpDb(dbSplit), dumpDb(dbFull));
   dbFull.close();
@@ -492,7 +495,12 @@ test('Codex prefix snapshot plus identity-gated append converges SQLite projecti
 
   const metrics = createCodexParseMetrics();
   persist(dbSplit, unit(path), parse(unit(path), cursor, metrics));
-  assertNormalAppendReads(metrics, statSync(path), suffixBytes);
+  assertNormalAppendReads(metrics, statSync(path, { bigint: true }), suffixBytes);
+  assertNormalAppendReads(
+    { plan: 'cooperative-append', suffixBytesRead: suffixBytes * 2, sourceBytesRead: suffixBytes * 2 },
+    { dev: 1_888_613_853n, ino: 9_288_674_232_857_836n, size: BigInt(statSync(path).size) },
+    suffixBytes,
+  );
   assert.equal(metrics.jsonLinesParsed, suffixLines().length * 2, 'only suffix records are parsed in pre-scan and emit');
   assert.deepEqual(dumpDb(dbSplit), dumpDb(dbFinal));
 

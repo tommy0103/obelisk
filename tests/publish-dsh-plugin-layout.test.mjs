@@ -65,6 +65,25 @@ test('DSH plugin release staging produces an installable standalone repository',
   }
 })
 
+test('DSH plugin release staging keeps .git when the target path contains glob characters', () => {
+  const root = makeTempDir('obelisk-dsh-plugin-release-glob-')
+  const artifact = join(root, 'artifact')
+  const target = join(root, 'repo[1]')
+  mkdirSync(join(artifact, 'dist'), { recursive: true })
+  mkdirSync(join(target, '.git'), { recursive: true })
+  for (const file of ['package.json', 'obelisk.cordis.yml', 'dist/index.js', 'dist/index.d.ts']) {
+    writeFileSync(join(artifact, file), 'test\n')
+  }
+  writeFileSync(join(target, '.git', 'keep'), 'preserved\n')
+  writeFileSync(join(target, 'stale.txt'), 'remove me\n')
+
+  const result = spawnSync('bash', [stageScript, target, artifact], { cwd: repoRoot, encoding: 'utf8' })
+
+  assert.equal(result.status, 0, result.stderr || result.stdout)
+  assert.equal(existsSync(join(target, '.git', 'keep')), true)
+  assert.equal(existsSync(join(target, 'stale.txt')), false)
+})
+
 test('DSH plugin publication builds and stages the standalone mirror', () => {
   const workflow = readFileSync(join(repoRoot, '.github', 'workflows', 'publish-dsh-plugin.yml'), 'utf8')
 
