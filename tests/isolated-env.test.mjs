@@ -53,7 +53,12 @@ test('no store resolves outside the test home, whatever the developer environmen
   const developerEnv = { ...process.env, HOME: real, USERPROFILE: real };
   for (const key of keys) developerEnv[key] = key === 'OBELISK_USE_XDG' ? '1' : join(real, key);
 
-  const paths = storePaths(isolateEnv(developerEnv, home));
+  const env = isolateEnv(developerEnv, home);
+  // By name first: core reads some variables only on Windows, where CI does not run this file.
+  const inherited = keys.filter(key => env[key] !== undefined && !env[key].startsWith(home + sep));
+  assert.deepEqual(inherited, [], 'add these to tests/isolated-env.mjs');
+
+  const paths = storePaths(env);
 
   assert.ok(Object.keys(paths).length > 15, 'every built-in provider was checked');
   const outside = Object.entries(paths).filter(([, path]) => !path.startsWith(home + sep));

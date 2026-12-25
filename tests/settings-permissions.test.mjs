@@ -8,8 +8,7 @@ import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { cliEntry, repoRoot, runCli } from './cli-test-helpers.mjs';
-import { isolateEnv } from './isolated-env.mjs';
+import { cliEntry, cliEnv, repoRoot, runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 function fixture() {
@@ -68,7 +67,7 @@ function invoke(f, fault, { reader = false, args = [] } = {}) {
     ? ['--input-type=module', '--eval', `const { readPersistedProviderSettings } = await import(${JSON.stringify(readerUrl)});
       console.log(JSON.stringify(readPersistedProviderSettings(${JSON.stringify(f.settingsPath)})));`]
     : [cliEntry, ...args];
-  const env = isolateEnv({ ...process.env }, f.home);
+  const env = cliEnv({ home: f.home });
   return spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning',
     '--experimental-strip-types', '--import', pathToFileURL(preload).href, ...command],
   { cwd: repoRoot, env, encoding: 'utf8', timeout: 30000 });

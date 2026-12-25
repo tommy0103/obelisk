@@ -7,12 +7,14 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { isolateEnv } from './isolated-env.mjs';
+import { makeTempDir } from './temp-dirs.mjs';
 
 export const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const cliEntry = join(repoRoot, 'packages', 'cli', 'dist', 'cli', 'src', 'obelisk.js');
 
-export function cliEnv({ home, env = {} } = {}) {
-  return { ...(home ? isolateEnv({ ...process.env }, home) : process.env), ...env };
+/** The environment for a process a test spawns: `home` holds every store, `env` adds to it. */
+export function cliEnv({ home = makeTempDir('obelisk-cli-home-'), env = {} } = {}) {
+  return { ...isolateEnv({ ...process.env }, home), ...env };
 }
 
 export function runCli(args, { home, env = {}, cwd = repoRoot, input } = {}) {

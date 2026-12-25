@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { isolateEnv } from './isolated-env.mjs';
+import { cliEnv } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 test('passive-pull runtime indexes Kimi sessions from the default home', () => {
@@ -36,7 +36,7 @@ test('passive-pull runtime indexes Kimi sessions from the default home', () => {
   `;
   const run = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script], {
     cwd: process.cwd(),
-    env: isolateEnv({ ...process.env }, home),
+    env: cliEnv({ home }),
     encoding: 'utf8',
   });
 

@@ -9,8 +9,6 @@ import { isMainThread } from 'node:worker_threads';
 import { isolateEnv } from './isolated-env.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
-// The runner (--test) only starts the test-file processes. A worker inherits
-// --import along with the environment its test prepared; leave that one alone.
-if (isMainThread && !process.execArgv.includes('--test')) {
-  isolateEnv(process.env, makeTempDir('obelisk-test-home-'));
-}
+// A worker inherits --import along with the environment its test prepared; leave
+// that one alone.
+if (isMainThread) isolateEnv(process.env, makeTempDir('obelisk-test-home-'));
