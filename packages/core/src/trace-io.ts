@@ -99,6 +99,8 @@ export interface IndexedSessionRow {
   readonly jsonl_path: string | null;
   readonly source: string;
   readonly started_by: string | null;
+  readonly parent_session_id?: string;
+  readonly parent_tool_use_id?: string;
   readonly machine_id: string | null;
   readonly machine_name: string | null;
   readonly repo: string | null;
@@ -626,25 +628,23 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
 
   const clauses: string[] = ['1=1'];
   const params: unknown[] = [];
+  const hasSubagents = Boolean(
+    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'subagents'").get(),
+  );
 
   if (explicitIds) {
     const placeholders = explicitIds.map(() => '?').join(',');
     clauses.push(`s.id IN (${placeholders})`);
     params.push(...explicitIds);
-  } else {
-    const hasSubagents = Boolean(
-      db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'subagents'").get(),
+  } else if (hasSubagents) {
+    clauses.push(
+      `NOT EXISTS (
+        SELECT 1
+        FROM subagents sa
+        JOIN sessions ps ON ps.id = sa.session_id
+        WHERE sa.agent_id = s.id AND sa.agent_id != sa.session_id
+      )`,
     );
-    if (hasSubagents) {
-      clauses.push(
-        `NOT EXISTS (
-          SELECT 1
-          FROM subagents sa
-          JOIN sessions ps ON ps.id = sa.session_id
-          WHERE sa.agent_id = s.id AND sa.agent_id != sa.session_id
-        )`,
-      );
-    }
   }
 
   const sessionColumns = new Set(
@@ -652,6 +652,10 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
   );
   const colExpr = (name: string) => (sessionColumns.has(name) ? `s.${name}` : `NULL AS ${name}`);
   const sourceExpr = sessionColumns.has('source') ? "COALESCE(s.source, 'claude')" : "'claude'";
+  // Imported runs are indexed under the outermost session, not necessarily their
+  // immediate parent. Only native sessions can attest a direct delegation here.
+  const includeParent = explicitIds && hasSubagents && sessionColumns.has('machine_id')
+    && sessionColumns.has('started_by') && sessionColumns.has('source');
 
   if (filter.projectPath !== undefined) {
     if (!sessionColumns.has('project_path')) return [];
@@ -700,10 +704,15 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
       ${colExpr('jsonl_path')},
       ${sourceExpr} AS source,
       ${colExpr('started_by')},
+      ${includeParent ? 'ps.id AS parent_session_id, tc.id AS parent_tool_use_id,' : ''}
       ${colExpr('machine_id')},
       ${colExpr('machine_name')},
       ${colExpr('repo')}
     FROM sessions s
+    ${includeParent ? `LEFT JOIN subagents sa ON sa.agent_id = s.id AND sa.session_id != s.id
+      LEFT JOIN sessions ps ON ps.id = sa.session_id AND ps.source = s.source
+        AND s.started_by = 'agent' AND s.machine_id IS NULL AND ps.machine_id IS NULL
+      LEFT JOIN tool_calls tc ON tc.id = sa.parent_tool_use_id AND tc.session_id = ps.id` : ''}
     WHERE ${clauses.join(' AND ')}
     ORDER BY COALESCE(s.started_at, s.ended_at) ${direction}, s.id ${direction}
   `;
@@ -725,6 +734,8 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
     jsonl_path: typeof r.jsonl_path === 'string' ? r.jsonl_path : null,
     source: typeof r.source === 'string' && r.source ? r.source : 'claude',
     started_by: typeof r.started_by === 'string' ? r.started_by : null,
+    ...(typeof r.parent_session_id === 'string' && r.parent_session_id ? { parent_session_id: r.parent_session_id } : {}),
+    ...(typeof r.parent_tool_use_id === 'string' && r.parent_tool_use_id ? { parent_tool_use_id: r.parent_tool_use_id } : {}),
     machine_id: typeof r.machine_id === 'string' ? r.machine_id : null,
     machine_name: typeof r.machine_name === 'string' ? r.machine_name : null,
     repo: typeof r.repo === 'string' ? r.repo : null,
@@ -753,11 +764,13 @@ function buildWorkspaceFromRow(row: IndexedSessionRow, fallback?: UsfWorkspace):
 
 function buildOriginFromRow(row: IndexedSessionRow, fallbackSourceRef?: string): UsfOrigin | undefined {
   const sourceRef = fallbackSourceRef ?? (row.jsonl_path || undefined);
-  if (!row.machine_id && !sourceRef) return undefined;
+  if (!row.machine_id && !sourceRef && !row.parent_session_id) return undefined;
   return {
     machine_id: row.machine_id || 'local',
     ...(row.machine_name ? { machine_name: row.machine_name } : {}),
     ...(sourceRef ? { source_ref: sourceRef } : {}),
+    ...(row.parent_session_id ? { parent_session_id: row.parent_session_id } : {}),
+    ...(row.parent_tool_use_id ? { parent_tool_use_id: row.parent_tool_use_id } : {}),
   };
 }
 

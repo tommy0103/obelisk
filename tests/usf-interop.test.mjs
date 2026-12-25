@@ -411,6 +411,20 @@ test('ATIF 1.8 published (default) & local round-trip preserves rich USF semanti
   );
 });
 
+test('local trace conversion preserves delegation references and published traces omit them', () => {
+  const child = makeRichClaudeEnvelope();
+  const parent = { ...child.origin, parent_session_id: 'parent-1' };
+  for (const format of ['usf', 'atif', 'sts']) {
+    for (const origin of [parent, { ...parent, parent_tool_use_id: 'dispatch-1' }]) {
+      const local = serializeTrace([{ ...child, origin }], { format, profile: 'local' });
+      assert.deepEqual(parseTraceText(local, { format }).envelopes[0].origin, origin, format);
+      const published = serializeTrace([{ ...child, origin }], { format, profile: 'published' });
+      assert.doesNotMatch(published, /parent_session_id|parent_tool_use_id|dispatch-1/);
+      assert.equal(parseTraceText(published, { format }).envelopes[0].origin, undefined, format);
+    }
+  }
+});
+
 test('fromAtif handles native external Harbor ATIF trajectories (cross-step observation stitching, relative media paths, droppedFields)', () => {
   const nativeHarbor = {
     schema_version: 'ATIF-v1.6',

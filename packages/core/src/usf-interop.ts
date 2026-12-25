@@ -337,10 +337,14 @@ function sanitizeWorkspace(value: unknown): UsfWorkspace | undefined {
 
 function sanitizeOrigin(value: unknown): UsfOrigin | undefined {
   if (!isPlainObject(value) || typeof value.machine_id !== 'string' || !value.machine_id) return undefined;
+  const parent = typeof value.parent_session_id === 'string' && value.parent_session_id;
   return {
     machine_id: value.machine_id,
     ...(typeof value.machine_name === 'string' && value.machine_name ? { machine_name: value.machine_name } : {}),
     ...(typeof value.source_ref === 'string' && value.source_ref ? { source_ref: value.source_ref } : {}),
+    ...(parent ? { parent_session_id: parent } : {}),
+    ...(parent && typeof value.parent_tool_use_id === 'string' && value.parent_tool_use_id
+      ? { parent_tool_use_id: value.parent_tool_use_id } : {}),
   };
 }
 

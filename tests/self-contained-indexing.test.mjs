@@ -712,8 +712,7 @@ test('mode transitions (external -> self-contained -> external) upgrade incremen
   }
 });
 
-test('cross-session started_by=agent subagent units (opencode) converge in discover() and stitch into parent on self-contained export', () => {
-  const { rawDb } = openTrackedIndexDb('sc-opencode-sub-');
+function createOpenCodeDelegation() {
   const oc = upstreamStore('v2.0.32');
   try {
     upstreamSession(oc.db, 'ses_parent', 'session_v2');
@@ -739,8 +738,16 @@ test('cross-session started_by=agent subagent units (opencode) converge in disco
     upstreamMessage(oc.db, 'ses_child', 'msg_c_a1', 'assistant', 2, {
       content: [{ type: 'text', text: 'Found 3 entrypoints in packages/core.' }],
     });
+    return { path: oc.path, provider: oc.provider };
+  } finally {
     oc.db.close();
+  }
+}
 
+test('cross-session started_by=agent subagent units (opencode) converge in discover() and stitch into parent on self-contained export', () => {
+  const { rawDb } = openTrackedIndexDb('sc-opencode-sub-');
+  const oc = createOpenCodeDelegation();
+  try {
     const registry = createProviderRegistry([oc.provider]);
     const txDb = nodeSqliteTransactionAdapter(rawDb);
 
@@ -791,5 +798,66 @@ test('cross-session started_by=agent subagent units (opencode) converge in disco
     assert.equal(agentRun.items[1].content, 'Found 3 entrypoints in packages/core.');
   } finally {
     rawDb.close();
+  }
+});
+
+test('a standalone child export identifies its indexed parent without guessing the dispatch call', () => {
+  for (const mode of ['external', 'self-contained']) {
+    const { rawDb } = openTrackedIndexDb(`sub-origin-${mode}-`);
+    try {
+      const oc = createOpenCodeDelegation();
+      const registry = createProviderRegistry([oc.provider]);
+      const txDb = nodeSqliteTransactionAdapter(rawDb);
+      const plan = createProviderIndexPlan(rawDb, registry, { sessionStorageMode: mode });
+      indexProviderPlan({
+        db: rawDb,
+        plan,
+        runTransaction: (label, work) => runWriteTransaction(txDb, work, { label }),
+        onError: (err) => { throw err; },
+      });
+
+      const parentId = rawDb.prepare('SELECT id FROM sessions WHERE started_by IS NULL').get().id;
+      const childId = rawDb.prepare("SELECT id FROM sessions WHERE started_by = 'agent'").get().id;
+      assert.equal(getSessionStorageMode(rawDb, childId), mode, mode);
+
+      const exportOne = (id) => exportIndexedSessionsAsUsf(
+        rawDb,
+        selectIndexedSessions(rawDb, { sessionIds: [id] }),
+        { providerRegistry: registry },
+      )[0];
+
+      assert.deepEqual(selectIndexedSessions(rawDb, { all: true }).map(r => r.id), [parentId]);
+      const rootOrigin = exportOne(parentId).origin;
+      assert.equal(rootOrigin?.parent_session_id, undefined, mode);
+      assert.equal(rootOrigin?.parent_tool_use_id, undefined, mode);
+
+      // OpenCode records parent_tool_use_id = NULL even though parent has a task call:
+      // export names the indexed parent session without guessing that tool call.
+      const childEnv = exportOne(childId);
+      assert.equal(childEnv.session.id, childId);
+      assert.equal(childEnv.session.started_by, 'agent');
+      assert.equal(childEnv.origin?.parent_session_id, parentId, mode);
+      assert.equal(Object.hasOwn(childEnv.origin ?? {}, 'parent_tool_use_id'), false, mode);
+
+      // When subagents.parent_tool_use_id is recorded, pass it through alongside parent_session_id.
+      const spawnCallId = rawDb.prepare('SELECT id FROM tool_calls WHERE session_id = ?').get(parentId).id;
+      rawDb.prepare('UPDATE subagents SET parent_tool_use_id = ? WHERE agent_id = ?').run(spawnCallId, childId);
+      const linkedOrigin = exportOne(childId).origin;
+      assert.equal(linkedOrigin?.parent_session_id, parentId, mode);
+      assert.equal(linkedOrigin?.parent_tool_use_id, spawnCallId, mode);
+
+      // A stale call ID may survive a change of parent in the index.
+      rawDb.prepare('UPDATE tool_calls SET session_id = ? WHERE id = ?').run('other', spawnCallId);
+      assert.deepEqual(exportOne(childId).origin, childEnv.origin);
+      rawDb.prepare('UPDATE tool_calls SET session_id = ? WHERE id = ?').run(parentId, spawnCallId);
+
+      // An imported nested run can share the child's ID but name the outermost session.
+      rawDb.prepare("UPDATE sessions SET machine_id = 'imported' WHERE id = ?").run(parentId);
+      const unrelated = exportOne(childId).origin;
+      assert.equal(unrelated?.parent_session_id, undefined);
+      assert.equal(unrelated?.parent_tool_use_id, undefined);
+    } finally {
+      rawDb.close();
+    }
   }
 });

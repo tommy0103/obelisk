@@ -1186,11 +1186,15 @@ function validateEnvelopeAndTurns(envelope: UsfEnvelope): void {
       throw new Error('Invalid USF envelope.origin: must be an object');
     }
     const originObj = envelope.origin as unknown as Record<string, unknown>;
-    assertAllowedKeys('envelope.origin', originObj, ['machine_id', 'machine_name', 'source_ref']);
+    const optional = ['machine_name', 'source_ref', 'parent_session_id', 'parent_tool_use_id'];
+    assertAllowedKeys('envelope.origin', originObj, ['machine_id', ...optional]);
     if (typeof originObj.machine_id !== 'string' || originObj.machine_id.length === 0) {
       throw new Error('Invalid USF envelope.origin: "machine_id" must be non-empty text');
     }
-    assertOptionalStringFields('envelope.origin', originObj, ['machine_name', 'source_ref']);
+    assertOptionalStringFields('envelope.origin', originObj, optional);
+    if (originObj.parent_tool_use_id !== undefined && !originObj.parent_session_id) {
+      throw new Error('Invalid USF envelope.origin: "parent_tool_use_id" requires "parent_session_id"');
+    }
   }
   if (envelope.workspace !== undefined) {
     if (!envelope.workspace || typeof envelope.workspace !== 'object' || Array.isArray(envelope.workspace)) {

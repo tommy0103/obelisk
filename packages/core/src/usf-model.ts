@@ -49,6 +49,9 @@ export interface UsfOrigin {
   readonly machine_id: string;
   readonly machine_name?: string;
   readonly source_ref?: string;
+  /** Immediate delegation in the exporting index, not a link to create on import. */
+  readonly parent_session_id?: string;
+  readonly parent_tool_use_id?: string;
 }
 
 export interface UsfWorkspace {

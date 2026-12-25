@@ -1338,6 +1338,12 @@ test('review regressions: retractUsfSession machineId safety, secondary collisio
       }),
       /machine_id/i,
     );
+    const child = { usf: USF_VERSION, id: 'child', harness: { name: 'opencode' }, started_by: 'agent', turns: [] };
+    const dispatch = { machine_id: 'other', parent_tool_use_id: 'task' };
+    assert.throws(() => projectUsfRecords({ session: child, origin: dispatch }), /parent_session_id/);
+    const origin = { ...dispatch, parent_session_id: 'foreign-parent' };
+    assert.ok(persistUsf(writeDb, { session: child, origin }).ok);
+    assert.equal(writeDb.prepare('SELECT 1 FROM subagents WHERE agent_id = ?').get(child.id), undefined);
     const nonUserTurn0Items = [{ type: 'system', id: 'sys_only_0', kind: 'event', content: 'boot' }];
     const nonUserTurn0 = { id: computeUsfTurnId({ items: nonUserTurn0Items }, 'local'), items: nonUserTurn0Items };
     persistUsf(writeDb, {
