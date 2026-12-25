@@ -20,6 +20,9 @@ export { canonicalizeUsfJson, computeUsfTurnId };
 
 export type UsfCompressionCodec = 'deflate' | 'zstd';
 
+/** Upper bound on a single decompressed `usf_turns.payload` BLOB (defense against CWE-409 bombs). */
+export const MAX_USF_TURN_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+
 /** Compress a `UsfTurn` into a binary BLOB using `deflate` (default) or `zstd`. */
 export function encodeUsfTurnPayload(turn: UsfTurn, codec: UsfCompressionCodec = 'deflate'): Buffer {
   const raw = Buffer.from(canonicalizeUsfJson(turn), 'utf8');
@@ -37,16 +40,26 @@ export function encodeUsfTurnPayload(turn: UsfTurn, codec: UsfCompressionCodec =
 }
 
 /** Decompress a binary BLOB stored in `usf_turns` back into a `UsfTurn`. */
-export function decodeUsfTurnPayload(payload: Uint8Array, codec: UsfCompressionCodec): UsfTurn {
+export function decodeUsfTurnPayload(
+  payload: Uint8Array,
+  codec: UsfCompressionCodec,
+  maxOutputLength = MAX_USF_TURN_UNCOMPRESSED_BYTES,
+): UsfTurn {
+  if (!Number.isSafeInteger(maxOutputLength) || maxOutputLength < 1) {
+    throw new RangeError(`maxOutputLength must be a positive safe integer (got ${String(maxOutputLength)})`);
+  }
   let bytes: Buffer;
   if (codec === 'deflate') {
-    bytes = zlib.inflateSync(payload);
+    bytes = zlib.inflateSync(payload, { maxOutputLength });
   } else if (codec === 'zstd') {
     const decompress = (zlib as Record<string, unknown>).zstdDecompressSync;
     if (typeof decompress !== 'function') {
       throw new Error('zstd decompression requires Node >= 22.15.0');
     }
-    bytes = (decompress as (buf: Uint8Array) => Buffer)(payload);
+    bytes = (decompress as (buf: Uint8Array, opts: { maxOutputLength: number }) => Buffer)(
+      payload,
+      { maxOutputLength },
+    );
   } else {
     throw new RangeError(`Unsupported USF turn compression codec: ${String(codec)}`);
   }
