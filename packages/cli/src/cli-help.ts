@@ -9,7 +9,7 @@ export const SHORT_USAGE = `Usage:
   obelisk --help | -h
   obelisk --version | -v
   obelisk install [skills options]
-  obelisk trace <export | convert | import> [options]
+  obelisk trace <export | convert | import | view> [options]
   obelisk --build
   obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]
   obelisk --query <file.js>
@@ -23,7 +23,7 @@ Commands & Options:
   --help, -h               Show this help message and exit
   --version, -v            Print installed CLI version
   install [options]        Install the Obelisk agent skill (forwards options to "npx skills add")
-  trace <subcommand>       Export, convert, or import agent traces (USF v1, ATIF 1.8, HF STS)
+  trace <subcommand>       Export, convert, import, or view agent traces (USF v1, ATIF 1.8, HF STS)
                            Run "obelisk trace --help" or "obelisk trace <subcommand> --help"
 
 Retrieval & Index Runtime:
@@ -53,6 +53,7 @@ Subcommands:
   export    Export indexed sessions from obelisk.sqlite / local provider artifacts
   convert   Convert trace files or stdin (-) across usf, atif, and sts without DB access
   import    Import external USF / ATIF 1.8 / HF STS traces into obelisk.sqlite
+  view      Serve the bundled USF trace viewer locally or export a static site
 
 Options:
   --help, -h  Show help for "obelisk trace" or a subcommand
@@ -112,5 +113,32 @@ Options:
   --from <fmt>           Source format: auto (default), usf, atif, or sts
   --machine-id <id>      Origin machine identifier (default: trace origin or "imported")
   --machine-name <name>  Human-readable origin machine label
+  --help, -h             Show this help message and exit
+`;
+
+export const TRACE_VIEW_HELP = `Usage:
+  obelisk trace view [<trace-file | ->] [options]
+
+Inspect USF v1, Harbor ATIF 1.8, or Hugging Face STS-Format traces in the
+bundled browser viewer. With no trace file, loads the 20 most recent readable
+indexed sessions (or sessions matching the selection filters).
+
+Input & Selection Options (mutually exclusive with <trace-file | ->):
+  --session-id <id>      View specific indexed session ID (repeatable; fails closed if missing)
+  --project-path <path>  Filter indexed sessions by project path
+  --source <id|all>      Filter indexed sessions by provider ID (e.g. claude, codex, pi, or all)
+  --after <iso>          Keep sessions active at or after ISO-8601 timestamp
+  --before <iso>         Keep sessions started at or before ISO-8601 timestamp
+  --limit <n>            Maximum indexed sessions to load (default: 20 when browsing)
+
+Trace File & Profile Options:
+  --format <fmt>         Input file/stdin format: auto (default), usf, atif, or sts
+  --profile <profile>    local (default when serving on 127.0.0.1) or published (default for --export-static)
+
+Server & Static Export Options:
+  --port <0..65535>      Loopback port on 127.0.0.1 (default: 0 for an ephemeral free port)
+  --no-open              Print the local viewer URL without opening a browser
+  --export-static <dir>  Write a self-contained static viewer directory instead of starting a server
+  --no-preload           With --export-static <dir>, export the viewer shell alone without trace data
   --help, -h             Show this help message and exit
 `;

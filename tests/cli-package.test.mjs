@@ -121,6 +121,8 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   const paths = metadata.files.map(file => file.path);
   assert.ok(paths.includes('dist/cli/src/obelisk.js'));
   assert.ok(paths.includes('dist/core/src/schema.sql'));
+  assert.ok(paths.includes('dist/viewer/index.html'));
+  assert.ok(paths.includes('dist/viewer/THIRD_PARTY_LICENSES.md'));
   assert.ok(paths.includes('dist/core/src/providers/codexhost-antigravity.js'));
   assert.equal(paths.some(path => path.endsWith('.ts')), false);
 
@@ -148,6 +150,16 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
 
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.equal(result.stdout.trim(), cliPackage.version);
+
+  // The installed package has the viewer it serves, with nothing else installed.
+  const site = join(root, 'site');
+  const exported = spawnSync(installedBin, ['trace', 'view', '--export-static', site, '--no-preload'], {
+    cwd: root,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+  });
+  assert.equal(exported.status, 0, exported.stderr || exported.stdout);
+  assert.match(readFileSync(join(site, 'index.html'), 'utf8'), /<div id="root">/);
 
   // Exercise the installed command, not the source adapter, against a real
   // redacted sidecar layout. Keep every source root away from the user's data.

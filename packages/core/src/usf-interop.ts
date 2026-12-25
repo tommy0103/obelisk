@@ -40,6 +40,40 @@ import {
   type UsfWorkspace,
 } from './usf-model.ts';
 
+// Browser entry point for USF consumers such as `packages/usf-viewer`: the model,
+// published projection, validation and turn hashing come from here rather than
+// from the package root, which pulls in `node:sqlite` and `node:zlib`.
+export { canonicalizeUsfJson, computeUsfTurnId, sha256Hex } from './usf-hash.ts';
+export { USF_SYSTEM_KINDS, USF_VERSION, publishedUsf, validateUsf } from './usf-model.ts';
+export type {
+  UsfAgentRun,
+  UsfAssistantItem,
+  UsfAssistantPart,
+  UsfBlob,
+  UsfContent,
+  UsfContentPart,
+  UsfEnvelope,
+  UsfItem,
+  UsfOrigin,
+  UsfOrphanToolResultItem,
+  UsfProfile,
+  UsfRun,
+  UsfRunItem,
+  UsfSession,
+  UsfState,
+  UsfSummaryItem,
+  UsfSystemItem,
+  UsfSystemKind,
+  UsfToolCallPart,
+  UsfToolResultValue,
+  UsfTurn,
+  UsfTurnInput,
+  UsfUsage,
+  UsfUserItem,
+  UsfWorkflowRun,
+  UsfWorkspace,
+} from './usf-model.ts';
+
 export type UsfTraceFormat = 'usf' | 'atif' | 'sts';
 
 export interface TraceImportReport {

@@ -23,6 +23,7 @@
     "dist",
     "release",
     "tests/app-*.test.mjs",
-    "tests/recap-capture-query.test.mjs"
+    "tests/recap-capture-query.test.mjs",
+    "tests/fixtures/usf-viewer/*.tsx"
   ]
 }

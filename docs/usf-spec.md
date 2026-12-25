@@ -204,7 +204,7 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 
 ## 5. 外部 Agent 轨迹格式双向互操作（`@obelisk/core/usf-interop`）
 
-`@obelisk/core/usf-interop` 传递依赖图不含任何 `node:*` 模块，可在 Node 22+、Electron 与纯浏览器前端（如静态 Web Viewer）零 Polyfill 直接运行，并由 CLI `obelisk trace <export | convert | import>` 统一暴露。
+`@obelisk/core/usf-interop` 传递依赖图不含任何 `node:*` 模块，可在 Node 22+、Electron 与纯浏览器前端（如静态 Web Viewer）零 Polyfill 直接运行，并由 CLI `obelisk trace <export | convert | import | view>` 统一暴露。
 
 ### 5.1 Harbor `ATIF-v1.8` 双向映射（`toAtif` / `fromAtif`）
 
@@ -232,3 +232,11 @@ USF v1 将 `UsfAssistantItem` 建模为“一次模型生成调用”后，与�
 | `UsfAssistantItem` | `{ "type": "message", "message": { "id", "role": "assistant", "content", "reasoningContent"?, "toolCalls"?: [{ "id", "function": { "name", "arguments": "<json_string>" } }], "model"?, "usage"?, "timestamp"? } }`；紧随每个含 `result` 的工具调用输出一条 `{ "type": "message", "message": { "role": "tool", "toolCallId": part.id, "name": part.name, "isError"?: true, "content", "timestamp"? } }` |
 | `UsfSystemItem` / `UsfSummaryItem` | `{ "type": "message", "message": { "id", "role": "system", "name": kind \| "summary:<kind>", "content", "timestamp"? } }` |
 | 子执行轨迹与 `fromHfSts` 导入 | 子 Agent 与 Workflow 轨迹挂入会话头 `subtraces[]`，保持主消息流清晰且支持无损往返；`fromHfSts` 同时兼容官方流式 `type: "session" \| "message"`（驼峰与蛇形字段双兼容、无头消息流按首回合确定性合成 `sts-<sha256_12>`）以及数据集单行 `{ session_id, messages: [...] }` 变体 |
+
+### 5.3 静态 Viewer（`packages/usf-viewer` 与 `obelisk trace view`）
+
+`packages/usf-viewer` 是一个纯静态、无后端的网页阅读器，在浏览器内直接打包 `@obelisk/core/usf-interop`，可打开 `.usf.json`、`.usf.jsonl`、`.atif.json` 与 `.sts.jsonl`。构建产物随 `@obelisk-apps/cli` 发布在 `dist/viewer/`，CLI 不因此新增任何运行时依赖。
+
+- **`obelisk trace view`** 在 `127.0.0.1` 上提供该 Viewer，并在同目录下以 `trace-preload.json`（`{ filename, format, envelopes }`）提供所选会话，默认 `local` 形态；未指定输入时取最近 20 条已索引会话。
+- **`--export-static <dir>`** 将同样的文件写入目录后退出，默认 `published` 形态：在写入之前按 §3.2 剥离 `origin`、`cwd` 与非活跃分支并重算 `pt1_`，不依赖浏览器端隐藏。消息与工具正文原样保留。
+- Viewer 对预载内容与用户拖入的文件执行同一套 `parseTraceText` 校验，并将轨迹文本一律视为不可信输入。

@@ -5,58 +5,16 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { sanitizeTraceFilenameBase, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
-import { runCli } from './cli-test-helpers.mjs';
+import { runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
-
-function seedLocalClaudeSession(home, {
-  projectSlug = '-work-trace-proj',
-  sessionId = 'local-trace-1',
-  cwd = '/work/trace-proj',
-  replyText = 'Short assistant reply',
-} = {}) {
-  const dir = join(home, '.claude', 'projects', projectSlug);
-  mkdirSync(dir, { recursive: true });
-  const filePath = join(dir, `${sessionId}.jsonl`);
-  const lines = [
-    {
-      type: 'user',
-      uuid: `${sessionId}-u1`,
-      parentUuid: null,
-      sessionId,
-      timestamp: '2026-07-01T10:00:00.000Z',
-      cwd,
-      gitBranch: 'main',
-      version: '2.1.0',
-      message: { role: 'user', content: `Prompt for ${sessionId}` },
-    },
-    {
-      type: 'assistant',
-      uuid: `${sessionId}-a1`,
-      parentUuid: `${sessionId}-u1`,
-      sessionId,
-      timestamp: '2026-07-01T10:00:02.000Z',
-      cwd,
-      gitBranch: 'main',
-      version: '2.1.0',
-      message: {
-        role: 'assistant',
-        model: 'claude-sonnet-4-6',
-        usage: { input_tokens: 400, output_tokens: 120 },
-        content: [{ type: 'text', text: replyText }],
-      },
-    },
-  ];
-  writeFileSync(filePath, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
-  return filePath;
-}
 
 function runQueryJson(home, scriptBody) {
   const scriptPath = join(home, `q-${Date.now()}-${Math.random().toString(16).slice(2)}.mjs`);

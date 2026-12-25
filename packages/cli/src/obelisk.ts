@@ -4,7 +4,7 @@
 
 
 import { mkdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { types as utilTypes } from 'node:util';
 
@@ -24,7 +24,9 @@ import {
   writeTextFileAtomic,
   type UsfTraceFormat,
 } from '../../core/src/core.ts';
+import type { TraceSessionFilter } from '../../core/src/trace-io.ts';
 import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
+import { checkStaticTarget, exportStaticViewer, serveViewer, tracePreload } from './trace-view.ts';
 import {
   SHORT_USAGE,
   TOP_LEVEL_HELP,
@@ -32,8 +34,26 @@ import {
   TRACE_EXPORT_HELP,
   TRACE_HELP,
   TRACE_IMPORT_HELP,
+  TRACE_VIEW_HELP,
   isHelpFlag,
 } from './cli-help.ts';
+
+type SessionFilter = { -readonly [K in keyof TraceSessionFilter]: TraceSessionFilter[K] };
+
+/** Reads one of the options that choose indexed sessions; false when `arg` is another option. */
+function takeSessionFilter(arg: string, nextVal: () => string, filter: SessionFilter): boolean {
+  if (arg === '--session-id') filter.sessionIds = [...(filter.sessionIds ?? []), nextVal()];
+  else if (arg === '--project-path') filter.projectPath = nextVal();
+  else if (arg === '--source') filter.source = nextVal();
+  else if (arg === '--after') filter.after = nextVal();
+  else if (arg === '--before') filter.before = nextVal();
+  else if (arg === '--limit') {
+    const n = Number(nextVal());
+    if (!Number.isInteger(n) || n < 0) throw new Error('--limit requires a non-negative integer');
+    filter.limit = n;
+  } else return false;
+  return true;
+}
 
 function inferFormatFromPath(outPath?: string): UsfTraceFormat {
   if (!outPath) return 'usf';
@@ -120,20 +140,118 @@ function emitSerializedTraces(params: {
   }
 }
 
-function runTraceCommand(subArgs: readonly string[]): void {
+const VIEW_DEFAULT_LIMIT = 20;
+
+/** The sessions `trace view` was asked for, newest first, with the name and format they came from. */
+function readTracesToView(
+  inputTarget: string | undefined,
+  inputFormat: UsfTraceFormat | 'auto',
+  filter: SessionFilter,
+): { envelopes: readonly UsfEnvelope[]; filename: string; format: UsfTraceFormat } {
+  if (inputTarget !== undefined) {
+    const { text, filenameHint } = readTraceInput(inputTarget);
+    const parsed = parseTraceText(text, {
+      ...(inputFormat !== 'auto' ? { format: inputFormat } : {}),
+      ...(filenameHint ? { filenameHint } : {}),
+    });
+    const filename = filenameHint ? basename(filenameHint) : 'stdin';
+    if (parsed.envelopes.length === 0) throw new Error(`${filename} contains no sessions`);
+    for (const w of parsed.report.warnings) process.stderr.write(`Warning: ${w}\n`);
+    return { envelopes: parsed.envelopes, filename, format: parsed.report.format };
+  }
+
+  // A session asked for by id must be there; one that only came up while browsing may be gone.
+  let skipped = 0;
+  const envelopes = runTraceExportFromDefaultDb(
+    { ...filter, order: 'desc', ...(filter.sessionIds || filter.limit !== undefined ? {} : { limit: VIEW_DEFAULT_LIMIT }) },
+    filter.sessionIds ? {} : {
+      onUnavailable: (session, reason) => {
+        skipped += 1;
+        process.stderr.write(`Warning: skipped session "${session.id}": ${reason}\n`);
+      },
+    },
+  );
+  if (envelopes.length === 0) {
+    throw new Error(skipped > 0
+      ? `None of the ${skipped} matching sessions can be read; widen the filters`
+      : 'No indexed session matches; run "obelisk --build" or widen the filters');
+  }
+  return { envelopes, filename: envelopes.length === 1 ? `${envelopes[0].session.id}.usf.json` : 'recent.usf.jsonl', format: 'usf' };
+}
+
+async function runTraceView(args: readonly string[]): Promise<void> {
+  const filter: SessionFilter = {};
+  let inputTarget: string | undefined;
+  let inputFormat: UsfTraceFormat | 'auto' = 'auto';
+  let profile: UsfProfile | undefined;
+  let port: number | undefined;
+  let open = true;
+  let staticDir: string | undefined;
+  let withPreload = true;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (isHelpFlag(arg)) {
+      process.stdout.write(TRACE_VIEW_HELP);
+      return;
+    }
+    const nextVal = () => {
+      const v = args[++i];
+      if (v === undefined) throw new Error(`${arg} requires a value`);
+      return v;
+    };
+    if (takeSessionFilter(arg, nextVal, filter)) continue;
+    if (arg === '--format') inputFormat = parseTraceFormatValue(nextVal(), '--format', true);
+    else if (arg === '--profile') profile = parseProfileValue(nextVal());
+    else if (arg === '--port') {
+      const raw = nextVal();
+      port = Number(raw);
+      if (!/^\d+$/.test(raw) || port > 65535) throw new Error('--port requires an integer from 0 to 65535');
+    } else if (arg === '--no-open') open = false;
+    else if (arg === '--export-static') staticDir = nextVal();
+    else if (arg === '--no-preload') withPreload = false;
+    else if (arg === '-' || !arg.startsWith('--')) {
+      if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
+      inputTarget = arg;
+    } else throw new Error(`Unknown trace view option: ${arg}`);
+  }
+
+  const filtered = Object.keys(filter).length > 0;
+  if (inputTarget !== undefined && filtered) {
+    throw new Error('trace view reads either a trace file or indexed sessions; drop the file or the session filters');
+  }
+  if (inputTarget === undefined && inputFormat !== 'auto') throw new Error('--format describes a trace file; trace view was given none');
+  if (staticDir === undefined && !withPreload) throw new Error('--no-preload requires --export-static <dir>');
+  if (staticDir !== undefined && (port !== undefined || !open)) throw new Error('--export-static starts no server; drop --port and --no-open');
+  if (!withPreload && (inputTarget !== undefined || filtered || profile !== undefined)) {
+    throw new Error('--no-preload exports the viewer without sessions; drop the trace file, session filters and --profile');
+  }
+
+  if (staticDir !== undefined) checkStaticTarget(staticDir);
+  if (staticDir !== undefined && !withPreload) {
+    exportStaticViewer(staticDir, null);
+    process.stdout.write(`Exported the viewer to ${resolve(staticDir)}\n`);
+    return;
+  }
+
+  const { envelopes, filename, format } = readTracesToView(inputTarget, inputFormat, filter);
+  const label = `${envelopes.length} session${envelopes.length === 1 ? '' : 's'}`;
+  // What stays on this computer is shown whole; what is written to be hosted is not, unless asked.
+  const preload = tracePreload(envelopes, { filename, format, profile: profile ?? (staticDir === undefined ? 'local' : 'published') });
+  if (staticDir === undefined) return serveViewer(preload, { port: port ?? 0, open, label });
+  exportStaticViewer(staticDir, preload);
+  process.stdout.write(`Exported ${label} to ${resolve(staticDir)}\n`);
+  process.stderr.write('Note: message and tool text is exported as written; check it before publishing\n');
+}
+
+async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
   const sub = subArgs[0];
   if (isHelpFlag(sub)) {
     process.stdout.write(TRACE_HELP);
     return;
   }
   if (sub === 'export') {
-    const sessionIds: string[] = [];
-    let projectPath: string | undefined;
-    let source: string | undefined;
-    let after: string | undefined;
-    let before: string | undefined;
-    let limit: number | undefined;
-    let all = false;
+    const filter: SessionFilter = {};
     let formatFlag: UsfTraceFormat | undefined;
     let profile: UsfProfile = 'published';
     let outFile: string | undefined;
@@ -150,16 +268,8 @@ function runTraceCommand(subArgs: readonly string[]): void {
         if (v === undefined) throw new Error(`${arg} requires a value`);
         return v;
       };
-      if (arg === '--session-id') sessionIds.push(nextVal());
-      else if (arg === '--project-path') projectPath = nextVal();
-      else if (arg === '--source') source = nextVal();
-      else if (arg === '--after') after = nextVal();
-      else if (arg === '--before') before = nextVal();
-      else if (arg === '--limit') {
-        const n = Number(nextVal());
-        if (!Number.isInteger(n) || n < 0) throw new Error('--limit requires a non-negative integer');
-        limit = n;
-      } else if (arg === '--all') all = true;
+      if (takeSessionFilter(arg, nextVal, filter)) continue;
+      if (arg === '--all') filter.all = true;
       else if (arg === '--format') formatFlag = parseTraceFormatValue(nextVal(), '--format') as UsfTraceFormat;
       else if (arg === '--profile') profile = parseProfileValue(nextVal());
       else if (arg === '--out') outFile = nextVal();
@@ -168,15 +278,7 @@ function runTraceCommand(subArgs: readonly string[]): void {
     }
 
     const format = formatFlag ?? inferFormatFromPath(outFile);
-    const envelopes = runTraceExportFromDefaultDb({
-      ...(sessionIds.length > 0 ? { sessionIds } : {}),
-      ...(projectPath !== undefined ? { projectPath } : {}),
-      ...(source !== undefined ? { source } : {}),
-      ...(after !== undefined ? { after } : {}),
-      ...(before !== undefined ? { before } : {}),
-      ...(limit !== undefined ? { limit } : {}),
-      ...(all ? { all: true } : {}),
-    });
+    const envelopes = runTraceExportFromDefaultDb(filter);
 
     emitSerializedTraces({
       envelopes,
@@ -184,7 +286,7 @@ function runTraceCommand(subArgs: readonly string[]): void {
       profile,
       outFile,
       outDir,
-      allowSkipEmptyAtif: sessionIds.length === 0,
+      allowSkipEmptyAtif: !filter.sessionIds,
     });
     return;
   }
@@ -288,8 +390,10 @@ function runTraceCommand(subArgs: readonly string[]): void {
     return;
   }
 
+  if (sub === 'view') return runTraceView(subArgs.slice(1));
+
   throw new Error(
-    'Usage: obelisk trace <export | convert | import> [options]',
+    'Usage: obelisk trace <export | convert | import | view> [options]',
   );
 }
 
@@ -424,7 +528,7 @@ async function main() {
   }
   if (args[0] === 'trace') {
     try {
-      runTraceCommand(args.slice(1));
+      await runTraceCommand(args.slice(1));
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       process.stderr.write(`Error: ${msg}\n`);
