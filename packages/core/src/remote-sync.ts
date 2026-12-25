@@ -143,7 +143,7 @@ function openSyncStateDb(
     (typeof prevUrl === 'string' && prevUrl !== remoteUrl)
     || (typeof prevMachine === 'string' && prevMachine !== machineId)
   ) {
-    db.exec('DELETE FROM sync_cursors; DELETE FROM synced_sessions;');
+    db.exec("DELETE FROM sync_cursors; DELETE FROM synced_sessions; DELETE FROM sync_meta WHERE key LIKE 'marker:%';");
   }
   db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('remote_url', ?)").run(remoteUrl);
   db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('machine_id', ?)").run(machineId);
@@ -389,6 +389,10 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
   let budgetReached = false;
 
   try {
+    const readMetaStmt = syncDb.prepare('SELECT value FROM sync_meta WHERE key = ?');
+    const upsertMetaStmt = syncDb.prepare(
+      'INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)',
+    );
     const readCursorStmt = syncDb.prepare('SELECT cursor FROM sync_cursors WHERE unit_key = ?');
     const upsertCursorStmt = syncDb.prepare(
       'INSERT OR REPLACE INTO sync_cursors (unit_key, provider, session_id, cursor, mtime, file_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -442,6 +446,8 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
 
     const workBySession = new Map<string, DiscoveredSessionWork>();
     const explicitDeletions = new Set<string>();
+    const candidateProviderMarkers = new Map<string, string>();
+    const incompleteProviders = new Set<string>();
 
     const absoluteChangedVariants: Array<readonly [string, string]> | null =
       !full
@@ -520,21 +526,37 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         }
       }
 
+      const currentMarker = provider.indexVersionMarker;
+      const storedMarker =
+        currentMarker !== undefined
+          ? (readMetaStmt.get(`marker:${provider.name}`)?.value as string | undefined)
+          : undefined;
+      const allowProviderMarkerReplay = lane === 'all' && !options.changedPaths;
+      const markerChanged = currentMarker !== undefined && storedMarker !== currentMarker;
+      const providerMarkerReplay =
+        !full && allowProviderMarkerReplay && markerChanged && indexedSessions.length > 0;
+      const discoverFull = full || providerMarkerReplay;
+
       let units: IndexUnit[];
       try {
         units = provider.discover({
-          force: full,
+          force: discoverFull,
           readMode: 'normal',
-          snapshotRequired: full,
-          lastCursor: full ? () => null : (key) => readStoredCursor(key),
+          snapshotRequired: discoverFull,
+          lastCursor: discoverFull ? () => null : (key) => readStoredCursor(key),
           previousCursor: (key) => readStoredCursor(key),
-          ...(full || !options.changedPaths
+          ...(discoverFull || !options.changedPaths
             ? {}
             : { changedPaths: [...options.changedPaths] }),
           indexedSessions: () => indexedSessions,
         });
       } catch {
+        incompleteProviders.add(provider.name);
         continue;
+      }
+
+      if ((full || allowProviderMarkerReplay) && currentMarker !== undefined && markerChanged) {
+        candidateProviderMarkers.set(provider.name, currentMarker);
       }
 
       for (const unit of units) {
@@ -682,7 +704,10 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
           break;
         }
       }
-      if (skipWork) continue;
+      if (skipWork) {
+        incompleteProviders.add(work.provider.name);
+        continue;
+      }
 
       if (parsedDeletions.size > 0) {
         await flushPendingDeletions(parsedDeletions);
@@ -932,13 +957,20 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         for (const [uKey, uCur] of unitCursors) {
           recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
         }
+      } else {
+        incompleteProviders.add(work.provider.name);
       }
     }
 
-    if (!budgetReached && !options.changedPaths) {
-      syncDb
-        .prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('__last_sync__', ?)")
-        .run(String(Date.now()));
+    if (!budgetReached) {
+      for (const [providerName, markerVal] of candidateProviderMarkers) {
+        if (!incompleteProviders.has(providerName)) {
+          upsertMetaStmt.run(`marker:${providerName}`, markerVal);
+        }
+      }
+      if (!options.changedPaths) {
+        upsertMetaStmt.run('__last_sync__', String(Date.now()));
+      }
     }
   } finally {
     syncDb.close();

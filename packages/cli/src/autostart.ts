@@ -31,6 +31,7 @@ import { dirname, join, resolve } from 'node:path';
 
 import {
   probeActiveServerForDataDir,
+  readServerAuthConfig,
   readServerLockRecord,
   resolveObeliskPaths,
 } from '../../core/src/core.ts';
@@ -917,5 +918,150 @@ export function ensureLazySyncDaemonAlive(params: {
     });
   } catch {
     // Do not fail foreground retrieval queries if background daemon spawn is blocked by a sandbox.
+  }
+}
+
+interface LazyServeTestOverrides {
+  readonly status?: AutostartStatus;
+  readonly uid?: number | null;
+  readonly skipPidTerminate?: boolean;
+  readonly skipWaitForReady?: boolean;
+  readonly runSyncCommand?: (
+    cmd: string,
+    args: readonly string[],
+  ) => { readonly status: number | null };
+}
+
+export async function ensureLazyServeDaemonAlive(params: {
+  readonly cliEntryPath: string;
+  readonly version: string;
+  readonly dataDir?: string;
+  readonly _testOverrides?: LazyServeTestOverrides;
+}): Promise<boolean> {
+  try {
+    const dataDir = resolve(params.dataDir ?? resolveObeliskPaths().dataDir);
+    const overrides = params._testOverrides;
+    if (
+      !overrides?.status
+      && !existsSync(pidFilePath('serve', dataDir))
+      && !existsSync(join(dataDir, 'server.json'))
+    ) {
+      return false;
+    }
+
+    const rec = readDaemonPidRecord('serve', dataDir);
+    const lock = readServerLockRecord(dataDir);
+    const status = overrides?.status ?? getAutostartStatus({ kind: 'serve', dataDir });
+    const isOsManaged = status.backend !== 'daemon' && status.enabled;
+    const isDaemonManaged = status.backend === 'daemon' && rec !== null;
+    if (!isOsManaged && !isDaemonManaged) {
+      return false;
+    }
+
+    const resolvedEntry = resolve(params.cliEntryPath);
+    const currentMtimeMs = readCliEntryMtimeMs(resolvedEntry);
+    const mtimeMatches =
+      rec === null
+      || currentMtimeMs === undefined
+      || typeof rec.cli_entry_mtime_ms !== 'number'
+      || Math.abs(rec.cli_entry_mtime_ms - currentMtimeMs) < 1;
+
+    const activePid = overrides?.status
+      ? (overrides.status.running ? overrides.status.pid : null)
+      : rec && isPidAlive(rec.pid)
+        ? rec.pid
+        : lock && isPidAlive(lock.pid)
+          ? lock.pid
+          : null;
+
+    const runningVersion = lock?.version ?? rec?.version ?? status.version;
+    const pidVersionMatches = rec === null || rec.version === params.version;
+    if (
+      activePid !== null
+      && runningVersion === params.version
+      && pidVersionMatches
+      && mtimeMatches
+    ) {
+      return false;
+    }
+
+    const previousPort = lock?.port;
+    const authCfg = readServerAuthConfig(dataDir);
+
+    // Drain active Writer Worker transactions and release the listening TCP socket
+    // cleanly across all platforms (critical on Windows where SIGTERM is TerminateProcess).
+    if (lock !== null && (overrides?.status?.running || isPidAlive(lock.pid))) {
+      const lockPid = await requestAdminShutdownIfServing(dataDir);
+      if (lockPid !== null && !overrides?.skipPidTerminate) {
+        const drainDeadline = Date.now() + 1500;
+        while (Date.now() < drainDeadline && isPidAlive(lockPid)) {
+          await sleep(30);
+        }
+        if (isPidAlive(lockPid)) {
+          await terminatePid(lockPid, 1000);
+        }
+      }
+    }
+    if (
+      !overrides?.skipPidTerminate
+      && rec !== null
+      && isPidAlive(rec.pid)
+      && rec.pid !== lock?.pid
+    ) {
+      await terminatePid(rec.pid, 1000);
+    }
+
+    const execCmd =
+      overrides?.runSyncCommand
+      ?? ((cmd: string, args: readonly string[]) =>
+        spawnSync(cmd, [...args], { stdio: 'ignore', windowsHide: true }));
+
+    if (isOsManaged) {
+      if (status.backend === 'launchd') {
+        const uid =
+          overrides?.uid !== undefined
+            ? overrides.uid
+            : typeof process.getuid === 'function'
+              ? process.getuid()
+              : null;
+        if (uid !== null) {
+          execCmd('launchctl', ['kickstart', '-k', `gui/${uid}/com.obelisk.serve`]);
+        }
+      } else if (status.backend === 'systemd') {
+        execCmd('systemctl', ['--user', 'restart', 'obelisk-serve.service']);
+      } else if (status.backend === 'schtasks') {
+        execCmd('schtasks.exe', ['/Run', '/TN', 'Obelisk\\Serve']);
+      }
+    } else {
+      const extraArgs =
+        authCfg?.default_port === undefined
+        && typeof previousPort === 'number'
+        && previousPort > 0
+          ? ['--port', String(previousPort)]
+          : [];
+      spawnDetachedDaemonProcess({
+        kind: 'serve',
+        cliEntryPath: resolvedEntry,
+        version: params.version,
+        dataDir,
+        ...(extraArgs.length > 0 ? { extraArgs } : {}),
+      });
+    }
+
+    if (!overrides?.skipWaitForReady && !overrides?.runSyncCommand) {
+      const readyDeadline = Date.now() + 3000;
+      while (Date.now() < readyDeadline) {
+        const active = await probeActiveServerForDataDir(dataDir);
+        if (active && active.lock.version === params.version) {
+          break;
+        }
+        await sleep(40);
+      }
+    }
+
+    return true;
+  } catch {
+    // Best-effort rotation: never block foreground CLI queries inside restricted sandboxes.
+    return false;
   }
 }

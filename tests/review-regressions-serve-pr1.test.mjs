@@ -13,6 +13,7 @@ import {
   appendFileSync,
   copyFileSync,
   mkdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   utimesSync,
@@ -27,6 +28,7 @@ import { buildIndex as buildAppIndex } from '../app/src/main/indexer.ts';
 import { createAdaptiveWatcher } from '../packages/adaptive-watcher/src/index.ts';
 import {
   buildWindowsSchtasksCommand,
+  ensureLazyServeDaemonAlive,
   ensureLazySyncDaemonAlive,
   getAutostartStatus,
   isIsolatedOrCustomEnvironment,
@@ -1377,6 +1379,429 @@ test('flushFastLaneBeforeQuery skips directory discovery under fresh __sync_hear
         }
       }
     }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Follow-up 1a: invocation-nonce freshness build under an active daemon heartbeat skips provider marker full replay', () => {
+  const home = makeTempDir('obelisk-nonce-no-marker-replay-');
+  seedLocalClaudeSession(home, {
+    sessionId: 'ses-historical',
+    promptText: 'Historical user prompt',
+    replyText: 'ORIGINAL_DISK_TEXT',
+  });
+
+  // Initial build indexes `ses-historical` and writes `__claude_canonical_transcript_v9__`.
+  const built = runCli(['--build'], { home });
+  assert.equal(built.status, 0, built.stderr || built.stdout);
+
+  const dbPath = join(home, '.obelisk', 'obelisk.sqlite');
+  const db = new DatabaseSync(dbPath);
+  // Simulate an active `obelisk serve` daemon that has not yet replayed a bumped provider marker:
+  // remove the Claude canonical marker, mark stored row with a sentinel that a full re-parse would overwrite,
+  // and publish a fresh `__serve_heartbeat__`.
+  db.prepare("DELETE FROM index_state WHERE jsonl_path LIKE '__claude_canonical_transcript_%'").run();
+  db.prepare("UPDATE messages SET text = 'STALE_PRE_MARKER_SENTINEL' WHERE session_id = 'ses-historical' AND role = 'assistant'").run();
+  db.prepare("INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__serve_heartbeat__', ?, 0)").run(
+    Date.now(),
+  );
+  db.close();
+
+  const queryPath = join(home, 'nonce-carveout-query.mjs');
+  writeFileSync(
+    queryPath,
+    `return {
+      currentSessionId: overview().current.session_id,
+      sentinelCount: sql("SELECT COUNT(*) AS c FROM messages WHERE text = 'STALE_PRE_MARKER_SENTINEL'")[0].c,
+      markerCount: sql("SELECT COUNT(*) AS c FROM index_state WHERE jsonl_path LIKE '__claude_canonical_transcript_%'")[0].c,
+    };`,
+    'utf8',
+  );
+
+  // Append a new live invoking session referencing `queryPath` as its invocation nonce.
+  const nowIso = new Date().toISOString();
+  const liveDir = join(home, '.claude', 'projects', '-work-trace-proj');
+  mkdirSync(liveDir, { recursive: true });
+  writeFileSync(
+    join(liveDir, 'ses-live-invoker.jsonl'),
+    [
+      JSON.stringify({
+        type: 'user',
+        uuid: 'ses-live-invoker-u1',
+        parentUuid: null,
+        sessionId: 'ses-live-invoker',
+        timestamp: nowIso,
+        cwd: '/work/trace-proj',
+        gitBranch: 'main',
+        version: '2.1.0',
+        message: { role: 'user', content: 'Check current invoking session' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'ses-live-invoker-a1',
+        parentUuid: 'ses-live-invoker-u1',
+        sessionId: 'ses-live-invoker',
+        timestamp: nowIso,
+        cwd: '/work/trace-proj',
+        gitBranch: 'main',
+        version: '2.1.0',
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: `Executing obelisk --query ${queryPath}` }],
+        },
+      }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const res = runCli(['--query', queryPath], { home });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.currentSessionId, 'ses-live-invoker', 'Live invoking session must still resolve incrementally');
+  assert.equal(
+    out.sentinelCount,
+    1,
+    'Nonce freshness carve-out must NOT re-parse unchanged historical sessions on marker mismatch while daemon owns index',
+  );
+  assert.equal(
+    out.markerCount,
+    0,
+    'Nonce freshness carve-out must NOT prematurely commit the provider marker before the daemon replays historical sessions',
+  );
+});
+
+test('Follow-up 1b: ensureLazyServeDaemonAlive rotates managed obelisk serve across OS backends and E2E daemon upgrades while ignoring unmanaged instances', async () => {
+  // 1. Unmanaged / never-started / foreground-only dataDir is a strict no-op.
+  const unmanagedDir = makeTempDir('obelisk-serve-unmanaged-');
+  const fakeScript = join(unmanagedDir, 'fake-cli.mjs');
+  writeFileSync(fakeScript, 'setInterval(() => {}, 10_000);\n', 'utf8');
+  const noopCalls = [];
+  const rotatedUnmanaged = await ensureLazyServeDaemonAlive({
+    cliEntryPath: fakeScript,
+    version: '0.5.1',
+    dataDir: unmanagedDir,
+    _testOverrides: {
+      status: {
+        kind: 'serve',
+        backend: 'daemon',
+        enabled: false,
+        running: false,
+        pid: null,
+        version: null,
+        servicePath: null,
+      },
+      runSyncCommand: (cmd, args) => {
+        noopCalls.push([cmd, args]);
+        return { status: 0 };
+      },
+    },
+  });
+  assert.equal(rotatedUnmanaged, false);
+  assert.equal(noopCalls.length, 0);
+
+  // 2. Cross-platform OS service backends (`launchd`, `systemd`, `schtasks`) issue graceful admin shutdown
+  //    followed by their platform-native supervisor restart command ONLY when version or mtime mismatches.
+  for (const [backend, expectedCmd, expectedSubstr] of [
+    ['launchd', 'launchctl', 'com.obelisk.serve'],
+    ['systemd', 'systemctl', 'obelisk-serve.service'],
+    ['schtasks', 'schtasks.exe', 'Obelisk\\Serve'],
+  ]) {
+    const backendDir = makeTempDir(`obelisk-serve-${backend}-`);
+    let adminShutdownHits = 0;
+    const mockAdminSrv = (await import('node:http')).createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/admin/shutdown' && req.headers['x-obelisk-local-admin'] === 'adm_tok_123') {
+        adminShutdownHits += 1;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, instance_id: 'srv_test' }));
+    });
+    await new Promise((r) => mockAdminSrv.listen(0, '127.0.0.1', r));
+    const adminPort = mockAdminSrv.address().port;
+    try {
+      writeFileSync(
+        join(backendDir, 'server.json'),
+        JSON.stringify({ version: 1, token_sha256: '00'.repeat(32), token_hint: 'obk_...0000', machines: {} }),
+        'utf8',
+      );
+      writeFileSync(
+        join(backendDir, 'server.lock.json'),
+        JSON.stringify({
+          pid: process.pid,
+          instance_id: 'srv_test',
+          host: '127.0.0.1',
+          port: adminPort,
+          base_url: `http://127.0.0.1:${adminPort}`,
+          started_at: new Date().toISOString(),
+          version: '0.5.0',
+          local_admin_token: 'adm_tok_123',
+          server_machine_id: 'm_11111111111111111111111111111111',
+        }),
+        'utf8',
+      );
+
+      const syncCalls = [];
+      // Matching version -> 0 calls!
+      const unchanged = await ensureLazyServeDaemonAlive({
+        cliEntryPath: fakeScript,
+        version: '0.5.0',
+        dataDir: backendDir,
+        _testOverrides: {
+          uid: 501,
+          skipPidTerminate: true,
+          status: {
+            kind: 'serve',
+            backend,
+            enabled: true,
+            running: true,
+            pid: process.pid,
+            version: '0.5.0',
+            servicePath: '/mock/service',
+          },
+          runSyncCommand: (cmd, args) => {
+            syncCalls.push([cmd, args]);
+            return { status: 0 };
+          },
+        },
+      });
+      assert.equal(unchanged, false);
+      assert.equal(adminShutdownHits, 0);
+      assert.equal(syncCalls.length, 0);
+
+      // Upgraded CLI version ('0.5.1') -> graceful `/v1/admin/shutdown` + platform supervisor kick!
+      const upgraded = await ensureLazyServeDaemonAlive({
+        cliEntryPath: fakeScript,
+        version: '0.5.1',
+        dataDir: backendDir,
+        _testOverrides: {
+          uid: 501,
+          skipPidTerminate: true,
+          status: {
+            kind: 'serve',
+            backend,
+            enabled: true,
+            running: true,
+            pid: process.pid,
+            version: '0.5.0',
+            servicePath: '/mock/service',
+          },
+          runSyncCommand: (cmd, args) => {
+            syncCalls.push([cmd, args]);
+            return { status: 0 };
+          },
+        },
+      });
+      assert.equal(upgraded, true);
+      assert.equal(adminShutdownHits, 1, `Expected graceful /v1/admin/shutdown before ${backend} restart`);
+      assert.equal(syncCalls.length, 1);
+      assert.equal(syncCalls[0][0], expectedCmd);
+      assert.ok(
+        syncCalls[0][1].some((arg) => String(arg).includes(expectedSubstr)),
+        `Expected ${expectedSubstr} in ${JSON.stringify(syncCalls[0])}`,
+      );
+    } finally {
+      await new Promise((r) => mockAdminSrv.close(r));
+    }
+  }
+
+  // 3. Real E2E detached daemon hot-upgrade: CLI command auto-restarts older `obelisk serve` on the same port!
+  const serverHome = makeTempDir('obelisk-serve-e2e-upgrade-');
+  const serverEnv = {
+    HOME: serverHome,
+    USERPROFILE: serverHome,
+    OBELISK_HOME: join(serverHome, '.obelisk'),
+    CODEX_HOME: join(serverHome, '.codex'),
+    DSH_HOME: join(serverHome, '.dsh'),
+    HERMES_HOME: join(serverHome, '.hermes'),
+    CODEXHOST_DATA_DIR: join(serverHome, '.codexhost'),
+  };
+  try {
+    const started = await runCliAsync(
+      ['serve', 'start', '--host', '127.0.0.1', '--port', '0', '--no-local-watch', '--json'],
+      { home: serverHome, env: serverEnv },
+    );
+    assert.equal(started.status, 0, started.stderr || started.stdout);
+    const startedJson = JSON.parse(started.stdout);
+    const firstPid = startedJson.pid;
+    const firstUrl = startedJson.base_url;
+    assert.ok(firstPid > 0);
+
+    // Backdate stored version in `daemon-serve.pid.json` and `server.lock.json` to simulate a pre-upgrade daemon.
+    const pidJsonPath = join(serverHome, '.obelisk', 'daemon-serve.pid.json');
+    const lockJsonPath = join(serverHome, '.obelisk', 'server.lock.json');
+    const pidObj = JSON.parse(readFileSync(pidJsonPath, 'utf8'));
+    const lockObj = JSON.parse(readFileSync(lockJsonPath, 'utf8'));
+    writeFileSync(pidJsonPath, JSON.stringify({ ...pidObj, version: '0.4.0-old' }, null, 2) + '\n', 'utf8');
+    writeFileSync(lockJsonPath, JSON.stringify({ ...lockObj, version: '0.4.0-old' }, null, 2) + '\n', 'utf8');
+
+    // Run a normal CLI command (`--local --query`) -> must auto-upgrade `serve`!
+    const qFile = join(serverHome, 'q-after-upgrade.mjs');
+    writeFileSync(qFile, 'return 42;', 'utf8');
+    const qRes = await runCliAsync(['--local', '--query', qFile], { home: serverHome, env: serverEnv });
+    assert.equal(qRes.status, 0, qRes.stderr || qRes.stdout);
+
+    const statusAfter = await runCliAsync(['serve', 'status', '--json'], { home: serverHome, env: serverEnv });
+    assert.equal(statusAfter.status, 0, statusAfter.stderr || statusAfter.stdout);
+    const statusJson = JSON.parse(statusAfter.stdout);
+    assert.equal(statusJson.running, true);
+    assert.equal(statusJson.base_url, firstUrl, 'Auto-upgraded serve daemon must preserve its bound host:port');
+    assert.notEqual(statusJson.pid, firstPid, 'Stale-version serve daemon must rotate to a fresh process');
+    assert.notEqual(statusJson.health?.version, '0.4.0-old');
+  } finally {
+    await runCliAsync(['serve', 'stop'], { home: serverHome, env: serverEnv });
+  }
+});
+
+test('Follow-up 2: runRemoteSyncOnce replays bumped provider indexVersionMarker in Bulk Lane only while skipping unchanged turn heads', async () => {
+  const srvDir = makeTempDir('obelisk-remote-marker-srv-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+
+  try {
+    const cliHome = makeTempDir('obelisk-remote-marker-cli-');
+    const cliDataDir = join(cliHome, '.obelisk');
+    seedLocalClaudeSession(cliHome, {
+      sessionId: 'ses-unchanged',
+      promptText: 'Ordinary session unaffected by adapter change',
+      replyText: 'Same USF digest across v1 and v2',
+    });
+    seedLocalClaudeSession(cliHome, {
+      sessionId: 'ses-compacted-like',
+      promptText: 'Compacted session whose visibility flips on marker v2',
+      replyText: 'PRE_COMPACTION_RECOVERED_TURN',
+    });
+
+    const target = {
+      source: 'file',
+      url: srv.baseUrl,
+      authMode: 'private',
+      token: srv.issuedToken,
+      autostart: false,
+    };
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Marker-Upgrade-Client' });
+
+    const baseRegistry = createIsolatedRegistryForHome(cliHome);
+    const baseClaude = baseRegistry.get('claude');
+
+    const makeVersionedRegistry = (marker, hideCompactedTurn) => {
+      const wrappedClaude = {
+        ...baseClaude,
+        indexVersionMarker: marker,
+        *parse(unit, cursor) {
+          const gen = baseClaude.parse(unit, cursor);
+          for (;;) {
+            const step = gen.next();
+            if (step.done) return step.value;
+            const rec = step.value;
+            if (
+              hideCompactedTurn
+              && rec.kind === 'message'
+              && rec.session_id === 'ses-compacted-like'
+              && rec.text === 'PRE_COMPACTION_RECOVERED_TURN'
+            ) {
+              yield { ...rec, visibility: 'inactive' };
+            } else {
+              yield rec;
+            }
+          }
+        },
+      };
+      return {
+        list: () => [wrappedClaude],
+        get: (name) => (name === 'claude' ? wrappedClaude : undefined),
+      };
+    };
+
+    // 1. Initial sync under marker v1: both sessions sync, `PRE_COMPACTION_RECOVERED_TURN` is inactive.
+    const v1Registry = makeVersionedRegistry('__claude_test_marker_v1__', true);
+    const firstSync = await runRemoteSyncOnce({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: v1Registry,
+      lane: 'all',
+    });
+    assert.equal(firstSync.sessionsSynced, 2);
+
+    const hitsV1 = await remoteSearch({
+      target,
+      dataDir: cliDataDir,
+      text: 'PRE_COMPACTION_RECOVERED_TURN',
+    });
+    assert.equal(hitsV1.length, 0, 'Inactive pre-upgrade turn must not appear in default remoteSearch');
+
+    const readStoredMarker = () => {
+      const db = new DatabaseSync(join(cliDataDir, 'sync-state.sqlite'), { readOnly: true });
+      try {
+        return db.prepare("SELECT value FROM sync_meta WHERE key = 'marker:claude'").get()?.value ?? null;
+      } finally {
+        db.close();
+      }
+    };
+    assert.equal(readStoredMarker(), '__claude_test_marker_v1__');
+
+    // 2. Upgrade adapter to marker v2 WITHOUT touching any `.jsonl` file on disk!
+    const v2Registry = makeVersionedRegistry('__claude_test_marker_v2__', false);
+
+    // 2a. Pre-query `fast-only` lane MUST NOT run marker replay or stall foreground queries!
+    await flushFastLaneBeforeQuery({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: v2Registry,
+    });
+    const fastOnlyStats = await runRemoteSyncOnce({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: v2Registry,
+      lane: 'fast-only',
+      budgetMs: 1500,
+    });
+    assert.equal(fastOnlyStats.sessionsSynced, 0);
+    assert.equal(fastOnlyStats.chunksPushed, 0);
+    assert.equal(readStoredMarker(), '__claude_test_marker_v1__', 'fast-only lane must leave marker replay to Bulk Lane');
+
+    // 2b. Background `lane: 'all'` detects `marker:claude` mismatch, re-parses both local transcripts,
+    //     skips `ses-unchanged` via `prevHeadId === nextHeadId` (0 network chunks!), patches ONLY `ses-compacted-like`,
+    //     and commits `__claude_test_marker_v2__`!
+    const bulkReplayStats = await runRemoteSyncOnce({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: v2Registry,
+      lane: 'all',
+    });
+    assert.equal(
+      bulkReplayStats.chunksPushed,
+      1,
+      'Unchanged session head must skip HTTP push; only the session whose USF turns changed should push',
+    );
+    assert.equal(bulkReplayStats.sessionsSynced, 1);
+    assert.equal(readStoredMarker(), '__claude_test_marker_v2__');
+
+    const hitsV2 = await remoteSearch({
+      target,
+      dataDir: cliDataDir,
+      text: 'PRE_COMPACTION_RECOVERED_TURN',
+    });
+    assert.equal(hitsV2.length, 1, 'Upgraded turn must now be visible in default remoteSearch');
+
+    // 2c. Subsequent `lane: 'all'` pass is converged (0 sessions synced, 0 chunks pushed).
+    const convergedStats = await runRemoteSyncOnce({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: v2Registry,
+      lane: 'all',
+    });
+    assert.equal(convergedStats.sessionsSynced, 0);
+    assert.equal(convergedStats.chunksPushed, 0);
   } finally {
     await srv.close();
   }

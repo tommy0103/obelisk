@@ -465,6 +465,7 @@ export function createProviderIndexPlan(
   registry: ProviderRegistry,
   {
     force = false,
+    allowMarkerReplay = true,
     changedPaths,
     priorSessions,
     priorUsfSessions,
@@ -475,6 +476,7 @@ export function createProviderIndexPlan(
     localMachine,
   }: {
     force?: boolean;
+    allowMarkerReplay?: boolean;
     changedPaths?: string[];
     priorSessions?: readonly ProviderSessionProvenance[];
     priorUsfSessions?: readonly RetainedSession[];
@@ -518,9 +520,10 @@ export function createProviderIndexPlan(
         sessionId, jsonlPath, memberSessionIds, linkOnlyMemberSessionIds,
       }));
     const marker = provider.indexVersionMarker;
-    const markerMissing = marker !== undefined && !db.prepare(
-      'SELECT jsonl_path FROM index_state WHERE jsonl_path = ?',
-    ).get(marker);
+    const markerMissing =
+      allowMarkerReplay
+      && marker !== undefined
+      && !db.prepare('SELECT jsonl_path FROM index_state WHERE jsonl_path = ?').get(marker);
     const fullReindex = force || (markerMissing && indexedSessions.length > 0);
     if (markerMissing && indexedSessions.length > 0) {
       replayKeys.set(provider.name, [
