@@ -20,6 +20,7 @@ import {
   keepUnchanged,
   projectEnvelope,
   readUsfMeta,
+  runArgs,
   runSummary,
   formatDuration,
   formatTokens,
@@ -143,6 +144,168 @@ test('a subagent opens onto its whole conversation: the tool call carries the ru
   assert.equal(readUsfMeta(task.messages[0].metadata).kind, 'assistant', 'nested messages keep their USF metadata');
   const plain = assistant.content.find((p) => p.type === 'tool-call' && p.toolCallId === 'c1');
   assert.equal(plain.messages, undefined, 'a tool call without runs has no nested thread');
+});
+
+test('nested subagent threads hide inherited items in Reader, split turns on task boundaries, and keep Raw Records complete', () => {
+  const doc = envelope([turn([
+    { type: 'user', id: 'u1', content: 'delegate work' },
+    {
+      type: 'assistant',
+      id: 'a1',
+      content: [
+        { type: 'tool_call', id: 'tc_root_1', name: 'Bash', input: { command: 'echo pre' }, result: { content: 'pre' } },
+      ],
+    },
+    // Mid-turn event in root (e.g. Codex FINAL_ANSWER returning from a subagent) must not split the root turn.
+    { type: 'system', id: 'sys_root_evt', kind: 'event', meta: true, content: 'Message Type: FINAL_ANSWER' },
+    {
+      type: 'assistant',
+      id: 'a2',
+      content: 'Root closing answer.',
+    },
+    {
+      type: 'run',
+      id: 'run_galileo',
+      run: {
+        kind: 'agent',
+        id: 'agent_galileo',
+        description: 'Galileo',
+        items: [
+          { type: 'system', id: 'inh_u', kind: 'task', state: 'hidden', content: 'Parent old question' },
+          {
+            type: 'assistant',
+            id: 'inh_t',
+            state: 'hidden',
+            content: [{ type: 'tool_call', id: 'inh_tc', name: 'Bash', input: { command: 'ls' }, result: { content: 'ok' } }],
+          },
+          { type: 'assistant', id: 'inh_a', state: 'hidden', content: 'Parent old final answer.' },
+          { type: 'system', id: 't1_task', kind: 'task', meta: true, content: 'Message Type: NEW_TASK' },
+          {
+            type: 'assistant',
+            id: 't1_tool',
+            content: [{ type: 'tool_call', id: 'c_t1', name: 'Bash', input: { command: 'echo t1' }, result: { content: 't1' } }],
+          },
+          { type: 'assistant', id: 't1_ans', content: 'Subagent turn 1 final answer.' },
+          { type: 'system', id: 't2_task', kind: 'task', meta: true, content: 'Message Type: NEW_TASK' },
+          {
+            type: 'assistant',
+            id: 't2_tool_a',
+            content: [{ type: 'tool_call', id: 'c_t2a', name: 'Bash', input: { command: 'echo 2a' }, result: { content: '2a' } }],
+          },
+          // Mid-turn notification inside Turn 2 must stay inside Turn 2's process rather than splitting tool calls.
+          { type: 'system', id: 't2_msg', kind: 'event', meta: true, content: 'Message Type: MESSAGE' },
+          {
+            type: 'assistant',
+            id: 't2_tool_b',
+            content: [{ type: 'tool_call', id: 'c_t2b', name: 'Bash', input: { command: 'echo 2b' }, result: { content: '2b' } }],
+          },
+          { type: 'assistant', id: 't2_ans', content: 'Subagent turn 2 final answer.' },
+        ],
+      },
+    },
+  ])]);
+
+  const { envelopes: [env] } = loadTraceText(JSON.stringify(doc), 'multi-turn-subagent.usf.json', 'file');
+  const readerMessages = toThreadMessages(env.session, 'reader');
+  // Root: user + 1 merged assistant (not split by sys_root_evt) + 1 detached run message.
+  assert.equal(readerMessages.length, 3);
+  assert.equal(textOf(readerMessages[1]), 'Root closing answer.');
+  assert.equal(readerMessages[2].content[0].args.name, 'Galileo');
+  assert.equal(
+    readerMessages[2].content[0].args.description,
+    undefined,
+    'description consumed as the fallback run name must not duplicate as a user task bubble',
+  );
+  assert.equal(
+    runArgs({ kind: 'agent', id: 'named', name: 'explorer', description: 'Audit the proof', items: [] }).description,
+    'Audit the proof',
+    'distinct task description is preserved when the run has its own name',
+  );
+
+  const nestedReader = readerMessages[2].content[0].messages;
+  assert.equal(nestedReader.length, 2, 'each subagent NEW_TASK turn becomes its own assistant message in Reader');
+  assert.deepEqual(
+    nestedReader[0].content.map((p) => [p.type, p.parentId]),
+    [['tool-call', PROCESS], ['text', ANSWER]],
+  );
+  assert.equal(textOf(nestedReader[0]), 'Subagent turn 1 final answer.');
+  assert.deepEqual(
+    nestedReader[1].content.map((p) => [p.type, p.parentId]),
+    [['tool-call', PROCESS], ['tool-call', PROCESS], ['text', ANSWER]],
+  );
+  assert.equal(textOf(nestedReader[1]), 'Subagent turn 2 final answer.');
+  assert.equal(readUsfMeta(nestedReader[1].metadata).process.steps, 2);
+
+  // Raw Records (Inspector) keeps every single item including inherited hidden items and system records.
+  const inspectorMessages = toThreadMessages(env.session, 'inspector');
+  const runInspector = inspectorMessages.find((m) => m.content[0]?.type === 'tool-call' && m.content[0]?.toolName === AGENT_TOOL);
+  const nestedInspector = runInspector.content[0].messages;
+  assert.equal(nestedInspector.length, 11, 'Inspector preserves all 11 raw subagent items including hidden inherited records');
+  assert.deepEqual(
+    nestedInspector.slice(0, 3).map((m) => {
+      const meta = readUsfMeta(m.metadata);
+      return meta.kind === 'assistant' ? meta.items[0].state : meta.item.state;
+    }),
+    ['hidden', 'hidden', 'hidden'],
+  );
+
+  // Overview composition ignores hidden inherited items inside subagent runs so they neither inflate Subagents nor skew reasoning correction.
+  const withHiddenReasoning = envelope([turn([
+    { type: 'user', id: 'u1', content: 'go' },
+    {
+      type: 'run',
+      id: 'run_r',
+      run: {
+        kind: 'agent',
+        id: 'agent_r',
+        description: 'Raman',
+        items: [
+          {
+            type: 'assistant',
+            id: 'inh_heavy',
+            state: 'hidden',
+            model: 'm1',
+            content: [
+              { type: 'reasoning', text: 'x'.repeat(4000) },
+              { type: 'text', text: 'y'.repeat(4000) },
+            ],
+          },
+          {
+            type: 'assistant',
+            id: 'own_ans',
+            model: 'm1',
+            usage: { input: 500, output: 100, reasoning: 80 },
+            content: 'ok',
+          },
+        ],
+      },
+    },
+  ])]);
+  const comp = traceComposition(withHiddenReasoning.session);
+  // Own reply 'ok' (1 token) + 80 reported reasoning tokens = 81 (NOT inflated by 2000 hidden tokens, and NOT minus 1000 waiting).
+  assert.equal(comp.totals.subagent, 81, 'hidden inherited subagent items must not inflate Overview Subagents or distort reasoning correction');
+
+  // Standalone agent-started session (started_by: 'agent') also splits turns on system(kind='task') in Reader.
+  const standaloneAgent = {
+    usf: 1,
+    id: 'codex:child-standalone',
+    started_by: 'agent',
+    harness: { name: 'codex' },
+    turns: [{
+      id: 'lt1_child',
+      items: [
+        { type: 'system', id: 's1', kind: 'task', meta: true, content: 'Message Type: NEW_TASK' },
+        { type: 'assistant', id: 'ca1', content: [{ type: 'tool_call', id: 'ctc1', name: 'Bash', input: { command: 'ls' }, result: { content: 'a' } }] },
+        { type: 'assistant', id: 'ca2', content: 'Standalone turn 1.' },
+        { type: 'system', id: 's2', kind: 'task', meta: true, content: 'Message Type: NEW_TASK' },
+        { type: 'assistant', id: 'ca3', content: 'Standalone turn 2.' },
+      ],
+    }],
+  };
+  const standaloneReader = toThreadMessages(standaloneAgent, 'reader');
+  assert.equal(standaloneReader.length, 2, 'standalone agent-started session splits on task boundaries in Reader');
+  assert.equal(textOf(standaloneReader[0]), 'Standalone turn 1.');
+  assert.equal(textOf(standaloneReader[1]), 'Standalone turn 2.');
 });
 
 test('a workflow nests one message per agent and names each phase once', () => {

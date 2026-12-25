@@ -34,6 +34,7 @@ import { RetryableSourceReadError } from './source-read-error.ts';
 import type {
   Cursor,
   DiscoverContext,
+  HarnessKind,
   TranscriptRecord,
   IndexUnit,
   MessageRecord,
@@ -43,11 +44,14 @@ import type {
 } from './types.ts';
 
 export const name = 'codex';
+// v7 hides inherited parent context in forked subagent rollouts, ignores copied
+// parent session_meta timestamps when computing subagent duration_ms, and
+// projects response_item:agent_message inter-agent deliveries.
 // v6 backfills `response_item` reasoning summaries, per-step multi-call token
 // attribution (including tool-only and silent encrypted-reasoning steps),
 // duplicate `total_token_usage` suppression, and subagent cumulative totals.
 // v5 normalized transcript timestamps and session bounds to canonical UTC ms.
-const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v6__';
+const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v7__';
 const CODEX_SESSIONS_DIR = 'sessions';
 const CODEX_ARCHIVED_SESSIONS_DIR = 'archived_sessions';
 
@@ -2260,6 +2264,7 @@ interface CodexCursorState {
   lastMessageUuid: string | null;
   lastTextAssistant: MessageRecord | null;
   tokenStepV1?: true;
+  forkedSubagentV1?: true;
   stepTextAnchor?: MessageRecord | null;
   stepFallbackAnchor?: MessageRecord | null;
   activeTokenAnchor?: MessageRecord | null;
@@ -2465,6 +2470,7 @@ function decodeCodexCursor(cursor: Cursor): DecodedCodexCursor | null {
       || !nullableString(value.lastMessageUuid)
       || (value.lastTextAssistant !== null && !isCheckpointMessage(value.lastTextAssistant))
       || (value.tokenStepV1 !== undefined && value.tokenStepV1 !== true)
+      || (value.forkedSubagentV1 !== undefined && value.forkedSubagentV1 !== true)
       || (value.stepTextAnchor !== undefined && value.stepTextAnchor !== null && !isCheckpointMessage(value.stepTextAnchor))
       || (value.stepFallbackAnchor !== undefined && value.stepFallbackAnchor !== null && !isCheckpointMessage(value.stepFallbackAnchor))
       || (value.activeTokenAnchor !== undefined && value.activeTokenAnchor !== null && !isCheckpointMessage(value.activeTokenAnchor))
@@ -2551,6 +2557,17 @@ function sha256(bytes: string | Buffer): string {
 
 function isProjectedResponseMessage(payload: { type?: unknown; role?: unknown }): boolean {
   return payload.type === 'message' && payload.role !== 'developer';
+}
+
+function codexAgentMessageHarnessKind(text: string | null): HarnessKind {
+  if (typeof text === 'string') {
+    const headerEnd = text.search(/^Payload:/m);
+    const header = headerEnd >= 0 ? text.slice(0, headerEnd) : text.split('\n', 1)[0] ?? '';
+    const match = /^Message Type:\s*(\S+)/m.exec(header);
+    if (match?.[1] === 'NEW_TASK') return 'task';
+    if (match?.[1] === 'FINAL_ANSWER') return 'result';
+  }
+  return 'notification';
 }
 
 function visibleMessageDigest(role: unknown, text: unknown): string {
@@ -2945,7 +2962,10 @@ export function* parse(
       endedAt,
     });
   }
-  const cooperativeAppend = !compressed && cooperativeCandidate && prior.tokenStepV1 === true && stat.size > prior.size;
+  const cooperativeAppend = !compressed && cooperativeCandidate
+    && prior.tokenStepV1 === true
+    && prior.forkedSubagentV1 === true
+    && stat.size > prior.size;
   const allowParseDeviceShift = sourceMeta?.verifiedDeviceShift === true || verifiedContinuity !== undefined;
   const verifiedBirthOrMetadataCompatible = prior === null
     ? false
@@ -2968,6 +2988,7 @@ export function* parse(
     && prior.terminated
     && prior.stateComplete !== false
     && prior.tokenStepV1 === true
+    && prior.forkedSubagentV1 === true
     && prior.completeLineOffset !== undefined
     && prior.completeLineOffset === prior.size;
   // If the snapshot has already been selected, hash the bytes as the scan reads
@@ -3099,49 +3120,54 @@ export function* parse(
       sawAutoReviewModel ||= obj.payload?.model === 'codex-auto-review'
         || obj.model === 'codex-auto-review';
       const payload = obj.payload || {};
+      const inheritedChildLine = metaRecord !== null
+        && codexParentThreadId(metaRecord.obj.payload) !== null
+        && obj.metadata?.inherited_user_message === true;
       if (obj.type === 'turn_context') {
         if (timeline !== null) pushTimeline({ kind: 'turn-context' });
       } else if (obj.type === 'event_msg') {
-        sawUserMessageEvent ||= payload.type === 'user_message';
-        if (payload.type === 'user_message' || payload.type === 'agent_message') {
-          const text = codexEventText(payload);
-          if (text !== null) {
-            const key = visibleMessageDigest(payload.type === 'user_message' ? 'user' : 'assistant', text);
-            eventMessageKeys.add(key);
-            if (timeline !== null) {
-              if (payload.type === 'agent_message') pushTimeline({ kind: 'event-assistant', line: scannedLineNum });
-              else pushTimeline({ kind: 'event-user' });
+        if (!inheritedChildLine) {
+          sawUserMessageEvent ||= payload.type === 'user_message';
+          if (payload.type === 'user_message' || payload.type === 'agent_message') {
+            const text = codexEventText(payload);
+            if (text !== null) {
+              const key = visibleMessageDigest(payload.type === 'user_message' ? 'user' : 'assistant', text);
+              eventMessageKeys.add(key);
+              if (timeline !== null) {
+                if (payload.type === 'agent_message') pushTimeline({ kind: 'event-assistant', line: scannedLineNum });
+                else pushTimeline({ kind: 'event-user' });
+              }
+              if (collectAppendedResponses) {
+                appendedEventMessageKeys.add(key);
+                if (payload.type === 'user_message') appendedUserPromptKeys.add(visibleMessageDigest('user-prompt', text));
+              }
             }
-            if (collectAppendedResponses) {
-              appendedEventMessageKeys.add(key);
-              if (payload.type === 'user_message') appendedUserPromptKeys.add(visibleMessageDigest('user-prompt', text));
+          } else if (payload.type === 'agent_reasoning') {
+            const text = codexEventText(payload);
+            if (text !== null) {
+              const key = visibleMessageDigest('thinking', text);
+              eventMessageKeys.add(key);
+              if (timeline !== null) pushTimeline({ kind: 'event-fallback', line: scannedLineNum });
+              if (collectAppendedResponses) appendedEventMessageKeys.add(key);
             }
-          }
-        } else if (payload.type === 'agent_reasoning') {
-          const text = codexEventText(payload);
-          if (text !== null) {
-            const key = visibleMessageDigest('thinking', text);
-            eventMessageKeys.add(key);
-            if (timeline !== null) pushTimeline({ kind: 'event-fallback', line: scannedLineNum });
-            if (collectAppendedResponses) appendedEventMessageKeys.add(key);
-          }
-        } else if (timeline !== null && payload.type === 'collab_agent_spawn_end' && payload.call_id && payload.new_thread_id) {
-          pushTimeline({ kind: 'event-fallback', line: scannedLineNum });
-        } else if (timeline !== null && payload.type === 'turn_aborted') {
-          pushTimeline({ kind: 'turn-aborted' });
-        } else if (timeline !== null && payload.type === 'task_complete') {
-          pushTimeline({ kind: 'task-complete' });
-        } else if (timeline !== null && payload.type === 'token_count') {
-          const usage = codexUsage(payload);
-          if (usage.inputTokens != null || usage.outputTokens != null || usage.totalSignature !== null) {
-            pushTimeline({ kind: 'token', usage });
+          } else if (timeline !== null && payload.type === 'collab_agent_spawn_end' && payload.call_id && payload.new_thread_id) {
+            pushTimeline({ kind: 'event-fallback', line: scannedLineNum });
+          } else if (timeline !== null && payload.type === 'turn_aborted') {
+            pushTimeline({ kind: 'turn-aborted' });
+          } else if (timeline !== null && payload.type === 'task_complete') {
+            pushTimeline({ kind: 'task-complete' });
+          } else if (timeline !== null && payload.type === 'token_count') {
+            const usage = codexUsage(payload);
+            if (usage.inputTokens != null || usage.outputTokens != null || usage.totalSignature !== null) {
+              pushTimeline({ kind: 'token', usage });
+            }
           }
         }
       } else if (obj.type === 'response_item' && isProjectedResponseMessage(payload)) {
         const text = codexMessagePayloadText(payload);
         if (text !== null) {
           const role = payload.role || 'assistant';
-          if (timeline !== null) {
+          if (timeline !== null && !inheritedChildLine) {
             try {
               const key = visibleMessageDigest(role, text);
               if (role === 'user') {
@@ -3153,7 +3179,7 @@ export function* parse(
               // Defer malformed non-coercible role errors to emit so guardian retractions still succeed.
             }
           }
-          if (collectAppendedResponses) {
+          if (collectAppendedResponses && !inheritedChildLine) {
             try {
               appendedResponseMessageKeys.add(visibleMessageDigest(role, text));
             } catch {
@@ -3161,29 +3187,35 @@ export function* parse(
             }
           }
         }
+      } else if (obj.type === 'response_item' && payload.type === 'agent_message') {
+        if (timeline !== null && !inheritedChildLine) pushTimeline({ kind: 'event-user' });
       } else if (obj.type === 'response_item' && payload.type === 'reasoning') {
         const text = codexReasoningText(payload);
         if (text !== null) {
           const key = visibleMessageDigest('thinking', text);
-          if (timeline !== null) pushTimeline({ kind: 'response-thinking', line: scannedLineNum, key });
-          if (collectAppendedResponses) appendedResponseMessageKeys.add(key);
-        } else if (timeline !== null) {
+          if (timeline !== null && !inheritedChildLine) pushTimeline({ kind: 'response-thinking', line: scannedLineNum, key });
+          if (collectAppendedResponses && !inheritedChildLine) appendedResponseMessageKeys.add(key);
+        } else if (timeline !== null && !inheritedChildLine) {
           pushTimeline({ kind: 'silent-reasoning', line: scannedLineNum });
         }
-      } else if (timeline !== null && obj.type === 'response_item' && CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
+      } else if (timeline !== null && !inheritedChildLine && obj.type === 'response_item' && CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
         pushTimeline({ kind: 'tool-call', line: scannedLineNum });
       }
       if (stagedSnapshot === null || !isRecord(obj)) return;
       const resultType = obj.type === 'response_item' ? CODEX_TOOL_RESULT_TYPES.find(type => type === payload.type) : undefined;
       const isReasoningItem = obj.type === 'response_item' && payload.type === 'reasoning';
+      const isAgentMessageItem = obj.type === 'response_item' && payload.type === 'agent_message';
       if (obj.type !== 'session_meta' && obj.type !== 'turn_context'
         && !(obj.type === 'event_msg' && CODEX_PROJECTED_EVENT_TYPES.includes(payload.type))
-        && !(obj.type === 'response_item' && (resultType !== undefined || isReasoningItem || isProjectedResponseMessage(payload)
+        && !(obj.type === 'response_item' && (resultType !== undefined || isReasoningItem || isAgentMessageItem || isProjectedResponseMessage(payload)
           || CODEX_TOOL_CALL_TYPES.includes(payload.type)))) return;
 
       let stagedRecord = obj;
       let stagedReasoning: StagedReasoning | undefined;
       let estimatedBytes = 256 + line.length * 2;
+      const inheritedMeta = obj.metadata?.inherited_user_message === true
+        ? { metadata: { inherited_user_message: true } }
+        : {};
       if (isReasoningItem && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
         // Drop large `encrypted_content` blobs from the snapshot staging buffer
         // while computing the dedup/Bloom digest on the full untruncated summary
@@ -3196,10 +3228,27 @@ export function* parse(
         stagedRecord = {
           type: 'response_item',
           timestamp,
+          ...inheritedMeta,
           payload: { type: 'reasoning' },
         };
         stagedReasoning = { text: summaryText, digest };
         estimatedBytes = 256 + ((timestamp?.length ?? 0) + (summaryText?.length ?? 0) + (digest?.length ?? 0)) * 2;
+      } else if (isAgentMessageItem && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
+        // Drop large `encrypted_content` payloads from the snapshot staging buffer.
+        const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
+        const rawText = codexMessagePayloadText(payload);
+        const messageText = rawText === null ? null : copy(trunc(rawText));
+        const timestamp = obj.timestamp === undefined ? undefined : copy(obj.timestamp);
+        stagedRecord = {
+          type: 'response_item',
+          timestamp,
+          ...inheritedMeta,
+          payload: {
+            type: 'agent_message',
+            content: messageText === null ? [] : [{ type: 'input_text', text: messageText }],
+          },
+        };
+        estimatedBytes = 256 + ((timestamp?.length ?? 0) + (messageText?.length ?? 0)) * 2;
       } else if (resultType !== undefined && typeof payload.call_id === 'string' && payload.call_id
         && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
         // V8 slices can retain the full line or result. Own the retained
@@ -3217,6 +3266,7 @@ export function* parse(
         const callId = copy(payload.call_id);
         stagedRecord = {
           type: 'response_item', timestamp,
+          ...inheritedMeta,
           payload: { type: resultType, call_id: callId, is_error: Boolean(payload.is_error), output: content },
         };
         estimatedBytes = 256 + ((timestamp?.length ?? 0) + callId.length + content.length) * 2;
@@ -3567,7 +3617,7 @@ export function* parse(
   };
 
   function* insertMessage({
-    lineNumForTokens, uuid, type, role, text = null, contentType = 'text', timestamp, isMeta = 0, explicitUsage,
+    lineNumForTokens, uuid, type, role, text = null, contentType = 'text', timestamp, isMeta = 0, explicitUsage, explicitHarnessKind, inherited = false,
   }: {
     lineNumForTokens?: number;
     uuid: string;
@@ -3578,19 +3628,24 @@ export function* parse(
     timestamp: string | null;
     isMeta?: 0 | 1;
     explicitUsage?: CodexStepUsage;
+    explicitHarnessKind?: HarnessKind | null;
+    inherited?: boolean;
   }): Generator<TranscriptRecord, MessageRecord> {
-    const visibility = messageVisibility(role, text);
+    const baseVisibility = messageVisibility(role, text);
+    const visibility = inherited ? 'hidden' : baseVisibility;
     const skillInstructions = role === 'user' && isSkillInstructions(text);
     // A hidden message is one of Codex's context envelopes. A user-role item
     // that no prompt event stands for is Codex's too; nothing says what it is.
-    const harnessKind = skillInstructions ? 'skill'
-      : visibility === 'hidden' ? 'reminder'
-        : extractHarnessKind({}, text) ?? (isMeta ? 'other' : null);
-    const preTokens = explicitUsage ?? (
+    const harnessKind = explicitHarnessKind !== undefined
+      ? explicitHarnessKind
+      : skillInstructions ? 'skill'
+        : baseVisibility === 'hidden' ? 'reminder'
+          : extractHarnessKind({}, text) ?? (isMeta ? 'other' : null);
+    const preTokens = inherited ? undefined : (explicitUsage ?? (
       type === 'assistant' && lineNumForTokens !== undefined
         ? snapshotAssistantTokens?.get(lineNumForTokens)
         : undefined
-    );
+    ));
     const rec: MessageRecord = {
       kind: 'message', uuid, session_id: sessionId, type, parent_uuid: sm.lastMessageUuid,
       timestamp: timestamp || null, role, text: trunc(text),
@@ -3610,28 +3665,30 @@ export function* parse(
       yield pendingTokenUpdate;
       pendingTokenUpdate = null;
     }
-    if (type === 'user') {
-      pendingSilentReasoning = null;
-      if (sawTurnAborted) {
-        stepTextAnchor = null;
-        stepFallbackAnchor = null;
-        activeTokenAnchor = null;
+    if (!inherited) {
+      if (type === 'user') {
+        pendingSilentReasoning = null;
+        if (sawTurnAborted) {
+          stepTextAnchor = null;
+          stepFallbackAnchor = null;
+          activeTokenAnchor = null;
+          sawTurnAborted = false;
+        }
+      } else if (type === 'assistant') {
         sawTurnAborted = false;
-      }
-    } else if (type === 'assistant') {
-      sawTurnAborted = false;
-      pendingSilentReasoning = null;
-      if (contentType === 'text') {
-        sm.lastTextAssistantUuid = uuid;
-        lastTextAssistant = rec;
-        stepTextAnchor = rec;
-      } else if (explicitUsage === undefined && stepFallbackAnchor === null) {
-        stepFallbackAnchor = rec;
+        pendingSilentReasoning = null;
+        if (contentType === 'text') {
+          sm.lastTextAssistantUuid = uuid;
+          lastTextAssistant = rec;
+          stepTextAnchor = rec;
+        } else if (explicitUsage === undefined && stepFallbackAnchor === null) {
+          stepFallbackAnchor = rec;
+        }
       }
     }
     if (metrics && countDuringProcess) metrics.emittedRecords++;
     yield rec;
-    updateBounds(timestamp);
+    if (!inherited) updateBounds(timestamp);
     return rec;
   }
 
@@ -3639,6 +3696,9 @@ export function* parse(
     if (!isRecord(obj)) return;
     const ts = normalizeTranscriptTimestamp(obj.timestamp);
     if (obj.type === 'session_meta') {
+      // Forked child rollouts replay the parent's `session_meta` on line 2; skip foreign
+      // thread headers so they cannot rewind `started_at` or overwrite the child's metadata.
+      if (obj.payload?.id && codexRawId(obj.payload.id) !== threadRawId) return;
       if (obj.payload?.cwd) currentCwd = normalizeObservedCwd(obj.payload.cwd) || currentCwd;
       if (obj.payload?.git?.branch) sm.git_branch = obj.payload.git.branch;
       if (obj.payload?.cli_version) sm.version = obj.payload.cli_version;
@@ -3658,6 +3718,7 @@ export function* parse(
     }
     if (obj.type === 'event_msg') {
       const payload = obj.payload || {};
+      const inheritedEvent = agentId !== null && obj.metadata?.inherited_user_message === true;
       if (payload.type === 'user_message' || payload.type === 'agent_message' || payload.type === 'agent_reasoning') {
         const text = codexEventText(payload);
         if (text === null) return;
@@ -3668,6 +3729,7 @@ export function* parse(
           type: payload.type === 'user_message' ? 'user' : 'assistant',
           role: payload.type === 'user_message' ? 'user' : 'assistant',
           text, contentType: isReasoning ? 'thinking' : 'text', timestamp: ts,
+          inherited: inheritedEvent,
         });
         return;
       }
@@ -3803,13 +3865,14 @@ export function* parse(
     }
     if (obj.type !== 'response_item') return;
     const payload = obj.payload || {};
+    const inherited = agentId !== null && obj.metadata?.inherited_user_message === true;
     if (payload.type === 'reasoning') {
       const text = stagedReasoning !== undefined ? stagedReasoning.text : codexReasoningText(payload);
       if (text !== null) {
         const key = stagedReasoning !== undefined && stagedReasoning.digest !== null
           ? stagedReasoning.digest
           : visibleMessageDigest('thinking', text);
-        if (!eventMessageKeys.has(key)) {
+        if (inherited || !eventMessageKeys.has(key)) {
           yield* insertMessage({
             lineNumForTokens: currentLine,
             uuid: lineUuid(currentLine),
@@ -3818,10 +3881,11 @@ export function* parse(
             text,
             contentType: 'thinking',
             timestamp: ts,
+            inherited,
           });
-          bloomAdd(responseMessageBloom, key);
+          if (!inherited) bloomAdd(responseMessageBloom, key);
         }
-      } else if (snapshotSilentReasoningLines?.has(currentLine)) {
+      } else if (!inherited && snapshotSilentReasoningLines?.has(currentLine)) {
         yield* insertMessage({
           lineNumForTokens: currentLine,
           uuid: lineUuid(currentLine),
@@ -3832,7 +3896,7 @@ export function* parse(
           timestamp: ts,
         });
         pendingSilentReasoning = null;
-      } else {
+      } else if (!inherited) {
         sawTurnAborted = false;
         if (stepTextAnchor === null && stepFallbackAnchor === null && pendingSilentReasoning === null) {
           pendingSilentReasoning = { line: currentLine, timestamp: ts };
@@ -3840,11 +3904,27 @@ export function* parse(
       }
       return;
     }
+    if (payload.type === 'agent_message') {
+      const text = codexMessagePayloadText(payload);
+      yield* insertMessage({
+        lineNumForTokens: currentLine,
+        uuid: lineUuid(currentLine),
+        type: 'user',
+        role: 'user',
+        text,
+        contentType: text === null ? 'unknown' : 'text',
+        timestamp: ts,
+        isMeta: 1,
+        explicitHarnessKind: codexAgentMessageHarnessKind(text),
+        inherited,
+      });
+      return;
+    }
     if (isProjectedResponseMessage(payload)) {
       const text = codexMessagePayloadText(payload);
       const role = payload.role || 'assistant';
       const key = text === null ? null : visibleMessageDigest(role, text);
-      if (text !== null && key !== null && !eventMessageKeys.has(key)) {
+      if (text !== null && key !== null && (inherited || !eventMessageKeys.has(key))) {
         // Codex records each prompt the person typed as a `user_message` event
         // with a user-role response item beside it. In a thread that has such
         // events, a user-role item without one was put there by Codex itself
@@ -3857,17 +3937,19 @@ export function* parse(
         const promptKey = promptText === null ? null : visibleMessageDigest('user', promptText);
         const possibleHumanPrompt = promptKey !== null && (eventMessageKeys.has(promptKey)
           || (fast && bloomMightContain(priorEventBloom, promptKey)));
-        const injected = role === 'user' && userMessageEvents && !possibleHumanPrompt;
-        yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: role === 'user' ? 'user' : 'assistant', role, text, contentType: 'text', timestamp: ts, isMeta: injected ? 1 : 0 });
-        bloomAdd(responseMessageBloom, key);
-        if (promptText !== null && promptText !== text) {
-          bloomAdd(responseMessageBloom, visibleMessageDigest('user-prompt', promptText));
+        const injected = !inherited && role === 'user' && userMessageEvents && !possibleHumanPrompt;
+        yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: role === 'user' ? 'user' : 'assistant', role, text, contentType: 'text', timestamp: ts, isMeta: injected ? 1 : 0, inherited });
+        if (!inherited) {
+          bloomAdd(responseMessageBloom, key);
+          if (promptText !== null && promptText !== text) {
+            bloomAdd(responseMessageBloom, visibleMessageDigest('user-prompt', promptText));
+          }
         }
       }
       return;
     }
     if (CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
-      const rec = yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
+      const rec = yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts, inherited });
       const uuid = rec.uuid;
       const name = payload.name || payload.tool || payload.type.replace(/_call$/, '');
       const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
@@ -3993,7 +4075,10 @@ export function* parse(
     yield {
       kind: 'subagent', agent_id: agentId, session_id: sessionId,
       agent_type: codexAgentRole(meta), description: codexAgentNickname(meta),
-      duration_ms: started && ended ? ended - started : null, total_tokens: tokenTotal || null,
+      duration_ms: started !== null && ended !== null && Number.isFinite(started) && Number.isFinite(ended)
+        ? Math.max(0, ended - started)
+        : null,
+      total_tokens: tokenTotal || null,
     };
   } else {
     if (metrics) metrics.emittedRecords++;
@@ -4064,6 +4149,7 @@ export function* parse(
         lastMessageUuid: sm.lastMessageUuid,
         lastTextAssistant,
         tokenStepV1: true,
+        forkedSubagentV1: true,
         stepTextAnchor,
         stepFallbackAnchor,
         activeTokenAnchor,
@@ -4335,7 +4421,7 @@ function rawCodex(
       const payload = obj?.payload ?? {};
       if (obj?.type === 'event_msg') {
         messageText = codexEventText(payload);
-      } else if (obj?.type === 'response_item' && payload.type === 'message' && Array.isArray(payload.content)) {
+      } else if (obj?.type === 'response_item' && (payload.type === 'message' || payload.type === 'agent_message') && Array.isArray(payload.content)) {
         messageText = codexMessagePayloadText(payload);
       } else if (obj?.type === 'response_item' && payload.type === 'reasoning') {
         messageText = codexReasoningText(payload);

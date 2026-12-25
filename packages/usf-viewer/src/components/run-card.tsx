@@ -152,7 +152,8 @@ export function RunCard({ part, call, run, nested }: { part: ToolPart; call?: Us
   const runs = call?.runs ?? [];
   const only = call ? (runs.length === 1 ? runs[0] : undefined) : run;
   const args: RunArgs = !call ? (part.args as RunArgs) : only ? runArgs(only) : { name: summarizeToolCall(call) };
-  const task = call ? runTask(call) : args.description;
+  const rawTask = call ? runTask(call) : args.description;
+  const task = rawTask?.trim() === args.name.trim() ? undefined : rawTask;
   const result = resultText(part);
   const failed = part.isError === true || args.status === 'failed' || args.status === 'error';
   const told = runSummary(only, result, task);

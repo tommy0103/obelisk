@@ -1549,3 +1549,543 @@ test('codex parse() isolates step anchors across turn_context, turn_aborted, and
   assert.equal(upgradedThinking.cached_tokens, 33);
   assert.equal(upgradedThinking.reasoning_tokens, 9);
 });
+
+test('codex parse() hides inherited parent history in forked subagents, ignores foreign session_meta for duration, parses response_item:agent_message, and backfills v6->v7', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { readFileSync } = await import('node:fs');
+  const { persist } = await import('../packages/core/src/persist.ts');
+  const { assembleSessionDetail } = await import('../packages/core/src/session-detail.ts');
+  const { assembleUsf, publishedUsf } = await import('../packages/core/src/usf.ts');
+  const { createProviderRegistry } = await import('../packages/core/src/providers/registry.ts');
+  const { createProviderIndexPlan, indexProviderPlanStrict, writeProviderIndexMarkers } = await import('../packages/core/src/provider-indexing.ts');
+  const { createQueryApi } = await import('../packages/core/src/query.ts');
+  const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
+
+  const root = makeTempDir('obelisk-codex-forked-subagent-');
+  const sessionsDir = join(root, 'sessions', '2026', '06', '21');
+  mkdirSync(sessionsDir, { recursive: true });
+  const parentId = '019f0000-0000-7000-8000-000000000001';
+  const childId = '019f0000-0000-7000-8000-000000000002';
+  const parentPath = join(sessionsDir, `rollout-2026-06-20T08-45-00-${parentId}.jsonl`);
+  const childPath = join(sessionsDir, `rollout-2026-06-21T02-15-43-${childId}.jsonl`);
+
+  const parentLines = [
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-20T08:45:00.000Z',
+      payload: { id: parentId, timestamp: '2026-06-20T08:45:00.000Z', cwd: '/parent-cwd', cli_version: '0.179.0', git: { branch: 'parent-branch' } },
+    },
+    { type: 'turn_context', timestamp: '2026-06-20T08:45:01.000Z', payload: { cwd: '/parent-cwd', model: 'gpt-6.3-astra' } },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-20T08:45:02.000Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Parent original question' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-20T08:45:10.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Parent previous answer' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:19:47.000Z',
+      payload: {
+        type: 'agent_message',
+        id: 'amsg_root_msg',
+        author: '/root/family',
+        recipient: '/root',
+        content: [
+          { type: 'input_text', text: 'Message Type: MESSAGE\nTask name: /root\nSender: /root/family\nPayload:\n' },
+          { type: 'encrypted_content', data: 'cipher_root_msg' },
+        ],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:19:48.000Z',
+      payload: {
+        type: 'agent_message',
+        id: 'amsg_root_final',
+        author: '/root/family',
+        recipient: '/root',
+        content: [
+          { type: 'input_text', text: 'Message Type: FINAL_ANSWER\nTask name: /root/family\nSender: /root/family\nPayload:\nChild summary back to root.' },
+        ],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:20:00.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Parent final answer.' }] },
+    },
+  ];
+
+  const childLines = [
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-21T02:15:43.000Z',
+      payload: {
+        id: childId,
+        timestamp: '2026-06-21T02:15:43.000Z',
+        cwd: '/child-cwd',
+        cli_version: '0.179.0',
+        git: { branch: 'child-branch' },
+        forked_from_id: parentId,
+        agent_nickname: 'Galileo',
+        source: {
+          subagent: {
+            thread_spawn: {
+              parent_thread_id: parentId,
+              depth: 1,
+              agent_path: '/root/family',
+              agent_nickname: 'Galileo',
+              agent_role: null,
+            },
+          },
+        },
+      },
+    },
+    // Copied parent session_meta that previously rewound sm.started_at by 17h 30m.
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-21T02:15:43.001Z',
+      payload: {
+        id: parentId,
+        timestamp: '2026-06-20T08:45:00.000Z',
+        cwd: '/parent-cwd',
+        cli_version: '0.179.0',
+        git: { branch: 'parent-branch' },
+      },
+    },
+    { type: 'turn_context', timestamp: '2026-06-21T02:15:43.002Z', payload: { cwd: '/parent-cwd', model: 'gpt-6.3-astra' } },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:15:43.003Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Parent original question' }] },
+      metadata: { inherited_user_message: true },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:15:43.004Z',
+      payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Inherited parent thought' }], encrypted_content: 'cipher_inh_1' },
+      metadata: { inherited_user_message: true },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:15:43.005Z',
+      payload: { type: 'reasoning', summary: [], encrypted_content: 'cipher_inh_silent' },
+      metadata: { inherited_user_message: true },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:15:43.006Z',
+      payload: { type: 'custom_tool_call', call_id: 'call_inh_1', name: 'exec', input: 'ls' },
+      metadata: { inherited_user_message: true },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:15:43.007Z',
+      payload: { type: 'custom_tool_call_output', call_id: 'call_inh_1', output: 'ok' },
+      metadata: { inherited_user_message: true },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:15:43.008Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Parent previous answer' }] },
+      metadata: { inherited_user_message: true },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:15:43.009Z',
+      payload: {
+        type: 'agent_message',
+        author: '/root/earlier',
+        recipient: '/root',
+        content: [{ type: 'input_text', text: 'Message Type: FINAL_ANSWER\nTask name: /root/earlier\nSender: /root/earlier\nPayload:\nEarlier child answer.' }],
+      },
+      metadata: { inherited_user_message: true },
+    },
+    { type: 'event_msg', timestamp: '2026-06-21T02:15:43.010Z', payload: { type: 'turn_aborted' } },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:15:43.011Z',
+      payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'You are now a newly spawned child agent. The preceding conversation is inherited parent context.' }] },
+    },
+    { type: 'turn_context', timestamp: '2026-06-21T02:15:45.000Z', payload: { cwd: '/child-cwd', model: 'gpt-6.3-astra' } },
+    // Child own Turn 1
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:15:45.100Z',
+      payload: {
+        type: 'agent_message',
+        id: 'amsg_child_t1',
+        author: '/root',
+        recipient: '/root/family',
+        content: [
+          { type: 'input_text', text: 'Message Type: NEW_TASK\nTask name: /root/family\nSender: /root\nPayload:\n' },
+          { type: 'encrypted_content', data: 'cipher_t1' },
+        ],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:16:00.000Z',
+      payload: { type: 'custom_tool_call', call_id: 'call_own_1', name: 'exec', input: 'python3 check.py' },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:16:01.000Z',
+      payload: { type: 'custom_tool_call_output', call_id: 'call_own_1', output: 't1 ok' },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:17:00.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Child turn 1 answer.' }] },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2026-06-21T02:17:00.100Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 120, reasoning_output_tokens: 40 },
+          total_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 120, reasoning_output_tokens: 40 },
+        },
+      },
+    },
+    // Child own Turn 2 (with mid-turn MESSAGE)
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:18:00.000Z',
+      payload: {
+        type: 'agent_message',
+        id: 'amsg_child_t2',
+        author: '/root',
+        recipient: '/root/family',
+        content: [
+          { type: 'input_text', text: 'Message Type: NEW_TASK\nTask name: /root/family\nSender: /root\nPayload:\n' },
+          { type: 'encrypted_content', data: 'cipher_t2' },
+        ],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:18:10.000Z',
+      payload: { type: 'custom_tool_call', call_id: 'call_own_2a', name: 'exec', input: 'echo a' },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:18:11.000Z',
+      payload: { type: 'custom_tool_call_output', call_id: 'call_own_2a', output: 'a' },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:18:20.000Z',
+      payload: {
+        type: 'agent_message',
+        id: 'amsg_child_mid',
+        author: '/root',
+        recipient: '/root/family',
+        content: [
+          { type: 'input_text', text: 'Message Type: MESSAGE\nTask name: /root/family\nSender: /root\nPayload:\n' },
+          { type: 'encrypted_content', data: 'cipher_mid' },
+        ],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:18:30.000Z',
+      payload: { type: 'custom_tool_call', call_id: 'call_own_2b', name: 'exec', input: 'echo b' },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:18:31.000Z',
+      payload: { type: 'custom_tool_call_output', call_id: 'call_own_2b', output: 'b' },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-21T02:19:46.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Child turn 2 answer.' }] },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2026-06-21T02:19:46.000Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: { input_tokens: 1500, cached_input_tokens: 1200, output_tokens: 200, reasoning_output_tokens: 60 },
+          total_token_usage: { input_tokens: 2500, cached_input_tokens: 2000, output_tokens: 320, reasoning_output_tokens: 100 },
+        },
+      },
+    },
+  ];
+
+  writeFileSync(parentPath, parentLines.map(l => JSON.stringify(l)).join('\n') + '\n');
+  writeFileSync(childPath, childLines.map(l => JSON.stringify(l)).join('\n') + '\n');
+
+  const provider = createCodexProvider({ rootDir: root });
+  const units = provider.discover({ lastCursor: () => null });
+  const allRecords = units.flatMap(u => drain(provider.parse(u, null)).values);
+  assertHarnessConformance(allRecords);
+
+  // 1. Forked child duration excludes Line 2 parent session_meta (4m 3s = 243,000ms, not 17h 34m).
+  const subRec = allRecords.find(r => r.kind === 'subagent' && r.agent_id === `codex:${childId}`);
+  assert.equal(subRec?.duration_ms, 243_000, 'forked subagent duration must start at child spawn time, not copied parent session_meta');
+  assert.equal(subRec?.total_tokens, 2820);
+
+  // 2. Inherited child records are preserved with visibility='hidden'; child's own records stay visible.
+  const childMsgs = allRecords.filter(r => r.kind === 'message' && r.agent_id === `codex:${childId}`);
+  const hiddenChild = childMsgs.filter(m => m.visibility === 'hidden');
+  const visibleChild = childMsgs.filter(m => m.visibility === 'visible');
+  assert.deepEqual(
+    hiddenChild.map(m => [m.role, m.content_type, m.harness_kind, m.text?.slice(0, 24) ?? null]),
+    [
+      ['user', 'text', null, 'Parent original question'],
+      ['assistant', 'thinking', null, 'Inherited parent thought'],
+      ['assistant', 'tool_use', null, null],
+      ['assistant', 'text', null, 'Parent previous answer'],
+      ['user', 'text', 'result', 'Message Type: FINAL_ANSW'],
+    ],
+  );
+  assert.deepEqual(
+    visibleChild.map(m => [m.role, m.content_type, m.harness_kind, m.is_meta, m.text?.slice(0, 24) ?? null]),
+    [
+      ['user', 'text', 'task', 1, 'Message Type: NEW_TASK\nT'],
+      ['assistant', 'tool_use', null, 0, null],
+      ['assistant', 'text', null, 0, 'Child turn 1 answer.'],
+      ['user', 'text', 'task', 1, 'Message Type: NEW_TASK\nT'],
+      ['assistant', 'tool_use', null, 0, null],
+      ['user', 'text', 'notification', 1, 'Message Type: MESSAGE\nTa'],
+      ['assistant', 'tool_use', null, 0, null],
+      ['assistant', 'text', null, 0, 'Child turn 2 answer.'],
+    ],
+  );
+  // Root agent_message records carry result/notification harness_kind and is_meta=1.
+  const rootAgentMsgs = allRecords.filter(r => r.kind === 'message' && r.agent_id === null && r.harness_kind !== null);
+  assert.deepEqual(
+    rootAgentMsgs.map(m => [m.harness_kind, m.is_meta, m.visibility, m.text?.slice(0, 26)]),
+    [
+      ['notification', 1, 'visible', 'Message Type: MESSAGE\nTask'],
+      ['result', 1, 'visible', 'Message Type: FINAL_ANSWER'],
+    ],
+  );
+
+  // 3. Local USF retains inherited items as state='hidden' (Raw Records lossless); publishedUsf strips them.
+  const [{ session: localUsf }] = assembleUsf(allRecords).sessions;
+  const findChildRun = (s) => s.turns.flatMap(t => t.items).find(it => it.type === 'run' && it.run.kind === 'agent' && it.run.id === `codex:${childId}`)?.run;
+  const localRun = findChildRun(localUsf);
+  assert.equal(localRun.items.filter(it => it.state === 'hidden').length, 5, 'local USF preserves all 5 inherited items as hidden');
+  const pubUsf = publishedUsf(localUsf);
+  const pubRun = findChildRun(pubUsf);
+  assert.equal(pubRun.items.some(it => it.state), false, 'published USF strips inherited hidden items');
+  assert.deepEqual(
+    pubRun.items.map(it => (it.type === 'system' ? `sys:${it.kind}` : it.type)),
+    ['sys:task', 'assistant', 'assistant', 'sys:task', 'assistant', 'sys:event', 'assistant', 'assistant'],
+  );
+
+  // 4. Persistence, raw() messageText for agent_message, default search exclusion, and ADR-0007 parity.
+  const dbFull = new DatabaseSync(':memory:');
+  dbFull.exec(schema);
+  for (const u of units) {
+    const cur = persist(dbFull, u, provider.parse(u, null));
+    dbFull.prepare('INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, 0, 0, ?)').run(u.key, cur);
+  }
+  const queryApi = createQueryApi(dbFull, { providerRegistry: createProviderRegistry([provider]) });
+  const parentHits = queryApi.search('Parent previous answer');
+  assert.equal(parentHits.length, 1, 'inherited hidden copy in subagent must not duplicate search hits');
+  assert.equal(parentHits[0].message.uuid, `codex:${parentId}:000004`);
+  const newTaskMsg = visibleChild[0];
+  const childCursor = dbFull.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(childPath).cursor;
+  const rawAgentMsg = provider.raw({
+    messageUuid: newTaskMsg.uuid,
+    agentId: `codex:${childId}`,
+    session: { id: `codex:${parentId}`, jsonl_path: parentPath },
+    cursor: childCursor,
+    cursorForPath: p => dbFull.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(p)?.cursor ?? null,
+  });
+  assert.match(rawAgentMsg?.messageText ?? '', /^Message Type: NEW_TASK/);
+
+  const parentUnit = units.find(u => u.key === parentPath);
+  const directParent = drain(provider.parse(parentUnit, null)).values;
+  const dbParentOnly = new DatabaseSync(':memory:');
+  dbParentOnly.exec(schema);
+  persist(dbParentOnly, parentUnit, provider.parse(parentUnit, null));
+  assert.deepEqual(
+    assembleSessionDetail(directParent),
+    assembleSessionDetail({
+      session: dbParentOnly.prepare('SELECT * FROM sessions WHERE id = ?').get(`codex:${parentId}`),
+      messages: dbParentOnly.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
+      toolCalls: dbParentOnly.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
+      toolResults: dbParentOnly.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
+      subagents: [],
+      workflows: [],
+      summaries: [],
+    }),
+  );
+
+  // 5. Line-by-line incremental append equivalence on the forked child rollout (fast === full).
+  const incPath = join(makeTempDir('obelisk-codex-forked-inc-'), `rollout-${childId}.jsonl`);
+  writeFileSync(incPath, '');
+  const dbInc = new DatabaseSync(':memory:');
+  dbInc.exec(schema);
+  let incCursor = null;
+  const incUnit = { key: incPath, sessionId: `codex:${parentId}`, isSubagent: true, agentId: `codex:${childId}` };
+  for (let i = 0; i < childLines.length; i++) {
+    appendFileSync(incPath, JSON.stringify(childLines[i]) + '\n');
+    incCursor = persist(dbInc, incUnit, parse(incUnit, incCursor));
+  }
+  const dbChildFull = new DatabaseSync(':memory:');
+  dbChildFull.exec(schema);
+  persist(dbChildFull, incUnit, parse(incUnit, null));
+  assert.deepEqual(
+    dbInc.prepare('SELECT uuid, role, content_type, visibility, is_meta, harness_kind, text, input_tokens, output_tokens FROM messages ORDER BY uuid').all(),
+    dbChildFull.prepare('SELECT uuid, role, content_type, visibility, is_meta, harness_kind, text, input_tokens, output_tokens FROM messages ORDER BY uuid').all(),
+    'incremental parse() must match full snapshot across inherited prefix and post-boundary agent_message turns',
+  );
+  assert.equal(dbInc.prepare('SELECT duration_ms FROM subagents WHERE agent_id = ?').get(`codex:${childId}`).duration_ms, 243_000);
+
+  // 6. Backfill from literal __codex_canonical_transcript_v6__ repairs stale visibility, duration_ms, and missing agent_message rows without dropping parent_tool_use_id.
+  const dbOld = new DatabaseSync(':memory:');
+  dbOld.exec(schema);
+  const registry = createProviderRegistry([provider]);
+  for (const u of units) {
+    const cur = persist(dbOld, u, provider.parse(u, null));
+    dbOld.prepare('INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, 0, 0, ?)').run(u.key, cur);
+  }
+  dbOld.prepare('UPDATE messages SET visibility = ? WHERE agent_id = ?').run('visible', `codex:${childId}`);
+  dbOld.prepare("DELETE FROM messages WHERE harness_kind IN ('task', 'notification', 'result')").run();
+  dbOld.prepare('UPDATE subagents SET duration_ms = 63279061, parent_tool_use_id = ? WHERE agent_id = ?').run('call_keep_parent_link', `codex:${childId}`);
+  dbOld.prepare("INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__codex_canonical_transcript_v6__', 0, 0)").run();
+
+  const plan = createProviderIndexPlan(dbOld, registry);
+  assert.ok(plan.items.length > 0, 'v7 marker schedules unchanged v6 rollouts for backfill');
+  const planRes = indexProviderPlanStrict({ db: dbOld, plan });
+  writeProviderIndexMarkers(dbOld, plan, planRes);
+
+  assert.deepEqual(
+    dbOld.prepare('SELECT uuid, visibility, is_meta, harness_kind FROM messages ORDER BY uuid').all(),
+    dbFull.prepare('SELECT uuid, visibility, is_meta, harness_kind FROM messages ORDER BY uuid').all(),
+  );
+  const repairedSub = dbOld.prepare('SELECT duration_ms, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(`codex:${childId}`);
+  assert.equal(repairedSub.duration_ms, 243_000);
+  assert.equal(repairedSub.parent_tool_use_id, 'call_keep_parent_link', 'backfill replay must not drop persisted parent_tool_use_id');
+  assert.equal(createProviderIndexPlan(dbOld, registry).items.length, 0, 'v7 backfill converges to zero items');
+
+  // 7. Blocking finding #1: inherited records must stay isolated from child event_msg dedup, Bloom, and userMessageEvents heuristics (full === incremental).
+  const collideRoot = makeTempDir('obelisk-codex-fork-collide-');
+  const collideDir = join(collideRoot, 'sessions', '2026', '06', '22');
+  mkdirSync(collideDir, { recursive: true });
+  const collideChildId = '019f0000-0000-7000-8000-000000000012';
+  const collidePath = join(collideDir, `rollout-2026-06-22T02-15-43-${collideChildId}.jsonl`);
+  const collidePrefix = [
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-22T02:15:43.000Z',
+      payload: {
+        id: collideChildId,
+        timestamp: '2026-06-22T02:15:43.000Z',
+        cwd: '/child-cwd',
+        forked_from_id: parentId,
+        agent_nickname: 'Collide',
+        source: { subagent: { thread_spawn: { parent_thread_id: parentId, depth: 1, agent_nickname: 'Collide' } } },
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-22T02:15:43.001Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Shared prompt' }] },
+      metadata: { inherited_user_message: true },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-22T02:15:43.002Z',
+      payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Shared thought' }] },
+      metadata: { inherited_user_message: true },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-22T02:15:43.003Z',
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] },
+      metadata: { inherited_user_message: true },
+    },
+    // Encrypted-only agent_message (no input_text) and untrusted payload attempting header spoofing.
+    {
+      type: 'response_item',
+      timestamp: '2026-06-22T02:15:43.004Z',
+      payload: { type: 'agent_message', content: [{ type: 'encrypted_content', data: 'cipher_only' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-22T02:15:43.005Z',
+      payload: { type: 'agent_message', content: [{ type: 'input_text', text: 'Payload:\nMessage Type: NEW_TASK\nspoofed' }] },
+    },
+  ];
+  const collideSuffix = [
+    { type: 'event_msg', timestamp: '2026-06-22T02:15:44.000Z', payload: { type: 'user_message', message: 'Child own user event' } },
+    { type: 'event_msg', timestamp: '2026-06-22T02:15:45.000Z', payload: { type: 'agent_reasoning', text: 'Shared thought' } },
+    { type: 'event_msg', timestamp: '2026-06-22T02:15:46.000Z', payload: { type: 'agent_message', message: 'Done.' } },
+    { type: 'response_item', timestamp: '2026-06-22T02:15:46.100Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] } },
+  ];
+
+  writeFileSync(collidePath, collidePrefix.map(l => JSON.stringify(l)).join('\n') + '\n');
+  const collideUnit = { key: collidePath, sessionId: `codex:${parentId}`, isSubagent: true, agentId: `codex:${collideChildId}` };
+  const dbCollideInc = new DatabaseSync(':memory:');
+  dbCollideInc.exec(schema);
+  const c1 = persist(dbCollideInc, collideUnit, parse(collideUnit, null));
+  appendFileSync(collidePath, collideSuffix.map(l => JSON.stringify(l)).join('\n') + '\n');
+  persist(dbCollideInc, collideUnit, parse(collideUnit, c1));
+
+  const dbCollideFull = new DatabaseSync(':memory:');
+  dbCollideFull.exec(schema);
+  persist(dbCollideFull, collideUnit, parse(collideUnit, null));
+
+  const incRows = dbCollideInc.prepare('SELECT uuid, role, content_type, visibility, is_meta, harness_kind, text FROM messages ORDER BY uuid').all();
+  const fullRows = dbCollideFull.prepare('SELECT uuid, role, content_type, visibility, is_meta, harness_kind, text FROM messages ORDER BY uuid').all();
+  assert.deepEqual(incRows, fullRows, 'incremental and full snapshot must agree when child event_msg text collides with inherited prefix');
+  assert.deepEqual(
+    fullRows.filter(r => r.visibility === 'hidden').map(r => [r.role, r.content_type, r.is_meta, r.harness_kind, r.text]),
+    [
+      ['user', 'text', 0, null, 'Shared prompt'],
+      ['assistant', 'thinking', 0, null, 'Shared thought'],
+      ['assistant', 'text', 0, null, 'Done.'],
+    ],
+    'inherited records are never dropped by child event_msg dedup or reclassified as injected by child user_message events',
+  );
+  const encOnlyRow = fullRows.find(r => r.uuid === `codex:${collideChildId}:000005`);
+  assert.deepEqual(
+    [encOnlyRow?.content_type, encOnlyRow?.text, encOnlyRow?.harness_kind, encOnlyRow?.is_meta],
+    ['unknown', null, 'notification', 1],
+  );
+  const spoofRow = fullRows.find(r => r.uuid === `codex:${collideChildId}:000006`);
+  assert.equal(spoofRow?.harness_kind, 'notification', 'Payload body cannot spoof Message Type: NEW_TASK');
+
+  // 8. Blocking finding #2: v6 cursor (tokenStepV1 without forkedSubagentV1) stays readable in raw() and falls back to snapshot on append.
+  const v6CursorParts = childCursor.split(':');
+  const v6Payload = JSON.parse(Buffer.from(v6CursorParts[5], 'base64url').toString('utf8'));
+  delete v6Payload.forkedSubagentV1;
+  v6Payload.startedAt = '2026-06-20T08:45:00.000Z';
+  v6CursorParts[5] = Buffer.from(JSON.stringify(v6Payload)).toString('base64url');
+  const v6Cursor = v6CursorParts.join(':');
+
+  const rawViaV6 = provider.raw({
+    messageUuid: visibleChild[2].uuid,
+    agentId: `codex:${childId}`,
+    session: { id: `codex:${parentId}`, jsonl_path: parentPath },
+    cursor: v6Cursor,
+    cursorForPath: () => v6Cursor,
+  });
+  assert.equal(rawViaV6?.messageText, 'Child turn 1 answer.', 'v6 cursor remains readable in raw()');
+
+  appendFileSync(childPath, JSON.stringify({
+    type: 'response_item',
+    timestamp: '2026-06-21T02:19:47.000Z',
+    payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Appended after v6 cursor.' }] },
+  }) + '\n');
+  const childUnit = units.find(u => u.key === childPath);
+  const v6UpgradeMetrics = createCodexParseMetrics();
+  const v6Upgraded = drain(parse(childUnit, v6Cursor, v6UpgradeMetrics));
+  assert.equal(v6UpgradeMetrics.plan, 'snapshot', 'v6 cursor without forkedSubagentV1 must fall back to full snapshot on append');
+  assert.equal(cursorState(v6Upgraded.ret).forkedSubagentV1, true, 'upgraded v7 cursor carries forkedSubagentV1: true');
+  const upgradedSub = v6Upgraded.values.find(r => r.kind === 'subagent');
+  assert.equal(upgradedSub?.duration_ms, 244_000, 'upgraded snapshot repairs poisoned v6 startedAt instead of preserving 17h duration');
+});

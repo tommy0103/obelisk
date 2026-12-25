@@ -208,11 +208,12 @@ export function runArgs(run: UsfRun, extra: { phaseStart?: boolean } = {}): RunA
     ...(run.duration_ms !== undefined ? { durationMs: run.duration_ms } : {}),
   };
   if (run.kind === 'workflow') return { name: run.name || 'Workflow', agents: run.agents.length, ...base };
+  const name = run.name || run.label || run.description || 'Subagent';
   return {
-    name: run.name || run.label || run.description || 'Subagent',
+    name,
     ...(run.model ? { model: run.model } : {}),
     ...(run.tool_calls !== undefined ? { toolCalls: run.tool_calls } : {}),
-    ...(run.description ? { description: run.description } : {}),
+    ...(run.description && run.description !== name ? { description: run.description } : {}),
     ...(run.phase ? { phase: run.phase } : {}),
     ...base,
     ...(extra.phaseStart ? { phaseStart: true } : {}),
@@ -226,7 +227,7 @@ function toThread(likes: readonly ThreadMessageLike[], prefix: string): ThreadMe
 /** A run's items as the nested thread of the part that carries it. */
 function nestedThread(items: readonly UsfItem[], mode: ViewMode, turn: TurnMeta, prefix: string): ThreadMessage[] {
   const nestedTurn = (): TurnMeta => ({ index: turn.index, isStart: false });
-  return toThread(projectItems(items, mode, nestedTurn, undefined, prefix), prefix);
+  return toThread(projectItems(items, mode, nestedTurn, undefined, prefix, true), prefix);
 }
 
 function agentPart(agent: UsfAgentRun, mode: ViewMode, turn: TurnMeta, phaseStart: boolean): LikePart {
@@ -400,8 +401,13 @@ function projectItems(
   turn: TurnFactory,
   durationMs: number | undefined,
   prefix: string,
+  nested = false,
 ): ThreadMessageLike[] {
-  const items = mode === 'reader' ? all.filter((it) => !it.state && it.type !== 'system') : all;
+  // In a nested subagent thread, keep active `task` system items only as turn boundaries
+  // so Reader mode never merges separate subagent turns into one process fold.
+  const items = mode === 'reader'
+    ? all.filter((it) => !it.state && (it.type !== 'system' || (nested && it.kind === 'task')))
+    : all;
   const out: ThreadMessageLike[] = [];
   let durationPending = durationMs;
   const usedIds = new Set<string>();
@@ -414,6 +420,7 @@ function projectItems(
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
+    if (mode === 'reader' && item.type === 'system') continue;
     if (item.type === 'user') {
       // A message the harness wrote on its own says nothing the person did.
       if (mode === 'reader' && isHarnessOnlyUser(item)) continue;
@@ -448,7 +455,7 @@ export function toThreadMessages(session: UsfSession, mode: ViewMode): ThreadMes
       first = false;
       return m;
     };
-    out.push(...projectItems(turn.items, mode, meta, turn.duration_ms, `t${i + 1}`));
+    out.push(...projectItems(turn.items, mode, meta, turn.duration_ms, `t${i + 1}`, session.started_by === 'agent'));
   });
   return out;
 }
