@@ -139,6 +139,7 @@ interface ActivePoolTask {
   readonly onMutation?: AttuneMutationHandler;
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
+  scriptStarted: boolean;
   lastStepAt: number;
   inStep: boolean;
   totalTimer: NodeJS.Timeout | null;
@@ -499,18 +500,21 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     if (!task || task.id !== frame.id || task.settled) return;
 
     if (frame.kind === 'step_start') {
+      task.scriptStarted = true;
       task.inStep = true;
       task.lastStepAt = Date.now();
       return;
     }
 
     if (frame.kind === 'step_end') {
+      task.scriptStarted = true;
       task.inStep = false;
       task.lastStepAt = Date.now();
       return;
     }
 
     if (frame.kind === 'attune_op') {
+      task.scriptStarted = true;
       task.inStep = true;
       task.lastStepAt = Date.now();
       void (async () => {
@@ -677,6 +681,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     }
     worker.busy = true;
     worker.activeTask = task;
+    task.scriptStarted = false;
     task.lastStepAt = Date.now();
     task.inStep = false;
 
@@ -692,7 +697,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
 
     const pollInterval = Math.max(50, Math.min(500, Math.floor(stepTimeoutMs / 4)));
     task.watchdogTimer = setInterval(() => {
-      if (Date.now() - task.lastStepAt > stepTimeoutMs) {
+      if (task.scriptStarted && Date.now() - task.lastStepAt > stepTimeoutMs) {
         destroyWorker(
           worker,
           new QueryExecutionError(
@@ -758,6 +763,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
         ...(onMutation ? { onMutation } : {}),
         resolve,
         reject,
+        scriptStarted: false,
         lastStepAt: Date.now(),
         inStep: false,
         totalTimer: null,

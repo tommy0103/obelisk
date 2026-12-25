@@ -34,12 +34,14 @@ export interface ScriptRunner {
     readonly script: string;
     readonly stepTimeoutMs: number;
     readonly totalTimeoutMs: number;
+    readonly onScriptStart?: () => void;
   }): Promise<string>;
   runScript(params: {
     readonly api: Record<string, unknown>;
     readonly script: string;
     readonly stepTimeoutMs: number;
     readonly totalTimeoutMs: number;
+    readonly onScriptStart?: () => void;
   }): Promise<unknown>;
 }
 
@@ -212,12 +214,12 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
 
       let resultJson: string;
       try {
-        writeStdoutFrame({ id: job.id, kind: 'step_end' });
         resultJson = await activeRunner.runScriptJson({
           api: instrumentedApi,
           script: job.script,
           stepTimeoutMs: job.stepTimeoutMs,
           totalTimeoutMs: job.totalTimeoutMs,
+          onScriptStart: () => writeStdoutFrame({ id: job.id, kind: 'step_end' }),
         });
       } catch (err) {
         enrichQueryTypoHint(job.script, err);
@@ -258,12 +260,12 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
         forget: (input: unknown) => callHostAttune('forget', input),
       };
 
-      writeStdoutFrame({ id: job.id, kind: 'step_end' });
       const resultJson = await activeRunner.runScriptJson({
         api: attuneApi,
         script: job.script,
         stepTimeoutMs: job.stepTimeoutMs,
         totalTimeoutMs: job.totalTimeoutMs,
+        onScriptStart: () => writeStdoutFrame({ id: job.id, kind: 'step_end' }),
       });
 
       writeStdoutFrame({ id: job.id, kind: 'result', resultJson });

@@ -780,6 +780,7 @@ export function createQuickJsWasmScriptRunner(
     script,
     stepTimeoutMs,
     totalTimeoutMs,
+    onScriptStart,
   }) => {
     const effectiveStepMs = Math.max(20, stepTimeoutMs);
     const effectiveTotalMs = Math.max(effectiveStepMs, totalTimeoutMs);
@@ -973,6 +974,7 @@ export function createQuickJsWasmScriptRunner(
       fireTimerHandle = ctx.getProp(preludeObjHandle, 'fireTimer');
       serializeFnHandle = ctx.getProp(preludeObjHandle, 'serializeResult');
 
+      onScriptStart?.();
       jsStepDeadline = Date.now() + effectiveStepMs;
       const wrappedScript = `(async () => {\n${script}\n})()`;
       const evalRes = ctx.evalCode(wrappedScript, 'query.js');
