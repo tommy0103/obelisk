@@ -98,10 +98,13 @@ export interface QueryPoolOptions {
   readonly stepTimeoutMs?: number;
   readonly totalTimeoutMs?: number;
   readonly idleReapMs?: number;
+  readonly minIdleWorkers?: number;
+  readonly prewarm?: boolean;
 }
 
 export interface QueryPool {
   readonly concurrency: number;
+  workerPids(): readonly number[];
   runQuery(params: {
     readonly script: string;
     readonly cwd?: string;
@@ -425,7 +428,8 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     stepTimeoutMs,
     options.totalTimeoutMs ?? DEFAULT_QUERY_TOTAL_TIMEOUT_SEC * 1000,
   );
-  const idleReapMs = Math.max(1000, options.idleReapMs ?? DEFAULT_QUERY_IDLE_REAP_MS);
+  const idleReapMs = Math.max(50, options.idleReapMs ?? DEFAULT_QUERY_IDLE_REAP_MS);
+  const minIdleWorkers = Math.min(concurrency, Math.max(0, Math.trunc(options.minIdleWorkers ?? 1)));
   const workerSpec = resolveQueryWorkerPath();
   const realWorkerPath = tryRealpath(workerSpec.path);
   const workerDir = dirname(realWorkerPath);
@@ -488,7 +492,8 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     }
     if (worker.idleTimer !== null) clearTimeout(worker.idleTimer);
     worker.idleTimer = setTimeout(() => {
-      if (!worker.busy) {
+      worker.idleTimer = null;
+      if (!worker.busy && workers.size > minIdleWorkers) {
         destroyWorker(worker);
       }
     }, idleReapMs);
@@ -775,8 +780,21 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     });
   };
 
+  if (options.prewarm === true && minIdleWorkers > 0) {
+    markWorkerIdle(spawnWorker());
+  }
+
   return {
     concurrency,
+    workerPids() {
+      const pids: number[] = [];
+      for (const w of workers) {
+        if (!w.dead && typeof w.proc.pid === 'number' && w.proc.pid > 0) {
+          pids.push(w.proc.pid);
+        }
+      }
+      return pids;
+    },
     runQuery({ script, cwd, invocationNonce }) {
       return enqueue('query', {
         type: 'query',

@@ -8,7 +8,7 @@
 // through `fd 0` (stdin) so this worker never opens `obelisk.sqlite` for writes
 // and never writes to disk.
 
-import { readSync, writeSync } from 'node:fs';
+import { readSync, statSync, writeSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { types as utilTypes } from 'node:util';
 
@@ -29,6 +29,7 @@ export const MAX_QUERY_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 export interface ScriptRunner {
   readonly kind: 'quickjs-wasm';
+  warmup(): Promise<void>;
   runScriptJson(params: {
     readonly api: Record<string, unknown>;
     readonly script: string;
@@ -170,19 +171,47 @@ function enrichQueryTypoHint(scriptContent: string, error: unknown): void {
 
 const activeRunner = createQuickJsWasmScriptRunner();
 
+let cachedRuntime: {
+  readonly settingsKey: string;
+  readonly mtimeMs: number;
+  readonly registry: ReturnType<typeof createConfiguredBuiltinProviderRuntime>['registry'];
+} | null = null;
+
+function getCachedProviderRegistry(settingsPath?: string) {
+  const settingsKey = settingsPath ?? '';
+  let mtimeMs = -1;
+  if (settingsPath) {
+    try {
+      mtimeMs = statSync(settingsPath).mtimeMs;
+    } catch {
+      mtimeMs = -1;
+    }
+  }
+  if (
+    cachedRuntime !== null
+    && cachedRuntime.settingsKey === settingsKey
+    && cachedRuntime.mtimeMs === mtimeMs
+  ) {
+    return cachedRuntime.registry;
+  }
+  const settingsRead = readPersistedProviderSettings(settingsPath);
+  const { registry } = createConfiguredBuiltinProviderRuntime(
+    settingsRead.ok ? settingsRead.settings : {},
+    {
+      openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+      openHermesStore: openHermesStoreWithNodeSqlite,
+      openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+    },
+  );
+  cachedRuntime = { settingsKey, mtimeMs, registry };
+  return registry;
+}
+
 async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
   if (job.type === 'query') {
     let db: DatabaseSync | null = null;
     try {
-      const settingsRead = readPersistedProviderSettings(job.settingsPath);
-      const { registry } = createConfiguredBuiltinProviderRuntime(
-        settingsRead.ok ? settingsRead.settings : {},
-        {
-          openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
-          openHermesStore: openHermesStoreWithNodeSqlite,
-          openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
-        },
-      );
+      const registry = getCachedProviderRegistry(job.settingsPath);
       db = new DatabaseSync(job.dbPath, { readOnly: true });
       db.exec('PRAGMA busy_timeout=250');
       if (typeof (db as unknown as { enableDefensive?: (v: boolean) => void }).enableDefensive === 'function') {
@@ -285,6 +314,7 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
 }
 
 if (typeof process.send === 'function') {
+  void activeRunner.warmup().catch(() => {});
   process.on('message', (msg: QueryWorkerJobMessage) => {
     void handleJob(msg);
   });

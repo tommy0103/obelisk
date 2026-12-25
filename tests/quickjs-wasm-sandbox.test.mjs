@@ -6,8 +6,10 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
-import { buildQueryWorkerPermissionArgs } from '../packages/core/src/query-pool.ts';
+import { installSchema } from '../packages/core/src/db.ts';
+import { buildQueryWorkerPermissionArgs, createQueryPool } from '../packages/core/src/query-pool.ts';
 import { createQuickJsWasmScriptRunner } from '../packages/core/src/quickjs-runner.ts';
 import { registerRemoteMachine, remoteAttune, remoteQuery } from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
@@ -745,4 +747,71 @@ test('Review regressions #2, #4, #5, #6: XDG & symlinked dataDir stay carved out
   } finally {
     await srv.close();
   }
+});
+
+test('Live-Test Fix 4: QueryPool retains 1 warm resident query-worker across idle reaper windows while reaping burst workers 2..N and shutting down cleanly on close()', async () => {
+  const tmp = makeTempDir('obelisk-warm-pool-');
+  const dataDir = join(tmp, '.obelisk');
+  mkdirSync(dataDir, { recursive: true });
+  const dbPath = join(dataDir, 'obelisk.sqlite');
+  const settingsPath = join(dataDir, 'settings.json');
+  writeFileSync(settingsPath, '{}\n', 'utf8');
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    installSchema(db);
+  } finally {
+    db.close();
+  }
+
+  const pool = createQueryPool({
+    dbPath,
+    settingsPath,
+    concurrency: 2,
+    idleReapMs: 150,
+  });
+
+  try {
+    // 1. Run 2 concurrent queries so QueryPool scales up to 2 OS worker processes.
+    const [r1, r2] = await Promise.all([
+      pool.runQuery({
+        script: 'await new Promise((r) => setTimeout(r, 80)); return sessions().length + 1;',
+      }),
+      pool.runQuery({
+        script: 'await new Promise((r) => setTimeout(r, 80)); return sessions().length + 2;',
+      }),
+    ]);
+    assert.deepEqual([r1, r2], [1, 2]);
+    const burstPids = pool.workerPids();
+    assert.equal(burstPids.length, 2, `Expected 2 workers during concurrent burst, got ${JSON.stringify(burstPids)}`);
+
+    // 2. Wait past `idleReapMs` (150ms): burst worker #2 MUST be reaped while 1 warm resident worker stays alive!
+    await new Promise((r) => setTimeout(r, 280));
+    const idlePids = pool.workerPids();
+    assert.equal(
+      idlePids.length,
+      1,
+      `Expected 1 warm resident worker to remain after idle reap, got ${JSON.stringify(idlePids)}`,
+    );
+    const keptPid = idlePids[0];
+    assert.ok(burstPids.includes(keptPid));
+
+    // 3. Subsequent query executes immediately on the SAME warm resident worker PID (zero cold respawn)
+    //    and picks up settings.json changes when settings.json mtime updates!
+    const t0 = performance.now();
+    const warmRes = await pool.runQuery({ script: 'return sessions().length + 10;' });
+    const warmMs = performance.now() - t0;
+    assert.equal(warmRes, 10);
+    assert.deepEqual(pool.workerPids(), [keptPid]);
+    assert.ok(warmMs < 200, `Expected warm resident query < 200ms, took ${warmMs.toFixed(1)}ms`);
+
+    writeFileSync(settingsPath, JSON.stringify({ claudeDir: join(tmp, 'custom-claude') }) + '\n', 'utf8');
+    const afterSettingsRes = await pool.runQuery({ script: 'return sessions().length + 20;' });
+    assert.equal(afterSettingsRes, 20);
+    assert.deepEqual(pool.workerPids(), [keptPid]);
+  } finally {
+    await pool.close();
+  }
+
+  assert.deepEqual(pool.workerPids(), []);
 });
