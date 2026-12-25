@@ -926,11 +926,11 @@ function createQueryApi(
       const rm = rmRow === undefined ? undefined : withVisibility(rmRow);
       const next = rm?.timestamp ? db.prepare(`
         SELECT * FROM messages
-        WHERE session_id=? AND timestamp>?
+        WHERE session_id=? AND agent_id IS ? AND timestamp>?
           AND ${visibilitySql('messages', includeInactive)}
         ORDER BY timestamp
         LIMIT 3
-      `).all(r.session_id, rm.timestamp).map(withVisibility) : [];
+      `).all(r.session_id, rm.agent_id ?? null, rm.timestamp).map(withVisibility) : [];
       return {
         toolCall: tc,
         result: withVisibility(r),
