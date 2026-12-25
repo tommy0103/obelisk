@@ -394,6 +394,18 @@ function buildSafeFtsQuery(text: unknown, separator = ' '): string {
     .join(separator);
 }
 
+function isSameOrChildPath(candidateCwd: string, projectPath: string): boolean {
+  if (candidateCwd === projectPath) return true;
+  const trimmedProj = projectPath.replace(/[\\/]+$/, '');
+  if (!trimmedProj) return false;
+  if (candidateCwd === trimmedProj) return true;
+  return (
+    candidateCwd.startsWith(`${trimmedProj}/`)
+    || candidateCwd.startsWith(`${trimmedProj}\\`)
+    || candidateCwd.startsWith(`${projectPath}${sep}`)
+  );
+}
+
 function createQueryApi(
   db: SqliteDb,
   {
@@ -403,7 +415,8 @@ function createQueryApi(
       openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
     }),
     invokingSessionId = null,
-  }: { providerRegistry?: ProviderRegistry; invokingSessionId?: string | null } = {},
+    cwd: explicitCwd,
+  }: { providerRegistry?: ProviderRegistry; invokingSessionId?: string | null; cwd?: string } = {},
 ) {
   installWriteDenylist(db);
   const q = (sql: string, ...p: any[]) => {
@@ -990,7 +1003,7 @@ function createQueryApi(
   const overview = (optsOrScalar?: QueryOptions | string | number) => {
     const opts = normalizeOverviewOpts(optsOrScalar);
     assertHelperOptions('overview', opts);
-    const cwd = process.cwd();
+    const cwd = explicitCwd && explicitCwd.trim().length > 0 ? explicitCwd : process.cwd();
     const sessionLimit = opts.limit ?? 8;
     const projectLimit = opts.projectLimit ?? 20;
     const memoryLimit = opts.memoryLimit ?? 100;
@@ -1037,7 +1050,7 @@ function createQueryApi(
         GROUP BY project, project_path
       `).all();
       const byProjectPath = paths
-        .filter((r: DbRow) => cwd === r.project_path || cwd.startsWith(r.project_path + sep))
+        .filter((r: DbRow) => typeof r.project_path === 'string' && isSameOrChildPath(cwd, r.project_path))
         .sort((a: DbRow, b: DbRow) => b.project_path.length - a.project_path.length || String(b.last_seen || '').localeCompare(String(a.last_seen || '')))[0];
       if (byProjectPath) return projectDescriptor(byProjectPath, 'cwd_project_path', 'exact');
 
