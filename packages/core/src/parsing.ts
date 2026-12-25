@@ -493,9 +493,10 @@ function readCodexBufferLines(
 function readCodexLines(
   filePath: string,
   callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
+  zstdOptions?: ZstdReadOptions,
 ): void {
   if (isCodexCompressedPath(filePath)) {
-    readZstdLines(filePath, callback);
+    readZstdLines(filePath, callback, zstdOptions);
     return;
   }
   readLines(filePath, callback);
@@ -693,7 +694,7 @@ export interface CodexRolloutInfo {
  * meta, rewrite the meta later, and only then show the auto-review model, so the
  * identity of the guardian is the last meta the classifier accepted.
  */
-function readCodexRolloutInfo(filePath: string): CodexRolloutInfo {
+function readCodexRolloutInfo(filePath: string, zstdOptions?: ZstdReadOptions): CodexRolloutInfo {
   let meta: JsonRecord | null = null;
   let guardianMeta: CodexLineRecord | null = null;
   let sawAutoReviewModel = false;
@@ -724,7 +725,7 @@ function readCodexRolloutInfo(filePath: string): CodexRolloutInfo {
       guardian = true;
       return false;
     }
-  });
+  }, zstdOptions);
   const captured = guardianMeta as CodexLineRecord | null;
   const payload = captured?.obj?.payload;
   const threadRawId = guardian && payload ? codexRawId(payload.id) : null;

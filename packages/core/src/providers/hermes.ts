@@ -45,6 +45,7 @@ import type {
 import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, statSync } from 'node:fs';
+import { exactStatSync } from './exact-stat.ts';
 import { normalizeObservedCwd, projectSlugFromPath, trunc } from '../parsing.ts';
 
 const name = 'hermes';
@@ -275,7 +276,7 @@ function sessionTotalTokens(row: SqliteRow): number | null {
 /** mtime + ctime + size + inode of one store file, per the cursor rule in CONTRIBUTING. */
 function fileSignature(path: string): { signature: string; ctimeMs: number } {
   try {
-    const stat = statSync(path);
+    const stat = exactStatSync(path);
     return { signature: [stat.mtimeMs, stat.ctimeMs, stat.size, stat.ino].join(':'), ctimeMs: stat.ctimeMs };
   } catch {
     return { signature: 'absent', ctimeMs: -Infinity };

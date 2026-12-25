@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { appendFileSync, chmodSync, linkSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, linkSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
@@ -26,6 +26,7 @@ import {
   canonicalSessionId,
   bareSessionId,
 } from '../packages/core/src/providers/claude.ts';
+import { exactStatSync } from '../packages/core/src/providers/exact-stat.ts';
 import { planLegacyClaudeRootIdentityMigration } from '../packages/core/src/providers/claude-migration.ts';
 import { createConfiguredBuiltinProviderRuntime } from '../packages/core/src/provider-settings.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
@@ -245,8 +246,8 @@ test('claude explicit roots: one prior alias scope covers main and subagent unit
 });
 
 function checkpointFor(file) {
-  const { mtimeMs, size, ctimeMs, ino } = statSync(file);
-  return [mtimeMs, 1, size, ctimeMs, ino].join(':');
+  const { mtimeMs, size, ctimeMs, inoCursor } = exactStatSync(file);
+  return [mtimeMs, 1, size, ctimeMs, inoCursor].join(':');
 }
 
 test('claude explicit roots: a dangling configured alias with canonical provenance aborts a force build', () => {

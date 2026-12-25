@@ -10,6 +10,7 @@
 // (started_at/ended_at/message_count); persist merges them with any existing row.
 
 import { createHash } from 'node:crypto';
+import { exactStatSync, isUntaggedUnsafeStatId, storedStatIdMatches, type ExactFileStats } from './exact-stat.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
@@ -48,14 +49,15 @@ function cursorToSkip(cursor: Cursor): number {
 // same-mtime replacement back into discovery. Legacy `${mtime}:${lines}`
 // cursors keep the mtime-only gate and upgrade on the next parse.
 function cursorSignatureDiffers(cursor: string, filePath: string): boolean {
-  const stat = statSync(filePath);
+  const stat = exactStatSync(filePath);
   const parts = cursor.split(':');
   if (parts.length < 5) return Number(parts[0]) < stat.mtimeMs;
   return Number(parts[0]) !== stat.mtimeMs
     || Number(parts[2]) !== stat.size
     || Number(parts[3]) !== stat.ctimeMs
-    || Number(parts[4]) !== stat.ino
-    || (parts.length >= 7 && (Number(parts[5]) !== stat.dev || Number(parts[6]) !== stat.birthtimeMs));
+    || parts[4] !== stat.inoCursor
+    || (parts.length >= 7 && (parts[5] !== stat.devCursor || Number(parts[6]) !== stat.birthtimeMs))
+    || (parts.length === 10 && (isUntaggedUnsafeStatId(parts[7]!) || isUntaggedUnsafeStatId(parts[8]!)));
 }
 
 export const name = 'claude';
@@ -229,21 +231,25 @@ function transcriptLocation(path: string) {
   return { root, project: pathImpl.basename(projectDir), file: pathImpl.basename(path) };
 }
 
-function checkpointIdentifiesFile(fields: readonly string[], stat: Stats): boolean {
-  if (fields.length < 5 || stat.ino === 0 || !stat.isFile()) return false;
+function checkpointIdentifiesFile(
+  fields: readonly string[],
+  stat: ExactFileStats,
+  { allowLegacyRoundedDouble = false }: { allowLegacyRoundedDouble?: boolean } = {},
+): boolean {
+  if (fields.length < 5 || stat.ino === '0' || !stat.isFile()) return false;
   // Older full cursors lack a device and creation time. A file created
   // after that checkpoint cannot be the original inode, even if its
   // inode number has since been reused.
-  return Number(fields[4]) === stat.ino
+  return storedStatIdMatches(fields[4]!, stat.ino, { allowLegacyRoundedDouble })
     && stat.ctimeMs >= Number(fields[3])
     && (fields.length >= 7
-      ? Number(fields[5]) === stat.dev && Number(fields[6]) === stat.birthtimeMs
+      ? storedStatIdMatches(fields[5]!, stat.dev, { allowLegacyRoundedDouble }) && Number(fields[6]) === stat.birthtimeMs
       : stat.birthtimeMs > 0 && stat.birthtimeMs <= Number(fields[3]));
 }
 
 function checkpointMatchesFile(cursor: Cursor, path: string): string | null {
   try {
-    const stat = statSync(path);
+    const stat = exactStatSync(path);
     // A hard-linked transcript can live in independent selected stores.
     // For a relocation, require either the old snapshot or a growing file
     // with the same filesystem identity.
@@ -260,8 +266,8 @@ function checkpointMatchesFile(cursor: Cursor, path: string): string | null {
 
 function mayUseStoredPath(cursor: Cursor, path: string): boolean {
   try {
-    const stat = statSync(path);
-    return checkpointIdentifiesFile(cursor?.split(':') ?? [], stat);
+    const stat = exactStatSync(path);
+    return checkpointIdentifiesFile(cursor?.split(':') ?? [], stat, { allowLegacyRoundedDouble: true });
   } catch (error) {
     // Surviving children may still attest a missing main transcript.
     return error instanceof Error && 'code' in error && error.code === 'ENOENT';
@@ -270,9 +276,23 @@ function mayUseStoredPath(cursor: Cursor, path: string): boolean {
 
 function physicalDirectoryIdentity(root: string): string | null {
   try {
-    const stat = statSync(root);
-    return stat.isDirectory() && stat.ino !== 0 ? `${stat.dev}:${stat.ino}:${stat.birthtimeMs}` : null;
+    const stat = exactStatSync(root);
+    return stat.isDirectory() && stat.ino !== '0' ? `${stat.devCursor}:${stat.inoCursor}:${stat.birthtimeMs}` : null;
   } catch { return null; }
+}
+
+function rootIdentityMatches(storedIdentity: string, root: string): boolean {
+  try {
+    const stat = exactStatSync(root);
+    if (!stat.isDirectory() || stat.ino === '0') return false;
+    const live = `${stat.devCursor}:${stat.inoCursor}:${stat.birthtimeMs}`;
+    if (storedIdentity === live) return true;
+    const storedParts = storedIdentity.split(':');
+    if (storedParts.length !== 3) return false;
+    return storedStatIdMatches(storedParts[0]!, stat.dev, { allowLegacyRoundedDouble: true })
+      && storedStatIdMatches(storedParts[1]!, stat.ino, { allowLegacyRoundedDouble: true })
+      && Number(storedParts[2]) === stat.birthtimeMs;
+  } catch { return false; }
 }
 
 function checkpointRootIdentity(cursor: Cursor): string | null {
@@ -282,7 +302,7 @@ function checkpointRootIdentity(cursor: Cursor): string | null {
 
 function checkpointOwnsStoredPath(cursor: Cursor, root: string, path: string): boolean {
   const identity = checkpointRootIdentity(cursor);
-  return identity === null ? mayUseStoredPath(cursor, path) : identity === physicalDirectoryIdentity(root);
+  return identity === null ? mayUseStoredPath(cursor, path) : rootIdentityMatches(identity, root);
 }
 
 function rootMatchingCheckpoint(
@@ -292,7 +312,7 @@ function rootMatchingCheckpoint(
 ): string | undefined {
   const rootIdentity = checkpointRootIdentity(cursor);
   const matching = roots.filter(root => {
-    if (rootIdentity !== null && rootIdentity !== physicalDirectoryIdentity(root)) return false;
+    if (rootIdentity !== null && !rootIdentityMatches(rootIdentity, root)) return false;
     const path = join(root, 'projects', location.project, location.file);
     if (checkpointMatchesFile(cursor, path) === null) return false;
     const resolved = tryRealpath(path);
@@ -320,7 +340,7 @@ function orphanRootCandidates(
     try { members = orphanMemberPaths(directory); } catch { return []; }
     if (members.length === 0) return [];
     const verified = rootIdentity !== null
-      ? rootIdentity === physicalDirectoryIdentity(root)
+      ? rootIdentityMatches(rootIdentity, root)
       : members.some(member => {
         const historicalPath = join(historicalDirectory, relative(directory, member));
         const prior = ctx.previousCursor?.(historicalPath) ?? ctx.lastCursor(historicalPath);
@@ -587,14 +607,14 @@ function totalInputTokens(usage: Record<string, unknown>): number | null {
 
 function workflowMainSignature(mainTranscriptPath: string): string {
   try {
-    return fileSignature(statSync(mainTranscriptPath));
+    return fileSignature(exactStatSync(mainTranscriptPath));
   } catch {
     return 'missing';
   }
 }
 
-function fileSignature(stat: Stats): string {
-  return `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.ino}`;
+function fileSignature(stat: ExactFileStats): string {
+  return `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.inoCursor}`;
 }
 
 function assertRootIdentity(root: ClaudePhysicalRoot): void {
@@ -994,7 +1014,7 @@ function* parseUnit(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord
   if ((unit.meta as ClaudeWorkflowUnitMeta | undefined)?.kind === 'workflow') {
     return yield* parseWorkflow(unit);
   }
-  const stat = statSync(unit.key);
+  const stat = exactStatSync(unit.key);
   const fields = cursor?.split(':') ?? [];
   const resume = fields.length < 5 || (checkpointIdentifiesFile(fields, stat) && stat.size >= Number(fields[2]));
   const skip = resume ? cursorToSkip(cursor) : 0;
@@ -1199,7 +1219,7 @@ function* parseUnit(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord
   }
 
   yield* records;
-  const fileCursor = `${mtime}:${cursorLines}:${stat.size}:${stat.ctimeMs}:${stat.ino}:${stat.dev}:${stat.birthtimeMs}`;
+  const fileCursor = `${mtime}:${cursorLines}:${stat.size}:${stat.ctimeMs}:${stat.inoCursor}:${stat.devCursor}:${stat.birthtimeMs}`;
   return rootIdentity === null ? fileCursor : `${fileCursor}:${rootIdentity}`;
 }
 
@@ -1220,12 +1240,12 @@ interface ClaudeOrphanFamilyMeta {
 
 function orphanFingerprint(paths: string[], mainCursor: Cursor): string {
   const signature = [...paths].sort().map(path => {
-    const stat = statSync(path);
+    const stat = exactStatSync(path);
     const sidecar = path.endsWith('.jsonl') ? path.replace(/\.jsonl$/, '.meta.json') : null;
-    let metaSignature: number[] | null = null;
-    try { const meta = sidecar === null ? null : statSync(sidecar); metaSignature = meta === null ? null : [meta.mtimeMs, meta.ctimeMs, meta.size, meta.ino]; }
+    let metaSignature: Array<number | string> | null = null;
+    try { const meta = sidecar === null ? null : exactStatSync(sidecar); metaSignature = meta === null ? null : [meta.mtimeMs, meta.ctimeMs, meta.size, meta.inoJson]; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    return [path, stat.mtimeMs, stat.ctimeMs, stat.size, stat.ino, stat.dev, metaSignature];
+    return [path, stat.mtimeMs, stat.ctimeMs, stat.size, stat.inoJson, stat.devJson, metaSignature];
   });
   return `claude-orphan-v1:${createHash('sha256').update(JSON.stringify([signature, mainCursor])).digest('hex')}`;
 }
@@ -1335,7 +1355,7 @@ function rawClaude(input: RawLookup): RawRecord | null {
   if (location !== null) {
     const realRoot = tryRealpath(location.root);
     const rootIdentity = checkpointRootIdentity(input.cursor ?? null);
-    if (rootIdentity !== null && rootIdentity !== physicalDirectoryIdentity(location.root)) return null;
+    if (rootIdentity !== null && !rootIdentityMatches(rootIdentity, location.root)) return null;
     if (realRoot !== null && !sameNormalizedPath(location.root, realRoot)) {
       if (checkpointMatchesFile(input.cursor ?? null, mainPath) === null) return null;
     } else if (input.cursor != null && !mayUseStoredPath(input.cursor, mainPath)) {

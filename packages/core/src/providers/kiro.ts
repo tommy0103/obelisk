@@ -6,6 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { exactStatSync } from './exact-stat.ts';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, dirname, join, normalize, win32 } from 'node:path';
@@ -119,9 +120,9 @@ function signature(paths: readonly string[]): { signature: string; mtime: number
   let mtime = 0;
   const members = paths.map(path => {
     try {
-      const stat = statSync(path);
+      const stat = exactStatSync(path);
       mtime = Math.max(mtime, stat.mtimeMs);
-      return [path, stat.mtimeMs, stat.ctimeMs, stat.size, stat.dev, stat.ino];
+      return [path, stat.mtimeMs, stat.ctimeMs, stat.size, stat.devJson, stat.inoJson];
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [path, 'missing'];
       throw error;

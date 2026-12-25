@@ -3,6 +3,7 @@
 
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { exactStatSync } from './exact-stat.ts';
 import { homedir } from 'node:os';
 import {
   isAbsolute,
@@ -463,7 +464,7 @@ function snapshotCursor(stat: {
   mtimeMs: number;
   ctimeMs: number;
   size: number;
-  ino: number;
+  ino: number | string;
 }): string {
   // Keep the legacy mtime/line slots first, while the opaque cursor column
   // retains the complete stat fingerprint for snapshot providers.
@@ -472,7 +473,7 @@ function snapshotCursor(stat: {
 
 function fileDigest(path: string, expectedCursor: string): string {
   const digest = createHash('sha256').update(readFileSync(path)).digest('hex');
-  if (snapshotCursor(statSync(path)) !== expectedCursor) {
+  if (snapshotCursor(exactStatSync(path)) !== expectedCursor) {
     throw new Error(`Pi session changed during discovery: ${path}`);
   }
   return digest;
@@ -505,7 +506,7 @@ function discoverAt(root: string, ctx: DiscoverContext, config: PiFamilyConfig):
     let header: PiHeader | null = null;
     let error: Error | null = null;
     try {
-      beforeCursor = snapshotCursor(statSync(path));
+      beforeCursor = snapshotCursor(exactStatSync(path));
     } catch (cause) {
       onIncomplete(inventoryIssue(path, cause));
     }
@@ -519,7 +520,7 @@ function discoverAt(root: string, ctx: DiscoverContext, config: PiFamilyConfig):
   const inspected = inspectedHeaders.flatMap(({ path, header, error, beforeCursor }) => {
     let currentCursor: string;
     try {
-      currentCursor = snapshotCursor(statSync(path));
+      currentCursor = snapshotCursor(exactStatSync(path));
     } catch (cause) {
       onIncomplete(inventoryIssue(path, cause));
       return [];
@@ -684,9 +685,9 @@ function parseLines(path: string, config: PiFamilyConfig): {
   snapshot: string;
   externalTitle: string | null;
 } {
-  const before = statSync(path);
+  const before = exactStatSync(path);
   const raw = readFileSync(path, 'utf8');
-  const after = statSync(path);
+  const after = exactStatSync(path);
   if (snapshotCursor(before) !== snapshotCursor(after)) {
     throw new Error(`Pi session changed while indexing: ${path}`);
   }
@@ -1440,7 +1441,7 @@ function parsePiFamily(
     config.source,
     externalTitle,
   );
-  const afterProjection = statSync(unit.key);
+  const afterProjection = exactStatSync(unit.key);
   if (snapshotCursor(afterProjection) !== snapshot) {
     throw new Error(`${config.displayName} session changed while indexing: ${unit.key}`);
   }
