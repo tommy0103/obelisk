@@ -38,6 +38,7 @@ function processLabel(p: ProcessSummary): { lead: string; detail?: string } {
   if (p.steps > 0) counts.push(p.steps === 1 ? '1 step' : `${p.steps} steps`);
   if (p.subagents > 0) counts.push(p.subagents === 1 ? '1 subagent' : `${p.subagents} subagents`);
   if (p.workflows > 0) counts.push(p.workflows === 1 ? '1 workflow' : `${p.workflows} workflows`);
+  if (p.failed > 0) counts.push(`${p.failed} failed`);
   if (counts.length === 0) return { lead: dur ? `Thought for ${dur}` : 'Thought' };
   if (!dur) return { lead: counts.join(', ') };
   return { lead: `Worked for ${dur}`, detail: counts.join(', ') };

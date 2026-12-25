@@ -60,6 +60,7 @@ export interface ProcessSummary {
   /** Turn duration, carried by the first assistant message of the turn. */
   readonly durationMs?: number;
   readonly steps: number;
+  readonly failed: number;
   readonly subagents: number;
   readonly workflows: number;
   readonly thoughts: number;
@@ -250,7 +251,7 @@ function runMessage(run: UsfRun, part: LikePart, items: readonly UsfItem[], turn
     items,
     calls: {},
     ...(callId ? { runs: { [callId]: run } } : {}),
-    process: { steps: 0, subagents: 0, workflows: 0, thoughts: 0 },
+    process: { steps: 0, failed: 0, subagents: 0, workflows: 0, thoughts: 0 },
   };
   return { id, role: 'assistant', content: [part], status: COMPLETE, metadata: { custom: { usf: meta } } };
 }
@@ -279,6 +280,7 @@ function buildAssistant(items: readonly UsfAssistantItem[], mode: ViewMode, turn
   const parts: LikePart[] = [];
   const calls: Record<string, UsfToolCallPart> = {};
   let steps = 0;
+  let failed = 0;
   let subagents = 0;
   let workflows = 0;
   let thoughts = 0;
@@ -297,6 +299,7 @@ function buildAssistant(items: readonly UsfAssistantItem[], mode: ViewMode, turn
         while (Object.hasOwn(calls, callId)) callId = `${callId}~`;
         calls[callId] = part;
         steps++;
+        if (part.result?.error === true) failed++;
         for (const run of part.runs ?? []) {
           if (run.kind === 'agent') subagents++;
           else workflows++;
@@ -324,7 +327,7 @@ function buildAssistant(items: readonly UsfAssistantItem[], mode: ViewMode, turn
     turn,
     items,
     calls,
-    process: { ...(durationMs !== undefined ? { durationMs } : {}), steps, subagents, workflows, thoughts },
+    process: { ...(durationMs !== undefined ? { durationMs } : {}), steps, failed, subagents, workflows, thoughts },
   };
   return {
     id,

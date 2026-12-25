@@ -2000,7 +2000,6 @@ select {
 
 .tone-fresh { --c: var(--fresh); }
 .tone-cached { --c: var(--cached); }
-.tone-err { --c: var(--err); }
 
 .meter-fill {
   background-color: var(--c);
