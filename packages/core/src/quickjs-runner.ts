@@ -1091,6 +1091,9 @@ export function createQuickJsWasmScriptRunner(
 
   return {
     kind: 'quickjs-wasm',
+    async warmup() {
+      await loadEngine();
+    },
     runScriptJson,
     async runScript(params) {
       const json = await runScriptJson(params);
