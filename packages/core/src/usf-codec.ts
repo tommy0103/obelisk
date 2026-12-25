@@ -19,6 +19,14 @@ import type { UsfTurn } from './usf-model.ts';
 export { canonicalizeUsfJson, computeUsfTurnId };
 
 export type UsfCompressionCodec = 'deflate' | 'zstd';
+export type UsfStoredTurnCodec = UsfCompressionCodec | 'deflate+cas' | 'zstd+cas';
+
+/** Return `'zstd'` when native `node:zlib` zstd support is available (Node >= 22.15), else `'deflate'`. */
+export function preferredUsfCodec(): UsfCompressionCodec {
+  return typeof (zlib as Record<string, unknown>).zstdCompressSync === 'function'
+    ? 'zstd'
+    : 'deflate';
+}
 
 /** Compress a `UsfTurn` into a binary BLOB using `deflate` (default) or `zstd`. */
 export function encodeUsfTurnPayload(turn: UsfTurn, codec: UsfCompressionCodec = 'deflate'): Buffer {
