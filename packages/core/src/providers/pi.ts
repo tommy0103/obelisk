@@ -131,7 +131,7 @@ const SOURCE = 'pi';
 const MAX_HEADER_BYTES = 1024 * 1024;
 const BLOCK_PAD = 4;
 
-export const PI_CANONICAL_TRANSCRIPT_MARKER = '__pi_canonical_transcript_v10__';
+export const PI_CANONICAL_TRANSCRIPT_MARKER = '__pi_canonical_transcript_v11__';
 
 function inventoryIssue(sourcePath: string, error: unknown): InventoryIssue {
   const errorPath = (error as { path?: unknown } | null)?.path;
@@ -790,61 +790,34 @@ function checkpointCompactions(entries: readonly PiEntryLine[]): Set<string> {
     if (!Array.isArray(entry.record.retainedTail)) {
       throw new Error(`Malformed retainedTail at Pi line ${entry.line}`);
     }
+    for (const retained of entry.record.retainedTail) {
+      if (retained === null || typeof retained !== 'object' || Array.isArray(retained)) {
+        throw new Error(`Malformed Pi retainedTail message at line ${entry.line}`);
+      }
+    }
     checkpoints.add(entry.record.id);
   }
   return checkpoints;
 }
 
-function activeContextEntries(
+function activeBranchEntries(
   headId: string | null,
   byId: ReadonlyMap<string, PiEntryLine>,
-  checkpoints: ReadonlySet<string>,
 ): Set<string> {
   if (headId === null) return new Set();
 
-  // retainedTail is agent-core's storage checkpoint format: stop there before
-  // applying its context transform. Legacy-only chains keep coding-agent's
-  // firstKeptEntryId behavior, including nested legacy compactions.
-  const reversePath: PiEntryLine[] = [];
-  const visited = new Set<string>();
+  // Compaction trims Pi's future model prompt, not the conversation that
+  // occurred. Walk the entire root-to-leaf ancestor path so only rewound or
+  // abandoned off-branch entries become inactive (ADR-0007).
+  const active = new Set<string>();
   let currentId: string | null = headId;
   while (currentId !== null) {
-    if (visited.has(currentId)) throw new Error(`Pi active branch contains a cycle at ${currentId}`);
-    visited.add(currentId);
+    if (active.has(currentId)) throw new Error(`Pi active branch contains a cycle at ${currentId}`);
     const current = byId.get(currentId);
     if (current === undefined) throw new Error(`Pi active head ${currentId} does not exist`);
-    reversePath.push(current);
-    if (checkpoints.has(current.record.id)) break;
+    active.add(currentId);
     const parentId = current.record.parentId;
     currentId = parentId !== null && byId.has(parentId) ? parentId : null;
-  }
-
-  // Mirror Pi's defaultContextEntryTransform(): only the latest compaction
-  // contributes context, with either its retained tail or its kept ancestors.
-  const path = reversePath.reverse();
-  let compactionIndex = -1;
-  for (let index = 0; index < path.length; index++) {
-    if (path[index]!.record.type === 'compaction') compactionIndex = index;
-  }
-  if (compactionIndex < 0) return new Set(path.map((entry) => entry.record.id));
-
-  const compaction = path[compactionIndex]!;
-  const active = new Set<string>([
-    compaction.record.id,
-    ...path.slice(compactionIndex + 1).map((entry) => entry.record.id),
-  ]);
-  if (!checkpoints.has(compaction.record.id)) {
-    const firstKeptId = typeof compaction.record.firstKeptEntryId === 'string'
-      ? compaction.record.firstKeptEntryId
-      : null;
-    const firstKeptIndex = firstKeptId === null
-      ? -1
-      : path.findIndex((entry, index) => index < compactionIndex && entry.record.id === firstKeptId);
-    if (firstKeptIndex >= 0) {
-      for (let index = firstKeptIndex; index < compactionIndex; index++) {
-        active.add(path[index]!.record.id);
-      }
-    }
   }
   return active;
 }
@@ -900,7 +873,7 @@ function analyzeTree(entries: readonly PiEntryLine[]): {
   for (const entry of entries) {
     headId = entry.record.type === 'leaf' ? entry.record.targetId as string | null : entry.record.id;
   }
-  const active = activeContextEntries(headId, byId, checkpoints);
+  const active = activeBranchEntries(headId, byId);
   return { byId, active, checkpoints };
 }
 
@@ -1074,6 +1047,7 @@ function projectContent(
 function projectSession(
   header: PiHeader,
   entries: readonly PiEntryLine[],
+  byId: ReadonlyMap<string, PiEntryLine>,
   sessionId: string,
   active: ReadonlySet<string>,
   checkpoints: ReadonlySet<string>,
@@ -1306,7 +1280,7 @@ function projectSession(
 
   for (const entry of entries) {
     const source = entry.record;
-    const inContext = active.has(source.id);
+    const inBranch = active.has(source.id);
     const inheritedTail = source.parentId === null ? null : tailByEntry.get(source.parentId) ?? null;
     const inheritedToolScope = source.parentId === null
       ? null
@@ -1322,7 +1296,7 @@ function projectSession(
     }
     tailByEntry.set(source.id, inheritedTail);
     toolScopeByEntry.set(source.id, inheritedToolScope);
-    const visibility: MessageVisibility = inContext ? 'visible' : 'inactive';
+    const visibility: MessageVisibility = inBranch ? 'visible' : 'inactive';
 
     if (source.type === 'session_info') {
       latestName = typeof source.name === 'string'
@@ -1373,14 +1347,12 @@ function projectSession(
         visibility,
         ...usageFields(source),
       });
-      if (source.type === 'compaction' && checkpoints.has(source.id) && inContext) {
+      const hasPhysicalParent = source.parentId !== null && byId.has(source.parentId);
+      if (source.type === 'compaction' && checkpoints.has(source.id) && !hasPhysicalParent) {
         let tail = inheritedTail;
         let toolScope: PiToolScope | null = null;
         for (let index = 0; index < source.retainedTail.length; index++) {
-          const retained = source.retainedTail[index];
-          if (retained === null || typeof retained !== 'object' || Array.isArray(retained)) {
-            throw new Error(`Malformed Pi retainedTail message at line ${entry.line}`);
-          }
+          const retained = source.retainedTail[index] as JsonRecord;
           const projected = projectAgentMessage({
             entry,
             message: retained,
@@ -1430,10 +1402,11 @@ function parsePiFamily(
   ) {
     throw new Error(`${config.displayName} session header changed after discovery: ${unit.key}`);
   }
-  const { active, checkpoints } = analyzeTree(entries);
+  const { byId, active, checkpoints } = analyzeTree(entries);
   const projected = projectSession(
     header,
     entries,
+    byId,
     sessionId,
     active,
     checkpoints,
