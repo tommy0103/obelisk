@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { buildQueryWorkerPermissionArgs } from '../packages/core/src/query-pool.ts';
@@ -404,6 +404,344 @@ test('QueryPool spawns query-worker under Node --permission blocking server.json
       script: `return raw(${JSON.stringify(mem.id)}).text;`,
     });
     assert.match(text, /Readable under wildcard/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Review regressions #1, #3, #5, #7: QuickJS-NG WASM preserves UTF-16 surrogates across 32 KiB chunks, survives Prelude/prototype tampering, handles recursion & async OOM & 20 MiB helper replies without C assertions, and recovers from transient WASM load failure', async () => {
+  // #7: Transient WASM engine load failure must not permanently poison the runner.
+  let attempts = 0;
+  const flakyRunner = createQuickJsWasmScriptRunner({
+    readWasmBytes(wasmPath) {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error('transient EMFILE');
+        err.code = 'EMFILE';
+        throw err;
+      }
+      return readFileSync(wasmPath);
+    },
+  });
+  await assert.rejects(
+    () =>
+      flakyRunner.runScript({
+        api: {},
+        script: 'return 1;',
+        stepTimeoutMs: 2000,
+        totalTimeoutMs: 5000,
+      }),
+    /transient EMFILE/,
+  );
+  const recovered = await flakyRunner.runScript({
+    api: {},
+    script: 'return 42;',
+    stepTimeoutMs: 2000,
+    totalTimeoutMs: 5000,
+  });
+  assert.equal(recovered, 42);
+
+  const runner = createQuickJsWasmScriptRunner();
+
+  // #1: UTF-16 surrogate pair & unpaired high surrogate straddling 32768-code-unit chunk boundaries.
+  const surrogateRes = await runner.runScript({
+    api: {},
+    script: `
+      const pairAtBoundary = 'a'.repeat(32767) + '😀' + 'b';
+      const unpairedBeforePair = 'a'.repeat(32767) + '\\uD800' + '😀' + 'z';
+      return { pairAtBoundary, unpairedBeforePair };
+    `,
+    stepTimeoutMs: 5000,
+    totalTimeoutMs: 10_000,
+  });
+  const expectedPair = 'a'.repeat(32767) + '😀' + 'b';
+  assert.equal(surrogateRes.pairAtBoundary.length, expectedPair.length);
+  assert.equal(surrogateRes.pairAtBoundary, expectedPair);
+  // JSON stringification turns lone \uD800 into \uD800 which JSON.parse restores to identical code units.
+  const expectedUnpaired = 'a'.repeat(32767) + '\uD800' + '😀' + 'z';
+  assert.equal(surrogateRes.unpairedBeforePair.length, expectedUnpaired.length);
+  assert.equal(surrogateRes.unpairedBeforePair, expectedUnpaired);
+
+  // #3: Caught recursion, uncaught recursion, async microtask OOM, and 20 MiB single helper reply.
+  const caughtRecursion = await runner.runScript({
+    api: {},
+    script: `
+      try {
+        const dive = (n) => 1 + dive(n + 1);
+        return dive(0);
+      } catch (err) {
+        return { caught: true, name: err.name };
+      }
+    `,
+    stepTimeoutMs: 5000,
+    totalTimeoutMs: 10_000,
+  });
+  assert.deepEqual(caughtRecursion, { caught: true, name: 'RangeError' });
+
+  await assert.rejects(
+    () =>
+      runner.runScript({
+        api: {},
+        script: `
+          await Promise.resolve();
+          const chunks = [];
+          while (true) chunks.push('x'.repeat(1024 * 1024));
+        `,
+        stepTimeoutMs: 5000,
+        totalTimeoutMs: 10_000,
+      }),
+    (err) => {
+      assert.doesNotMatch(err.message, /Assertion failed|list_empty|null/i);
+      assert.match(err.message, /out of memory/i);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () =>
+      runner.runScript({
+        api: {},
+        script: `
+          await Promise.resolve();
+          let node = { v: 1 };
+          while (true) node = { prev: node };
+        `,
+        stepTimeoutMs: 5000,
+        totalTimeoutMs: 10_000,
+      }),
+    (err) => {
+      assert.notEqual(err.message, 'null');
+      assert.doesNotMatch(err.message, /Assertion failed|list_empty/i);
+      assert.match(err.message, /out of memory/i);
+      return true;
+    },
+  );
+
+  const bigHelperCaught = await runner.runScript({
+    api: {
+      hugeRows: () => 'R'.repeat(20 * 1024 * 1024),
+    },
+    script: `
+      try {
+        hugeRows();
+        return { ok: false };
+      } catch (err) {
+        return { ok: true, name: err.name, msg: err.message };
+      }
+    `,
+    stepTimeoutMs: 5000,
+    totalTimeoutMs: 10_000,
+  });
+  assert.equal(bigHelperCaught.ok, true);
+  assert.equal(bigHelperCaught.name, 'RangeError');
+  assert.match(bigHelperCaught.msg, /16 MiB/);
+
+  // #5: Prelude & prototype tampering cannot corrupt JSON output, break timers, bypass option checks,
+  //     double-call toJSON(), or mis-serialize boxed primitives.
+  const tamperRes = await runner.runScript({
+    api: {
+      search: (_q, opts) => ({ gotOpts: opts ?? null }),
+    },
+    script: `
+      let toJsonCalls = 0;
+      const custom = {
+        toJSON() {
+          toJsonCalls += 1;
+          return {
+            ok: 1,
+            toJSON() {
+              toJsonCalls += 100;
+              return 'WRONG_SECOND_CALL';
+            },
+          };
+        },
+      };
+
+      // Aggressively tamper with globals and prototypes AFTER Prelude initialization!
+      JSON.stringify = () => 'NOT_VALID_JSON';
+      JSON.parse = () => ({ tampered: true });
+      Object.prototype.toJSON = () => 'PROTO_HACK';
+      Array.prototype.toJSON = () => 'ARRAY_PROTO_HACK';
+      Set.prototype.has = () => false;
+      Array.prototype.includes = () => true;
+      String.prototype.slice = () => 'HACK';
+      Number.isFinite = () => true;
+      Math.floor = () => NaN;
+
+      await new Promise((resolve) => setTimeout(resolve, 5));
+
+      let protoBypassBlocked = false;
+      try {
+        search('needle', Object.create({ branch: 'main' }));
+      } catch (e) {
+        protoBypassBlocked = e instanceof TypeError && /does not support option branch/.test(e.message);
+      }
+
+      delete Object.prototype.toJSON;
+      delete Array.prototype.toJSON;
+
+      const validCall = search('needle', { sessionId: 's1' });
+      return {
+        protoBypassBlocked,
+        validCall,
+        nanAsNull: NaN,
+        boxedStr: new String('hello'),
+        boxedNum: new Number(99),
+        boxedBool: new Boolean(true),
+        custom,
+        afterCustom: { get calls() { return toJsonCalls; } },
+      };
+    `,
+    stepTimeoutMs: 5000,
+    totalTimeoutMs: 10_000,
+  });
+  assert.equal(tamperRes.protoBypassBlocked, true);
+  assert.deepEqual(tamperRes.validCall, { gotOpts: { sessionId: 's1' } });
+  assert.equal(tamperRes.nanAsNull, null);
+  assert.equal(tamperRes.boxedStr, 'hello');
+  assert.equal(tamperRes.boxedNum, 99);
+  assert.equal(tamperRes.boxedBool, true);
+  assert.deepEqual(tamperRes.custom, { ok: 1 });
+  assert.deepEqual(tamperRes.afterCustom, { calls: 1 });
+});
+
+test('Review regressions #2, #4, #5, #6: XDG & symlinked dataDir stay carved out under --permission, quote-heavy 10 MiB JSON passes QueryPool IPC, and messages()/Object.prototype option checks match local query.ts', async () => {
+  // #2 & #6: XDG `~/.local/share/obelisk` AND symlinked `<dataDir>` + `.kimi-code` / `.ds-bot` + `~/...` settings.
+  const baseTmp = makeTempDir('obelisk-perm-xdg-');
+  const homeReal = join(baseTmp, 'real-home');
+  const homeLink = join(baseTmp, 'link-home');
+  mkdirSync(join(homeReal, '.local', 'share', 'obelisk', 'tls'), { recursive: true });
+  mkdirSync(join(homeReal, 'custom-claude'), { recursive: true });
+  mkdirSync(join(homeReal, 'custom-codex'), { recursive: true });
+  symlinkSync(homeReal, homeLink);
+
+  const xdgDataDirLink = join(homeLink, '.local', 'share', 'obelisk');
+  const serverJsonLink = join(xdgDataDirLink, 'server.json');
+  const tlsKeyLink = join(xdgDataDirLink, 'tls', 'server.key');
+  const settingsLink = join(xdgDataDirLink, 'settings.json');
+  const dbLink = join(xdgDataDirLink, 'obelisk.sqlite');
+  writeFileSync(serverJsonLink, '{"token_sha256":"xdg_secret"}');
+  writeFileSync(tlsKeyLink, 'PRIVATE_KEY');
+  writeFileSync(
+    settingsLink,
+    JSON.stringify({
+      claudeDir: '~/custom-claude',
+      providerRoots: { codex: ['~/custom-codex'] },
+    }),
+  );
+
+  const xdgPermArgs = buildQueryWorkerPermissionArgs({
+    dbPath: dbLink,
+    settingsPath: settingsLink,
+    homeDir: homeLink,
+  });
+
+  const checkScript = `
+    const has = (p) => process.permission.has('fs.read', p);
+    process.stdout.write(JSON.stringify({
+      serverJsonLinkAllowed: has(${JSON.stringify(serverJsonLink)}),
+      serverJsonRealAllowed: has(${JSON.stringify(join(homeReal, '.local', 'share', 'obelisk', 'server.json'))}),
+      tlsKeyLinkAllowed: has(${JSON.stringify(tlsKeyLink)}),
+      memoriesLinkAllowed: has(${JSON.stringify(join(xdgDataDirLink, 'memories', 'm_1', 'p', 'note.md'))}),
+      memoriesRealAllowed: has(${JSON.stringify(join(homeReal, '.local', 'share', 'obelisk', 'memories', 'm_1', 'p', 'note.md'))}),
+      blobsLinkAllowed: has(${JSON.stringify(join(xdgDataDirLink, 'blobs', 'ab.zst'))}),
+      kimiCodeAllowed: has(${JSON.stringify(join(homeLink, '.kimi-code', 'sessions', 'k1.jsonl'))}),
+      dsBotAllowed: has(${JSON.stringify(join(homeLink, '.ds-bot', 'sessions', 'd1.jsonl'))}),
+      customClaudeAllowed: has(${JSON.stringify(join(homeLink, 'custom-claude', 'projects', 'c1.jsonl'))}),
+      customCodexAllowed: has(${JSON.stringify(join(homeLink, 'custom-codex', 'sessions', 'cx1.jsonl'))}),
+    }));
+  `;
+  const permCheck = spawnSync(process.execPath, [...xdgPermArgs, '-e', checkScript], {
+    encoding: 'utf8',
+    env: { TZ: 'UTC', HOME: homeLink, USERPROFILE: homeLink, OBELISK_HOME: xdgDataDirLink },
+  });
+  assert.equal(permCheck.status, 0, permCheck.stderr || permCheck.stdout);
+  assert.deepEqual(JSON.parse(permCheck.stdout), {
+    serverJsonLinkAllowed: false,
+    serverJsonRealAllowed: false,
+    tlsKeyLinkAllowed: false,
+    memoriesLinkAllowed: true,
+    memoriesRealAllowed: true,
+    blobsLinkAllowed: true,
+    kimiCodeAllowed: true,
+    dsBotAllowed: true,
+    customClaudeAllowed: true,
+    customCodexAllowed: true,
+  });
+
+  // #4 & #5: End-to-end over `startObeliskServer`:
+  //   - `Object.defineProperty(Object.prototype, 'branch', ...)` rejected on `search()`
+  //   - `messages({ uuid: 'x', limit: undefined })` rejected with `limit is not supported with uuid`
+  //   - `messages([])` rejected with `messages() requires uuid, around, or sessionId`
+  //   - `10.5 MiB` quote/newline-heavy result passes `QueryPool` IPC without hitting double-escaped frame cap
+  //   - `17 MiB` result still rejects cleanly with `exceeds 16 MiB response limit`
+  const srv = await startObeliskServer({
+    dataDir: join(makeTempDir('obelisk-reg-srv-'), '.obelisk'),
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+    queryConcurrency: 1,
+  });
+  const cliDataDir = join(makeTempDir('obelisk-reg-cli-'), '.obelisk');
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: false,
+  };
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Reg-Client' });
+
+    await assert.rejects(
+      () =>
+        remoteQuery({
+          target,
+          dataDir: cliDataDir,
+          script: `
+            Object.defineProperty(Object.prototype, 'branch', { value: 'main', configurable: true });
+            return search('needle', {});
+          `,
+        }),
+      /search\(\) does not support option branch/,
+    );
+
+    await assert.rejects(
+      () =>
+        remoteQuery({
+          target,
+          dataDir: cliDataDir,
+          script: `return messages({ uuid: 'msg-1', limit: undefined });`,
+        }),
+      /messages\(\) limit is not supported with uuid/,
+    );
+
+    await assert.rejects(
+      () =>
+        remoteQuery({
+          target,
+          dataDir: cliDataDir,
+          script: `return messages([]);`,
+        }),
+      /messages\(\) requires uuid, around, or sessionId; see help\('messages'\)/,
+    );
+
+    const quoteHeavy = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: `return '"\\n'.repeat(3_500_000);`,
+    });
+    assert.equal(quoteHeavy.length, 7_000_000);
+
+    await assert.rejects(
+      () =>
+        remoteQuery({
+          target,
+          dataDir: cliDataDir,
+          script: `return 'Z'.repeat(17 * 1024 * 1024);`,
+        }),
+      /exceeds 16 MiB response limit/,
+    );
   } finally {
     await srv.close();
   }

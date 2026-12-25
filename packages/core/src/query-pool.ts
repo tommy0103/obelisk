@@ -3,7 +3,8 @@
 
 // Pre-warmed read-only `child_process` pool for `/v1/rpc/query` and `/v1/rpc/attune`.
 // Enforces `--query-concurrency <n|low|medium|high>` (default `medium = 4`),
-// 60s idle worker reaping, FIFO overflow queueing, and orthogonal dual timers:
+// 60s idle worker reaping, FIFO overflow queueing, Node `--permission` read-only
+// defense-in-depth, and orthogonal dual timers:
 //   1. Single-step JS / C `sqlite3_step` stall watchdog (default 30s -> SIGKILL)
 //   2. Total script execution timeout (default 120s, configurable via `--query-timeout`)
 
@@ -14,7 +15,13 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { isPathWithin } from '../../adaptive-watcher/src/index.ts';
-import { readPersistedProviderSettings } from './provider-settings.ts';
+import {
+  createConfiguredBuiltinProviderRuntime,
+  getCopilotEditions,
+  readPersistedProviderSettings,
+  resolveCodexConfiguredRoots,
+  resolveConfiguredClaudeRoots,
+} from './provider-settings.ts';
 import {
   MAX_QUERY_RESPONSE_BYTES,
   type AttuneOpReplyFrame,
@@ -115,6 +122,7 @@ interface PooledChild {
   dead: boolean;
   idleTimer: NodeJS.Timeout | null;
   stdoutBuffer: Buffer;
+  stderrTail: string;
   activeTask: ActivePoolTask | null;
 }
 
@@ -177,17 +185,15 @@ const KNOWN_PROVIDER_HOME_ENTRIES: readonly { readonly name: string; readonly is
   { name: '.pi' },
   { name: '.omp' },
   { name: '.dsh' },
-  { name: '.dsbot' },
-  { name: '.kimi' },
+  { name: '.ds-bot' },
+  { name: '.kimi-code' },
   { name: '.gemini' },
-  { name: '.ag-cli' },
   { name: '.codexhost' },
   { name: '.copilot' },
   { name: '.hermes' },
   { name: '.opencode' },
   { name: '.kiro' },
   { name: '.minimax' },
-  { name: '.devin' },
   { name: '.zcode' },
   { name: '.config' },
   { name: '.local' },
@@ -195,10 +201,37 @@ const KNOWN_PROVIDER_HOME_ENTRIES: readonly { readonly name: string; readonly is
   { name: 'AppData' },
 ];
 
+const PROVIDER_ROOT_ENV_KEYS = [
+  'CODEX_HOME',
+  'CODEXHOST_DATA_DIR',
+  'DSH_HOME',
+  'HERMES_HOME',
+  'KIMI_CODE_HOME',
+  'OPENCODE_DB',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'MINIMAX_DATA_DIR',
+  'MAVIS_DATA_DIR',
+] as const;
+
+function resolveWorkerBundleRoot(realWorkerPath: string): string {
+  const workerDir = dirname(realWorkerPath);
+  if (realWorkerPath.endsWith('.ts')) {
+    return resolve(workerDir, '../../..');
+  }
+  if (existsSync(join(workerDir, '_quickjs'))) {
+    return workerDir;
+  }
+  return resolve(workerDir, '../..');
+}
+
 /**
  * Builds Node `--permission` read-only CLI flags for `query-worker`, granting zero
  * `fs.write`, `child_process`, `worker_threads`, or native addon capabilities while
- * carving `<dataDir>` out of readable ancestor trees so `<dataDir>/server.json`,
+ * carving `<dataDir>` out of readable ancestor trees (at any depth, across both
+ * lexical and symlink-resolved paths) so `<dataDir>/server.json`,
  * `<dataDir>/machine.json`, `<dataDir>/remote.json`, and `<dataDir>/tls/` remain
  * unreadable (`ERR_ACCESS_DENIED`) even at the OS/Node runtime layer.
  *
@@ -258,12 +291,19 @@ export function buildQueryWorkerPermissionArgs(params: {
     }
   };
 
+  const visitedCarveRoots = new Set<string>();
   const addTreeExcludingDataDir = (rawRoot: string | undefined, depth = 0) => {
-    if (!rawRoot || depth > 3) return;
+    if (!rawRoot || depth > 32) return;
     const lexRoot = resolve(rawRoot);
     if (isInsideDataDir(lexRoot)) return;
     const realRoot = tryRealpath(lexRoot);
-    if (isPathWithin(realRoot, canonicalDataDir) || isPathWithin(lexRoot, lexicalDataDir)) {
+    const isAncestor =
+      isPathWithin(realRoot, canonicalDataDir) || isPathWithin(lexRoot, lexicalDataDir);
+    if (isAncestor) {
+      const visitKey = `${lexRoot}\0${realRoot}`;
+      if (visitedCarveRoots.has(visitKey)) return;
+      visitedCarveRoots.add(visitKey);
+
       let entries: string[];
       try {
         entries = readdirSync(realRoot);
@@ -271,62 +311,101 @@ export function buildQueryWorkerPermissionArgs(params: {
         return;
       }
       for (const name of entries) {
-        addTreeExcludingDataDir(join(realRoot, name), depth + 1);
+        addTreeExcludingDataDir(join(lexRoot, name), depth + 1);
+        if (realRoot !== lexRoot) {
+          addTreeExcludingDataDir(join(realRoot, name), depth + 1);
+        }
       }
       return;
     }
     addDirAndContents(lexRoot);
   };
 
-  // 1. Node runtime & worker code / WASM assets
-  addTreeExcludingDataDir(resolve(dirname(tryRealpath(process.execPath)), '..'));
+  // 1. Node executable file & worker bundle / WASM assets (never `execPath/..`!)
+  addExactFile(process.execPath);
   const realWorker = tryRealpath(effectiveWorkerPath);
-  addTreeExcludingDataDir(resolve(dirname(realWorker), '../../..'));
+  addExactFile(effectiveWorkerPath);
+  addTreeExcludingDataDir(resolveWorkerBundleRoot(realWorker));
 
-  // 2. Home directories & standard provider locations (carving out `<dataDir>`)
-  const candidateHomes = new Set<string>([homedir()]);
-  for (const h of [params.homeDir, process.env['HOME'], process.env['USERPROFILE']]) {
+  // 2. Home directories & standard provider locations (carving out `<dataDir>` at all depths)
+  const candidateHomes = new Set<string>();
+  if (typeof params.homeDir === 'string' && params.homeDir.trim()) {
+    candidateHomes.add(resolve(params.homeDir.trim()));
+  }
+  for (const h of [process.env['HOME'], process.env['USERPROFILE'], homedir()]) {
     if (typeof h === 'string' && h.trim()) candidateHomes.add(resolve(h.trim()));
   }
   for (const h of candidateHomes) {
     addTreeExcludingDataDir(h);
-    for (const entry of KNOWN_PROVIDER_HOME_ENTRIES) {
-      const subPath = join(h, entry.name);
-      if (isInsideDataDir(subPath)) continue;
-      if (entry.isFile) addExactFile(subPath);
-      else addDirAndContents(subPath);
-    }
-  }
-
-  // 3. Configured custom providerRoots from settings.json (if outside `<dataDir>`)
-  const settingsRead = readPersistedProviderSettings(params.settingsPath);
-  if (settingsRead.ok) {
-    const providerRoots = settingsRead.settings.providerRoots;
-    if (providerRoots && typeof providerRoots === 'object') {
-      for (const val of Object.values(providerRoots)) {
-        if (typeof val === 'string' && val.trim()) {
-          addTreeExcludingDataDir(val.trim());
-        } else if (Array.isArray(val)) {
-          for (const item of val) {
-            if (typeof item === 'string' && item.trim()) {
-              addTreeExcludingDataDir(item.trim());
-            }
-          }
-        }
+    const realHome = tryRealpath(h);
+    for (const baseHome of new Set([h, realHome])) {
+      for (const entry of KNOWN_PROVIDER_HOME_ENTRIES) {
+        const subPath = join(baseHome, entry.name);
+        if (isInsideDataDir(subPath)) continue;
+        if (entry.isFile) addExactFile(subPath);
+        else addTreeExcludingDataDir(subPath);
       }
     }
   }
 
-  // 4. Strictly allowlisted read-only targets inside `<dataDir>`
-  //    (`server.json`, `machine.json`, `remote.json`, `tls/`, and `audit.jsonl` stay excluded!)
+  // 3. Provider environment overrides & configured roots (`~/...`, legacy `<provider>Dir`, multi-root)
+  for (const envKey of PROVIDER_ROOT_ENV_KEYS) {
+    const val = process.env[envKey];
+    if (typeof val === 'string' && val.trim()) {
+      addTreeExcludingDataDir(val.trim());
+    }
+  }
+
+  const settingsRead = readPersistedProviderSettings(params.settingsPath);
+  const persisted = settingsRead.ok ? settingsRead.settings : {};
+  const primaryHomes =
+    params.homeDir && params.homeDir.trim()
+      ? [resolve(params.homeDir.trim()), tryRealpath(params.homeDir.trim())]
+      : [...candidateHomes];
+
+  for (const h of new Set(primaryHomes)) {
+    const codexHome =
+      typeof process.env['CODEX_HOME'] === 'string' && process.env['CODEX_HOME'].trim()
+        ? resolve(process.env['CODEX_HOME'].trim())
+        : join(h, '.codex');
+    const { roots, registry } = createConfiguredBuiltinProviderRuntime(persisted, {
+      homeDir: h,
+      codexHomeDir: codexHome,
+    });
+    for (const rootPath of Object.values(roots)) {
+      addTreeExcludingDataDir(rootPath);
+    }
+    for (const claudeRoot of resolveConfiguredClaudeRoots(persisted, { homeDir: h }).roots ?? []) {
+      addTreeExcludingDataDir(claudeRoot);
+    }
+    for (const codexRoot of resolveCodexConfiguredRoots(persisted, { homeDir: codexHome }) ?? []) {
+      addTreeExcludingDataDir(codexRoot);
+    }
+    for (const edition of getCopilotEditions(persisted)) {
+      if (edition.enabled) addTreeExcludingDataDir(edition.path);
+    }
+    for (const provider of registry.list()) {
+      const rootPath = roots[provider.name];
+      if (!rootPath) continue;
+      for (const target of provider.watchTargets(rootPath)) {
+        addTreeExcludingDataDir(target.path);
+      }
+    }
+  }
+
+  // 4. Strictly allowlisted read-only targets inside `<dataDir>` in BOTH lexical and
+  //    symlink-resolved forms (`server.json`, `machine.json`, `remote.json`, `tls/`,
+  //    and `audit.jsonl` stay excluded!)
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
     addExactFile(`${resolvedDbPath}${suffix}`);
   }
   if (params.settingsPath) {
     addExactFile(params.settingsPath);
   }
-  addDirAndContents(join(canonicalDataDir, 'blobs'));
-  addDirAndContents(join(canonicalDataDir, 'memories'));
+  for (const dataDirVariant of new Set([lexicalDataDir, canonicalDataDir])) {
+    addDirAndContents(join(dataDirVariant, 'blobs'));
+    addDirAndContents(join(dataDirVariant, 'memories'));
+  }
 
   return [permFlag, ...[...allow].map((p) => `--allow-fs-read=${p}`)];
 }
@@ -496,6 +575,14 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     const memoriesDir = join(canonicalDataDir, 'memories');
     const safeWorkerCwd = existsSync(memoriesDir) ? tryRealpath(memoriesDir) : workerDir;
 
+    const forwardedProviderEnv: Record<string, string> = {};
+    for (const envKey of PROVIDER_ROOT_ENV_KEYS) {
+      const val = process.env[envKey];
+      if (typeof val === 'string' && val.trim()) {
+        forwardedProviderEnv[envKey] = val;
+      }
+    }
+
     const proc = spawn(
       process.execPath,
       [...execArgv, ...permissionArgs, realWorkerPath],
@@ -510,6 +597,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
             ? { USERPROFILE: tryRealpath(process.env['USERPROFILE']) }
             : {}),
           ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+          ...forwardedProviderEnv,
         },
         windowsHide: true,
       },
@@ -521,15 +609,24 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
       dead: false,
       idleTimer: null,
       stdoutBuffer: Buffer.alloc(0),
+      stderrTail: '',
       activeTask: null,
     };
 
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      const next = pooled.stderrTail + chunk.toString('utf8');
+      pooled.stderrTail = next.length > 4096 ? next.slice(-4096) : next;
+    });
+
     proc.stdout?.on('data', (chunk: Buffer) => {
+      // Valid `resultJson` (`<= 16 MiB`) contains no raw control chars, so string-escaping
+      // quotes and backslashes inside `QueryWorkerOutboundFrame` expands at most `2x`.
+      const maxIpcFrameBytes = 2 * MAX_QUERY_RESPONSE_BYTES + 64 * 1024;
       pooled.stdoutBuffer =
         pooled.stdoutBuffer.length === 0 ? chunk : Buffer.concat([pooled.stdoutBuffer, chunk]);
       while (pooled.stdoutBuffer.length >= 4) {
         const frameLen = pooled.stdoutBuffer.readUInt32BE(0);
-        if (frameLen > MAX_QUERY_RESPONSE_BYTES + 64 * 1024) {
+        if (frameLen > maxIpcFrameBytes) {
           destroyWorker(
             pooled,
             new QueryExecutionError(
@@ -560,10 +657,11 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     });
 
     proc.on('exit', (code, signal) => {
+      const detail = pooled.stderrTail.trim();
       destroyWorker(
         pooled,
         new QueryExecutionError(
-          `Query worker exited (${signal ? `signal ${signal}` : `code ${String(code)}`})`,
+          `Query worker exited (${signal ? `signal ${signal}` : `code ${String(code)}`})${detail ? `: ${detail}` : ''}`,
         ),
       );
     });

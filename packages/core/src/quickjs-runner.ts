@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // 4-Layer QuickJS-NG WASM zero-RCE ScriptRunner for `obelisk serve`.
-//   - Singleton per-process `WebAssembly.Module` compilation cache
+//   - Singleton per-process `WebAssembly.Module` compilation cache (with transient-error recovery)
 //   - Per-request ephemeral `WebAssembly.Memory({ initial: 256, maximum: 512 })`
 //     (hard 32 MiB WASM linear memory ceiling, discarded immediately after return)
 //   - Pure JSON string host bridge (`__obelisk_host_call(name, payloadJson) -> replyJson`,
-//     zero object handles crossing the WASM boundary, hidden from user scripts)
+//     zero object handles crossing the WASM boundary, hidden from user scripts,
+//     primordial intrinsics captured before user evaluation)
 //   - Prototype-chain / non-enumerable / null-prototype / callable option validation
 //     & error-class fidelity Prelude (`TypeError`, `RangeError`, `ReferenceError`, etc.)
 //   - Dual-timer enforcement via `JS_SetInterruptHandler` (single-step JS stall
@@ -33,8 +34,11 @@ const QUICKJS_WASM_INITIAL_PAGES = 256;
 const QUICKJS_WASM_MAX_PAGES = 512;
 /** 28 MiB QuickJS JS allocator cap inside the 32 MiB WASM linear memory envelope. */
 const QUICKJS_RUNTIME_MEMORY_LIMIT_BYTES = 28 * 1024 * 1024;
-/** 512 KiB C/JS evaluation stack ceiling. */
-const QUICKJS_MAX_STACK_SIZE_BYTES = 512 * 1024;
+/**
+ * 192 KiB QuickJS evaluation stack ceiling — small enough to trip QuickJS's own
+ * JS `RangeError` stack guard cleanly before overflowing V8's host WASM call stack.
+ */
+const QUICKJS_MAX_STACK_SIZE_BYTES = 192 * 1024;
 
 // `@obelisk/core` compiles with `lib: ["ES2023"]` (intentionally omitting DOM types);
 // declare the narrow standard WebAssembly runtime surface used on Node >= 22.13.
@@ -69,7 +73,9 @@ interface LoadedQuickJsEngine {
   ) => Promise<QuickJSWASMModule>;
 }
 
-let cachedEnginePromise: Promise<LoadedQuickJsEngine> | null = null;
+export interface QuickJsWasmRunnerOptions {
+  readonly readWasmBytes?: (wasmPath: string) => ArrayBufferView | ArrayBuffer;
+}
 
 function resolveBundledQuickJsDir(): string | null {
   const hereDir = dirname(fileURLToPath(import.meta.url));
@@ -94,76 +100,95 @@ function resolveBundledQuickJsDir(): string | null {
   return null;
 }
 
-async function loadQuickJsEngine(): Promise<LoadedQuickJsEngine> {
-  if (cachedEnginePromise !== null) return cachedEnginePromise;
-  const loading: Promise<LoadedQuickJsEngine> = (async () => {
-    const bundledDir = resolveBundledQuickJsDir();
-    if (bundledDir !== null) {
-      const coreUrl = pathToFileURL(
-        join(bundledDir, 'quickjs-emscripten-core', 'index.mjs'),
-      ).href;
-      const variantUrl = pathToFileURL(
-        join(bundledDir, 'quickjs-ng-wasmfile-release-sync', 'index.mjs'),
-      ).href;
-      const emscriptenUrl = pathToFileURL(
-        join(bundledDir, 'quickjs-ng-wasmfile-release-sync', 'emscripten-module.mjs'),
-      ).href;
-      const wasmPath = join(
-        bundledDir,
-        'quickjs-ng-wasmfile-release-sync',
-        'emscripten-module.wasm',
-      );
+async function loadQuickJsEngineUncached(
+  readWasmBytes: (wasmPath: string) => ArrayBufferView | ArrayBuffer,
+): Promise<LoadedQuickJsEngine> {
+  const bundledDir = resolveBundledQuickJsDir();
+  if (bundledDir !== null) {
+    const coreUrl = pathToFileURL(
+      join(bundledDir, 'quickjs-emscripten-core', 'index.mjs'),
+    ).href;
+    const variantUrl = pathToFileURL(
+      join(bundledDir, 'quickjs-ng-wasmfile-release-sync', 'index.mjs'),
+    ).href;
+    const emscriptenUrl = pathToFileURL(
+      join(bundledDir, 'quickjs-ng-wasmfile-release-sync', 'emscripten-module.mjs'),
+    ).href;
+    const wasmPath = join(
+      bundledDir,
+      'quickjs-ng-wasmfile-release-sync',
+      'emscripten-module.wasm',
+    );
 
-      const [coreMod, variantMod, emscriptenMod] = await Promise.all([
-        import(coreUrl) as Promise<{
-          newQuickJSWASMModuleFromVariant: (
-            variant: QuickJSSyncVariant,
-          ) => Promise<QuickJSWASMModule>;
-        }>,
-        import(variantUrl) as Promise<{ default: QuickJSSyncVariant }>,
-        import(emscriptenUrl) as Promise<{
-          default: (moduleArg?: Record<string, unknown>) => Promise<unknown>;
-        }>,
-      ]);
-      const compiledModule = new HostWebAssembly.Module(readFileSync(wasmPath));
-      return {
-        compiledModule,
-        baseVariant: variantMod.default,
-        quickJsRawLoader: emscriptenMod.default,
-        newQuickJSWASMModuleFromVariant: coreMod.newQuickJSWASMModuleFromVariant,
-      };
-    }
-
-    // Development `.ts` workspace execution from `node_modules`.
-    const req = createRequire(import.meta.url);
-    const wasmPath = req.resolve('@jitl/quickjs-ng-wasmfile-release-sync/wasm');
     const [coreMod, variantMod, emscriptenMod] = await Promise.all([
-      import('quickjs-emscripten-core'),
-      import('@jitl/quickjs-ng-wasmfile-release-sync'),
-      import('@jitl/quickjs-ng-wasmfile-release-sync/emscripten-module'),
+      import(coreUrl) as Promise<{
+        newQuickJSWASMModuleFromVariant: (
+          variant: QuickJSSyncVariant,
+        ) => Promise<QuickJSWASMModule>;
+      }>,
+      import(variantUrl) as Promise<{ default: QuickJSSyncVariant }>,
+      import(emscriptenUrl) as Promise<{
+        default: (moduleArg?: Record<string, unknown>) => Promise<unknown>;
+      }>,
     ]);
-    const unwrappedVariant = (
-      (variantMod as unknown as { default?: { default?: QuickJSSyncVariant } | QuickJSSyncVariant })
-        .default && 'importFFI' in ((variantMod as unknown as { default: object }).default)
-        ? (variantMod as unknown as { default: QuickJSSyncVariant }).default
-        : ((variantMod as unknown as { default: { default: QuickJSSyncVariant } }).default.default)
-    );
-    const unwrappedEmscripten = (
-      typeof (emscriptenMod as unknown as { default?: unknown }).default === 'function'
-        ? (emscriptenMod as unknown as { default: (m?: Record<string, unknown>) => Promise<unknown> }).default
-        : (emscriptenMod as unknown as { default: { default: (m?: Record<string, unknown>) => Promise<unknown> } }).default.default
-    );
-    const compiledModule = new HostWebAssembly.Module(readFileSync(wasmPath));
+    const compiledModule = new HostWebAssembly.Module(readWasmBytes(wasmPath));
     return {
       compiledModule,
-      baseVariant: unwrappedVariant,
-      quickJsRawLoader: unwrappedEmscripten,
+      baseVariant: variantMod.default,
+      quickJsRawLoader: emscriptenMod.default,
       newQuickJSWASMModuleFromVariant: coreMod.newQuickJSWASMModuleFromVariant,
     };
-  })();
-  cachedEnginePromise = loading;
-  return loading;
+  }
+
+  // Development `.ts` workspace execution from `node_modules`.
+  const req = createRequire(import.meta.url);
+  const wasmPath = req.resolve('@jitl/quickjs-ng-wasmfile-release-sync/wasm');
+  const [coreMod, variantMod, emscriptenMod] = await Promise.all([
+    import('quickjs-emscripten-core'),
+    import('@jitl/quickjs-ng-wasmfile-release-sync'),
+    import('@jitl/quickjs-ng-wasmfile-release-sync/emscripten-module'),
+  ]);
+  const unwrappedVariant =
+    (variantMod as unknown as { default?: { default?: QuickJSSyncVariant } | QuickJSSyncVariant })
+      .default && 'importFFI' in (variantMod as unknown as { default: object }).default
+      ? (variantMod as unknown as { default: QuickJSSyncVariant }).default
+      : (variantMod as unknown as { default: { default: QuickJSSyncVariant } }).default.default;
+  const unwrappedEmscripten =
+    typeof (emscriptenMod as unknown as { default?: unknown }).default === 'function'
+      ? (emscriptenMod as unknown as { default: (m?: Record<string, unknown>) => Promise<unknown> })
+          .default
+      : (
+          emscriptenMod as unknown as {
+            default: { default: (m?: Record<string, unknown>) => Promise<unknown> };
+          }
+        ).default.default;
+  const compiledModule = new HostWebAssembly.Module(readWasmBytes(wasmPath));
+  return {
+    compiledModule,
+    baseVariant: unwrappedVariant,
+    quickJsRawLoader: unwrappedEmscripten,
+    newQuickJSWASMModuleFromVariant: coreMod.newQuickJSWASMModuleFromVariant,
+  };
 }
+
+function createQuickJsEngineLoader(
+  readWasmBytes: (wasmPath: string) => ArrayBufferView | ArrayBuffer = readFileSync,
+): () => Promise<LoadedQuickJsEngine> {
+  let cachedPromise: Promise<LoadedQuickJsEngine> | null = null;
+  return () => {
+    if (cachedPromise !== null) return cachedPromise;
+    const loading = loadQuickJsEngineUncached(readWasmBytes).catch((err: unknown) => {
+      if (cachedPromise === loading) {
+        cachedPromise = null;
+      }
+      throw err;
+    });
+    cachedPromise = loading;
+    return loading;
+  };
+}
+
+const defaultEngineLoader = createQuickJsEngineLoader();
 
 async function instantiateIsolatedQuickJsModule(engine: LoadedQuickJsEngine): Promise<{
   readonly qjs: QuickJSWASMModule;
@@ -221,6 +246,62 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
   });
 
   return `(function() {
+  const {
+    Object: PObject,
+    Array: PArray,
+    Function: PFunction,
+    Set: PSet,
+    Map: PMap,
+    Number: PNumber,
+    String: PString,
+    Boolean: PBoolean,
+    Date: PDate,
+    Math: PMath,
+    JSON: PJSON,
+    Reflect: PReflect,
+    Error: PError,
+    TypeError: PTypeError,
+    RangeError: PRangeError,
+    SyntaxError: PSyntaxError,
+    ReferenceError: PReferenceError,
+    URIError: PURIError,
+    EvalError: PEvalError,
+  } = globalThis;
+
+  const ObjectKeys = PObject.keys;
+  const ObjectCreate = PObject.create;
+  const ObjectHasOwn = PObject.hasOwn;
+  const ObjectGetPrototypeOf = PObject.getPrototypeOf;
+  const ObjectGetOwnPropertyNames = PObject.getOwnPropertyNames;
+  const ObjectGetOwnPropertyDescriptor = PObject.getOwnPropertyDescriptor;
+  const ArrayIsArray = PArray.isArray;
+  const NumberIsFinite = PNumber.isFinite;
+  const MathMin = PMath.min;
+  const MathMax = PMath.max;
+  const MathFloor = PMath.floor;
+  const JSONStringify = PJSON.stringify;
+  const JSONParse = PJSON.parse;
+  const ReflectApply = PReflect.apply;
+
+  const FunctionCall = PFunction.prototype.call;
+  const FunctionBind = PFunction.prototype.bind;
+  const bindCall = (fn) => ReflectApply(FunctionBind, FunctionCall, [fn]);
+  const propIsEnumerable = bindCall(PObject.prototype.propertyIsEnumerable);
+  const arraySlice = bindCall(PArray.prototype.slice);
+  const arrayPush = bindCall(PArray.prototype.push);
+  const strSlice = bindCall(PString.prototype.slice);
+  const strCharCodeAt = bindCall(PString.prototype.charCodeAt);
+  const numValueOf = bindCall(PNumber.prototype.valueOf);
+  const strValueOf = bindCall(PString.prototype.valueOf);
+  const boolValueOf = bindCall(PBoolean.prototype.valueOf);
+  const dateToJson = bindCall(PDate.prototype.toJSON);
+  const setAdd = bindCall(PSet.prototype.add);
+  const setHas = bindCall(PSet.prototype.has);
+  const setDelete = bindCall(PSet.prototype.delete);
+  const mapGet = bindCall(PMap.prototype.get);
+  const mapSet = bindCall(PMap.prototype.set);
+  const mapDelete = bindCall(PMap.prototype.delete);
+
   const cfg = ${configJson};
   const hostCall = globalThis.__obelisk_host_call;
   const hostScheduleTimer = globalThis.__obelisk_set_timer;
@@ -234,114 +315,167 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
   const noop = () => {};
   globalThis.console = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
 
-  const timerCallbacks = new Map();
+  const timerCallbacks = new PMap();
   let nextTimerId = 1;
   globalThis.setTimeout = function setTimeout(cb, delayMs, ...timerArgs) {
     if (typeof cb !== 'function') {
-      throw new TypeError('setTimeout callback must be a function');
+      throw new PTypeError('setTimeout callback must be a function');
     }
     const id = nextTimerId++;
-    const ms = Number.isFinite(Number(delayMs)) ? Math.max(0, Math.floor(Number(delayMs))) : 0;
-    timerCallbacks.set(id, () => cb(...timerArgs));
+    const numDelay = PNumber(delayMs);
+    const ms = NumberIsFinite(numDelay) ? MathMax(0, MathFloor(numDelay)) : 0;
+    mapSet(timerCallbacks, id, () => ReflectApply(cb, undefined, timerArgs));
     hostScheduleTimer(id, ms);
     return id;
   };
   globalThis.clearTimeout = function clearTimeout(id) {
-    const numId = Number(id);
-    if (timerCallbacks.delete(numId)) {
+    const numId = PNumber(id);
+    if (mapDelete(timerCallbacks, numId)) {
       hostCancelTimer(numId);
     }
   };
 
-  const errorConstructors = {
-    Error,
-    TypeError,
-    RangeError,
-    SyntaxError,
-    ReferenceError,
-    URIError,
-    EvalError,
+  const errorConstructors = ObjectCreate(null);
+  errorConstructors.Error = PError;
+  errorConstructors.TypeError = PTypeError;
+  errorConstructors.RangeError = PRangeError;
+  errorConstructors.SyntaxError = PSyntaxError;
+  errorConstructors.ReferenceError = PReferenceError;
+  errorConstructors.URIError = PURIError;
+  errorConstructors.EvalError = PEvalError;
+
+  const makeSet = (items) => {
+    const s = new PSet();
+    for (let i = 0; i < items.length; i++) setAdd(s, items[i]);
+    return s;
   };
 
-  const intrinsicPrototypes = new Set([
-    Object.prototype,
-    Function.prototype,
-    Object.getPrototypeOf(function* () {}),
-    Object.getPrototypeOf(async function* () {}),
-  ]);
-  const callableMetadataNames = new Set(['name', 'length', 'prototype', 'arguments', 'caller']);
-  const optsAtSecondArg = new Set(['search', 'context', 'trace', 'thread', 'fileHistory', 'raw']);
-  const optsAtFirstArg = new Set([
+  const genProto = ObjectGetPrototypeOf(function* () {});
+  const asyncGenProto = ObjectGetPrototypeOf(async function* () {});
+  const intrinsicProtoInitialProps = new PMap();
+  const seedProtos = [PObject.prototype, PFunction.prototype, genProto, asyncGenProto];
+  for (let i = 0; i < seedProtos.length; i++) {
+    mapSet(
+      intrinsicProtoInitialProps,
+      seedProtos[i],
+      makeSet(ObjectGetOwnPropertyNames(seedProtos[i])),
+    );
+  }
+
+  const allowedOptionSets = new PMap();
+  const allowedOptionLists = new PMap();
+  const contractHelperNames = ObjectKeys(cfg.contractOptions);
+  for (let i = 0; i < contractHelperNames.length; i++) {
+    const hName = contractHelperNames[i];
+    const list = cfg.contractOptions[hName];
+    mapSet(allowedOptionLists, hName, list);
+    mapSet(allowedOptionSets, hName, makeSet(list));
+  }
+
+  const callableMetadataNames = makeSet(['name', 'length', 'prototype', 'arguments', 'caller']);
+  const optsAtSecondArg = makeSet(['search', 'context', 'trace', 'thread', 'fileHistory', 'raw']);
+  const optsAtFirstArg = makeSet([
     'messages', 'subagents', 'workflows', 'failures',
     'sessions', 'recent', 'summaries', 'memories', 'overview',
   ]);
-  const attuneObjectArg = new Set(['remember', 'forget']);
+  const attuneObjectArg = makeSet(['remember', 'forget']);
+  const attuneKeys = ['path', 'session_id', 'message_start', 'message_end', 'summary', 'project', 'anchors', 'id', 'reason'];
+
+  function unwrapBoxedPrimitive(obj) {
+    try { return numValueOf(obj); } catch {}
+    try { return strValueOf(obj); } catch {}
+    try { return boolValueOf(obj); } catch {}
+    return obj;
+  }
 
   function collectOptionNames(opts) {
     const names = [];
-    const visited = new Set();
-    for (let owner = opts; owner !== null; owner = Object.getPrototypeOf(owner)) {
-      if (visited.has(owner)) {
-        throw new TypeError('Query options have a cyclic prototype chain');
+    const visited = new PSet();
+    for (let owner = opts; owner !== null; owner = ObjectGetPrototypeOf(owner)) {
+      if (setHas(visited, owner)) {
+        throw new PTypeError('Query options have a cyclic prototype chain');
       }
-      visited.add(owner);
-      const ctorDesc = Object.getOwnPropertyDescriptor(owner, 'constructor');
+      setAdd(visited, owner);
+      const ctorDesc = ObjectGetOwnPropertyDescriptor(owner, 'constructor');
       const ctor = ctorDesc ? ctorDesc.value : undefined;
       const isCtorProto =
         owner !== opts
         && typeof ctor === 'function'
-        && Object.getOwnPropertyDescriptor(ctor, 'prototype')?.value === owner;
-      const isIntrinsic = isCtorProto && intrinsicPrototypes.has(owner);
-      for (const propName of Object.getOwnPropertyNames(owner)) {
+        && ObjectGetOwnPropertyDescriptor(ctor, 'prototype')?.value === owner;
+      const intrinsicNames = isCtorProto ? mapGet(intrinsicProtoInitialProps, owner) : undefined;
+      const propNames = ObjectGetOwnPropertyNames(owner);
+      for (let i = 0; i < propNames.length; i++) {
+        const propName = propNames[i];
         if (isCtorProto && propName === 'constructor') continue;
         const isMeta =
-          isIntrinsic || (typeof owner === 'function' && callableMetadataNames.has(propName));
-        if (isMeta && !Object.prototype.propertyIsEnumerable.call(owner, propName)) continue;
-        names.push(propName);
+          (intrinsicNames !== undefined && setHas(intrinsicNames, propName))
+          || (typeof owner === 'function' && setHas(callableMetadataNames, propName));
+        if (isMeta && !propIsEnumerable(owner, propName)) continue;
+        arrayPush(names, propName);
       }
     }
     return names;
   }
 
   function sanitizeContractOptions(helperName, rawOpts) {
-    if (rawOpts === undefined || rawOpts === null) return rawOpts;
-    if (typeof rawOpts !== 'object' && typeof rawOpts !== 'function') return rawOpts;
-    if (Array.isArray(rawOpts)) {
-      throw new TypeError(
+    if (helperName === 'messages') {
+      if (!rawOpts || typeof rawOpts !== 'object' || ArrayIsArray(rawOpts)) {
+        throw new PTypeError("messages() requires uuid, around, or sessionId; see help('messages')");
+      }
+    }
+    if (rawOpts === undefined || rawOpts === null) {
+      return { value: rawOpts, undefOptKeys: null };
+    }
+    if (typeof rawOpts !== 'object' && typeof rawOpts !== 'function') {
+      return { value: rawOpts, undefOptKeys: null };
+    }
+    if (ArrayIsArray(rawOpts)) {
+      throw new PTypeError(
         helperName + "() does not support array options; see help('" + helperName + "') for supported options",
       );
     }
-    const allowed = cfg.contractOptions[helperName] || [];
+    const allowedList = mapGet(allowedOptionLists, helperName) || [];
+    const allowedSet = mapGet(allowedOptionSets, helperName);
     const foundNames = collectOptionNames(rawOpts);
     for (let i = 0; i < foundNames.length; i++) {
       const k = foundNames[i];
-      if (!allowed.includes(k)) {
-        throw new TypeError(
+      if (!allowedSet || !setHas(allowedSet, k)) {
+        throw new PTypeError(
           helperName + "() does not support option " + k + "; see help('" + helperName + "') for supported options",
         );
       }
     }
-    const plain = {};
-    for (let i = 0; i < allowed.length; i++) {
-      const k = allowed[i];
+    const plain = ObjectCreate(null);
+    const undefOptKeys = [];
+    for (let i = 0; i < allowedList.length; i++) {
+      const k = allowedList[i];
       if (k in rawOpts) {
         const v = rawOpts[k];
-        if (v !== undefined) plain[k] = v;
+        if (v === undefined) {
+          arrayPush(undefOptKeys, k);
+        } else {
+          plain[k] = v;
+        }
       }
     }
-    return plain;
+    return {
+      value: plain,
+      undefOptKeys: undefOptKeys.length > 0 ? undefOptKeys : null,
+    };
   }
 
   function sanitizeAttuneObject(rawObj) {
     if (rawObj === undefined || rawObj === null) return rawObj;
     if (typeof rawObj !== 'object' && typeof rawObj !== 'function') return rawObj;
-    if (Array.isArray(rawObj)) return rawObj;
-    const keys = ['path', 'session_id', 'message_start', 'message_end', 'summary', 'project', 'anchors', 'id', 'reason'];
-    const plain = {};
-    for (const k of Object.keys(rawObj)) {
+    if (ArrayIsArray(rawObj)) return rawObj;
+    const plain = ObjectCreate(null);
+    const own = ObjectKeys(rawObj);
+    for (let i = 0; i < own.length; i++) {
+      const k = own[i];
       plain[k] = rawObj[k];
     }
-    for (const k of keys) {
+    for (let i = 0; i < attuneKeys.length; i++) {
+      const k = attuneKeys[i];
       if (!(k in plain) && k in rawObj) {
         plain[k] = rawObj[k];
       }
@@ -349,33 +483,100 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
     return plain;
   }
 
-  for (const fnName of cfg.apiNames) {
+  function prepareBridgeValue(val, key) {
+    if (val !== null && typeof val === 'object') {
+      try { return dateToJson(val); } catch {}
+      if (ObjectHasOwn(val, 'toJSON') && typeof val.toJSON === 'function') {
+        val = ReflectApply(val.toJSON, val, [key]);
+      }
+      if (val !== null && typeof val === 'object') {
+        val = unwrapBoxedPrimitive(val);
+      }
+    }
+    return val;
+  }
+
+  function safeBridgeStringify(rootVal) {
+    const seen = new PSet();
+    const encode = (raw, key, isEnvelope) => {
+      const val = isEnvelope ? raw : prepareBridgeValue(raw, key);
+      if (val === null || val === undefined || typeof val === 'function' || typeof val === 'symbol') {
+        return 'null';
+      }
+      if (typeof val === 'boolean') return val ? 'true' : 'false';
+      if (typeof val === 'number') return NumberIsFinite(val) ? PString(val) : 'null';
+      if (typeof val === 'bigint') throw new PTypeError('Do not know how to serialize a BigInt');
+      if (typeof val === 'string') return JSONStringify(val);
+      if (setHas(seen, val)) throw new PTypeError('Converting circular structure to JSON');
+      setAdd(seen, val);
+      try {
+        if (ArrayIsArray(val)) {
+          let out = '[';
+          for (let i = 0; i < val.length; i++) {
+            if (i > 0) out += ',';
+            out += encode(val[i], PString(i), false);
+          }
+          return out + ']';
+        }
+        const keys = ObjectKeys(val);
+        let out = '{';
+        let first = true;
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          const propVal = isEnvelope ? val[k] : prepareBridgeValue(val[k], k);
+          if (propVal === undefined || typeof propVal === 'function' || typeof propVal === 'symbol') {
+            continue;
+          }
+          if (!first) out += ',';
+          first = false;
+          out += JSONStringify(k) + ':' + encode(propVal, k, false);
+        }
+        return out + '}';
+      } finally {
+        setDelete(seen, val);
+      }
+    };
+    return encode(rootVal, '', true);
+  }
+
+  for (let idx = 0; idx < cfg.apiNames.length; idx++) {
+    const fnName = cfg.apiNames[idx];
     globalThis[fnName] = function (...rawArgs) {
-      const args = rawArgs.slice();
-      if (optsAtSecondArg.has(fnName) && args.length >= 2) {
-        args[1] = sanitizeContractOptions(fnName, args[1]);
+      const args = arraySlice(rawArgs, 0);
+      const undefKeys = [];
+      if (setHas(optsAtSecondArg, fnName) && args.length >= 2) {
+        const sanitized = sanitizeContractOptions(fnName, args[1]);
+        args[1] = sanitized.value;
+        if (sanitized.undefOptKeys) arrayPush(undefKeys, [1, sanitized.undefOptKeys]);
       } else if (
-        optsAtFirstArg.has(fnName)
+        setHas(optsAtFirstArg, fnName)
         && args.length >= 1
-        && args[0] !== null
-        && (typeof args[0] === 'object' || typeof args[0] === 'function')
+        && (fnName === 'messages'
+          ? typeof args[0] !== 'string'
+          : args[0] !== null && (typeof args[0] === 'object' || typeof args[0] === 'function'))
       ) {
-        args[0] = sanitizeContractOptions(fnName, args[0]);
-      } else if (attuneObjectArg.has(fnName) && args.length >= 1) {
+        const sanitized = sanitizeContractOptions(fnName, args[0]);
+        args[0] = sanitized.value;
+        if (sanitized.undefOptKeys) arrayPush(undefKeys, [0, sanitized.undefOptKeys]);
+      } else if (setHas(attuneObjectArg, fnName) && args.length >= 1) {
         args[0] = sanitizeAttuneObject(args[0]);
       }
 
       const undef = [];
       for (let i = 0; i < args.length; i++) {
-        if (args[i] === undefined) undef.push(i);
+        if (args[i] === undefined) arrayPush(undef, i);
       }
 
-      const replyJson = hostCall(fnName, JSON.stringify({ args, undef }));
-      const reply = JSON.parse(replyJson);
+      const envelope = ObjectCreate(null);
+      envelope.args = args;
+      envelope.undef = undef;
+      if (undefKeys.length > 0) envelope.undefKeys = undefKeys;
+
+      const replyJson = hostCall(fnName, safeBridgeStringify(envelope));
+      const reply = JSONParse(replyJson);
       if (!reply.ok) {
-        const Ctor = errorConstructors[reply.name] || Error;
-        const err = new Ctor(reply.message);
-        throw err;
+        const Ctor = errorConstructors[reply.name] || PError;
+        throw new Ctor(reply.message);
       }
       return reply.value;
     };
@@ -384,28 +585,44 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
   const STR_CHUNK = 32768;
   function emitChunkChecked(chunk) {
     if (hostEmitChunk(chunk) === false) {
-      throw new RangeError('Query result exceeds 16 MiB response limit');
+      throw new PRangeError('Query result exceeds 16 MiB response limit');
     }
   }
 
   function emitJsonString(str) {
     emitChunkChecked('"');
-    for (let off = 0; off < str.length; off += STR_CHUNK) {
-      let end = Math.min(str.length, off + STR_CHUNK);
+    for (let off = 0; off < str.length; ) {
+      let end = MathMin(str.length, off + STR_CHUNK);
       if (end < str.length) {
-        const code = str.charCodeAt(end - 1);
-        if (code >= 0xd800 && code <= 0xdbff) end += 1;
+        const hi = strCharCodeAt(str, end - 1);
+        if (hi >= 0xd800 && hi <= 0xdbff) {
+          const lo = strCharCodeAt(str, end);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            end += 1;
+          }
+        }
       }
-      const esc = JSON.stringify(str.slice(off, end));
-      emitChunkChecked(esc.slice(1, -1));
+      const esc = JSONStringify(strSlice(str, off, end));
+      emitChunkChecked(strSlice(esc, 1, -1));
+      off = end;
     }
     emitChunkChecked('"');
   }
 
-  function streamJsonValue(val, key, seen) {
-    if (val !== null && (typeof val === 'object' || typeof val === 'function') && typeof val.toJSON === 'function') {
-      val = val.toJSON(key);
+  function prepareJsonValue(val, key) {
+    if (val !== null && (typeof val === 'object' || typeof val === 'function')) {
+      const toJsonFn = val.toJSON;
+      if (typeof toJsonFn === 'function') {
+        val = ReflectApply(toJsonFn, val, [key]);
+      }
     }
+    if (val !== null && typeof val === 'object') {
+      val = unwrapBoxedPrimitive(val);
+    }
+    return val;
+  }
+
+  function emitPreparedJsonValue(val, seen) {
     if (val === null || val === undefined || typeof val === 'function' || typeof val === 'symbol') {
       emitChunkChecked('null');
       return;
@@ -415,38 +632,35 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
       return;
     }
     if (typeof val === 'number') {
-      emitChunkChecked(Number.isFinite(val) ? String(val) : 'null');
+      emitChunkChecked(NumberIsFinite(val) ? PString(val) : 'null');
       return;
     }
     if (typeof val === 'bigint') {
-      throw new TypeError('Do not know how to serialize a BigInt');
+      throw new PTypeError('Do not know how to serialize a BigInt');
     }
     if (typeof val === 'string') {
       emitJsonString(val);
       return;
     }
-    if (seen.has(val)) {
-      throw new TypeError('Converting circular structure to JSON');
+    if (setHas(seen, val)) {
+      throw new PTypeError('Converting circular structure to JSON');
     }
-    seen.add(val);
+    setAdd(seen, val);
     try {
-      if (Array.isArray(val)) {
+      if (ArrayIsArray(val)) {
         emitChunkChecked('[');
         for (let i = 0; i < val.length; i++) {
           if (i > 0) emitChunkChecked(',');
-          streamJsonValue(val[i], String(i), seen);
+          emitPreparedJsonValue(prepareJsonValue(val[i], PString(i)), seen);
         }
         emitChunkChecked(']');
       } else {
         emitChunkChecked('{');
-        const keys = Object.keys(val);
+        const keys = ObjectKeys(val);
         let first = true;
         for (let i = 0; i < keys.length; i++) {
           const k = keys[i];
-          let propVal = val[k];
-          if (propVal !== null && (typeof propVal === 'object' || typeof propVal === 'function') && typeof propVal.toJSON === 'function') {
-            propVal = propVal.toJSON(k);
-          }
+          const propVal = prepareJsonValue(val[k], k);
           if (propVal === undefined || typeof propVal === 'function' || typeof propVal === 'symbol') {
             continue;
           }
@@ -454,24 +668,24 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
           first = false;
           emitJsonString(k);
           emitChunkChecked(':');
-          streamJsonValue(propVal, k, seen);
+          emitPreparedJsonValue(propVal, seen);
         }
         emitChunkChecked('}');
       }
     } finally {
-      seen.delete(val);
+      setDelete(seen, val);
     }
   }
 
   return {
     fireTimer(id) {
-      const cb = timerCallbacks.get(id);
+      const cb = mapGet(timerCallbacks, id);
       if (!cb) return;
-      timerCallbacks.delete(id);
+      mapDelete(timerCallbacks, id);
       cb();
     },
     serializeResult(v) {
-      streamJsonValue(v, '', new Set());
+      emitPreparedJsonValue(prepareJsonValue(v, ''), new PSet());
     },
   };
 })()`;
@@ -480,6 +694,11 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
 function reconstructHostError(dumped: unknown, timedOutMessage?: string): Error {
   if (timedOutMessage) {
     return new Error(timedOutMessage);
+  }
+  if (dumped === null) {
+    const err = new Error('QuickJS WASM sandbox out of memory (32 MiB limit exceeded)');
+    err.name = 'InternalError';
+    return err;
   }
   if (dumped && typeof dumped === 'object') {
     const rec = dumped as { name?: unknown; message?: unknown; stack?: unknown };
@@ -519,7 +738,21 @@ function dumpAndDisposeError(
         : undefined);
     return reconstructHostError(dumped, reason);
   } finally {
-    if (errHandle.alive) errHandle.dispose();
+    try {
+      if (errHandle.alive) errHandle.dispose();
+    } catch {
+      // Ignore disposal failure after OOM or runtime abort.
+    }
+  }
+}
+
+function safeDispose(target: { readonly alive: boolean; dispose(): void } | null): void {
+  if (!target) return;
+  try {
+    if (target.alive) target.dispose();
+  } catch {
+    // Ephemeral WASM instance is discarded immediately on request completion;
+    // never let a C GC-list assertion after OOM overwrite the primary error/result.
   }
 }
 
@@ -535,7 +768,13 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function createQuickJsWasmScriptRunner(): ScriptRunner {
+export function createQuickJsWasmScriptRunner(
+  options?: QuickJsWasmRunnerOptions,
+): ScriptRunner {
+  const loadEngine = options?.readWasmBytes
+    ? createQuickJsEngineLoader(options.readWasmBytes)
+    : defaultEngineLoader;
+
   const runScriptJson: ScriptRunner['runScriptJson'] = async ({
     api,
     script,
@@ -545,7 +784,7 @@ export function createQuickJsWasmScriptRunner(): ScriptRunner {
     const effectiveStepMs = Math.max(20, stepTimeoutMs);
     const effectiveTotalMs = Math.max(effectiveStepMs, totalTimeoutMs);
 
-    const engine = await loadQuickJsEngine();
+    const engine = await loadEngine();
     const { qjs } = await instantiateIsolatedQuickJsModule(engine);
     const rt = qjs.newRuntime();
     rt.setMemoryLimit(QUICKJS_RUNTIME_MEMORY_LIMIT_BYTES);
@@ -595,11 +834,16 @@ export function createQuickJsWasmScriptRunner(): ScriptRunner {
             );
           }
 
-          let parsedPayload: { args?: unknown[]; undef?: number[] };
+          let parsedPayload: {
+            args?: unknown[];
+            undef?: number[];
+            undefKeys?: [number, string[]][];
+          };
           try {
             parsedPayload = JSON.parse(payloadStr) as {
               args?: unknown[];
               undef?: number[];
+              undefKeys?: [number, string[]][];
             };
           } catch (err) {
             return ctx.newString(
@@ -619,12 +863,52 @@ export function createQuickJsWasmScriptRunner(): ScriptRunner {
               }
             }
           }
+          if (Array.isArray(parsedPayload.undefKeys)) {
+            for (const entry of parsedPayload.undefKeys) {
+              if (!Array.isArray(entry) || entry.length !== 2) continue;
+              const [argIdx, keys] = entry;
+              if (
+                Number.isInteger(argIdx)
+                && argIdx >= 0
+                && argIdx < callArgs.length
+                && callArgs[argIdx] !== null
+                && typeof callArgs[argIdx] === 'object'
+                && Array.isArray(keys)
+              ) {
+                const targetObj = callArgs[argIdx] as Record<string, unknown>;
+                for (const k of keys) {
+                  if (typeof k === 'string') targetObj[k] = undefined;
+                }
+              }
+            }
+          }
 
           try {
             const targetFn = api[fnName] as (...a: unknown[]) => unknown;
             const result = targetFn(...callArgs);
             jsStepDeadline = Date.now() + effectiveStepMs;
-            return ctx.newString(hostJsonStringify({ ok: true, value: result }));
+            const replyJson = hostJsonStringify({ ok: true, value: result });
+            const replyBytes = Buffer.byteLength(replyJson, 'utf8');
+            if (replyBytes > MAX_QUERY_RESPONSE_BYTES) {
+              return ctx.newString(
+                JSON.stringify({
+                  ok: false,
+                  name: 'RangeError',
+                  message: `${fnName}() result (${replyBytes} bytes) exceeds 16 MiB bridge limit; narrow your query with limit, messages(), or snippetTokens`,
+                }),
+              );
+            }
+            try {
+              return ctx.newString(replyJson);
+            } catch {
+              return ctx.newString(
+                JSON.stringify({
+                  ok: false,
+                  name: 'RangeError',
+                  message: `${fnName}() result (${replyBytes} bytes) exhausted QuickJS 32 MiB WASM memory; narrow your query with limit, messages(), or snippetTokens`,
+                }),
+              );
+            }
           } catch (err) {
             jsStepDeadline = Date.now() + effectiveStepMs;
             const e = err instanceof Error ? err : new Error(String(err));
@@ -646,7 +930,9 @@ export function createQuickJsWasmScriptRunner(): ScriptRunner {
         (idHandle: QuickJSHandle, msHandle: QuickJSHandle) => {
           const id = ctx.getNumber(idHandle);
           const ms = ctx.getNumber(msHandle);
-          scheduledTimers.set(id, Date.now() + Math.max(0, ms));
+          if (!Number.isFinite(id)) return;
+          const clampedMs = Number.isFinite(ms) ? Math.max(0, Math.floor(ms)) : 0;
+          scheduledTimers.set(id, Date.now() + clampedMs);
         },
       );
       ctx.setProp(ctx.global, '__obelisk_set_timer', setTimerFn);
@@ -721,8 +1007,8 @@ export function createQuickJsWasmScriptRunner(): ScriptRunner {
                 valHandle,
               );
               if (oversizeBytes !== null) {
-                if (serRes.error && serRes.error.alive) serRes.error.dispose();
-                if (!serRes.error && serRes.value.alive) serRes.value.dispose();
+                if (serRes.error) safeDispose(serRes.error);
+                else safeDispose(serRes.value);
                 throw new Error(
                   `Query result (${oversizeBytes} bytes) exceeds 16 MiB response limit; narrow your query with limit, messages(), or snippetTokens`,
                 );
@@ -730,10 +1016,10 @@ export function createQuickJsWasmScriptRunner(): ScriptRunner {
               if (serRes.error) {
                 throw dumpAndDisposeError(ctx, serRes.error, () => trippedReason);
               }
-              if (serRes.value.alive) serRes.value.dispose();
+              safeDispose(serRes.value);
               return emittedChunks.join('');
             } finally {
-              if (valHandle.alive) valHandle.dispose();
+              safeDispose(valHandle);
             }
           }
 
@@ -779,25 +1065,25 @@ export function createQuickJsWasmScriptRunner(): ScriptRunner {
           try {
             timerRes = ctx.callFunction(fireTimerHandle, ctx.undefined, idHandle);
           } finally {
-            if (idHandle.alive) idHandle.dispose();
+            safeDispose(idHandle);
           }
           if (timerRes.error) {
             throw dumpAndDisposeError(ctx, timerRes.error, () => trippedReason);
           }
-          if (timerRes.value.alive) timerRes.value.dispose();
+          safeDispose(timerRes.value);
 
           drainMicrotasks();
         }
       } finally {
-        if (promiseHandle.alive) promiseHandle.dispose();
+        safeDispose(promiseHandle);
       }
     } finally {
       scheduledTimers.clear();
-      if (serializeFnHandle && serializeFnHandle.alive) serializeFnHandle.dispose();
-      if (fireTimerHandle && fireTimerHandle.alive) fireTimerHandle.dispose();
-      if (preludeObjHandle && preludeObjHandle.alive) preludeObjHandle.dispose();
-      if (ctx.alive) ctx.dispose();
-      if (rt.alive) rt.dispose();
+      safeDispose(serializeFnHandle);
+      safeDispose(fireTimerHandle);
+      safeDispose(preludeObjHandle);
+      safeDispose(ctx);
+      safeDispose(rt);
     }
   };
 
