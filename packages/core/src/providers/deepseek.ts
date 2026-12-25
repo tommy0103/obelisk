@@ -80,9 +80,10 @@ import { createHash } from 'node:crypto';
 import { exactFstatSync } from './exact-stat.ts';
 import { homedir } from 'node:os';
 import { dirname, basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 import { TRANSCRIPT_FILE_FILTER, filePath, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
-import { createZstdFrameDecoder, scanZstdFrames } from '../vendor/dsh-zstd.ts';
+import { createZstdFrameDecoder, scanZstdFrames, type ZstdFrameDecoder } from '../vendor/dsh-zstd.ts';
 import {
   canonicalDeepseekAssistantMessageUuid,
   canonicalDeepseekTreeSessionId,
@@ -214,28 +215,114 @@ function firstNonEmptyLine(text: string): string | null {
   return null;
 }
 
-/** Read just the immutable header frame (or the first line for plaintext). */
-function readDshHeader(path: string): DshHeader | null {
+interface DiscoveredFileSummary {
+  header: DshHeader;
+  headerHash: string;
+  inode: number | string;
+  count: number;
+  prefixHash: string | null;
+}
+
+/**
+ * Decode frame 0 from an already-read zstd artifact buffer using either a
+ * shared discovery decoder pool or a fresh one-shot decoder, returning the
+ * full UTF-8 frame text.
+ */
+function decodeFirstZstdFrame(
+  buffer: Buffer,
+  firstFrame: { start: number; end: number },
+  decoderPool?: { current: ZstdFrameDecoder | null },
+): string {
+  const decoder = decoderPool
+    ? (decoderPool.current ??= createZstdFrameDecoder())
+    : createZstdFrameDecoder();
+  const utf8 = new StringDecoder('utf8');
+  let text = '';
   try {
-    let text: string;
-    if (path.endsWith('.jsonl.zstd')) {
-      const buffer = readFileSync(path);
-      const { frames } = scanZstdFrames(buffer);
-      if (frames.length === 0) return null;
-      const decoder = createZstdFrameDecoder();
-      try {
-        const first = decoder.decode(buffer, [frames[0]!]).next();
-        text = first.done ? '' : (first.value as Buffer).toString('utf8');
-      } finally {
-        decoder.close();
-      }
-    } else {
-      text = readFileSync(path, 'utf8');
+    decoder.streamFrame(
+      firstFrame,
+      (offset, length) => buffer.subarray(offset, offset + length),
+      (chunk) => { text += utf8.write(chunk); },
+    );
+    text += utf8.end();
+  } catch (error) {
+    if (decoderPool) {
+      // A corrupt frame can leave a reused native handle mid-frame; discard it.
+      try { decoder.close(); } catch { /* closing a failed decoder has nothing to preserve */ }
+      decoderPool.current = null;
     }
-    const line = firstNonEmptyLine(text);
+    throw error;
+  } finally {
+    if (!decoderPool) decoder.close();
+  }
+  return text;
+}
+
+/**
+ * Scan one session artifact in a single file-descriptor read: validate all zstd
+ * frame headers (preserving fail-closed rejection of trailing corrupt magic),
+ * decode only frame 0 with the pooled decoder, and compute checkpoint digest
+ * fields when `treeMatchesState` may need them so unchanged trees avoid a
+ * second full read.
+ */
+function scanDshFileForDiscovery(
+  path: string,
+  decoderPool?: { current: ZstdFrameDecoder | null },
+  options?: {
+    maxFrames?: number;
+    shouldComputePrefixHash?: (candidate: {
+      header: DshHeader;
+      headerHash: string;
+      inode: number | string;
+      count: number;
+    }) => boolean;
+  },
+): DiscoveredFileSummary | null {
+  try {
+    const fd = openSync(path, 'r');
+    let inode: number | string;
+    let buffer: Buffer;
+    try {
+      inode = exactFstatSync(fd).inoJson;
+      buffer = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    let line: string | null = null;
+    let count = 0;
+    let zstdPrefixEnd = 0;
+    let plainLines: string[] | null = null;
+    if (path.endsWith('.jsonl.zstd')) {
+      const { frames } = scanZstdFrames(buffer, options?.maxFrames);
+      if (frames.length === 0) return null;
+      const text = decodeFirstZstdFrame(buffer, frames[0]!, decoderPool);
+      line = firstNonEmptyLine(text);
+      count = frames.length;
+      zstdPrefixEnd = frames[frames.length - 1]!.end;
+    } else {
+      plainLines = buffer.toString('utf8').split('\n').filter((entry) => entry.trim().length > 0);
+      line = plainLines[0]?.trim() ?? null;
+      count = plainLines.length;
+    }
     if (line === null) return null;
     const value: unknown = JSON.parse(line);
-    return isRecord(value) ? value : null;
+    if (!isRecord(value)) return null;
+    const headerHash = headerHashOf(value);
+    const computePrefix = options?.shouldComputePrefixHash
+      ? options.shouldComputePrefixHash({ header: value, headerHash, inode, count })
+      : true;
+    const prefixHash = !computePrefix
+      ? null
+      : plainLines === null
+        ? sha256(buffer.subarray(0, zstdPrefixEnd))
+        : sha256(plainLines.join('\n'));
+    return {
+      header: value,
+      headerHash,
+      inode,
+      count,
+      prefixHash,
+    };
   } catch {
     return null;
   }
@@ -429,7 +516,10 @@ function collectSessionFiles(sessionsDir: string, reportIssue: ((issue: { path: 
 function findSessionFile(rootDir: string, rawSessionId: string, scope: string | null): string | null {
   const files = collectSessionFiles(rootDir, undefined);
   for (const file of files) {
-    const header = readDshHeader(file.path);
+    const header = scanDshFileForDiscovery(file.path, undefined, {
+      maxFrames: 1,
+      shouldComputePrefixHash: () => false,
+    })?.header ?? null;
     if (file.sessionDir.endsWith(sep + rawSessionId) || header?.id === rawSessionId) {
       // Raw ids may collide across projects: disambiguate by scope (cwd hash)
       // when the caller's identity carries one.
@@ -602,18 +692,31 @@ function discoverAt(rootDir: string, ctx: DiscoverContext, sourceName: string): 
   const headersByScopedId = new Map<string, DshHeader>();
   const fileByPath = new Map<string, SessionFile>();
   const headerByPath = new Map<string, DshHeader>();
+  const summaryByPath = new Map<string, DiscoveredFileSummary>();
   const rawIdByPath = new Map<string, string>();
   const unreadable: SessionFile[] = [];
   // Known-newer formats are not corruption: the file is intact, we just cannot
   // read it. They are tracked apart because the blast radius differs (below).
   const unsupportedVersion: SessionFile[] = [];
+  const headerDecoderPool: { current: ZstdFrameDecoder | null } = { current: null };
+  const skipPrefixHash = changedFiles !== null || Boolean(ctx.snapshotRequired);
+  try {
   for (const file of files) {
     // A headerless artifact (header frame not yet flushed / corrupt) cannot
     // establish identity or scope — but excluding it from its tree would let a
     // fallback retract its last-good rows. Defer it: attach it to its project
     // directory's tree below so parse can fail closed, and always record the
     // inventory issue (CONTRIBUTING: skip and record, fail closed).
-    const header = readDshHeader(file.path);
+    const summary = scanDshFileForDiscovery(file.path, headerDecoderPool, {
+      shouldComputePrefixHash: ({ header, headerHash, inode, count }) => {
+        if (skipPrefixHash) return false;
+        if (typeof header.parentSession === 'string' && header.parentSession.length > 0) return true;
+        const rootState = decodeCursorState(ctx.lastCursor(file.path));
+        const cp = rootState?.members[file.path];
+        return cp !== undefined && cp.headerHash === headerHash && cp.inode === inode && cp.count === count;
+      },
+    });
+    const header = summary?.header ?? null;
     if (header === null || typeof header.id !== 'string' || header.id.length === 0) {
       reportIssue({ path: file.path, error: 'Session artifact has no readable header' });
       unreadable.push(file);
@@ -644,7 +747,11 @@ function discoverAt(rootDir: string, ctx: DiscoverContext, sourceName: string): 
     fileByPath.set(file.path, file);
     rawIdByPath.set(file.path, rawId);
     headerByPath.set(file.path, header);
+    summaryByPath.set(file.path, summary!);
     headersByScopedId.set(`${projectScope(header.cwd)}\0${rawId}`, header);
+  }
+  } finally {
+    headerDecoderPool.current?.close();
   }
 
   // Group files into root session trees.
@@ -677,13 +784,29 @@ function discoverAt(rootDir: string, ctx: DiscoverContext, sourceName: string): 
     }
     const keptPaths: string[] = [];
     for (const paths of byIdentity.values()) {
+      if (paths.length === 1) {
+        keptPaths.push(paths[0]!);
+        continue;
+      }
       const sorted = [...paths].sort();
       const canonical = sorted[0]!;
-      const canonicalBytes = readFileSync(canonical);
+      let canonicalBytes: Buffer;
+      try {
+        canonicalBytes = readFileSync(canonical);
+      } catch {
+        divergentGroups.add(groupKey);
+        reportIssue({ path: canonical, error: 'Unable to verify duplicate session artifact bytes' });
+        continue;
+      }
       for (const dup of sorted.slice(1)) {
-        if (!readFileSync(dup).equals(canonicalBytes)) {
+        try {
+          if (!readFileSync(dup).equals(canonicalBytes)) {
+            divergentGroups.add(groupKey);
+            reportIssue({ path: dup, error: 'Divergent session artifacts share one scoped identity' });
+          }
+        } catch {
           divergentGroups.add(groupKey);
-          reportIssue({ path: dup, error: 'Divergent session artifacts share one scoped identity' });
+          reportIssue({ path: dup, error: 'Unable to verify duplicate session artifact bytes' });
         }
       }
       keptPaths.push(canonical);
@@ -698,20 +821,27 @@ function discoverAt(rootDir: string, ctx: DiscoverContext, sourceName: string): 
   // Compare physical paths for both retention and watcher routing, without
   // changing opaque checkpoint keys. Resolve through the longest existing
   // ancestor so deleted generations still match through a source-root alias.
+  const canonicalCache = new Map<string, string>();
   const canon = (p: string): string => {
+    const cached = canonicalCache.get(p);
+    if (cached !== undefined) return cached;
     let current = p;
     const missingTail: string[] = [];
+    let resolvedPath = p;
     for (;;) {
       try {
         const resolved = realpathSync(current);
-        return missingTail.length === 0 ? resolved : join(resolved, ...missingTail);
+        resolvedPath = missingTail.length === 0 ? resolved : join(resolved, ...missingTail);
+        break;
       } catch {
         const parent = dirname(current);
-        if (parent === current) return p;
+        if (parent === current) break;
         missingTail.unshift(current.slice(parent.length + 1));
         current = parent;
       }
     }
+    canonicalCache.set(p, resolvedPath);
+    return resolvedPath;
   };
   // Close suppression over BOTH current and historical tree membership. A
   // member moved to a new root must not overwrite rows retained by its old root.
@@ -953,7 +1083,7 @@ function discoverAt(rootDir: string, ctx: DiscoverContext, sourceName: string): 
     // retirement after an earlier incomplete inventory.
     if (!identityChanged && atomicGroup === undefined && retiredSessionIds.length === 0 && changedFiles === null && cursor !== null) {
       const state = decodeCursorState(cursor);
-      if (state !== null && treeMatchesState(members, state)) continue;
+      if (state !== null && treeMatchesState(members, state, summaryByPath)) continue;
     }
     if (!identityChanged && atomicGroup === undefined && retiredSessionIds.length === 0 && cursor !== null && routing !== null && routing !== 'all' && !routing.has(groupIndex)) continue;
     units.push({
@@ -976,15 +1106,18 @@ function discoverAt(rootDir: string, ctx: DiscoverContext, sourceName: string): 
   // Identity liveness is computed from ALL groups with a root member —
   // BEFORE the changed-path filter. A cross-directory move reported by the
   // watcher as only the OLD path must not tombstone the moved session.
-  const currentRootPaths = new Set([...membersByRootKey.values()].flatMap(group => group.paths
-    .filter(path => rawIdByPath.get(path) === group.rootRawId).map(canon)));
-  const currentPaths = new Set(files.map(file => canon(file.path)));
+  let currentRootPaths: Set<string> | null = null;
+  let currentPaths: Set<string> | null = null;
   for (const indexed of inventoryComplete ? (ctx.indexedSessions?.() ?? []) : []) {
     if (retainedSessionIds.has(indexed.sessionId)) continue;
     if (liveSessionIds.has(indexed.sessionId)) continue; // moved or still indexed
+    currentRootPaths ??= new Set([...membersByRootKey.values()].flatMap(group => group.paths
+      .filter(path => rawIdByPath.get(path) === group.rootRawId).map(canon)));
+    currentPaths ??= new Set(files.map(file => canon(file.path)));
     const jsonlPath = indexed.jsonlPath;
-    if (currentRootPaths.has(canon(jsonlPath))) continue; // another live root owns this checkpoint key
-    if (!currentPaths.has(canon(jsonlPath)) && probePath(jsonlPath) !== 'gone') continue;
+    const canonicalIndexedPath = canon(jsonlPath);
+    if (currentRootPaths.has(canonicalIndexedPath)) continue; // another live root owns this checkpoint key
+    if (!currentPaths.has(canonicalIndexedPath) && probePath(jsonlPath) !== 'gone') continue;
     units.push({
       key: jsonlPath,
       sessionId: indexed.sessionId,
@@ -1124,25 +1257,20 @@ function headerHashOf(header: DshHeader): string {
 }
 
 /** Parse the header line out of an already-read artifact buffer (no second read). */
-function headerFromBuffer(path: string, buffer: Buffer): DshHeader | null {
+function headerFromFirstLine(firstLine: string | null): DshHeader | null {
+  if (firstLine === null) return null;
   try {
-    let firstLine: string | null;
-    if (path.endsWith('.jsonl.zstd')) {
-      const { frames } = scanZstdFrames(buffer);
-      if (frames.length === 0) return null;
-      const decoder = createZstdFrameDecoder();
-      try {
-        const first = decoder.decode(buffer, [frames[0]!]).next();
-        firstLine = first.done ? null : firstNonEmptyLine((first.value as Buffer).toString('utf8'));
-      } finally {
-        decoder.close();
-      }
-    } else {
-      firstLine = firstNonEmptyLine(buffer.toString('utf8'));
-    }
-    if (firstLine === null) return null;
     const value: unknown = JSON.parse(firstLine);
     return isRecord(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function headerFromZstdFrames(buffer: Buffer, frames: ReadonlyArray<{ start: number; end: number }>): DshHeader | null {
+  if (frames.length === 0) return null;
+  try {
+    return headerFromFirstLine(firstNonEmptyLine(decodeFirstZstdFrame(buffer, frames[0]!)));
   } catch {
     return null;
   }
@@ -1175,10 +1303,10 @@ function snapshotMember(path: string): MemberSnapshot | null {
     } finally {
       closeSync(fd);
     }
-    const header = headerFromBuffer(path, buffer);
-    if (header === null) return null;
     if (path.endsWith('.jsonl.zstd')) {
       const { frames } = scanZstdFrames(buffer);
+      const header = headerFromZstdFrames(buffer, frames);
+      if (header === null) return null;
       const snap: MemberSnapshot = {
         stat: { mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, ino: stat.inoJson },
         count: frames.length,
@@ -1190,6 +1318,8 @@ function snapshotMember(path: string): MemberSnapshot | null {
       return snap;
     }
     const lines = buffer.toString('utf8').split('\n').filter((line) => line.trim().length > 0);
+    const header = headerFromFirstLine(lines[0]?.trim() ?? null);
+    if (header === null) return null;
     const snap: MemberSnapshot = {
       stat: { mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, ino: stat.inoJson },
       count: lines.length,
@@ -1213,12 +1343,23 @@ function memberMatchesCheckpoint(member: TreeMember, snap: MemberSnapshot, cp: M
 }
 
 /** Whether the whole tree matches the checkpoint (used by discovery's skip gate). */
-function treeMatchesState(members: TreeMember[], state: TreeCursorState): boolean {
+function treeMatchesState(
+  members: TreeMember[],
+  state: TreeCursorState,
+  discovered?: ReadonlyMap<string, DiscoveredFileSummary>,
+): boolean {
   const statePaths = Object.keys(state.members).sort();
   const memberPaths = members.map((member) => member.path).sort();
   if (statePaths.length !== memberPaths.length || statePaths.some((path, i) => path !== memberPaths[i])) return false;
   for (const member of members) {
     const cp = state.members[member.path]!;
+    const summary = discovered?.get(member.path);
+    if (summary !== undefined) {
+      if (summary.headerHash !== cp.headerHash || summary.inode !== cp.inode) return false;
+      if (summary.count !== cp.count || (member.agentId ?? null) !== cp.agentId) return false;
+      if (summary.prefixHash === null || summary.prefixHash !== cp.prefixHash) return false;
+      continue;
+    }
     const snap = snapshotMember(member.path);
     if (snap === null) return false;
     if (snap.headerHash !== cp.headerHash || snap.stat.ino !== cp.inode) return false;
@@ -1854,7 +1995,10 @@ function inspectStandaloneDshFile(filePath: string): DshHeader | null {
 
   let header: DshHeader | null;
   try {
-    header = readDshHeader(filePath);
+    header = scanDshFileForDiscovery(filePath, undefined, {
+      maxFrames: 1,
+      shouldComputePrefixHash: () => false,
+    })?.header ?? null;
   } catch {
     return null;
   }

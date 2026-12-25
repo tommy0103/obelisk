@@ -10,6 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
 import { appendFileSync, chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -2293,4 +2294,157 @@ test('bumping deepseek canonical transcript marker from v5 to v6 re-parses exist
   assert.equal(apiAfter.search('kickoff_marker_token', { includeMeta: true }).length, 1);
   assert.ok(dbAfter.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__deepseek_canonical_transcript_v7__'));
   dbAfter.close();
+});
+
+test('discover() reads unique-identity artifacts once (including unchanged skip checks) while still rejecting divergent duplicates', async t => {
+  const pathReads = [];
+  let fdReads = 0;
+  const fsMock = t.mock.module('node:fs', {
+    namedExports: {
+      ...fs,
+      readFileSync: (pathOrFd, ...rest) => {
+        if (typeof pathOrFd === 'number') fdReads++;
+        else pathReads.push(String(pathOrFd));
+        return fs.readFileSync(pathOrFd, ...rest);
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+  const { createDeepseekProvider: createMockedDeepseekProvider } = await import('../packages/core/src/providers/deepseek.ts?unique-dedup-read');
+
+  const dir = makeTempDir('obelisk-dsh-unique-read-');
+  const sessionsDir = join(dir, 'sessions');
+  const sessionA = join(sessionsDir, '--tmp-dsh-project--', 'unique-a');
+  const sessionB = join(sessionsDir, '--tmp-dsh-project--', 'unique-b');
+  mkdirSync(sessionA, { recursive: true });
+  mkdirSync(sessionB, { recursive: true });
+  const fileA = join(sessionA, 'session.v4.jsonl');
+  const fileB = join(sessionB, 'session.v4.jsonl.zstd');
+  writeFileSync(fileA, [
+    { ...HEADER, version: 4, id: 'unique-a' },
+    { type: 'user/message', seq: 1, time: 1753005601000, data: { content: [{ type: 'text', text: 'a'.repeat(4096) }], source: { kind: 'user' }, role: 'user', id: 'm-a' } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n');
+  // Include a torn trailing zstd frame on fileB to verify prefixHash matches snapshotMember().
+  writeFileSync(fileB, Buffer.concat([
+    mkFrame([{ ...HEADER, version: 4, id: 'unique-b' }]),
+    mkFrame([{ type: 'user/message', seq: 1, time: 1753005602000, data: { content: [{ type: 'text', text: 'b'.repeat(65536) }], source: { kind: 'user' }, role: 'user', id: 'm-b' } }]),
+    mkFrame([{ type: 'user/message', seq: 2, time: 1753005603000, data: { content: [{ type: 'text', text: 'torn' }], source: { kind: 'user' }, role: 'user', id: 'm-torn' } }]).subarray(0, 6),
+  ]));
+
+  const provider = createMockedDeepseekProvider({ rootDir: sessionsDir });
+  const issues = [];
+  const units = provider.discover({
+    lastCursor: () => null,
+    reportIncompleteInventory: issue => issues.push(issue),
+  });
+  assert.equal(units.length, 2);
+  assert.deepEqual(issues, []);
+  assert.deepEqual(pathReads, [], 'discover() must not call path-based readFileSync for unique identities');
+  assert.equal(fdReads, 2, 'each unique file is read exactly once during discovery');
+
+  // Parse both trees to get real checkpoints, then verify unchanged re-discovery still reads each file only once.
+  const cursors = new Map();
+  for (const unit of units) {
+    const gen = provider.parse(unit, null);
+    let step = gen.next();
+    while (!step.done) step = gen.next();
+    cursors.set(unit.key, step.value);
+  }
+  pathReads.length = 0;
+  fdReads = 0;
+  const unchangedUnits = provider.discover({
+    lastCursor: key => cursors.get(key) ?? null,
+    reportIncompleteInventory: issue => issues.push(issue),
+  });
+  assert.deepEqual(unchangedUnits, [], 'unchanged trees including torn-tail zstd must match their checkpoints');
+  assert.deepEqual(pathReads, []);
+  assert.equal(fdReads, 2, 'unchanged re-discovery reuses discovery summary instead of re-reading in treeMatchesState');
+
+  // Dirty root re-discovery (appended line on fileA) skips prefixHash and returns false in treeMatchesState without a second read.
+  appendFileSync(fileA, `${JSON.stringify({
+    type: 'user/message', seq: 2, time: 1753005604000, data: { content: [{ type: 'text', text: 'appended' }], source: { kind: 'user' }, role: 'user', id: 'm-appended' },
+  })}\n`);
+  pathReads.length = 0;
+  fdReads = 0;
+  const dirtyUnits = provider.discover({
+    lastCursor: key => cursors.get(key) ?? null,
+    reportIncompleteInventory: issue => issues.push(issue),
+  });
+  assert.equal(dirtyUnits.length, 1);
+  assert.equal(dirtyUnits[0].meta.rootRawId, 'unique-a');
+  assert.deepEqual(pathReads, []);
+  assert.equal(fdReads, 2, 'dirty root mismatch does not trigger a fallback snapshotMember() read');
+
+  // Watcher mode (changedPaths) skips prefixHash and still routes only the touched tree.
+  pathReads.length = 0;
+  fdReads = 0;
+  const watcherUnits = provider.discover({
+    lastCursor: key => cursors.get(key) ?? null,
+    changedPaths: [fileA],
+    reportIncompleteInventory: issue => issues.push(issue),
+  });
+  assert.equal(watcherUnits.length, 1);
+  assert.equal(watcherUnits[0].meta.rootRawId, 'unique-a');
+  assert.deepEqual(pathReads, []);
+  assert.equal(fdReads, 2);
+
+  // Multi-byte UTF-8 character straddling the 1 MiB streamFrame chunk boundary in frame 0 must not corrupt.
+  const utf8Dir = join(sessionsDir, '--tmp-utf8-boundary--', 'utf8-boundary');
+  mkdirSync(utf8Dir, { recursive: true });
+  const utf8Prefix = '{"type":"session","version":4,"id":"utf8-boundary","createdAt":1753005600000,"cwd":"/tmp/';
+  const padLen = (1024 * 1024) - Buffer.byteLength(utf8Prefix, 'utf8') - 1;
+  const utf8Cwd = `/tmp/${'a'.repeat(padLen)}中`;
+  const utf8Header = { ...HEADER, version: 4, id: 'utf8-boundary', cwd: utf8Cwd };
+  writeFileSync(join(utf8Dir, 'session.v4.jsonl.zstd'), mkFrame([utf8Header]));
+  const utf8Issues = [];
+  const utf8Units = provider.discover({
+    lastCursor: () => null,
+    reportIncompleteInventory: issue => utf8Issues.push(issue),
+  });
+  const utf8Unit = utf8Units.find(u => u.meta.rootRawId === 'utf8-boundary');
+  assert.ok(utf8Unit, 'frame 0 with multi-byte UTF-8 straddling 1 MiB decodes cleanly');
+  assert.equal(utf8Unit.meta.members[0].header.cwd, utf8Cwd);
+  assert.equal(utf8Unit.meta.members[0].header.cwd.endsWith('中'), true);
+  assert.deepEqual(utf8Issues, []);
+  rmSync(utf8Dir, { recursive: true, force: true });
+
+  // A corrupt zstd header frame in another project must not poison the pooled header decoder for healthy siblings.
+  const corruptDir = join(sessionsDir, '--tmp-other-project--', 'corrupt-hdr');
+  mkdirSync(corruptDir, { recursive: true });
+  writeFileSync(join(corruptDir, 'session.v4.jsonl.zstd'), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58, 0x00, 0x00, 0x00, 0xff]));
+  const healthyAfterCorruptDir = join(sessionsDir, '--tmp-z-healthy--', 'healthy-after');
+  mkdirSync(healthyAfterCorruptDir, { recursive: true });
+  writeFileSync(join(healthyAfterCorruptDir, 'session.v4.jsonl.zstd'), Buffer.concat([
+    mkFrame([{ ...HEADER, version: 4, id: 'healthy-after', cwd: '/tmp/z-healthy' }]),
+    mkFrame([{ type: 'user/message', seq: 1, time: 1753005603000, data: { content: [{ type: 'text', text: 'ok' }], source: { kind: 'user' }, role: 'user', id: 'm-ok' } }]),
+  ]));
+  const mixedIssues = [];
+  const mixedUnits = provider.discover({
+    lastCursor: () => null,
+    reportIncompleteInventory: issue => mixedIssues.push(issue),
+  });
+  assert.ok(mixedUnits.some(u => u.meta.rootRawId === 'healthy-after'), 'healthy zstd session still parses after a corrupt header frame');
+  assert.equal(mixedIssues.length, 1);
+  rmSync(corruptDir, { recursive: true, force: true });
+  rmSync(healthyAfterCorruptDir, { recursive: true, force: true });
+
+  // Adding a divergent copy with the same scoped identity still reads and fails closed.
+  const dupDir = join(sessionsDir, '--tmp-dsh-project--', 'unique-a-copy');
+  mkdirSync(dupDir, { recursive: true });
+  const dupFile = join(dupDir, 'session.v4.jsonl');
+  writeFileSync(dupFile, [
+    { ...HEADER, version: 4, id: 'unique-a' },
+    { type: 'user/message', seq: 1, time: 1753005601000, data: { content: [{ type: 'text', text: 'divergent body' }], source: { kind: 'user' }, role: 'user', id: 'm-a' } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n');
+
+  pathReads.length = 0;
+  const dupIssues = [];
+  const unitsAfterDup = provider.discover({
+    lastCursor: () => null,
+    reportIncompleteInventory: issue => dupIssues.push(issue),
+  });
+  assert.equal(unitsAfterDup.length, 1, 'divergent tree is suppressed while unrelated tree stays discoverable');
+  assert.equal(dupIssues.length, 1);
+  assert.match(dupIssues[0].error, /Divergent session artifacts/);
+  assert.deepEqual(pathReads.sort(), [fileA, dupFile].sort(), 'only the duplicated identity pair is full-read for byte equality');
 });
