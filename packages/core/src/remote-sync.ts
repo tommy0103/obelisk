@@ -218,14 +218,18 @@ function parseCursorMtime(cursor: Cursor): number {
 function observedUnitStat(
   unitKey: string,
   cursor: Cursor,
+  fallbackFilePath?: string,
 ): { readonly mtimeMs: number; readonly fileSize: number } {
-  try {
-    const st = statSync(unitKey);
-    if (!st.isDirectory()) {
-      return { mtimeMs: st.mtimeMs, fileSize: st.size };
+  for (const candidate of [unitKey, fallbackFilePath]) {
+    if (!candidate) continue;
+    try {
+      const st = statSync(candidate);
+      if (!st.isDirectory()) {
+        return { mtimeMs: st.mtimeMs, fileSize: st.size };
+      }
+    } catch {
+      // Virtual unit key (e.g. SQLite-backed session) or deleted transcript.
     }
-  } catch {
-    // Virtual unit key (e.g. SQLite-backed session) or deleted transcript.
   }
   return { mtimeMs: parseCursorMtime(cursor), fileSize: -1 };
 }
@@ -403,8 +407,9 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       sessionId: string,
       cursor: Cursor,
       nowMs: number,
+      fallbackFilePath?: string,
     ) => {
-      const obs = observedUnitStat(unitKey, cursor);
+      const obs = observedUnitStat(unitKey, cursor, fallbackFilePath);
       upsertCursorStmt.run(
         unitKey,
         providerName,
@@ -748,10 +753,12 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
           ? (JSON.parse(prevRow.turn_ids_json) as string[])
           : [];
 
+      const sourceRef = hit.source_ref ?? primaryUnitKey;
+
       if (!full && prevRow !== undefined && prevHeadId === nextHeadId) {
         const now = Date.now();
         for (const [uKey, uCur] of unitCursors) {
-          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
+          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now, sourceRef);
         }
         continue;
       }
@@ -791,7 +798,6 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         preparedDelta.push(prep);
       }
 
-      const sourceRef = hit.source_ref ?? primaryUnitKey;
       const baseMeta = {
         session_id: hit.session.id,
         origin: {
@@ -955,7 +961,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         sessionsSynced++;
         const now = Date.now();
         for (const [uKey, uCur] of unitCursors) {
-          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
+          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now, sourceRef);
         }
       } else {
         incompleteProviders.add(work.provider.name);
@@ -996,13 +1002,14 @@ function inspectPreQuerySyncState(
   dataDir: string,
   remoteUrl: string,
   nowMs = Date.now(),
+  { autostart = false }: { readonly autostart?: boolean } = {},
 ): PreQuerySyncDecision {
   const syncDbPath = join(dataDir, 'sync-state.sqlite');
   if (!existsSync(syncDbPath)) return { mode: 'cold' };
   try {
     const db = new DatabaseSync(syncDbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout=250');
+      db.exec('PRAGMA busy_timeout=500');
       const storedUrl = db
         .prepare("SELECT value FROM sync_meta WHERE key = 'remote_url'")
         .get()?.value;
@@ -1018,9 +1025,6 @@ function inspectPreQuerySyncState(
         Number.isFinite(hbRaw) && hbRaw > 0 && nowMs - hbRaw < SYNC_HEARTBEAT_FRESH_MS;
       const recentSync =
         Number.isFinite(lastRaw) && lastRaw > 0 && nowMs - lastRaw < RECENT_SYNC_DEBOUNCE_MS;
-      if (!daemonFresh && !recentSync) {
-        return { mode: 'cold' };
-      }
 
       const hasFileSizeCol = db
         .prepare('PRAGMA table_info(sync_cursors)')
@@ -1031,17 +1035,27 @@ function inspectPreQuerySyncState(
         .prepare(
           `SELECT s.jsonl_path AS path, c.mtime AS mtime, ${hasFileSizeCol ? 'c.file_size' : '-1'} AS file_size
            FROM synced_sessions s
-           LEFT JOIN sync_cursors c ON c.unit_key = s.jsonl_path
+           LEFT JOIN sync_cursors c ON c.unit_key = s.unit_key
            WHERE s.jsonl_path IS NOT NULL AND s.jsonl_path != ''
            ORDER BY s.updated_at DESC
            LIMIT ?`,
         )
         .all(HOT_PREQUERY_PROBE_LIMIT);
 
+      if (!daemonFresh && !recentSync) {
+        const hasSyncedSessions =
+          rows.length > 0 || Boolean(db.prepare('SELECT 1 FROM synced_sessions LIMIT 1').get());
+        if (!autostart || !hasSyncedSessions) {
+          return { mode: 'cold' };
+        }
+      }
+
       const changedPaths: string[] = [];
+      const seenPaths = new Set<string>();
       for (const row of rows) {
         const filePath = typeof row.path === 'string' ? row.path : '';
-        if (!filePath) continue;
+        if (!filePath || seenPaths.has(filePath)) continue;
+        seenPaths.add(filePath);
         let st;
         try {
           st = statSync(filePath);
@@ -1051,6 +1065,10 @@ function inspectPreQuerySyncState(
         if (st.isDirectory()) continue;
         const prevMtime = typeof row.mtime === 'number' ? row.mtime : 0;
         const prevSize = typeof row.file_size === 'number' ? row.file_size : -1;
+        if (prevSize >= 0 && st.size - prevSize >= FAST_LANE_MAX_BYTES) {
+          // Defer >= 512 KiB deltas to the background Bulk Lane instead of re-parsing multi-MB transcripts per query.
+          continue;
+        }
         const changed =
           prevSize >= 0
             ? st.size !== prevSize || Math.abs(st.mtimeMs - prevMtime) > 0.001
@@ -1064,7 +1082,12 @@ function inspectPreQuerySyncState(
     } finally {
       db.close();
     }
-  } catch {
+  } catch (err) {
+    const msg = String((err as Error)?.message ?? err);
+    if (/database is locked|SQLITE_BUSY/i.test(msg)) {
+      // Background sync daemon is actively committing to sync-state.sqlite; skip redundant cold scan.
+      return { mode: 'skip' };
+    }
     return { mode: 'cold' };
   }
 }
@@ -1107,7 +1130,9 @@ export async function flushFastLaneBeforeQuery(options: {
 }): Promise<void> {
   const budgetMs = Math.max(100, options.budgetMs ?? DEFAULT_FAST_FLUSH_BUDGET_MS);
   const dataDir = options.dataDir ?? resolveObeliskPaths().dataDir;
-  const decision = inspectPreQuerySyncState(dataDir, options.target.url);
+  const decision = inspectPreQuerySyncState(dataDir, options.target.url, Date.now(), {
+    autostart: options.target.autostart,
+  });
   if (decision.mode === 'skip') {
     return;
   }

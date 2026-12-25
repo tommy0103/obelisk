@@ -22,7 +22,7 @@ import {
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { deflateSync } from 'node:zlib';
+import { deflateSync, zstdCompressSync } from 'node:zlib';
 
 import { buildIndex as buildAppIndex } from '../app/src/main/indexer.ts';
 import { createAdaptiveWatcher } from '../packages/adaptive-watcher/src/index.ts';
@@ -34,8 +34,15 @@ import {
   isIsolatedOrCustomEnvironment,
 } from '../packages/cli/src/autostart.ts';
 import { writeCasBlobFromBuffer } from '../packages/core/src/cas-blobs.ts';
-import { openWriterLeaseDb } from '../packages/core/src/db.ts';
+import { installSchema, openWriterLeaseDb } from '../packages/core/src/db.ts';
+import {
+  createProviderIndexPlan,
+  indexProviderPlan,
+  writeProviderIndexMarkers,
+} from '../packages/core/src/provider-indexing.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
+import { createCodexProvider } from '../packages/core/src/providers/codex.ts';
+import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import {
   collectClientAttuneFiles,
   registerRemoteMachine,
@@ -48,8 +55,11 @@ import {
 } from '../packages/core/src/remote-sync.ts';
 import { readServerAuthConfig } from '../packages/core/src/server-auth.ts';
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
+import { createServeWriterClient } from '../packages/core/src/serve-writer-client.ts';
 import { encodeSyncPushBody } from '../packages/core/src/sync-protocol.ts';
+import { nodeSqliteTransactionAdapter } from '../packages/core/src/tx.ts';
 import { computeUsfTurnId } from '../packages/core/src/usf.ts';
+import { runRetryableWriteTransaction } from '../packages/core/src/write-coordinator.ts';
 import { acquireWriterLease, writerLockPathFor } from '../packages/core/src/writer-lease.ts';
 import { cliEntry, cliEnv, repoRoot, runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -1802,6 +1812,542 @@ test('Follow-up 2: runRemoteSyncOnce replays bumped provider indexVersionMarker 
     });
     assert.equal(convergedStats.sessionsSynced, 0);
     assert.equal(convergedStats.chunksPushed, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Live-Test Fix 1: Codex rollouts exceeding maxFingerprintBytes recover across .jsonl -> .jsonl.zst compression + APFS device shift (both newly written and legacy pre-fix cursors, in external and self-contained modes) while corrupted prefix bytes still fail closed', () => {
+  const runScenario = ({ storageMode, stripLegacyVerifiedFields, tamperPrefixByte }) => {
+    const home = makeTempDir('obelisk-codex-1gb-shift-');
+    const codexHome = join(home, '.codex');
+    const rolloutDir = join(codexHome, 'sessions', '2026', '12', '14');
+    mkdirSync(rolloutDir, { recursive: true });
+
+    const rawId = '01a27527-c8dc-7fc0-aa3f-5001f3b61916';
+    const plainPath = join(
+      rolloutDir,
+      `rollout-2026-12-14T07-24-31-${rawId}.jsonl`,
+    );
+    const rolloutText =
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-12-14T07:24:31.000Z',
+          payload: {
+            id: rawId,
+            cwd: '/Users/tomiya/Code/quiet-zero',
+            git: { branch: 'main' },
+            cli_version: '0.1.0',
+            timestamp: '2026-12-14T07:24:31.000Z',
+          },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-12-14T07:24:32.000Z',
+          payload: {
+            type: 'user_message',
+            message: 'Investigate giant >1 GiB rollout archive continuity across APFS st_dev reboot shift ' + 'X'.repeat(200),
+          },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-12-14T07:24:35.000Z',
+          payload: {
+            type: 'agent_message',
+            message: 'Verified bounded prefix chunk hashes survive in-place zstd compression ' + 'Y'.repeat(200),
+          },
+        }),
+      ].join('\n') + '\n';
+    writeFileSync(plainPath, rolloutText, 'utf8');
+
+    // Configure 64B * 2 = 128B max fingerprint window so the ~700B rollout exercises the exact >1 GiB partial-prefix path.
+    const codex = createCodexProvider({
+      rootDir: codexHome,
+      homeDir: home,
+      fingerprintChunkBytes: 64,
+      maxCursorChunkHashes: 2,
+    });
+    const registry = createProviderRegistry([codex]);
+
+    const dbPath = join(home, 'obelisk.sqlite');
+    const db = new DatabaseSync(dbPath);
+    try {
+      installSchema(db);
+      const txDb = nodeSqliteTransactionAdapter(db);
+
+      const runPass = () => {
+        const plan = createProviderIndexPlan(db, registry, {
+          readMode: 'normal',
+          sessionStorageMode: storageMode,
+        });
+        const res = indexProviderPlan({
+          db,
+          plan,
+          runTransaction: (label, work) =>
+            runRetryableWriteTransaction(txDb, work, { label }, { retryOnBeginBusy: true, budgetMs: 2000 }),
+          onError: () => 'skip',
+        });
+        runRetryableWriteTransaction(
+          txDb,
+          () => writeProviderIndexMarkers(db, plan, res),
+          { label: 'markers' },
+          { retryOnBeginBusy: true, budgetMs: 2000 },
+        );
+        return { plan, res };
+      };
+
+      // 1. Initial plain `.jsonl` index pass (> maxFingerprintBytes -> verifiedPrefix: false, chunkHashes.length === 2).
+      const first = runPass();
+      assert.equal(first.plan.incompleteProviders.size, 0);
+      const cursorRow = db
+        .prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?')
+        .get(plainPath);
+      assert.ok(cursorRow && typeof cursorRow.cursor === 'string');
+
+      // 2. Rewrite stored cursor `dev` + `codex-store-v1` directory `dev` to simulate APFS reboot minor `st_dev` shift,
+      //    and optionally strip `verifiedSourceSize`/`verifiedCompleteLineOffset` to emulate pre-fix live databases!
+      const [mainPart, storePart] = String(cursorRow.cursor).split(':codex-store-v1:');
+      assert.ok(mainPart && storePart);
+      const mainSegs = mainPart.split(':');
+      const stateObj = JSON.parse(Buffer.from(mainSegs[5], 'base64url').toString('utf8'));
+      assert.equal(stateObj.verifiedPrefix, false);
+      assert.equal(stateObj.chunkHashes.length, 2);
+      assert.equal(stateObj.verifiedSourceSize, 128);
+      stateObj.dev = '99999999';
+      if (stripLegacyVerifiedFields) {
+        delete stateObj.verifiedSourceSize;
+        delete stateObj.verifiedCompleteLineOffset;
+      }
+      mainSegs[5] = Buffer.from(JSON.stringify(stateObj), 'utf8').toString('base64url');
+
+      const storeObj = JSON.parse(Buffer.from(storePart, 'base64url').toString('utf8'));
+      storeObj.identity = String(storeObj.identity).replace(/^\d+:/, '99999999:');
+      const rewrittenCursor = `${mainSegs.join(':')}:codex-store-v1:${Buffer.from(JSON.stringify(storeObj), 'utf8').toString('base64url')}`;
+      db.prepare('UPDATE index_state SET cursor = ? WHERE jsonl_path = ?').run(
+        rewrittenCursor,
+        plainPath,
+      );
+
+      // 3. Compress `.jsonl` in place to `.jsonl.zst` (optionally tampering 1 byte inside the 128B prefix) and unlink `.jsonl`.
+      const rawBuf = Buffer.from(rolloutText, 'utf8');
+      if (tamperPrefixByte) {
+        const idx = rolloutText.indexOf('31.000Z');
+        assert.ok(idx > 0 && idx < 80);
+        rawBuf[idx + 1] = '9'.charCodeAt(0);
+      }
+      const zstPath = `${plainPath}.zst`;
+      writeFileSync(zstPath, zstdCompressSync(rawBuf));
+      rmSync(plainPath);
+
+      // 4. Second index pass after compression + device shift!
+      const second = runPass();
+      const sessionRow = db
+        .prepare('SELECT id, jsonl_path, message_count FROM sessions WHERE id = ?')
+        .get(`codex:${rawId}`);
+      const zstCursorRow = db
+        .prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?')
+        .get(zstPath);
+
+      return { second, sessionRow, zstCursorRow, zstPath };
+    } finally {
+      db.close();
+    }
+  };
+
+  for (const storageMode of ['external', 'self-contained']) {
+    // A. Newly written cursor (`verifiedSourceSize: 128`) recovers cleanly to `.jsonl.zst`!
+    const freshCase = runScenario({
+      storageMode,
+      stripLegacyVerifiedFields: false,
+      tamperPrefixByte: false,
+    });
+    assert.equal(
+      freshCase.second.plan.incompleteProviders.size,
+      0,
+      `[${storageMode}] Expected clean archive recovery for newly written >maxBytes cursor, got issues: ${JSON.stringify(freshCase.second.plan.inventoryIssues)}`,
+    );
+    assert.equal(freshCase.sessionRow?.jsonl_path, freshCase.zstPath);
+    assert.match(String(freshCase.zstCursorRow?.cursor ?? ''), /codex-zst-v2/);
+
+    // B. Pre-fix legacy cursor (`verifiedSourceSize === undefined`, `chunkHashes.length === maxChunks`) ALSO heals cleanly!
+    const legacyCase = runScenario({
+      storageMode,
+      stripLegacyVerifiedFields: true,
+      tamperPrefixByte: false,
+    });
+    assert.equal(
+      legacyCase.second.plan.incompleteProviders.size,
+      0,
+      `[${storageMode}] Expected clean archive recovery for pre-fix >maxBytes cursor, got issues: ${JSON.stringify(legacyCase.second.plan.inventoryIssues)}`,
+    );
+    assert.equal(legacyCase.sessionRow?.jsonl_path, legacyCase.zstPath);
+    assert.match(String(legacyCase.zstCursorRow?.cursor ?? ''), /codex-zst-v2/);
+
+    // C. Negative control: tampering 1 byte in the 128B prefix MUST still fail closed (`incompleteProviders.has('codex')`)!
+    const tamperedCase = runScenario({
+      storageMode,
+      stripLegacyVerifiedFields: false,
+      tamperPrefixByte: true,
+    });
+    assert.equal(
+      tamperedCase.second.plan.incompleteProviders.has('codex'),
+      true,
+      `[${storageMode}] Tampered prefix byte inside .jsonl.zst must fail closed after device shift`,
+    );
+  }
+});
+
+test('Live-Test Fix 2: serve-writer-worker prioritizes queued sync pushes ahead of queued background local_index', async () => {
+  const srvDir = makeTempDir('obelisk-writer-prio-');
+  const dbPath = join(srvDir, 'obelisk.sqlite');
+  const serverMachine = {
+    machine_id: 'm_11111111111111111111111111111111',
+    machine_name: 'Priority-Hub',
+  };
+  const writer = createServeWriterClient({
+    dataDir: srvDir,
+    dbPath,
+    homeDir: srvDir,
+    serverMachine,
+  });
+
+  try {
+    // Warm worker startup once, then park the worker on `writer.lock.sqlite` so
+    // `[local_index, push1, push2]` all arrive while a writer batch is in flight!
+    await writer.writeHeartbeat();
+
+    const externalLease = acquireWriterLease({
+      lockPath: writerLockPathFor(dbPath),
+      openDb: openWriterLeaseDb,
+      waitMs: 1000,
+    });
+    assert.ok(externalLease);
+
+    const pBlocker = writer.importTraces({
+      envelopes: [],
+      authenticatedMachineId: serverMachine.machine_id,
+      authenticatedMachineName: serverMachine.machine_name,
+      scopeRemote: false,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const completionOrder = [];
+    const { buffer: pushBuf1, encoding: enc1 } = encodeSyncPushBody({
+      patches: [
+        {
+          session_id: 'prio-ses-1',
+          mode: 'envelope',
+          harness: { name: 'claude' },
+          turns: [makeTurn('pu1', 'Push 1', 'pa1', 'Fast remote push 1', '2026-12-25T16:00:00.000Z')],
+        },
+      ],
+    });
+    const { buffer: pushBuf2, encoding: enc2 } = encodeSyncPushBody({
+      patches: [
+        {
+          session_id: 'prio-ses-2',
+          mode: 'envelope',
+          harness: { name: 'claude' },
+          turns: [makeTurn('pu2', 'Push 2', 'pa2', 'Fast remote push 2', '2026-12-25T16:00:01.000Z')],
+        },
+      ],
+    });
+
+    const pLocal = writer
+      .runLocalIndex({ changedPaths: [join(srvDir, 'nonexistent-transcript.jsonl')] })
+      .then((res) => {
+        completionOrder.push('local_index');
+        return res;
+      });
+    const pPush1 = writer
+      .submitPush({
+        payloadBuffer: pushBuf1,
+        encoding: enc1,
+        authenticatedMachineId: 'm_22222222222222222222222222222222',
+        authenticatedMachineName: 'Peer-Air',
+      })
+      .then((res) => {
+        completionOrder.push('push1');
+        return res;
+      });
+    const pPush2 = writer
+      .submitPush({
+        payloadBuffer: pushBuf2,
+        encoding: enc2,
+        authenticatedMachineId: 'm_22222222222222222222222222222222',
+        authenticatedMachineName: 'Peer-Air',
+      })
+      .then((res) => {
+        completionOrder.push('push2');
+        return res;
+      });
+
+    await new Promise((r) => setTimeout(r, 30));
+    externalLease.release();
+
+    await Promise.all([pBlocker, pLocal, pPush1, pPush2]);
+    assert.deepEqual(
+      completionOrder,
+      ['push1', 'push2', 'local_index'],
+      `Expected queued remote pushes to coalesce and complete ahead of background local_index, got ${JSON.stringify(completionOrder)}`,
+    );
+  } finally {
+    await writer.close();
+  }
+});
+
+test('Live-Test Fix 3: flushFastLaneBeforeQuery matches Kimi directory-keyed wire.jsonl cursors without 0-mtime false positives, skips >= 512 KiB deltas for Bulk Lane, and avoids cold 17-provider scans across daemon restarts', async () => {
+  const srvDir = makeTempDir('obelisk-kimi-hot-srv-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+
+  const cliHome = makeTempDir('obelisk-kimi-hot-cli-');
+  const cliDataDir = join(cliHome, '.obelisk');
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: true,
+  };
+
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Kimi-Peer-Air' });
+
+    // Seed a realistic Kimi session directory (`unit.key = sessionDir`, `jsonl_path = mainWirePath`).
+    const sessionDir = join(cliHome, '.kimi', 'sessions', 'ws-air', 'kimi-live-1');
+    const mainDir = join(sessionDir, 'agents', 'main');
+    mkdirSync(mainDir, { recursive: true });
+    writeFileSync(
+      join(sessionDir, 'state.json'),
+      JSON.stringify({
+        title: 'Kimi Live Session',
+        createdAt: '2026-12-25T15:00:00.000Z',
+        updatedAt: '2026-12-25T15:01:00.000Z',
+        workDir: '/Users/asatsuki/proj',
+        agents: { main: { type: 'main' } },
+      }),
+    );
+    const wirePath = join(mainDir, 'wire.jsonl');
+    writeFileSync(
+      wirePath,
+      [
+        JSON.stringify({ type: 'metadata', protocol_version: '1.5', created_at: 1798210800000 }),
+        JSON.stringify({
+          type: 'context.append_message',
+          time: 1798210801000,
+          message: {
+            role: 'user',
+            content: [{ type: 'text', text: 'Check Kimi hot-paths cursor join' }],
+            toolCalls: [],
+            origin: { kind: 'user' },
+          },
+        }),
+        JSON.stringify({
+          type: 'context.append_loop_event',
+          time: 1798210802000,
+          event: { type: 'step.begin', uuid: 'k-step-1', turnId: '0' },
+        }),
+        JSON.stringify({
+          type: 'context.append_loop_event',
+          time: 1798210802500,
+          event: {
+            type: 'content.part',
+            uuid: 'k-text-1',
+            stepUuid: 'k-step-1',
+            part: { type: 'text', text: 'Initial Kimi turn synced cleanly' },
+          },
+        }),
+        JSON.stringify({
+          type: 'context.append_loop_event',
+          time: 1798210803000,
+          event: {
+            type: 'step.end',
+            uuid: 'k-step-1',
+            usage: { inputOther: 10, inputCacheRead: 0, inputCacheCreation: 0, output: 5 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const baseRegistry = createIsolatedRegistryForHome(cliHome);
+    const makeSpyRegistry = () => {
+      const counts = new Map();
+      let total = 0;
+      const adapters = baseRegistry.list().map((adapter) => ({
+        ...adapter,
+        discover(ctx) {
+          total += 1;
+          counts.set(adapter.name, (counts.get(adapter.name) ?? 0) + 1);
+          return adapter.discover(ctx);
+        },
+      }));
+      return {
+        getTotal: () => total,
+        counts,
+        registry: {
+          list: () => adapters,
+          get: (name) => adapters.find((a) => a.name === name),
+        },
+      };
+    };
+
+    const runner = createRemoteSyncWatchRunner({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: baseRegistry,
+    });
+    runner.start({ buildOnStart: false });
+    try {
+      await runner.runBuildNow('startup');
+      const hits1 = await remoteSearch({
+        target,
+        dataDir: cliDataDir,
+        text: 'Initial Kimi turn synced cleanly',
+      });
+      assert.equal(hits1.length, 1);
+
+      // 1. Idle `flushFastLaneBeforeQuery` MUST make 0 discover() calls for Kimi!
+      const idleSpy = makeSpyRegistry();
+      await flushFastLaneBeforeQuery({
+        target,
+        dataDir: cliDataDir,
+        homeDir: cliHome,
+        providerRegistry: idleSpy.registry,
+      });
+      assert.equal(
+        idleSpy.getTotal(),
+        0,
+        `Expected 0 discover() calls on idle Kimi session, got ${idleSpy.getTotal()}: ${JSON.stringify([...idleSpy.counts])}`,
+      );
+
+      // 2. Small (< 512 KiB) append to `wire.jsonl` flushes ONLY `kimi` (1 discover call) and converges!
+      appendFileSync(
+        wirePath,
+        [
+          JSON.stringify({
+            type: 'context.append_message',
+            time: 1798210810000,
+            message: {
+              role: 'user',
+              content: [{ type: 'text', text: 'Second small Kimi prompt' }],
+              toolCalls: [],
+              origin: { kind: 'user' },
+            },
+          }),
+          JSON.stringify({
+            type: 'context.append_loop_event',
+            time: 1798210811000,
+            event: { type: 'step.begin', uuid: 'k-step-2', turnId: '1' },
+          }),
+          JSON.stringify({
+            type: 'context.append_loop_event',
+            time: 1798210811500,
+            event: {
+              type: 'content.part',
+              uuid: 'k-text-2',
+              stepUuid: 'k-step-2',
+              part: { type: 'text', text: 'KIMI_FAST_HOT_FLUSH_TURN_2' },
+            },
+          }),
+          JSON.stringify({
+            type: 'context.append_loop_event',
+            time: 1798210812000,
+            event: {
+              type: 'step.end',
+              uuid: 'k-step-2',
+              usage: { inputOther: 12, inputCacheRead: 0, inputCacheCreation: 0, output: 6 },
+            },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const smallSpy = makeSpyRegistry();
+      await flushFastLaneBeforeQuery({
+        target,
+        dataDir: cliDataDir,
+        homeDir: cliHome,
+        providerRegistry: smallSpy.registry,
+      });
+      assert.equal(smallSpy.counts.get('kimi'), 1);
+      assert.equal(smallSpy.getTotal(), 1);
+      const hits2 = await remoteSearch({
+        target,
+        dataDir: cliDataDir,
+        text: 'KIMI_FAST_HOT_FLUSH_TURN_2',
+      });
+      assert.equal(hits2.length, 1);
+
+      // Immediately after small flush, next idle query is back to 0 discover() calls!
+      const postSmallSpy = makeSpyRegistry();
+      await flushFastLaneBeforeQuery({
+        target,
+        dataDir: cliDataDir,
+        homeDir: cliHome,
+        providerRegistry: postSmallSpy.registry,
+      });
+      assert.equal(postSmallSpy.getTotal(), 0);
+    } finally {
+      await runner.stop();
+    }
+
+    // 3. Across a daemon restart (`runner.stop()` cleared `__sync_heartbeat__`, and backdate `__last_sync__` = 0),
+    //    `autostart: true` with populated `synced_sessions` MUST stay on O(1) `hot-paths`/`skip` (0 cold 17-provider scans)!
+    const syncDb = new DatabaseSync(join(cliDataDir, 'sync-state.sqlite'));
+    try {
+      syncDb.prepare("DELETE FROM sync_meta WHERE key IN ('__sync_heartbeat__', '__last_sync__')").run();
+    } finally {
+      syncDb.close();
+    }
+
+    const restartIdleSpy = makeSpyRegistry();
+    await flushFastLaneBeforeQuery({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: restartIdleSpy.registry,
+    });
+    assert.equal(
+      restartIdleSpy.getTotal(),
+      0,
+      `Expected 0 cold-scan discover() calls across daemon restart when synced_sessions is warm, got ${restartIdleSpy.getTotal()}`,
+    );
+
+    // 4. Appending >= 512 KiB (600 KiB) to `wire.jsonl` MUST skip foreground re-parsing and leave it to Bulk Lane!
+    appendFileSync(
+      wirePath,
+      JSON.stringify({
+        type: 'context.append_loop_event',
+        time: 1798210820000,
+        event: {
+          type: 'content.part',
+          uuid: 'k-bulk-part',
+          stepUuid: 'k-step-2',
+          part: { type: 'text', text: 'B'.repeat(600 * 1024) },
+        },
+      }) + '\n',
+      'utf8',
+    );
+    const bulkSkipSpy = makeSpyRegistry();
+    await flushFastLaneBeforeQuery({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: bulkSkipSpy.registry,
+    });
+    assert.equal(
+      bulkSkipSpy.getTotal(),
+      0,
+      `Expected >= 512 KiB delta to skip foreground hot-paths parse and defer to Bulk Lane, got ${bulkSkipSpy.getTotal()}`,
+    );
   } finally {
     await srv.close();
   }
