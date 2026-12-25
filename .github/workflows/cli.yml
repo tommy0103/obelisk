@@ -17,6 +17,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
 
+    # One command per step: PowerShell, the default shell on Windows, reports
+    # only the last command's exit code for a multi-line run block.
     steps:
       - uses: actions/checkout@v4
 
@@ -40,8 +42,6 @@ jobs:
       - name: Verify CLI package and runtime contract
         run: node --experimental-test-module-mocks --test tests/cli-package.test.mjs tests/runtime-cli-envelope.test.mjs tests/runtime.test.mjs tests/codex-index.test.mjs tests/trace-cli.test.mjs tests/trace-raw-cli.test.mjs tests/session-storage-mode-config.test.mjs
 
-      # One command per step: PowerShell, the default shell on Windows, reports
-      # only the last command's exit code for a multi-line run block.
       - run: npm run build:core
       - run: npm run build --workspace @obelisk/dsh-obelisk-plugin
       - run: npm pack --workspace @obelisk/dsh-obelisk-plugin --dry-run --json
