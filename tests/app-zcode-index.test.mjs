@@ -937,3 +937,34 @@ test('ZCode records of the real aggregate say who wrote each message', () => {
   // Together, so that a child session is checked inside its parent as well.
   assertHarnessConformance(units.flatMap(unit => drain(provider.parse(unit, null))));
 });
+
+test('ZCode usage keeps cache and reasoning counts, and treats an unreported count as unknown', () => {
+  const home = makeTempDir('obelisk-zcode-usage-');
+  const dbPath = seedSource(home);
+  const db = new DatabaseSync(dbPath);
+  const thought = db.prepare(`
+    SELECT DISTINCT m.id, m.data FROM message m JOIN part p ON p.message_id = m.id
+    WHERE json_extract(p.data, '$.type') = 'reasoning' AND length(json_extract(p.data, '$.text')) > 0
+    ORDER BY m.id LIMIT 2
+  `).all();
+  assert.equal(thought.length, 2);
+  // The captured model reported no count, which ZCode stores as 0. Give one message a count.
+  const reported = JSON.parse(thought[0].data);
+  reported.tokens.reasoning = 20;
+  db.prepare('UPDATE message SET data = ? WHERE id = ?').run(JSON.stringify(reported), thought[0].id);
+  db.close();
+
+  const provider = createZcodeProvider({ rootDir: join(home, '.zcode', 'cli') });
+  const messages = [...provider.discover({ lastCursor: () => null })].flatMap((unit) => [...provider.parse(unit, null)])
+    .filter((record) => record.kind === 'message');
+  const usageOf = ({ id }) => {
+    const { input_tokens, cached_tokens, output_tokens, reasoning_tokens } = messages.find((m) => m.uuid.endsWith(`:${id}`));
+    return { input_tokens, cached_tokens, output_tokens, reasoning_tokens };
+  };
+  const expected = (data, reasoning) => {
+    const { tokens } = JSON.parse(data);
+    return { input_tokens: tokens.input, cached_tokens: tokens.cache.read, output_tokens: tokens.output, reasoning_tokens: reasoning };
+  };
+  assert.deepEqual(usageOf(thought[0]), expected(thought[0].data, 20));
+  assert.deepEqual(usageOf(thought[1]), expected(thought[1].data, undefined));
+});

@@ -23,6 +23,8 @@ function htmlSinkSelectors(node, member, names) {
   ].map(selector => ({ selector, message: htmlSinkMessage }));
 }
 
+const traceSinkMessage = 'Trace text is attacker-controlled. Render it as React text or through MarkdownText (react-markdown, raw HTML stays text).';
+
 // Raw tmpdir() paths leak (ENOSPC) and differ from realpath on macOS, where
 // /var/folders is a symlink to /private/var/folders.
 const tmpdirMessage = 'Use makeTempDir() from tests/temp-dirs.mjs: it returns a realpath and removes the directory when the test process exits.';
@@ -61,7 +63,7 @@ export default tseslint.config(
     rules: { 'no-unused-vars': unusedVars },
   },
   {
-    files: ['**/*.ts'],
+    files: ['**/*.{ts,tsx}'],
     extends: [...tseslint.configs.recommended],
     rules: {
       '@typescript-eslint/no-unused-vars': unusedVars,
@@ -80,6 +82,21 @@ export default tseslint.config(
       'no-restricted-syntax': ['error',
         ...htmlSinkSelectors('AssignmentExpression', 'left', '/^(innerHTML|outerHTML)$/'),
         ...htmlSinkSelectors('CallExpression', 'callee', "/^insertAdjacentHTML$/"),
+      ],
+    },
+  },
+  {
+    // The static USF viewer renders third-party traces in a browser.
+    files: ['packages/usf-viewer/src/**/*.{ts,tsx}', 'tests/fixtures/usf-viewer/**/*.tsx'],
+    languageOptions: { globals: { ...globals.browser } },
+    rules: {
+      'no-restricted-syntax': ['error',
+        ...htmlSinkSelectors('AssignmentExpression', 'left', '/^(innerHTML|outerHTML)$/')
+          .map(rule => ({ ...rule, message: traceSinkMessage })),
+        ...htmlSinkSelectors('CallExpression', 'callee', '/^insertAdjacentHTML$/')
+          .map(rule => ({ ...rule, message: traceSinkMessage })),
+        { selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']", message: traceSinkMessage },
+        { selector: "Property[key.name='dangerouslySetInnerHTML']", message: traceSinkMessage },
       ],
     },
   },

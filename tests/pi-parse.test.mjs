@@ -22,6 +22,7 @@ import {
   resolveDefaultPiRoot,
 } from '../packages/core/src/providers/pi.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
+import { assembleUsf } from '../packages/core/src/usf.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { persist } from '../packages/core/src/persist.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
@@ -717,9 +718,30 @@ test('real-model-derived fixture preserves error, image, cache, and reasoning se
   ]);
   const success = messages.at(-1);
   assert.equal(success.input_tokens, 4818);
+  assert.equal(success.cached_tokens, 3840);
   assert.equal(success.output_tokens, 20);
+  assert.equal(success.reasoning_tokens, 9, 'a billed count is kept when the thinking text is not');
   assert.equal(messages.some(record => record.content_type === 'thinking'), false);
   assert.equal(values.find(record => record.kind === 'session').message_count, 5);
+});
+
+test('Pi reasoning counts reach USF, and stay unknown when the model did not report one', () => {
+  const parse = (usage, thinking = 'weigh it') => {
+    const [header, user, assistant] = fixture('tool-session.jsonl').trim().split('\n').map(line => JSON.parse(line))
+      .filter(record => record.type === 'session' || record.message?.role === 'user' || record.message?.role === 'assistant');
+    assistant.parentId = user.id;
+    assistant.message.content = [{ type: 'thinking', thinking }, { type: 'text', text: 'answer' }];
+    assistant.message.usage = { ...assistant.message.usage, input: 10, output: 50, cacheRead: 90, cacheWrite: 0, ...usage };
+    const { values } = parseOnly(writeSession(jsonl([header, user, assistant])).root);
+    const usages = assembleUsf(values).sessions[0].session.turns.flatMap(turn => turn.items).flatMap(item => item.usage ?? []);
+    assert.equal(usages.length, 1, 'one model call reports usage once');
+    return usages[0];
+  };
+  assert.deepEqual(parse({ reasoning: 30 }), { input: 100, cached: 90, output: 50, reasoning: 30 });
+  assert.deepEqual(parse({ reasoning: 0 }), { input: 100, cached: 90, output: 50 }, '0 beside thinking means the count was not reported');
+  assert.deepEqual(parse({ reasoning: 0 }, ''), { input: 100, cached: 90, output: 50, reasoning: 0 });
+  assert.deepEqual(parse({ reasoning: undefined }, ''), { input: 100, cached: 90, output: 50 });
+  assert.deepEqual(parse({ reasoning: 80 }), { input: 100, cached: 90, output: 50, reasoning: 50 }, 'never more than the output');
 });
 
 test('durable leaf and null leaf control active visibility without deleting physical evidence', () => {

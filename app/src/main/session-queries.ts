@@ -9,6 +9,10 @@
 import fs from 'node:fs';
 import type { IpcMain, IpcMainInvokeEvent } from 'electron';
 import type Database from 'better-sqlite3';
+import {
+  getSessionStorageMode,
+  readSelfContainedMessageText,
+} from '../../../packages/core/src/persist-usf.ts';
 import { storedRawCursor, storedSessionCursor } from '../../../packages/core/src/provider-indexing.ts';
 import type { ProviderRegistry } from '../../../packages/core/src/providers/registry.ts';
 import type { SqliteRow } from '../../../packages/core/src/sqlite-types.ts';
@@ -54,6 +58,7 @@ type FullTextMessageRow = SqliteRow & {
   source: string | null;
   visibility: string | null;
   text: string | null;
+  timestamp: string | null;
 };
 
 function sourceWhereClause(opts: SourceQueryOptions = {}, column = "source"): { sql: string; params: unknown[] } {
@@ -374,6 +379,15 @@ export function registerSessionQueryHandlers({ ipcMain, getDb, getRuntimePaths, 
     if (!db) return null;
     const msg = db.prepare<[unknown], FullTextMessageRow>('SELECT * FROM messages WHERE uuid=?').get(uuid);
     if (!msg || (msg.visibility ?? 'visible') !== 'visible') return null;
+    if (getSessionStorageMode(db, msg.session_id) === 'self-contained') {
+      const fullText = readSelfContainedMessageText(
+        db,
+        msg.session_id,
+        String(uuid),
+        typeof msg.timestamp === 'string' ? msg.timestamp : null,
+      );
+      return fullText ?? msg.text ?? null;
+    }
     const session = db.prepare<[string], SqliteRow>('SELECT * FROM sessions WHERE id=?').get(msg.session_id) ?? null;
     const subagent = msg.agent_id
       ? db.prepare<[string], SqliteRow>('SELECT * FROM subagents WHERE agent_id=?').get(msg.agent_id) ?? null

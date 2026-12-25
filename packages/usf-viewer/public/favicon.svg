@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 26">
+  <style>
+    .spire { fill: #202137; }
+    @media (prefers-color-scheme: dark) { .spire { fill: #f1efe9; } }
+  </style>
+  <path class="spire" d="M2.4 25 L3.3 4.6 L4.1 1.4 L4.9 4.6 L5.8 25 Z" />
+  <path d="M6.6 24.6 L14.6 2.6 C18.6 1.8 20.6 4.2 19.6 7.6 Z" fill="#a78bfa" opacity="0.45" />
+  <path d="M6.8 24.8 L20 10.6 L20 16.4 Z" fill="#a78bfa" opacity="0.7" />
+  <path d="M7 25 L20 19.6 C19.8 23.2 17.8 25 14.8 25 Z" fill="#a78bfa" />
+</svg>

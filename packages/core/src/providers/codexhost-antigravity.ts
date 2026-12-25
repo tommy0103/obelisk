@@ -6,7 +6,7 @@
 // are indexed by their existing Obelisk providers.
 
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { exactStatSync } from './exact-stat.ts';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
@@ -45,7 +45,7 @@ interface SourceSnapshot {
   readonly mappingPath: string;
   readonly hostThreadId: string;
   readonly nativeSessionId: string;
-  readonly cwd: string;
+  readonly cwd: string | null;
   readonly title: string | null;
   readonly createdAt: string | null;
   readonly updatedAt: string | null;
@@ -56,6 +56,7 @@ interface SourceSnapshot {
 interface UnitMeta {
   readonly snapshot?: SourceSnapshot;
   readonly tombstone?: true;
+  readonly standaloneHistory?: true;
 }
 
 function object(value: unknown): JsonObject | null {
@@ -208,6 +209,131 @@ function sourceSnapshot(mappingPath: string, historyPath: string): SourceSnapsho
     history: history?.value ?? null,
     cursor: `${Math.max(history?.mtimeMs ?? 0, mapping.mtimeMs)}:0:${CURSOR_TAG}:${history === null ? 'absent' : 'present'}:${digest}`,
   };
+}
+
+function standaloneCodexHostUnitFromFile(filePath: string): IndexUnit | null {
+  if (!filePath.toLowerCase().endsWith('.json')) return null;
+  let doc: ReturnType<typeof readStableJson>;
+  try {
+    doc = readStableJson(filePath);
+  } catch {
+    return null;
+  }
+  const val = doc.value;
+
+  if (val.harnessId === 'antigravity' && val.formatVersion === 1 && typeof val.hostThreadId === 'string') {
+    const fileName = basename(filePath);
+    const candidateHistoryPaths = [
+      join(dirname(filePath), '..', '..', HISTORY_DIR, fileName),
+      join(dirname(filePath), HISTORY_DIR, fileName),
+    ];
+    const historyPath = candidateHistoryPaths.find((p) => {
+      try {
+        const st = lstatSync(p);
+        return !st.isSymbolicLink() && st.isFile();
+      } catch {
+        return false;
+      }
+    }) ?? candidateHistoryPaths[0]!;
+    try {
+      const snap = sourceSnapshot(filePath, historyPath);
+      if (snap === null || snap.cwd === null) return null;
+      const id = sessionId(snap.hostThreadId, snap.cwd);
+      return {
+        key: normalize(filePath),
+        sessionId: id,
+        project: projectSlugFromPath(snap.cwd) ?? undefined,
+        meta: { snapshot: snap } satisfies UnitMeta,
+        retractSessionIds: [id],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (val.formatVersion === 1 && typeof val.nativeSessionId === 'string' && Array.isArray(val.turns)) {
+    const pairedMapping = join(dirname(filePath), '..', MAPPING_DIR, basename(filePath));
+    try {
+      const pmStat = lstatSync(pairedMapping);
+      if (!pmStat.isSymbolicLink() && pmStat.isFile()) {
+        return standaloneCodexHostUnitFromFile(pairedMapping);
+      }
+    } catch {
+      // Standalone history JSON without mapping sidecar
+    }
+    try {
+      validateHistory(val, filePath);
+    } catch {
+      return null;
+    }
+    const normPath = normalize(filePath);
+    const hostThreadId = basename(filePath, '.json');
+    const digest = createHash('sha256').update(doc.signature).digest('base64url');
+    const snap: SourceSnapshot = {
+      historyPath: normPath,
+      mappingPath: normPath,
+      hostThreadId,
+      nativeSessionId: val.nativeSessionId,
+      cwd: null,
+      title: null,
+      createdAt: null,
+      updatedAt: null,
+      history: val,
+      cursor: `${doc.mtimeMs}:0:${CURSOR_TAG}:standalone:${digest}`,
+    };
+    const id = sessionId(hostThreadId, `${val.nativeSessionId}:${normPath}`);
+    return {
+      key: normPath,
+      sessionId: id,
+      meta: { snapshot: snap, standaloneHistory: true } satisfies UnitMeta,
+      retractSessionIds: [id],
+    };
+  }
+
+  return null;
+}
+
+function discoverStandaloneCodexHostAntigravity(targetPath: string): IndexUnit[] | null {
+  const resolved = normalize(targetPath);
+  let st;
+  try {
+    st = statSync(resolved);
+  } catch {
+    return null;
+  }
+  if (st.isFile()) {
+    const unit = standaloneCodexHostUnitFromFile(resolved);
+    return unit === null ? null : [unit];
+  }
+  if (!st.isDirectory()) return null;
+
+  const mappingDir = join(resolved, MAPPING_DIR);
+  const units: IndexUnit[] = [];
+  const seenKeys = new Set<string>();
+  const addFromDir = (dir: string) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isFile() && entry.name.toLowerCase().endsWith('.json')) {
+        const u = standaloneCodexHostUnitFromFile(full);
+        if (u && !seenKeys.has(u.key)) {
+          seenKeys.add(u.key);
+          units.push(u);
+        }
+      }
+    }
+  };
+  addFromDir(mappingDir);
+  if (units.length === 0) {
+    addFromDir(join(resolved, HISTORY_DIR));
+    addFromDir(resolved);
+  }
+  return units.length > 0 ? units : null;
 }
 
 function ordinal(n: number): string {
@@ -368,7 +494,7 @@ export function createCodexHostAntigravityProvider({
           issue(mappingPath, error);
           continue;
         }
-        if (snapshot === null) continue;
+        if (snapshot === null || snapshot.cwd === null) continue;
         const id = sessionId(snapshot.hostThreadId, snapshot.cwd);
         live.add(id);
         const key = normalize(mappingPath);
@@ -412,6 +538,7 @@ export function createCodexHostAntigravityProvider({
       }
       return units;
     },
+    discoverStandalone: discoverStandaloneCodexHostAntigravity,
     *parse(unit: IndexUnit, _cursor: Cursor): Generator<TranscriptRecord, Cursor> {
       const meta = unit.meta as UnitMeta;
       if (meta.tombstone) {
@@ -423,9 +550,15 @@ export function createCodexHostAntigravityProvider({
         }
         return '0:0:codexhost-antigravity-tombstone';
       }
+      if (meta.standaloneHistory && meta.snapshot) {
+        const expected = meta.snapshot;
+        const records = projectedRecords(expected, unit.sessionId);
+        yield* records;
+        return expected.cursor;
+      }
       const expected = meta.snapshot!;
       const current = sourceSnapshot(expected.mappingPath, expected.historyPath);
-      if (current === null || current.cursor !== expected.cursor || sessionId(current.hostThreadId, current.cwd) !== unit.sessionId) {
+      if (current === null || current.cwd === null || current.cursor !== expected.cursor || sessionId(current.hostThreadId, current.cwd) !== unit.sessionId) {
         throw new Error(`CodexHost Antigravity source changed after discovery: ${unit.key}`);
       }
       const records = projectedRecords(current, unit.sessionId);
@@ -443,7 +576,7 @@ export function createCodexHostAntigravityProvider({
         const outcomeMatch = /:t(\d{6}):outcome$/.exec(input.messageUuid);
         if ((match === null && outcomeMatch === null) || !input.messageUuid.startsWith(`${id}:`)) return null;
         const snapshot = sourceSnapshot(path, join(historyRoot, basename(path)));
-        if (snapshot === null || snapshot.history === null || sessionId(snapshot.hostThreadId, snapshot.cwd) !== id) return null;
+        if (snapshot === null || snapshot.cwd === null || snapshot.history === null || sessionId(snapshot.hostThreadId, snapshot.cwd) !== id) return null;
         if (input.cursor !== undefined && input.cursor !== snapshot.cursor) return null;
         const turnIndex = Number((outcomeMatch ?? match)![1]);
         const turn = object((snapshot.history.turns as unknown[])[turnIndex - 1]);

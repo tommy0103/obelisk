@@ -20,6 +20,8 @@ import {
   projectSlugFromPath,
   trunc,
   truncJson,
+  usageFieldsOf,
+  type UsageFields,
 } from '../parsing.ts';
 import type {
   Cursor,
@@ -983,21 +985,28 @@ function physicalUserTitle(message: JsonRecord): string | null {
   return title.length > 0 ? title : null;
 }
 
-function usageFields(message: JsonRecord): { input: number | null; output: number | null } {
+/**
+ * The usage columns of one model call. `output` already includes the reasoning
+ * count, which Pi calls `reasoning` and OMP calls `reasoningTokens`.
+ */
+function usageFields(message: JsonRecord, hasThinking = false): UsageFields {
   const usage = message.usage;
   if (usage === null || typeof usage !== 'object' || Array.isArray(usage)) {
-    return { input: null, output: null };
+    return { input_tokens: null, output_tokens: null };
   }
   const numeric = (field: string): number | null => (
     typeof usage[field] === 'number' && Number.isFinite(usage[field]) ? usage[field] : null
   );
   const inputs = [numeric('input'), numeric('cacheRead'), numeric('cacheWrite')];
-  return {
+  return usageFieldsOf({
     input: inputs.some((value) => value !== null)
       ? inputs.reduce<number>((sum, value) => sum + (value ?? 0), 0)
       : null,
+    cached: usage.cacheRead,
     output: numeric('output'),
-  };
+    reasoning: usage.reasoning ?? usage.reasoningTokens,
+    hasThinking,
+  });
 }
 
 function messageUuid(
@@ -1237,20 +1246,14 @@ function projectSession(
       }
       if (emitted.length === 0) emit(0, 'unknown', null, 'assistant', 'assistant', 0, model);
       if (accountUsage) {
-        const usage = usageFields(message);
-        emitted.at(-1)!.input_tokens = usage.input;
-        emitted.at(-1)!.output_tokens = usage.output;
+        Object.assign(emitted.at(-1)!, usageFields(message, emitted.some((record) => record.content_type === 'thinking')));
       }
     } else if (role === 'toolResult') {
       const nativeCallId = String(message.toolCallId);
       const occurrence = findToolOccurrence(currentToolScope, nativeCallId, visibility);
       const content = contentText(message.content);
       const uuid = emit(0, 'tool_result', trunc(content), 'user', 'toolResult');
-      if (accountUsage) {
-        const usage = usageFields(message);
-        emitted.at(-1)!.input_tokens = usage.input;
-        emitted.at(-1)!.output_tokens = usage.output;
-      }
+      if (accountUsage) Object.assign(emitted.at(-1)!, usageFields(message));
       if (occurrence !== null) {
         records.push({
           kind: 'tool_result',
@@ -1281,7 +1284,6 @@ function projectSession(
       visibility = originalVisibility;
     } else if (role === 'branchSummary' || role === 'compactionSummary') {
       if (typeof message.summary === 'string') {
-        const usage = accountUsage ? usageFields(message) : { input: null, output: null };
         const retainedIdentity = tailIndex === undefined
           ? ''
           : `:tail:${String(tailIndex).padStart(BLOCK_PAD, '0')}`;
@@ -1293,8 +1295,7 @@ function projectSession(
           source: role === 'branchSummary' ? `${sourceName}:branch_summary` : `${sourceName}:compaction`,
           content: trunc(message.summary),
           visibility,
-          input_tokens: usage.input,
-          output_tokens: usage.output,
+          ...(accountUsage ? usageFields(message) : { input_tokens: null, output_tokens: null }),
         });
       }
     } else {
@@ -1362,7 +1363,6 @@ function projectSession(
       toolScopeByEntry.set(source.id, projected.toolScope);
     } else if (source.type === 'compaction' || source.type === 'branch_summary') {
       if (typeof source.summary !== 'string') throw new Error(`Malformed Pi summary at line ${entry.line}`);
-      const usage = usageFields(source);
       records.push({
         kind: 'summary',
         id: `${sessionId}:entry:${entry.ordinal}:summary:${source.type}`,
@@ -1371,8 +1371,7 @@ function projectSession(
         source: source.type === 'compaction' ? `${sourceName}:compaction` : `${sourceName}:branch_summary`,
         content: trunc(source.summary),
         visibility,
-        input_tokens: usage.input,
-        output_tokens: usage.output,
+        ...usageFields(source),
       });
       if (source.type === 'compaction' && checkpoints.has(source.id) && inContext) {
         let tail = inheritedTail;
@@ -1625,6 +1624,116 @@ const PI_FAMILY_CONFIG: PiFamilyConfig = {
   indexVersionMarker: PI_CANONICAL_TRANSCRIPT_MARKER,
 };
 
+function inspectStandalonePiFile(path: string, config: PiFamilyConfig): IndexUnit | null {
+  if (!path.toLowerCase().endsWith('.jsonl')) return null;
+  let stat;
+  try {
+    stat = statSync(path);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+
+  let header: PiHeader;
+  try {
+    header = inspectHeader(path, config);
+  } catch {
+    return null;
+  }
+  if (typeof (header as Record<string, unknown>).harness === 'string') {
+    return null;
+  }
+
+  // Ensure body lines do not use DeepSeek's slash-namespaced event types (`user/message`, etc.).
+  // Read only a bounded 256 KB prefix rather than loading multi-hundred-MB transcripts twice.
+  try {
+    const fd = openSync(path, 'r');
+    let content: string;
+    try {
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      const slice = buf.subarray(0, n);
+      const endNl = n === buf.length ? slice.lastIndexOf(0x0a) : n;
+      content = (endNl > 0 ? slice.subarray(0, endNl) : slice).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+    const lines = content.split(/\r?\n/);
+    let checked = 0;
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      let obj: unknown;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const rec = obj as JsonRecord;
+        if (typeof rec.type === 'string' && rec.type.includes('/')) {
+          return null;
+        }
+      }
+      checked++;
+      if (checked >= 32) break;
+    }
+  } catch {
+    return null;
+  }
+
+  const normPath = normalize(path);
+  const sessionId = piFamilySessionId(header, config.source);
+  const cwd = normalizeObservedCwd(header.cwd);
+  return {
+    key: normPath,
+    sessionId,
+    ...(projectSlugFromPath(cwd) ? { project: projectSlugFromPath(cwd)! } : {}),
+    retractSessionIds: [sessionId],
+    meta: {
+      kind: `${config.source}-session`,
+      discoveredSessionId: sessionId,
+    } satisfies PiSessionUnitMeta,
+  };
+}
+
+function discoverStandalonePiFamily(targetPath: string, config: PiFamilyConfig): IndexUnit[] | null {
+  const resolved = normalize(targetPath);
+  let stat;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    return null;
+  }
+  if (stat.isFile()) {
+    const unit = inspectStandalonePiFile(resolved, config);
+    return unit === null ? null : [unit];
+  }
+  if (!stat.isDirectory()) return null;
+
+  const units: IndexUnit[] = [];
+  const stack = [resolved];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = normalize(join(cur, entry.name));
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
+        const unit = inspectStandalonePiFile(full, config);
+        if (unit !== null) units.push(unit);
+      }
+    }
+  }
+  return units.length > 0 ? units : null;
+}
+
 export function createPiFamilyProvider({
   rootResolution,
   config,
@@ -1661,6 +1770,7 @@ export function createPiFamilyProvider({
       }
       return discoverAt(root, ctx, config);
     },
+    discoverStandalone: (targetPath) => discoverStandalonePiFamily(targetPath, config),
     *parse(unit: IndexUnit, _cursor: Cursor): Generator<TranscriptRecord, Cursor> {
       const parsed = parsePiFamily(unit, config);
       yield* parsed.records;

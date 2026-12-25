@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import {
+  closeSync,
   existsSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
+  statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
@@ -35,6 +39,7 @@ interface KimiSessionUnitMeta extends KimiSessionSnapshot {
   readonly kind: 'session';
   readonly mode: 'replay' | 'tombstone';
   readonly identityWitnesses?: readonly KimiIdentityWitness[];
+  readonly standaloneFile?: string;
 }
 
 interface KimiIdentityWitness {
@@ -691,6 +696,141 @@ function rawFromWire(path: string, messageUuid: string): RawRecord | null {
   };
 }
 
+const KIMI_WIRE_TYPE_RE = /^(?:config|context|turn|step|tool|subagent)\./;
+
+function isKimiWireJsonlFile(filePath: string): boolean {
+  if (!filePath.toLowerCase().endsWith('.jsonl')) return false;
+  let text: string;
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    const fd = openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      const slice = buf.subarray(0, n);
+      const endNl = n === buf.length ? slice.lastIndexOf(0x0a) : n;
+      text = (endNl > 0 ? slice.subarray(0, endNl) : slice).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+  let checked = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let obj: unknown;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return false;
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    const rec = obj as JsonRecord;
+    if (typeof rec.type !== 'string' || rec.type === 'session.start' || !KIMI_WIRE_TYPE_RE.test(rec.type)) {
+      return false;
+    }
+    checked++;
+    if (checked >= 16) break;
+  }
+  return checked > 0;
+}
+
+function buildStandaloneKimiSessionDirUnit(sessionDir: string): IndexUnit | null {
+  let snapshot: KimiSessionSnapshot;
+  try {
+    snapshot = snapshotKimiSession(sessionDir);
+  } catch {
+    return null;
+  }
+  if (snapshot.wireFiles.length === 0) return null;
+  if (!snapshot.wireFiles.some((wf) => isKimiWireJsonlFile(wf.path))) return null;
+  const state = readState(snapshot.statePath);
+  const cwd = typeof state.cwd === 'string' ? state.cwd : typeof state.workDir === 'string' ? state.workDir : null;
+  const sessionId = namespacedSessionId(basename(sessionDir));
+  return {
+    key: sessionDir,
+    sessionId,
+    project: projectSlugFromPath(cwd) ?? undefined,
+    meta: {
+      kind: 'session',
+      mode: 'replay',
+      ...snapshot,
+    } satisfies KimiSessionUnitMeta,
+  };
+}
+
+function discoverStandaloneKimi(targetPath: string): IndexUnit[] | null {
+  const resolved = normalize(targetPath);
+  let st;
+  try {
+    st = statSync(resolved);
+  } catch {
+    return null;
+  }
+
+  if (st.isFile()) {
+    if (basename(resolved) === 'state.json') {
+      const unit = buildStandaloneKimiSessionDirUnit(dirname(resolved));
+      return unit ? [unit] : null;
+    }
+    if (!isKimiWireJsonlFile(resolved)) return null;
+    if (basename(resolved) === 'wire.jsonl') {
+      const candidateSessionDir = basename(dirname(dirname(resolved))) === 'agents'
+        ? dirname(dirname(dirname(resolved)))
+        : dirname(resolved);
+      const dirUnit = buildStandaloneKimiSessionDirUnit(candidateSessionDir);
+      if (dirUnit) return [dirUnit];
+    }
+    const cursor = `${st.mtimeMs}:0:kimi-standalone:${st.size}`;
+    const stem = basename(resolved, '.jsonl');
+    const sessionId = namespacedSessionId(stem);
+    return [
+      {
+        key: resolved,
+        sessionId,
+        meta: {
+          kind: 'session',
+          mode: 'replay',
+          standaloneFile: resolved,
+          sessionDir: dirname(resolved),
+          statePath: join(dirname(resolved), '__nonexistent_kimi_state__.json'),
+          wireFiles: [{ agentId: 'main', main: true, path: resolved }],
+          currentCursor: cursor,
+        } satisfies KimiSessionUnitMeta,
+      },
+    ];
+  }
+
+  if (!st.isDirectory()) return null;
+  const direct = buildStandaloneKimiSessionDirUnit(resolved);
+  if (direct) return [direct];
+
+  const units: IndexUnit[] = [];
+  const stack = [resolved];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const hit = cur === resolved ? null : buildStandaloneKimiSessionDirUnit(cur);
+    if (hit) {
+      units.push(hit);
+      continue;
+    }
+    let entries;
+    try {
+      entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) stack.push(join(cur, entry.name));
+    }
+  }
+  return units.length > 0 ? units : null;
+}
+
 export function createKimiProvider({ rootDir = defaultKimiRoot() }: { rootDir?: string } = {}): ProviderAdapter {
   const name = SOURCE;
   return {
@@ -950,8 +1090,48 @@ export function createKimiProvider({ rootDir = defaultKimiRoot() }: { rootDir?: 
       }
       return units;
     },
+    discoverStandalone: discoverStandaloneKimi,
     *parse(unit: IndexUnit, _cursor: Cursor): Generator<TranscriptRecord, Cursor> {
       const meta = unit.meta as KimiSessionUnitMeta;
+      if (meta.standaloneFile) {
+        const stBefore = statSync(meta.standaloneFile);
+        const curBefore = `${stBefore.mtimeMs}:0:kimi-standalone:${stBefore.size}`;
+        if (curBefore !== meta.currentCursor) {
+          throw new Error(`Kimi standalone wire changed while indexing: ${meta.standaloneFile}`);
+        }
+        const state = readState(meta.statePath);
+        const projected = projectSession(meta, unit.sessionId, state);
+        const stAfter = statSync(meta.standaloneFile);
+        if (`${stAfter.mtimeMs}:0:kimi-standalone:${stAfter.size}` !== curBefore) {
+          throw new Error(`Kimi standalone wire changed while indexing: ${meta.standaloneFile}`);
+        }
+        yield { kind: 'delete-session', sessionId: unit.sessionId };
+        yield {
+          kind: 'session',
+          id: unit.sessionId,
+          title: null,
+          project: unit.project ?? null,
+          started_at: null,
+          ended_at: null,
+          git_branch: null,
+          version: null,
+          message_count: projected.mainMessageCount,
+          countMode: 'total',
+          jsonl_path: projected.mainWirePath,
+          source: SOURCE,
+        };
+        let nextSummary = 0;
+        for (const [index, message] of projected.messages.entries()) {
+          while (projected.summaryPositions[nextSummary] === index) yield projected.summaries[nextSummary++]!;
+          yield message;
+        }
+        yield* projected.summaries.slice(nextSummary);
+        yield* projected.toolCalls;
+        yield* projected.toolResults;
+        yield* projected.subagents;
+        yield* projected.durations;
+        return curBefore;
+      }
       verifyKimiIdentityWitnesses(rootDir, meta.identityWitnesses);
       const before = snapshotKimiSession(meta.sessionDir);
       if (before.currentCursor !== meta.currentCursor) {

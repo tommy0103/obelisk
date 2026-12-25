@@ -649,3 +649,102 @@ test('assembleUsf normalizes POSIX and Windows cwd strings by path flavor regard
   assert.equal(winOut.session.turns[0].items[0].cwd, undefined);
   assert.equal(winOut.session.turns[0].items[1].cwd, 'C:\\work\\repo\\sub');
 });
+
+test('UsfUsage carries cached and reasoning token subsets across assembleUsf, projectUsfRecords, and validateUsf', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { installSchema } = await import('../packages/core/src/db.ts');
+  const { persistUsf, projectUsfRecords } = await import('../packages/core/src/persist-usf.ts');
+  const { assembleSessionDetail } = await import('../packages/core/src/session-detail.ts');
+
+  const assembled = only([
+    session(),
+    message('u1', 'user', 'solve puzzle', 1, { parent_uuid: null }),
+    message('a1_think', 'assistant', 'step 1', 2, {
+      content_type: 'thinking',
+      call_id: 'call_reason_1',
+      parent_uuid: 'u1',
+      input_tokens: 1000,
+      cached_tokens: 850,
+      output_tokens: 120,
+      reasoning_tokens: 90,
+    }),
+    message('a1_text', 'assistant', 'answer', 2, {
+      call_id: 'call_reason_1',
+      parent_uuid: 'a1_think',
+      input_tokens: 1000,
+      cached_tokens: 850,
+      output_tokens: 300,
+      reasoning_tokens: 210,
+    }),
+    message('sys_err', 'assistant', 'rate limit retry', 3, {
+      parent_uuid: 'a1_text',
+      harness_kind: 'notification',
+      is_meta: 1,
+      input_tokens: 500,
+      cached_tokens: 400,
+      output_tokens: 40,
+      reasoning_tokens: 25,
+    }),
+    {
+      kind: 'summary',
+      id: 'sum_1',
+      session_id: SESSION,
+      timestamp: at(4),
+      source: 'compaction',
+      content: 'compacted context',
+      visibility: 'visible',
+      input_tokens: 2000,
+      cached_tokens: 1500,
+      output_tokens: 180,
+      reasoning_tokens: 60,
+    },
+  ]);
+
+  assert.deepEqual(validateUsf(assembled.session, { profile: 'local', verifyTurnIds: true }), []);
+  const items = assembled.session.turns[0].items;
+  const asst = items.find((it) => it.type === 'assistant');
+  const sys = items.find((it) => it.type === 'system');
+  const sum = items.find((it) => it.type === 'summary');
+  assert.deepEqual(asst.usage, { input: 1000, cached: 850, output: 300, reasoning: 210 });
+  assert.deepEqual(sys.usage, { input: 500, cached: 400, output: 40, reasoning: 25 });
+  assert.deepEqual(sum.usage, { input: 2000, cached: 1500, output: 180, reasoning: 60 });
+
+  // Round-trip through projectUsfRecords -> assembleUsf preserves all 4 usage fields and JCS turn IDs
+  const projected = projectUsfRecords({ session: assembled.session, workspace: assembled.workspace });
+  const roundTripped = assembleUsf(projected).sessions[0].session;
+  assert.equal(roundTripped.turns[0].id, assembled.session.turns[0].id, 'JCS turn digest stays invariant across projectUsfRecords round-trip');
+  assert.deepEqual(roundTripped.turns[0].items.find((it) => it.type === 'assistant').usage, asst.usage);
+  assert.deepEqual(roundTripped.turns[0].items.find((it) => it.type === 'system').usage, sys.usage);
+  assert.deepEqual(roundTripped.turns[0].items.find((it) => it.type === 'summary').usage, sum.usage);
+
+  // ADR-0007 / ADR-0019 session-detail parity holds even when SummaryRecord carries cached_tokens & reasoning_tokens
+  const db = new DatabaseSync(':memory:');
+  installSchema(db);
+  persistUsf(db, { session: assembled.session, workspace: assembled.workspace });
+  const persistedDetail = assembleSessionDetail({
+    session: db.prepare('SELECT * FROM sessions WHERE id = ?').get(SESSION),
+    messages: db.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid').all(SESSION),
+    toolCalls: db.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(SESSION),
+    toolResults: db.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(SESSION),
+    subagents: db.prepare('SELECT * FROM subagents WHERE session_id = ? ORDER BY rowid').all(SESSION),
+    workflows: [],
+    summaries: db.prepare('SELECT * FROM summaries WHERE session_id = ? ORDER BY rowid').all(SESSION),
+  });
+  assert.deepEqual(assembleSessionDetail(projected), persistedDetail);
+  db.close();
+
+  // Subset invariants: 0 <= cached <= input and 0 <= reasoning <= output (and subset requires superset)
+  for (const badUsage of [
+    { input: 100, cached: 101, output: 50 },
+    { input: 100, output: 50, reasoning: 51 },
+    { cached: 50, output: 10 },
+    { input: 100, reasoning: 25 },
+    { reasoning: 0 },
+    { output: 50, reasoning: -1 },
+    { output: 50, reasoning: 12.5 },
+  ]) {
+    const broken = structuredClone(assembled.session);
+    broken.turns[0].items[1].usage = badUsage;
+    assert.ok(validateUsf(broken).length > 0, `expected validateUsf to reject ${JSON.stringify(badUsage)}`);
+  }
+});

@@ -586,6 +586,234 @@ function recordsFor(source: KiroSource, sessionId: string, messages: ProjectedMe
   return records;
 }
 
+const KIRO_CLI_EVENT_KINDS = new Set([
+  'Prompt',
+  'AssistantMessage',
+  'ToolResults',
+  'SystemMessage',
+  'Compaction',
+  'Metadata',
+]);
+
+const KIRO_WORKSPACE_PAYLOAD_TYPES = new Set([
+  'user',
+  'assistant',
+  'agent_note',
+  'session_start',
+  'tool_call',
+  'tool_result',
+  'sub_agent_start',
+  'sub_agent_complete',
+  'usage_summary',
+  'session_metadata',
+]);
+
+function inspectStandaloneKiroSource(filePath: string): KiroSource | null {
+  const normPath = normalize(filePath);
+  const lower = normPath.toLowerCase();
+  let st;
+  try {
+    st = statSync(normPath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+
+  // Sidecar JSON metadata passed directly (`session.json` or CLI `<id>.json`)
+  if (lower.endsWith('.json')) {
+    let metaObj: JsonRecord;
+    try {
+      const parsed = JSON.parse(readFileSync(normPath, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      metaObj = parsed as JsonRecord;
+    } catch {
+      return null;
+    }
+    if (basename(normPath) === 'session.json' && metaObj.schemaVersion === '1.0.0' && str(metaObj.id) !== null) {
+      const msgPath = join(dirname(normPath), 'messages.jsonl');
+      try {
+        if (!statSync(msgPath).isFile()) return null;
+      } catch {
+        return null;
+      }
+      const sig = signature(filePaths(msgPath, normPath, 'workspace'));
+      return {
+        format: 'workspace',
+        path: msgPath,
+        metadataPath: normPath,
+        header: metaObj,
+        rawId: str(metaObj.id)!,
+        cwd: observedCwd(metaObj.workspacePaths?.[0] ?? metaObj.rootPaths?.[0]),
+        ...sig,
+      };
+    }
+    if (metaObj.session_state?.version === 'v1' && str(metaObj.session_id) !== null) {
+      const jsonlPath = `${normPath.slice(0, -5)}.jsonl`;
+      try {
+        if (!statSync(jsonlPath).isFile()) return null;
+      } catch {
+        return null;
+      }
+      const sig = signature(filePaths(jsonlPath, normPath, 'cli'));
+      return {
+        format: 'cli',
+        path: jsonlPath,
+        metadataPath: normPath,
+        header: metaObj,
+        rawId: str(metaObj.session_id)!,
+        cwd: observedCwd(metaObj.cwd),
+        ...sig,
+      };
+    }
+    return null;
+  }
+
+  if (!lower.endsWith('.jsonl')) return null;
+  let first: JsonRecord | undefined;
+  try {
+    first = readJsonl(normPath, true)[0];
+  } catch {
+    return null;
+  }
+  if (!first) return null;
+
+  // Format 1: Kiro CLI JSONL (`{ version: 'v1', kind: 'Prompt' | 'AssistantMessage' | ..., data: { ... } }`)
+  if (
+    first.version === 'v1'
+    && typeof first.kind === 'string'
+    && (KIRO_CLI_EVENT_KINDS.has(first.kind) || (first.data && typeof first.data === 'object'))
+    && first.usf === undefined
+    && first.schema_version === undefined
+  ) {
+    const sidecarPath = `${normPath.slice(0, -6)}.json`;
+    let header: JsonRecord = {
+      session_id: basename(normPath, '.jsonl'),
+      session_state: { version: 'v1' },
+    };
+    try {
+      if (statSync(sidecarPath).isFile()) {
+        const parsed = object(JSON.parse(readFileSync(sidecarPath, 'utf8')));
+        if (parsed.session_state?.version === 'v1') header = parsed;
+      }
+    } catch {
+      // Optional sidecar absent in standalone relocation
+    }
+    const rawId = str(header.session_id) ?? basename(normPath, '.jsonl');
+    const cwd = observedCwd(header.cwd);
+    const sig = signature(filePaths(normPath, sidecarPath, 'cli'));
+    return {
+      format: 'cli',
+      path: normPath,
+      metadataPath: sidecarPath,
+      header,
+      rawId,
+      cwd,
+      ...sig,
+    };
+  }
+
+  // Format 2: Kiro Workspace JSONL (`{ timestamp: ..., payload: { type: 'user' | 'assistant' | ... } }`)
+  if (
+    first.payload !== null
+    && typeof first.payload === 'object'
+    && !Array.isArray(first.payload)
+    && typeof (first.payload as JsonRecord).type === 'string'
+    && KIRO_WORKSPACE_PAYLOAD_TYPES.has((first.payload as JsonRecord).type)
+    && first.type === undefined
+  ) {
+    const sessionJsonPath = join(dirname(normPath), 'session.json');
+    let header: JsonRecord = {
+      schemaVersion: '1.0.0',
+      id: basename(dirname(normPath)).startsWith('sess_')
+        ? basename(dirname(normPath))
+        : basename(normPath, '.jsonl'),
+    };
+    try {
+      if (statSync(sessionJsonPath).isFile()) {
+        const parsed = object(JSON.parse(readFileSync(sessionJsonPath, 'utf8')));
+        if (parsed.schemaVersion === '1.0.0') header = parsed;
+      }
+    } catch {
+      // Optional session.json sidecar absent
+    }
+    const rawId = str(header.id) ?? basename(normPath, '.jsonl');
+    const cwd = observedCwd(header.workspacePaths?.[0] ?? header.rootPaths?.[0]);
+    const sig = signature(filePaths(normPath, sessionJsonPath, 'workspace'));
+    return {
+      format: 'workspace',
+      path: normPath,
+      metadataPath: sessionJsonPath,
+      header,
+      rawId,
+      cwd,
+      ...sig,
+    };
+  }
+
+  return null;
+}
+
+function discoverStandaloneKiro(targetPath: string): IndexUnit[] | null {
+  const resolved = normalize(targetPath);
+  let st;
+  try {
+    st = statSync(resolved);
+  } catch {
+    return null;
+  }
+  const sources: KiroSource[] = [];
+  if (st.isFile()) {
+    const src = inspectStandaloneKiroSource(resolved);
+    if (src !== null) sources.push(src);
+  } else if (st.isDirectory()) {
+    const directWs = join(resolved, 'messages.jsonl');
+    const directSrc = inspectStandaloneKiroSource(directWs);
+    if (directSrc !== null) {
+      sources.push(directSrc);
+    } else {
+      const stack = [resolved];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (basename(cur) === 'sub-executions') continue;
+        let entries;
+        try {
+          entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          if (entry.isSymbolicLink()) continue;
+          const full = join(cur, entry.name);
+          if (entry.isDirectory()) stack.push(full);
+          else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
+            const src = inspectStandaloneKiroSource(full);
+            if (src !== null) sources.push(src);
+          }
+        }
+      }
+    }
+  }
+  if (sources.length === 0) return null;
+
+  const groups = new Map<string, KiroSource[]>();
+  for (const src of sources) {
+    const id = kiroSessionId(src.rawId, src.cwd);
+    groups.set(id, [...(groups.get(id) ?? []), src]);
+  }
+  const units: IndexUnit[] = [];
+  for (const [sessionId, group] of groups) {
+    const currentCursor = cursor(group);
+    units.push({
+      key: `kiro-unit:${sessionId}`,
+      sessionId,
+      project: projectSlugFromPath(group[0]!.cwd) ?? undefined,
+      retractSessionIds: [sessionId],
+      meta: { sources: group, cursor: currentCursor } satisfies KiroUnitMeta,
+    });
+  }
+  return units.length > 0 ? units : null;
+}
+
 export function createKiroProvider({
   rootDir, homeDir = homedir(), databasePath, openDatabase = defaultOpenDatabase,
 }: { rootDir?: string; homeDir?: string; databasePath?: string; openDatabase?: KiroDatabaseOpener } = {}): ProviderAdapter {
@@ -604,6 +832,7 @@ export function createKiroProvider({
       return [{ kind: 'tree', path: join(configuredRoot, 'sessions'), filter: TRANSCRIPT_FILE_FILTER }, { kind: 'file', path: store }, { kind: 'file', path: `${store}-wal` }];
     },
     discover: ctx => discoverAt(root, dbPath, ctx, openDatabase),
+    discoverStandalone: discoverStandaloneKiro,
     *parse(unit: IndexUnit, _cursor: Cursor): Generator<TranscriptRecord, Cursor> {
       const meta = unit.meta as KiroUnitMeta;
       if (meta.tombstone) {

@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { types as utilTypes } from 'node:util';
 
@@ -14,7 +14,430 @@ import {
   searchText,
   executeQuery,
   executeAttune,
+  importExternalTraceIntoDb,
+  isValidSessionStorageMode,
+  parseTraceInputFormatFlag,
+  parseTraceInputSource,
+  readPersistedProviderSettings,
+  resolveObeliskPaths,
+  resolveSessionStorageMode,
+  runTraceExportFromDefaultDb,
+  sanitizeTraceFilenameBase,
+  serializeTrace,
+  toAtif,
+  traceFileExtensionForFormat,
+  writePersistedSessionStorageMode,
+  writeTextFileAtomic,
+  type TraceInputFormat,
+  type TraceInputTarget,
+  type UsfTraceFormat,
 } from '../../core/src/core.ts';
+import type { TraceSessionFilter } from '../../core/src/trace-io.ts';
+import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
+import { checkStaticTarget, exportStaticViewer, serveViewer, tracePreload } from './trace-view.ts';
+import {
+  CONFIG_HELP,
+  CONFIG_SESSION_STORAGE_MODE_HELP,
+  SHORT_USAGE,
+  TOP_LEVEL_HELP,
+  TRACE_CONVERT_HELP,
+  TRACE_EXPORT_HELP,
+  TRACE_HELP,
+  TRACE_IMPORT_HELP,
+  TRACE_VIEW_HELP,
+  isHelpFlag,
+} from './cli-help.ts';
+
+type SessionFilter = { -readonly [K in keyof TraceSessionFilter]: TraceSessionFilter[K] };
+
+/** Reads one of the options that choose indexed sessions; false when `arg` is another option. */
+function takeSessionFilter(arg: string, nextVal: () => string, filter: SessionFilter): boolean {
+  if (arg === '--session-id') filter.sessionIds = [...(filter.sessionIds ?? []), nextVal()];
+  else if (arg === '--project-path') filter.projectPath = nextVal();
+  else if (arg === '--source') filter.source = nextVal();
+  else if (arg === '--after') filter.after = nextVal();
+  else if (arg === '--before') filter.before = nextVal();
+  else if (arg === '--limit') {
+    const n = Number(nextVal());
+    if (!Number.isInteger(n) || n < 0) throw new Error('--limit requires a non-negative integer');
+    filter.limit = n;
+  } else return false;
+  return true;
+}
+
+function inferFormatFromPath(outPath?: string): UsfTraceFormat {
+  if (!outPath) return 'usf';
+  const lower = outPath.toLowerCase();
+  if (lower.endsWith('.atif.json') || lower.endsWith('.atif')) return 'atif';
+  if (lower.endsWith('.sts.jsonl') || lower.endsWith('.sts')) return 'sts';
+  return 'usf';
+}
+
+function parseOutputTraceFormatValue(raw: string, flagName: string): UsfTraceFormat {
+  if (raw === 'usf' || raw === 'atif' || raw === 'sts') return raw;
+  throw new Error(`Invalid ${flagName} "${raw}"; expected usf, atif, or sts`);
+}
+
+function parseProfileValue(raw: string): UsfProfile {
+  if (raw === 'published' || raw === 'local') return raw;
+  throw new Error(`Invalid --profile "${raw}"; expected published or local`);
+}
+
+function readTraceTarget(pathOrDash: string): TraceInputTarget {
+  if (pathOrDash === '-') {
+    return { kind: 'stdin', bytes: readFileSync(0) };
+  }
+  return { kind: 'path', path: resolve(pathOrDash) };
+}
+
+function emitSerializedTraces(params: {
+  readonly envelopes: readonly UsfEnvelope[];
+  readonly format: UsfTraceFormat;
+  readonly profile: UsfProfile;
+  readonly outFile?: string;
+  readonly outDir?: string;
+  readonly allowSkipEmptyAtif: boolean;
+}): void {
+  const { envelopes, format, profile, outFile, outDir, allowSkipEmptyAtif } = params;
+  if (outFile && outDir) {
+    throw new Error('Cannot specify both --out and --out-dir');
+  }
+
+  let effectiveEnvelopes = [...envelopes];
+  if (format === 'atif' && allowSkipEmptyAtif) {
+    const kept: UsfEnvelope[] = [];
+    for (const env of effectiveEnvelopes) {
+      try {
+        toAtif(env, { profile });
+        kept.push(env);
+      } catch (err) {
+        if (err instanceof Error && /no exportable steps/.test(err.message)) {
+          process.stderr.write(`Warning: skipped empty session "${env.session.id}" (${err.message})\n`);
+        } else {
+          throw err;
+        }
+      }
+    }
+    effectiveEnvelopes = kept;
+  }
+
+  if (outDir) {
+    const absDir = resolve(outDir);
+    mkdirSync(absDir, { recursive: true });
+    const usedNames = new Set<string>();
+    const ext = traceFileExtensionForFormat(format);
+    for (const env of effectiveEnvelopes) {
+      const safeBase = sanitizeTraceFilenameBase(env.session.id, usedNames);
+      const body = serializeTrace([env], { format, profile, pretty: format !== 'sts' });
+      writeTextFileAtomic(join(absDir, `${safeBase}${ext}`), body);
+    }
+    return;
+  }
+
+  const content = serializeTrace(effectiveEnvelopes, {
+    format,
+    profile,
+    pretty: effectiveEnvelopes.length === 1 && format !== 'sts',
+  });
+  if (outFile) {
+    writeTextFileAtomic(outFile, content);
+  } else {
+    process.stdout.write(content);
+  }
+}
+
+const VIEW_DEFAULT_LIMIT = 20;
+
+/** The sessions `trace view` was asked for, newest first, with the name and format they came from. */
+function readTracesToView(
+  inputTarget: string | undefined,
+  inputFormat: TraceInputFormat | 'auto',
+  filter: SessionFilter,
+): { envelopes: readonly UsfEnvelope[]; filename: string; format: TraceInputFormat } {
+  if (inputTarget !== undefined) {
+    const target = readTraceTarget(inputTarget);
+    const parsed = parseTraceInputSource(target, { format: inputFormat });
+    const filename = target.kind === 'path' ? basename(target.path) : 'stdin';
+    if (parsed.envelopes.length === 0) throw new Error(`${filename} contains no sessions`);
+    for (const w of parsed.report.warnings) process.stderr.write(`Warning: ${w}\n`);
+    return { envelopes: parsed.envelopes, filename, format: parsed.report.format };
+  }
+
+  // A session asked for by id must be there; one that only came up while browsing may be gone.
+  let skipped = 0;
+  const envelopes = runTraceExportFromDefaultDb(
+    { ...filter, order: 'desc', ...(filter.sessionIds || filter.limit !== undefined ? {} : { limit: VIEW_DEFAULT_LIMIT }) },
+    filter.sessionIds ? {} : {
+      onUnavailable: (session, reason) => {
+        skipped += 1;
+        process.stderr.write(`Warning: skipped session "${session.id}": ${reason}\n`);
+      },
+    },
+  );
+  if (envelopes.length === 0) {
+    throw new Error(skipped > 0
+      ? `None of the ${skipped} matching sessions can be read; widen the filters`
+      : 'No indexed session matches; run "obelisk --build" or widen the filters');
+  }
+  return { envelopes, filename: envelopes.length === 1 ? `${envelopes[0].session.id}.usf.json` : 'recent.usf.jsonl', format: 'usf' };
+}
+
+async function runTraceView(args: readonly string[]): Promise<void> {
+  const filter: SessionFilter = {};
+  let inputTarget: string | undefined;
+  let inputFormat: TraceInputFormat | 'auto' = 'auto';
+  let profile: UsfProfile | undefined;
+  let port: number | undefined;
+  let open = true;
+  let staticDir: string | undefined;
+  let withPreload = true;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (isHelpFlag(arg)) {
+      process.stdout.write(TRACE_VIEW_HELP);
+      return;
+    }
+    const nextVal = () => {
+      const v = args[++i];
+      if (v === undefined) throw new Error(`${arg} requires a value`);
+      return v;
+    };
+    if (takeSessionFilter(arg, nextVal, filter)) continue;
+    if (arg === '--format') inputFormat = parseTraceInputFormatFlag(nextVal(), '--format');
+    else if (arg === '--profile') profile = parseProfileValue(nextVal());
+    else if (arg === '--port') {
+      const raw = nextVal();
+      port = Number(raw);
+      if (!/^\d+$/.test(raw) || port > 65535) throw new Error('--port requires an integer from 0 to 65535');
+    } else if (arg === '--no-open') open = false;
+    else if (arg === '--export-static') staticDir = nextVal();
+    else if (arg === '--no-preload') withPreload = false;
+    else if (arg === '-' || !arg.startsWith('--')) {
+      if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
+      inputTarget = arg;
+    } else throw new Error(`Unknown trace view option: ${arg}`);
+  }
+
+  const filtered = Object.keys(filter).length > 0;
+  if (inputTarget !== undefined && filtered) {
+    throw new Error('trace view reads either a trace file or indexed sessions; drop the file or the session filters');
+  }
+  if (inputTarget === undefined && inputFormat !== 'auto') throw new Error('--format describes a trace file; trace view was given none');
+  if (staticDir === undefined && !withPreload) throw new Error('--no-preload requires --export-static <dir>');
+  if (staticDir !== undefined && (port !== undefined || !open)) throw new Error('--export-static starts no server; drop --port and --no-open');
+  if (!withPreload && (inputTarget !== undefined || filtered || profile !== undefined)) {
+    throw new Error('--no-preload exports the viewer without sessions; drop the trace file, session filters and --profile');
+  }
+
+  if (staticDir !== undefined) checkStaticTarget(staticDir);
+  if (staticDir !== undefined && !withPreload) {
+    exportStaticViewer(staticDir, null);
+    process.stdout.write(`Exported the viewer to ${resolve(staticDir)}\n`);
+    return;
+  }
+
+  const { envelopes, filename, format } = readTracesToView(inputTarget, inputFormat, filter);
+  const label = `${envelopes.length} session${envelopes.length === 1 ? '' : 's'}`;
+  // What stays on this computer is shown whole; what is written to be hosted is not, unless asked.
+  const preload = tracePreload(envelopes, { filename, format, profile: profile ?? (staticDir === undefined ? 'local' : 'published') });
+  if (staticDir === undefined) return serveViewer(preload, { port: port ?? 0, open, label });
+  exportStaticViewer(staticDir, preload);
+  process.stdout.write(`Exported ${label} to ${resolve(staticDir)}\n`);
+  process.stderr.write('Note: message and tool text is exported as written; check it before publishing\n');
+}
+
+async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
+  const sub = subArgs[0];
+  if (isHelpFlag(sub)) {
+    process.stdout.write(TRACE_HELP);
+    return;
+  }
+  if (sub === 'export') {
+    const filter: SessionFilter = {};
+    let formatFlag: UsfTraceFormat | undefined;
+    let profile: UsfProfile = 'published';
+    let outFile: string | undefined;
+    let outDir: string | undefined;
+
+    for (let i = 1; i < subArgs.length; i++) {
+      const arg = subArgs[i];
+      if (isHelpFlag(arg)) {
+        process.stdout.write(TRACE_EXPORT_HELP);
+        return;
+      }
+      const nextVal = () => {
+        const v = subArgs[++i];
+        if (v === undefined) throw new Error(`${arg} requires a value`);
+        return v;
+      };
+      if (takeSessionFilter(arg, nextVal, filter)) continue;
+      if (arg === '--all') filter.all = true;
+      else if (arg === '--format') formatFlag = parseOutputTraceFormatValue(nextVal(), '--format');
+      else if (arg === '--profile') profile = parseProfileValue(nextVal());
+      else if (arg === '--out') outFile = nextVal();
+      else if (arg === '--out-dir') outDir = nextVal();
+      else throw new Error(`Unknown trace export option: ${arg}`);
+    }
+
+    const format = formatFlag ?? inferFormatFromPath(outFile);
+    const envelopes = runTraceExportFromDefaultDb(filter);
+
+    emitSerializedTraces({
+      envelopes,
+      format,
+      profile,
+      outFile,
+      outDir,
+      allowSkipEmptyAtif: !filter.sessionIds,
+    });
+    return;
+  }
+
+  if (sub === 'convert') {
+    let inputTarget: string | undefined;
+    let toFormat: UsfTraceFormat | undefined;
+    let fromFormat: TraceInputFormat | 'auto' = 'auto';
+    let profile: UsfProfile = 'published';
+    let outFile: string | undefined;
+    let outDir: string | undefined;
+
+    for (let i = 1; i < subArgs.length; i++) {
+      const arg = subArgs[i];
+      if (isHelpFlag(arg)) {
+        process.stdout.write(TRACE_CONVERT_HELP);
+        return;
+      }
+      const nextVal = () => {
+        const v = subArgs[++i];
+        if (v === undefined) throw new Error(`${arg} requires a value`);
+        return v;
+      };
+      if (arg === '--to') toFormat = parseOutputTraceFormatValue(nextVal(), '--to');
+      else if (arg === '--from') fromFormat = parseTraceInputFormatFlag(nextVal(), '--from');
+      else if (arg === '--profile') profile = parseProfileValue(nextVal());
+      else if (arg === '--out') outFile = nextVal();
+      else if (arg === '--out-dir') outDir = nextVal();
+      else if (arg === '-' || !arg.startsWith('--')) {
+        if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
+        inputTarget = arg;
+      } else {
+        throw new Error(`Unknown trace convert option: ${arg}`);
+      }
+    }
+
+    if (!inputTarget) throw new Error('trace convert requires <input-path | ->');
+    const format = toFormat ?? (outFile ? inferFormatFromPath(outFile) : undefined);
+    if (!format) throw new Error('trace convert requires --to <usf|atif|sts>');
+
+    const parsed = parseTraceInputSource(readTraceTarget(inputTarget), { format: fromFormat });
+    for (const w of parsed.report.warnings) {
+      process.stderr.write(`Warning: ${w}\n`);
+    }
+
+    emitSerializedTraces({
+      envelopes: parsed.envelopes,
+      format,
+      profile,
+      outFile,
+      outDir,
+      allowSkipEmptyAtif: parsed.envelopes.length > 1,
+    });
+    return;
+  }
+
+  if (sub === 'import') {
+    let inputTarget: string | undefined;
+    let fromFormat: TraceInputFormat | 'auto' = 'auto';
+    let machineId: string | undefined;
+    let machineName: string | undefined;
+
+    for (let i = 1; i < subArgs.length; i++) {
+      const arg = subArgs[i];
+      if (isHelpFlag(arg)) {
+        process.stdout.write(TRACE_IMPORT_HELP);
+        return;
+      }
+      const nextVal = () => {
+        const v = subArgs[++i];
+        if (v === undefined) throw new Error(`${arg} requires a value`);
+        return v;
+      };
+      if (arg === '--from') fromFormat = parseTraceInputFormatFlag(nextVal(), '--from');
+      else if (arg === '--machine-id') machineId = nextVal();
+      else if (arg === '--machine-name') machineName = nextVal();
+      else if (arg === '-' || !arg.startsWith('--')) {
+        if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
+        inputTarget = arg;
+      } else {
+        throw new Error(`Unknown trace import option: ${arg}`);
+      }
+    }
+
+    if (!inputTarget) throw new Error('trace import requires <input-path | ->');
+    const res = importExternalTraceIntoDb(readTraceTarget(inputTarget), {
+      format: fromFormat,
+      ...(machineId !== undefined ? { machineId } : {}),
+      ...(machineName !== undefined ? { machineName } : {}),
+    });
+    for (const w of res.warnings) {
+      process.stderr.write(`Warning: ${w}\n`);
+    }
+    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    return;
+  }
+
+  if (sub === 'view') return runTraceView(subArgs.slice(1));
+
+  throw new Error(
+    'Usage: obelisk trace <export | convert | import | view> [options]',
+  );
+}
+
+function runConfigCommand(subArgs: readonly string[]): void {
+  const key = subArgs[0];
+  if (isHelpFlag(key)) {
+    process.stdout.write(CONFIG_HELP);
+    return;
+  }
+  if (key === 'session-storage-mode') {
+    if (subArgs.slice(1).some(isHelpFlag)) {
+      process.stdout.write(CONFIG_SESSION_STORAGE_MODE_HELP);
+      return;
+    }
+    if (subArgs.length > 2) {
+      throw new Error(
+        `Unexpected extra argument "${subArgs[2]}"; usage: obelisk config session-storage-mode [external | self-contained]`,
+      );
+    }
+    const settingsPath = resolveObeliskPaths().settingsPath;
+    if (subArgs.length === 1) {
+      const readRes = readPersistedProviderSettings(settingsPath);
+      if (!readRes.ok) {
+        throw new Error(readRes.error ?? `Unable to read Obelisk settings at ${settingsPath}`);
+      }
+      process.stdout.write(`${resolveSessionStorageMode(readRes.settings)}\n`);
+      return;
+    }
+    const rawMode = subArgs[1];
+    if (!isValidSessionStorageMode(rawMode)) {
+      throw new Error(
+        `Invalid session-storage-mode "${rawMode}"; expected "external" or "self-contained"`,
+      );
+    }
+    const written = writePersistedSessionStorageMode(rawMode, settingsPath);
+    process.stdout.write(`${written}\n`);
+    return;
+  }
+  if (!key) {
+    throw new Error(
+      'Usage: obelisk config session-storage-mode [external | self-contained]',
+    );
+  }
+  throw new Error(
+    `Unknown config setting "${key}"; supported settings: session-storage-mode`,
+  );
+}
 
 async function main() {
   const args = process.argv.slice(2);
@@ -28,6 +451,10 @@ async function main() {
     process.stdout.write(JSON.stringify(value, null, 2) + '\n');
   };
 
+  if (isHelpFlag(args[0])) {
+    process.stdout.write(TOP_LEVEL_HELP);
+    return;
+  }
   if (args[0] === '--version' || args[0] === '-v') {
     const packageJson = JSON.parse(
       readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
@@ -36,6 +463,10 @@ async function main() {
     return;
   }
   if (args[0] === '--build') {
+    if (args.slice(1).some(isHelpFlag)) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try {
       const result = buildIndex({ force: true });
       if (!('complete' in result) || result.complete !== true) {
@@ -106,6 +537,10 @@ async function main() {
     return;
   }
   if (args[0] === '--query' && args[1]) {
+    if (isHelpFlag(args[1])) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try {
       const script = readFileSync(resolve(args[1]), 'utf8');
       // Nonce candidates, tried in order: the file path as typed (not
@@ -126,7 +561,31 @@ async function main() {
     return;
   }
   if (args[0] === '--attune' && args[1]) {
+    if (isHelpFlag(args[1])) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try { emit(await executeAttune(readFileSync(resolve(args[1]), 'utf8'))); } catch (error) { fail(error); }
+    return;
+  }
+  if (args[0] === 'config') {
+    try {
+      runConfigCommand(args.slice(1));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args[0] === 'trace') {
+    try {
+      await runTraceCommand(args.slice(1));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
     return;
   }
   if (args[0] === 'install') {
@@ -144,7 +603,7 @@ async function main() {
     }
     return;
   }
-  process.stderr.write('Usage:\n  obelisk install [skills options]\n  obelisk --build\n  obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]\n  obelisk --query <file.js>\n  obelisk --attune <file.js>\n');
+  process.stderr.write(SHORT_USAGE);
   process.exitCode = 1;
 }
 

@@ -976,6 +976,85 @@ export function createCopilotProvider({
     return meta.currentCursor;
   }
 
+  function buildStandaloneCopilotUnit(filePath: string): IndexUnit | null {
+    if (!filePath.toLowerCase().endsWith('.jsonl')) return null;
+    let st;
+    try {
+      st = statSync(filePath);
+    } catch {
+      return null;
+    }
+    if (!st.isFile()) return null;
+    let first: JsonObject | null;
+    try {
+      first = firstTranscriptEvent(filePath);
+    } catch {
+      return null;
+    }
+    if (first?.type !== 'session.start' || !isObject(first.data)) return null;
+    const version = Number.isInteger(first.data.version) ? Number(first.data.version) : null;
+    if (version !== TRANSCRIPT_VERSION) return null;
+
+    const normPath = normalize(filePath);
+    const parentDir = normalize(join(normPath, '..'));
+    const source = transcriptSource(normPath, parentDir, parentDir, 'standalone');
+    const sessionId = copilotSessionId(source.rawSessionId, source.contextKey);
+    const currentCursor = cursorFor(source, null);
+    const meta: CopilotUnitMeta = {
+      rawSessionId: source.rawSessionId,
+      sessionId,
+      contextKey: source.contextKey,
+      cwd: source.cwd,
+      transcript: source,
+      chronicle: null,
+      currentCursor,
+    };
+    return {
+      key: `copilot-unit:${sessionId}`,
+      sessionId,
+      ...(projectSlugFromPath(source.cwd) === null ? {} : { project: projectSlugFromPath(source.cwd)! }),
+      meta,
+      retractSessionIds: [sessionId],
+    };
+  }
+
+  function discoverStandalone(targetPath: string): IndexUnit[] | null {
+    const resolved = normalize(targetPath);
+    let st;
+    try {
+      st = statSync(resolved);
+    } catch {
+      return null;
+    }
+    if (st.isFile()) {
+      const unit = buildStandaloneCopilotUnit(resolved);
+      return unit === null ? null : [unit];
+    }
+    if (!st.isDirectory()) return null;
+
+    const units: IndexUnit[] = [];
+    const stack = [resolved];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      let entries;
+      try {
+        entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const full = join(cur, entry.name);
+        if (entry.isDirectory()) stack.push(full);
+        else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
+          const unit = buildStandaloneCopilotUnit(full);
+          if (unit !== null) units.push(unit);
+        }
+      }
+    }
+    return units.length > 0 ? units : null;
+  }
+
   return {
     name,
     descriptor: {
@@ -998,6 +1077,7 @@ export function createCopilotProvider({
       ];
     }),
     discover,
+    discoverStandalone,
     parse,
     raw: (input) => rawTranscript(input) ?? rawChronicle(input, openChronicle),
   };

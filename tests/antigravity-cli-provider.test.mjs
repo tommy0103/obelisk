@@ -138,6 +138,7 @@ test('parses native CLI transcripts, pairs CLI tool outputs, conforms to USF, an
       created_at: '2026-11-20T10:00:02Z',
       thinking: 'Need to inspect package.json and run tests.',
       content: 'Checking now.',
+      model: 'gemini-4-neon-xhigh',
       input_tokens: 100,
       cache_read_tokens: 900,
       output_tokens: 42,
@@ -195,7 +196,16 @@ test('parses native CLI transcripts, pairs CLI tool outputs, conforms to USF, an
 
   const thinkingMsg = mainRecords.find((r) => r.kind === 'message' && r.content_type === 'thinking');
   assert.equal(thinkingMsg.input_tokens, 1000);
+  assert.equal(thinkingMsg.cached_tokens, 900);
   assert.equal(thinkingMsg.output_tokens, 42);
+  const textMsg = mainRecords.find((r) => r.kind === 'message' && r.content_type === 'text' && r.role === 'assistant');
+  assert.equal(textMsg.cached_tokens, undefined, 'usage stays on the first emitted part of the step');
+  const checkpointMsg = mainRecords.find((r) => r.kind === 'message' && r.harness_kind === 'compaction');
+  assert.equal(checkpointMsg.input_tokens, 50);
+  assert.equal(checkpointMsg.cached_tokens, undefined, 'absent cache_read_tokens stays unreported rather than zero');
+  const modelOf = (role) => [...new Set(mainRecords.filter((r) => r.kind === 'message' && r.role === role).map((r) => r.model))];
+  assert.deepEqual(modelOf('assistant'), ['gemini-4-neon-xhigh'], 'thinking, text and tool calls name the model of their step');
+  assert.deepEqual([...modelOf('user'), ...modelOf('system')], [null, null]);
 
   const toolCalls = mainRecords.filter((r) => r.kind === 'tool_call');
   const toolResults = mainRecords.filter((r) => r.kind === 'tool_result');
