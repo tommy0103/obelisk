@@ -26,6 +26,15 @@ import {
   writePersistedSessionStorageMode,
 } from './provider-settings.ts';
 import { resolveObeliskPaths } from './paths.ts';
+import {
+  isValidMachineId,
+  loadOrCreateMachineIdentity,
+  rotateMachineIdentity,
+  updateMachineName,
+  type LocalMachineStamp,
+  type MachineIdentity,
+  type MachineIdentityOptions,
+} from './machine-identity.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
 import { createQueryApi, createAttuneApi } from './query.ts';
@@ -89,7 +98,9 @@ export {
   fromHfSts,
   getSessionStorageMode,
   importExternalTraceIntoDb,
+  isValidMachineId,
   isValidSessionStorageMode,
+  loadOrCreateMachineIdentity,
   parseTraceInputFormatFlag,
   parseTraceInputSource,
   parseTraceText,
@@ -100,6 +111,7 @@ export {
   resolveObeliskPaths,
   resolveSessionStorageMode,
   retractUsfSession,
+  rotateMachineIdentity,
   runTraceExportFromDefaultDb,
   sanitizeTraceFilenameBase,
   selectIndexedSessions,
@@ -108,11 +120,15 @@ export {
   toHfSts,
   toHfStsLines,
   traceFileExtensionForFormat,
+  updateMachineName,
   writePersistedSessionStorageMode,
   writeTextFileAtomic,
   type AtifTrajectory,
   type HfStsLine,
   type IndexedSessionRow,
+  type LocalMachineStamp,
+  type MachineIdentity,
+  type MachineIdentityOptions,
   type ParsedExternalTraces,
   type ParsedTraceInputResult,
   type PersistUsfOptions,

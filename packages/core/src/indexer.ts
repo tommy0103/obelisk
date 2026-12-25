@@ -35,6 +35,7 @@ import {
   resolveSessionStorageMode,
 } from './provider-settings.ts';
 import type { SessionStorageMode } from './persist-usf.ts';
+import type { LocalMachineStamp } from './machine-identity.ts';
 import { coreSchemaNeedsMigration } from './schema-migrations.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
@@ -69,6 +70,8 @@ interface BuildIndexOptions {
   ignoreDaemonOwnership?: boolean;
   providerRegistry?: ProviderRegistry;
   sessionStorageMode?: SessionStorageMode;
+  localMachine?: LocalMachineStamp;
+  changedPaths?: string[];
   // 'strict' disables cooperative append: a full-inventory refresh that acts
   // as its caller's reconciliation verifies prefixes instead of trusting
   // append-only growth (RFC #172). Defaults to 'normal'; force builds are
@@ -250,7 +253,7 @@ function ensureReadableSchema(): { ready: boolean; reason?: string } {
   }
 }
 
-function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, sessionStorageMode, readMode = 'normal' }: BuildIndexOptions = {}) {
+function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, sessionStorageMode, localMachine, changedPaths, readMode = 'normal' }: BuildIndexOptions = {}) {
   const ownership = inspectBuildOwnership({ force, ignoreRecentBuild, ignoreDaemonOwnership });
   if (ownership.skip) return ownership;
   let lease;
@@ -341,8 +344,10 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
       }
       const providerPlan = createProviderIndexPlan(db, registry, {
         force,
+        ...(changedPaths ? { changedPaths } : {}),
         readMode,
         sessionStorageMode: effectiveStorageMode,
+        ...(localMachine ? { localMachine } : {}),
       });
       const incompleteProviders = [...providerPlan.incompleteProviders].sort();
       const inventoryIssues = [...providerPlan.inventoryIssues];

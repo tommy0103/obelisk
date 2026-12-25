@@ -53,6 +53,11 @@ export interface PersistUsfOptions {
   readonly codec?: UsfCompressionCodec;
   readonly storeTurns?: boolean;
   readonly localSourceRef?: string;
+  readonly scopeSessionId?: 'collision' | 'remote-machine';
+  readonly localMachine?: {
+    readonly machineId: string;
+    readonly machineName?: string | null;
+  };
 }
 
 export interface ProjectUsfOptions {
@@ -1378,6 +1383,7 @@ function firstOpeningCausalFingerprint(turns: readonly UsfTurnInput[]): OpeningC
 function resolveCollisionScopedSessionId(
   st: PreparedStatements,
   envelope: UsfEnvelope,
+  options: PersistUsfOptions = {},
 ): {
   storedSessionId: string;
   sessionPrefixed: boolean;
@@ -1387,7 +1393,26 @@ function resolveCollisionScopedSessionId(
 } {
   const rawId = envelope.session.id;
   const source = envelope.session.harness.name;
+  const localMachineId = options.localMachine?.machineId ?? null;
   const machineId = envelope.origin?.machine_id ?? null;
+
+  if (options.scopeSessionId === 'remote-machine') {
+    if (!machineId || machineId.trim().length === 0) {
+      throw new Error('persistUsf scopeSessionId="remote-machine" requires envelope.origin.machine_id');
+    }
+    const prefix = `${machineId}@`;
+    const scopedId = rawId.startsWith(prefix) && rawId.length > prefix.length
+      ? rawId
+      : `${prefix}${rawId}`;
+    return {
+      storedSessionId: scopedId,
+      sessionPrefixed: true,
+      takingOverLocalSession: false,
+      prevSession: st.getSession.get(scopedId),
+      prevUsf: st.getUsfSession.get(scopedId),
+    };
+  }
+
   const sourceRef = envelope.origin?.source_ref ?? null;
   const firstEntry = envelope.session.turns[0];
   const incomingFirstTurnId = firstEntry === undefined
@@ -1440,10 +1465,15 @@ function resolveCollisionScopedSessionId(
       const prevMachine = typeof prev.machine_id === 'string' && prev.machine_id.length > 0
         ? prev.machine_id
         : null;
+      const isSameLocalMachine =
+        localMachineId !== null
+        && (machineId === null || machineId === localMachineId)
+        && (prevMachine === null || prevMachine === localMachineId);
       const sameLogicalSession =
         prevSource === source
         && (
-          (prevMachine !== null && machineId !== null && prevMachine === machineId)
+          isSameLocalMachine
+          || (prevMachine !== null && machineId !== null && prevMachine === machineId)
           || (prevFirstTurnId !== null && prevFirstTurnId === incomingFirstTurnId)
           || (prevMachine === null && machineId === null)
           || (matchingSourceRef && (prevMachine === null || machineId === null))
@@ -1620,7 +1650,7 @@ export function persistUsf(
       takingOverLocalSession,
       prevSession,
       prevUsf,
-    } = resolveCollisionScopedSessionId(st, envelope);
+    } = resolveCollisionScopedSessionId(st, envelope, options);
 
     const prevTurnIds: string[] = prevUsf
       ? (JSON.parse(String(prevUsf.turn_ids_json)) as string[])
@@ -2104,8 +2134,10 @@ export function persistUsf(
       source,
       envelope.session.started_by ?? null,
       envelope.origin?.machine_id
+        ?? options.localMachine?.machineId
         ?? (typeof prevSession?.machine_id === 'string' ? prevSession.machine_id : null),
       envelope.origin?.machine_name
+        ?? options.localMachine?.machineName
         ?? (typeof prevSession?.machine_name === 'string' ? prevSession.machine_name : null),
       envelope.workspace?.repo
         ?? (typeof prevSession?.repo === 'string' ? prevSession.repo : null),
@@ -2130,7 +2162,7 @@ export function retractUsfSession(
   return runInWriteTx(db, `retractUsfSession:${target.sessionId}`, () => {
     const rawCandidates = [
       target.sessionId,
-      ...(target.machineId ? [`${target.machineId}:${target.sessionId}`] : []),
+      ...(target.machineId ? [`${target.machineId}@${target.sessionId}`, `${target.machineId}:${target.sessionId}`] : []),
       ...(target.machineId && target.source ? [`${target.machineId}:${target.source}:${target.sessionId}`] : []),
       ...(!target.machineId && target.source ? [`${target.source}:${target.sessionId}`] : []),
     ];
