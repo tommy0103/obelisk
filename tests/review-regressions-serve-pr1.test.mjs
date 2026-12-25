@@ -27,13 +27,23 @@ import { buildIndex as buildAppIndex } from '../app/src/main/indexer.ts';
 import { createAdaptiveWatcher } from '../packages/adaptive-watcher/src/index.ts';
 import {
   buildWindowsSchtasksCommand,
+  ensureLazySyncDaemonAlive,
+  getAutostartStatus,
   isIsolatedOrCustomEnvironment,
 } from '../packages/cli/src/autostart.ts';
 import { writeCasBlobFromBuffer } from '../packages/core/src/cas-blobs.ts';
 import { openWriterLeaseDb } from '../packages/core/src/db.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
-import { collectClientAttuneFiles, registerRemoteMachine } from '../packages/core/src/remote-client.ts';
-import { createRemoteSyncWatchRunner, runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
+import {
+  collectClientAttuneFiles,
+  registerRemoteMachine,
+  remoteSearch,
+} from '../packages/core/src/remote-client.ts';
+import {
+  createRemoteSyncWatchRunner,
+  flushFastLaneBeforeQuery,
+  runRemoteSyncOnce,
+} from '../packages/core/src/remote-sync.ts';
 import { readServerAuthConfig } from '../packages/core/src/server-auth.ts';
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
 import { encodeSyncPushBody } from '../packages/core/src/sync-protocol.ts';
@@ -1079,5 +1089,295 @@ test('Important #5, #6 & #7: pure-Node polling fallback promotes hot files on al
     } catch {
       // Ignore cleanup error.
     }
+  }
+});
+
+test('flushFastLaneBeforeQuery skips directory discovery under fresh __sync_heartbeat__, flushes only the 1 hot file on recent append, stays non-blocking during Bulk-Lane backfill, and ensureLazySyncDaemonAlive rotates on CLI script mtime update', async () => {
+  const srvDir = makeTempDir('obelisk-rev-aw-srv-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+
+  const cliHome = makeTempDir('obelisk-rev-aw-cli-');
+  const cliDataDir = join(cliHome, '.obelisk');
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: false,
+  };
+
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Warm-Watcher-Client' });
+
+    const transcriptPath = seedLocalClaudeSession(cliHome, {
+      sessionId: 'ses-warm-watcher',
+      replyText: 'Initial turn synced at daemon startup',
+    });
+
+    const baseRegistry = createIsolatedRegistryForHome(cliHome);
+    const discoverCounts = new Map();
+    let totalDiscoverCalls = 0;
+
+    const spyAdapters = baseRegistry.list().map((adapter) => ({
+      ...adapter,
+      discover(ctx) {
+        totalDiscoverCalls += 1;
+        discoverCounts.set(adapter.name, (discoverCounts.get(adapter.name) ?? 0) + 1);
+        return adapter.discover(ctx);
+      },
+    }));
+    const spyRegistry = {
+      list: () => spyAdapters,
+      get: (name) => spyAdapters.find((a) => a.name === name),
+    };
+
+    const syncRunner = createRemoteSyncWatchRunner({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: spyRegistry,
+    });
+    syncRunner.start({ buildOnStart: false });
+
+    try {
+      await syncRunner.runBuildNow('initial');
+      const initHits = await remoteSearch({
+        target,
+        dataDir: cliDataDir,
+        text: 'Initial turn synced at daemon startup',
+      });
+      assert.equal(initHits.length, 1);
+
+      // 1. Idle pre-query flush under fresh __sync_heartbeat__ makes ZERO discover() calls!
+      discoverCounts.clear();
+      totalDiscoverCalls = 0;
+      const idleStart = performance.now();
+      await flushFastLaneBeforeQuery({
+        target,
+        dataDir: cliDataDir,
+        homeDir: cliHome,
+        providerRegistry: spyRegistry,
+      });
+      const idleElapsedMs = performance.now() - idleStart;
+      assert.equal(totalDiscoverCalls, 0, `Idle flush must make 0 discover() calls, got ${totalDiscoverCalls}`);
+      assert.ok(idleElapsedMs < 50, `Idle flush took too long: ${idleElapsedMs.toFixed(1)}ms`);
+
+      // Stop watcher before manual append so we isolate `flushFastLaneBeforeQuery`'s own `statSync` hot check
+      // (first keep heartbeat fresh by writing a turn while stopped? No: rewrite heartbeat via another runner or
+      // pause before WatchRunner's 750ms debounce fires!).
+      appendFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({
+            type: 'user',
+            uuid: 'u-hot-append-2',
+            parentUuid: 'ses-warm-watcher-a1',
+            sessionId: 'ses-warm-watcher',
+            cwd: '/work/trace-proj',
+            timestamp: '2026-07-01T10:00:05.000Z',
+            message: { role: 'user', content: 'Check hot statSync immediate flush' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a-hot-append-2',
+            parentUuid: 'u-hot-append-2',
+            sessionId: 'ses-warm-watcher',
+            cwd: '/work/trace-proj',
+            timestamp: '2026-07-01T10:00:06.000Z',
+            message: {
+              role: 'assistant',
+              content: [{ type: 'text', text: 'Hot turn flushed via sync_meta heartbeat statSync' }],
+            },
+          }),
+        ].join('\n') + '\n',
+      );
+
+      // 2. Immediately call `flushFastLaneBeforeQuery` inside WatchRunner's 750ms debounce window:
+      //    `inspectPreQuerySyncState` spots the size/mtime growth via `statSync` and runs ONLY `claude`!
+      const cliDiscoverCounts = new Map();
+      let cliTotalDiscovers = 0;
+      const cliSpyAdapters = baseRegistry.list().map((adapter) => ({
+        ...adapter,
+        discover(ctx) {
+          cliTotalDiscovers += 1;
+          cliDiscoverCounts.set(adapter.name, (cliDiscoverCounts.get(adapter.name) ?? 0) + 1);
+          return adapter.discover(ctx);
+        },
+      }));
+      const cliSpyRegistry = {
+        list: () => cliSpyAdapters,
+        get: (name) => cliSpyAdapters.find((a) => a.name === name),
+      };
+
+      await flushFastLaneBeforeQuery({
+        target,
+        dataDir: cliDataDir,
+        homeDir: cliHome,
+        providerRegistry: cliSpyRegistry,
+      });
+      assert.equal(cliDiscoverCounts.get('claude'), 1, 'Expected claude discover() to run once for the hot transcript');
+      assert.equal(
+        cliTotalDiscovers,
+        1,
+        `Expected ONLY claude (1 discover call) to run, got ${cliTotalDiscovers}: ${JSON.stringify([...cliDiscoverCounts])}`,
+      );
+
+      const hotHits = await remoteSearch({
+        target,
+        dataDir: cliDataDir,
+        text: 'Hot turn flushed via sync_meta heartbeat statSync',
+      });
+      assert.equal(hotHits.length, 1);
+    } finally {
+      await syncRunner.stop();
+    }
+
+    // 3. While an initial Bulk-Lane full backfill is actively running in background,
+    //    `runner.start()` has already published `__sync_heartbeat__`, so foreground queries skip immediately!
+    let enteredFullPush;
+    const fullPushStarted = new Promise((r) => {
+      enteredFullPush = r;
+    });
+    let releaseFullPush;
+    const holdFullPush = new Promise((r) => {
+      releaseFullPush = r;
+    });
+    const busyHttp = (await import('node:http')).createServer((req, res) => {
+      if (req.url === '/v1/sync/push') {
+        enteredFullPush();
+        void holdFullPush.then(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ results: [{ session_id: 'ses-busy', ok: true, head_id: 'h1', turns_written: 1, turns_reused: 0 }], deleted: [] }));
+        });
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        server_machine_id: 'm_11111111111111111111111111111111',
+        server_machine_name: 'Slow-Hub',
+        machine: { machine_id: 'm_22222222222222222222222222222222', machine_name: 'Busy-Client', role: 'peer' },
+      }));
+    });
+    await new Promise((r) => busyHttp.listen(0, '127.0.0.1', r));
+    const busyPort = busyHttp.address().port;
+    const busyHome = makeTempDir('obelisk-rev-aw-busyhome-');
+    const busyDataDir = join(busyHome, '.obelisk');
+    seedLocalClaudeSession(busyHome, {
+      sessionId: 'ses-busy',
+      replyText: 'Large bulk backfill in flight',
+    });
+    const busyTarget = {
+      source: 'file',
+      url: `http://127.0.0.1:${busyPort}`,
+      authMode: 'private',
+      token: 'obk_busy_test_token',
+      autostart: false,
+    };
+    const busyRunner = createRemoteSyncWatchRunner({
+      target: busyTarget,
+      dataDir: busyDataDir,
+      homeDir: busyHome,
+      providerRegistry: createIsolatedRegistryForHome(busyHome),
+    });
+    busyRunner.start({ buildOnStart: false });
+    try {
+      const inflightFull = busyRunner.runBuildNow('startup');
+      await fullPushStarted;
+      let fgDiscovers = 0;
+      const fgSpyRegistry = {
+        list: () =>
+          createIsolatedRegistryForHome(busyHome).list().map((a) => ({
+            ...a,
+            discover(ctx) {
+              fgDiscovers += 1;
+              return a.discover(ctx);
+            },
+          })),
+        get: () => undefined,
+      };
+      const busyStart = performance.now();
+      await flushFastLaneBeforeQuery({
+        target: busyTarget,
+        dataDir: busyDataDir,
+        homeDir: busyHome,
+        providerRegistry: fgSpyRegistry,
+        budgetMs: 1500,
+      });
+      const busyElapsedMs = performance.now() - busyStart;
+      assert.equal(fgDiscovers, 0, 'Foreground query must skip full discovery while daemon heartbeat is fresh');
+      assert.ok(
+        busyElapsedMs < 100,
+        `Expected non-blocking skip (< 100ms) during active full scan, got ${busyElapsedMs.toFixed(1)}ms`,
+      );
+      releaseFullPush();
+      await inflightFull;
+    } finally {
+      releaseFullPush();
+      await busyRunner.stop();
+      await new Promise((r) => busyHttp.close(r));
+    }
+
+    // 4. Reinstalling the same CLI version (updating cliEntryPath mtime) causes `ensureLazySyncDaemonAlive`
+    //    to automatically hot-restart `__daemon-sync`!
+    const fakeCliDir = makeTempDir('obelisk-rev-aw-fakecli-');
+    const fakeCliScript = join(fakeCliDir, 'fake-daemon.mjs');
+    writeFileSync(
+      fakeCliScript,
+      "setInterval(() => {}, 10_000);\n",
+      'utf8',
+    );
+    const isoDataDir = makeTempDir('obelisk-rev-aw-pidrotate-');
+    try {
+      ensureLazySyncDaemonAlive({
+        cliEntryPath: fakeCliScript,
+        version: '0.5.0',
+        dataDir: isoDataDir,
+      });
+      const rec1 = getAutostartStatus({ kind: 'sync', dataDir: isoDataDir });
+      assert.ok(rec1.pid && rec1.pid > 0, 'Expected initial sync daemon PID');
+
+      // Same mtime + same version -> keeps existing PID!
+      ensureLazySyncDaemonAlive({
+        cliEntryPath: fakeCliScript,
+        version: '0.5.0',
+        dataDir: isoDataDir,
+      });
+      const recSame = getAutostartStatus({ kind: 'sync', dataDir: isoDataDir });
+      assert.equal(recSame.pid, rec1.pid, 'Unchanged CLI script mtime must keep the warm sync daemon');
+
+      // Bump fakeCliScript mtime (simulating `npm install -g` replacing same 0.5.0 tarball) -> rotates PID!
+      const bumpedTime = new Date(Date.now() + 10_000);
+      utimesSync(fakeCliScript, bumpedTime, bumpedTime);
+      ensureLazySyncDaemonAlive({
+        cliEntryPath: fakeCliScript,
+        version: '0.5.0',
+        dataDir: isoDataDir,
+      });
+      const rec2 = getAutostartStatus({ kind: 'sync', dataDir: isoDataDir });
+      assert.ok(rec2.pid && rec2.pid > 0);
+      assert.notEqual(rec2.pid, rec1.pid, 'Updated CLI script mtime must hot-restart sync daemon');
+      try {
+        process.kill(rec2.pid, 'SIGTERM');
+      } catch {
+        // Ignore cleanup.
+      }
+    } finally {
+      const leftover = getAutostartStatus({ kind: 'sync', dataDir: isoDataDir });
+      if (leftover.pid) {
+        try {
+          process.kill(leftover.pid, 'SIGKILL');
+        } catch {
+          // Ignore cleanup.
+        }
+      }
+    }
+  } finally {
+    await srv.close();
   }
 });

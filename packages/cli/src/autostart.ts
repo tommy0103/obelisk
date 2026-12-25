@@ -23,6 +23,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
@@ -44,6 +45,7 @@ export interface DaemonPidRecord {
   readonly started_at: string;
   readonly node_path: string;
   readonly cli_entry_path: string;
+  readonly cli_entry_mtime_ms?: number;
 }
 
 export interface AutostartStatus {
@@ -323,6 +325,15 @@ function readDaemonPidRecord(
   }
 }
 
+function readCliEntryMtimeMs(cliEntryPath: string): number | undefined {
+  if (!cliEntryPath) return undefined;
+  try {
+    return statSync(cliEntryPath).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
 export function writeDaemonPidRecord(
   kind: AutostartServiceKind,
   version: string,
@@ -338,6 +349,7 @@ export function writeDaemonPidRecord(
   } = {},
 ): DaemonPidRecord {
   mkdirSync(dataDir, { recursive: true });
+  const cliMtimeMs = readCliEntryMtimeMs(cliEntryPath);
   const record: DaemonPidRecord = {
     pid,
     version,
@@ -345,6 +357,7 @@ export function writeDaemonPidRecord(
     started_at: new Date().toISOString(),
     node_path: nodePath,
     cli_entry_path: cliEntryPath,
+    ...(cliMtimeMs !== undefined ? { cli_entry_mtime_ms: cliMtimeMs } : {}),
   };
   const target = pidFilePath(kind, dataDir);
   const tmp = join(dataDir, `.daemon-${kind}-${process.pid}-${randomBytes(4).toString('hex')}.tmp`);
@@ -846,8 +859,14 @@ export function ensureLazySyncDaemonAlive(params: {
   readonly dataDir?: string;
 }): void {
   const dataDir = resolve(params.dataDir ?? resolveObeliskPaths().dataDir);
+  const resolvedEntry = resolve(params.cliEntryPath);
+  const currentMtimeMs = readCliEntryMtimeMs(resolvedEntry);
   const rec = readDaemonPidRecord('sync', dataDir);
-  if (rec && rec.version === params.version && isPidAlive(rec.pid)) {
+  const mtimeMatches =
+    currentMtimeMs === undefined
+    || (typeof rec?.cli_entry_mtime_ms === 'number'
+      && Math.abs(rec.cli_entry_mtime_ms - currentMtimeMs) < 1);
+  if (rec && rec.version === params.version && mtimeMatches && isPidAlive(rec.pid)) {
     return;
   }
 
