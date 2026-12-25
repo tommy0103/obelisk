@@ -34,6 +34,8 @@ import { provenance, sessionTitle } from '../packages/usf-viewer/src/components/
 import { estimateTokens, pickCandidates, seriesWeight, traceComposition } from '../packages/usf-viewer/src/composition.ts';
 import { itemLabel } from '../packages/usf-viewer/src/components/viewer-context.ts';
 import { codeParts } from '../packages/usf-viewer/src/code-parts.ts';
+import { preprocessMath } from '../packages/usf-viewer/src/math-preprocess.ts';
+import { createCachedKatexPlugin } from '../packages/usf-viewer/src/rehype-katex-cached.ts';
 import { spokenText } from '../packages/usf-viewer/src/spoken-text.ts';
 import { liftDiffFile, shortCommand, todoItems, toolShape } from '../packages/usf-viewer/src/tool-shapes.ts';
 import { SAMPLE_TRACES } from '../packages/usf-viewer/src/samples.ts';
@@ -1180,15 +1182,266 @@ test('the built viewer is a relative-path static bundle with no inline script', 
 
   const scripts = readdirSync(join(dist, 'assets')).filter((f) => f.endsWith('.js'));
   assert.ok(scripts.length > 0);
+
+  const assets = readdirSync(join(dist, 'assets'));
+  const katexWoff2 = assets.filter((f) => f.startsWith('KaTeX_') && f.endsWith('.woff2'));
+  assert.equal(katexWoff2.length, 20, 'all 20 KaTeX woff2 fonts (including KaTeX_Size3) are emitted as files');
+  assert.deepEqual(
+    assets.filter((f) => f.endsWith('.woff') || f.endsWith('.ttf')),
+    [],
+    'only modern woff2 fonts are shipped (no legacy woff/ttf)',
+  );
+  const cssAssets = assets.filter((f) => f.endsWith('.css')).map((f) => readFileSync(join(dist, 'assets', f), 'utf8')).join('\n');
+  assert.doesNotMatch(cssAssets, /data:font\//i, 'no inlined data: fonts that default-src \'self\' CSP would block');
+  const jsAssets = scripts.map((f) => readFileSync(join(dist, 'assets', f), 'utf8')).join('\n');
+  assert.doesNotMatch(jsAssets, /createElement\(["'`]template["'`]\)/, 'KaTeX HTML parses in pure JS without template.innerHTML CSP violations');
+});
+
+test('pure assistant text renders inline and display LaTeX math across $, $$, \\(...\\) and \\[...\\]', { timeout: 120_000 }, async () => {
+  const { renderTrace, renderRunBody } = await renderer();
+  const doc = envelope([
+    turn([
+      { type: 'user', id: 'u1', content: 'Explain $x^2$ and \\(K_{34}\\)' },
+      {
+        type: 'assistant',
+        id: 'a1',
+        content: [
+          { type: 'reasoning', text: 'Check $x^2$ and \\(K_{34}\\) first.' },
+          {
+            type: 'text',
+            text: [
+              '已核验 \\(K_{34},K_{36},K_{40}\\) 与奇素数 \\(q\\) 的 \\(K_{2q}\\) 无限族。',
+              '',
+              '当$n \\ge 2$时，取 $n$th 项于 $\\mathbb{R}^+$，价格常量记为 $\\$5$，行内双美元 $$x+1$$ 保持行内。',
+              '',
+              '| 方法 | 阶数 |',
+              '| --- | --- |',
+              '| 将 \\(O(n^2)\\) 降为 \\(O(n)\\) | \\(K_{10}\\) |',
+              '',
+              '\\[ E = mc^2 \\]',
+              '',
+              '$$a^2 + b^2 = c^2$$',
+              '',
+              '\\[',
+              '\\sum_{i=1}^n i = \\frac{n(n+1)}{2}',
+              '\\]',
+            ].join('\n'),
+          },
+        ],
+      },
+      { type: 'system', id: 's1', kind: 'event', content: 'System $x^2$ and \\(q\\)' },
+    ]),
+  ]);
+
+  const reader = renderTrace(JSON.stringify(doc), 'math.usf.json', 'reader');
+  assert.match(reader, /class="katex"/, 'renders KaTeX markup for pure assistant text');
+  assert.equal((reader.match(/class="katex-display"/g) ?? []).length, 3, 'all three standalone display equations render in display mode');
+  assert.doesNotMatch(reader, /\(K_\{34\},K_\{36\},K_\{40\}\)/, 'bracket math does not degrade to literal parentheses');
+  assert.match(reader, /Explain \$x\^2\$ and \\\(K_\{34\}\\\)/, 'user prompt stays verbatim plain text');
+
+  const inspector = renderTrace(JSON.stringify(doc), 'math.usf.json', 'inspector');
+  assert.match(inspector, /Check \$x\^2\$ and \\\(K_\{34\}\\\) first\./, 'thinking stays verbatim plain text');
+  assert.match(inspector, /System \$x\^2\$ and \\\(q\\\)/, 'system events stay verbatim plain text');
+
+  const run = { kind: 'agent', id: 'r', items: [{ type: 'assistant', id: 'm', content: 'Done.' }] };
+  const proseReturn = renderRunBody({ run, task: 'Compute $x^2$', result: 'Answer is \\(O(n^2)\\).', failed: false });
+  assert.match(proseReturn, /class="katex"/, 'subagent prose return renders math');
+  assert.match(proseReturn, /Compute \$x\^2\$/, 'subagent task bubble stays plain text');
+});
+
+test('coding-agent prose, shell variables, currency, URLs and code blocks do not falsely trigger math', { timeout: 120_000 }, async () => {
+  const { renderTrace } = await renderer();
+  const plainDoc = envelope([
+    turn([
+      {
+        type: 'assistant',
+        id: 'a1',
+        content: [
+          'Cost went from $5 to $10, or $19.99-$29.99, ($5) or $5$10, spend $ 5 or $ 10.',
+          '',
+          'Set $HOME and $PATH, pass $1 and $2, use ${USER} or $HOME/$USER and $FOO$BAR.',
+          '',
+          'Class Outer$Inner$Leaf at https://example.com/$a/$b stays plain.',
+          '',
+          'Inline code `$x^2$` and `\\(K_{34}\\)` and `$HOME`.',
+          '',
+          '```bash',
+          'sed \'s/\\(foo\\)/bar/\' "$HOME" "$PATH"',
+          'echo "$x^2$"',
+          '```',
+          '',
+          '    echo $HOME $PATH',
+        ].join('\n'),
+      },
+    ]),
+  ]);
+
+  const plainHtml = renderTrace(JSON.stringify(plainDoc), 'plain.usf.json', 'reader');
+  assert.doesNotMatch(plainHtml, /class="katex"/, 'non-math dollars and code never trigger KaTeX');
+  assert.match(plainHtml, /\$HOME and \$PATH/);
+  assert.match(plainHtml, /\$1 and \$2/);
+  assert.match(plainHtml, /\$\{USER\} or \$HOME\/\$USER and \$FOO\$BAR/);
+  assert.match(plainHtml, /Outer\$Inner\$Leaf/);
+  assert.match(plainHtml, /https:\/\/example\.com\/\$a\/\$b/);
+  assert.match(plainHtml, /echo \$HOME \$PATH/, 'indented code block has no leaked backslashes');
+  assert.doesNotMatch(plainHtml, /\\\$HOME/, 'escaped dollars do not leak backslashes into output');
+
+  const mixedDoc = envelope([
+    turn([
+      {
+        type: 'assistant',
+        id: 'a1',
+        content: 'Set $HOME, cost is $5, then verify $x^2 + 1$ and \\(K_{64}\\) beside `$PATH`.',
+      },
+    ]),
+  ]);
+  const mixedHtml = renderTrace(JSON.stringify(mixedDoc), 'mixed.usf.json', 'reader');
+  assert.match(mixedHtml, /Set \$HOME, cost is \$5, then verify /);
+  assert.equal((mixedHtml.match(/class="katex"/g) ?? []).length, 2, 'only the two real math spans render as KaTeX');
+  assert.match(mixedHtml, /<code>\$PATH<\/code>/);
+});
+
+test('tool calls and structured or failed subagent outputs never render LaTeX math', { timeout: 120_000 }, async () => {
+  const { renderToolBody, renderRunBody } = await renderer();
+  const sample = 'Inline $x^2$ and \\(K_{34}\\) and $$a+b$$ and \\[E=mc^2\\]';
+  for (const [name, input, output, failed] of [
+    ['Bash', { command: `echo '${sample}'` }, sample, false],
+    ['Read', { file_path: 'proof.tex' }, `1\t${sample}`, false],
+    ['Edit', { file_path: 'proof.tex', old_string: '$x$', new_string: sample }, 'ok', false],
+    ['Write', { file_path: 'proof.tex', content: sample }, 'ok', false],
+    ['Grep', { pattern: '$x^2$', path: 'proof.tex' }, `proof.tex:1:${sample}`, false],
+    ['update_plan', { plan: [{ step: sample, status: 'in_progress' }] }, sample, true],
+    ['question', { questions: [{ question: sample, options: [{ label: '$a$', description: '\\(b\\)' }] }] }, sample, false],
+    ['mystery', { formula: sample }, sample, false],
+  ]) {
+    const html = renderToolBody(name, input, output, failed);
+    assert.doesNotMatch(html, /class="katex"/, `${name} tool card must never render KaTeX`);
+    assert.match(html, /\$x\^2\$|\\\(K_\{34\}\\\)/, `${name} keeps LaTeX source verbatim`);
+  }
+
+  const run = { kind: 'agent', id: 'r', items: [{ type: 'assistant', id: 'm', content: 'Done.' }] };
+  assert.doesNotMatch(renderRunBody({ run, result: JSON.stringify({ formula: sample }), failed: false }), /class="katex"/);
+  assert.doesNotMatch(renderRunBody({ run, result: sample, failed: true }), /class="katex"/);
+});
+
+test('untrusted LaTeX in a trace cannot inject links, images, styles, or crash on macro bombs', { timeout: 120_000 }, async () => {
+  const { renderTrace } = await renderer();
+  const doc = envelope([
+    turn([
+      {
+        type: 'assistant',
+        id: 'a1',
+        content: [
+          '$\\href{javascript:alert(1)}{click}$',
+          '$\\url{https://evil.example}$',
+          '$\\includegraphics{https://evil.example/pixel.png}$',
+          '$\\htmlClass{evil-cls}{x}$',
+          '$\\htmlStyle{background:url(https://evil.example)}{y}$',
+          '$\\def\\a{\\a\\a}\\a$',
+          '$\\frac{1}{$',
+        ].join('\n\n'),
+      },
+    ]),
+  ]);
+
+  const html = renderTrace(JSON.stringify(doc), 'hostile-math.usf.json', 'reader');
+  assert.doesNotMatch(html, /href="[^"]*javascript:/i, 'trust:false blocks \\href javascript links');
+  assert.doesNotMatch(html, /<a\b[^>]*evil\.example/i, 'trust:false blocks \\url links');
+  assert.doesNotMatch(html, /<img\b/i, 'trust:false blocks \\includegraphics');
+  assert.doesNotMatch(html, /class="[^"]*evil-cls/i, 'trust:false blocks \\htmlClass');
+  assert.doesNotMatch(html, /style="[^"]*url\(/i, 'trust:false blocks \\htmlStyle');
+  assert.match(html, /katex-error/, 'macro bomb and malformed LaTeX degrade gracefully without throwing');
+});
+
+test('math preprocessing stays linear on large multi-line prose paragraphs', () => {
+  const block = 'Set $HOME and \\foo and $5 on this line\n'.repeat(2500);
+  const start = performance.now();
+  const out = preprocessMath(block);
+  const elapsed = performance.now() - start;
+  assert.ok(out.includes('\\$HOME') && out.includes('\\$5'), 'escapes non-math dollars throughout the paragraph');
+  assert.ok(elapsed < 100, `expected linear-time preprocessing (< 100ms), took ${elapsed.toFixed(1)}ms`);
+
+  // Boundary check across multiple paragraphs with URLs, ordinals, and math.
+  const multi = [
+    'Check https://example.com/$a/$b and $HOME then $n$th term.',
+    '',
+    'Next line $PATH and $x^2 + 1$ plus \\(K_{34}\\).',
+  ].join('\n');
+  const multiOut = preprocessMath(multi);
+  assert.match(multiOut, /https:\/\/example\.com\/\$a\/\$b/);
+  assert.match(multiOut, /\\\$HOME then \$n\$th term\./);
+  assert.match(multiOut, /\\\$PATH and \$x\^2 \+ 1\$ plus \$K_\{34\}\$\./);
+});
+
+test('cached KaTeX rehype plugin reuses repeated formulas, separates inline/display keys, and enforces LRU bounds', () => {
+  let misses = 0;
+  const plugin = createCachedKatexPlugin(
+    { trust: false, strict: 'ignore', maxExpand: 1000, maxSize: 10 },
+    { maxEntries: 2, maxTexLength: 64, onMiss: () => { misses += 1; } },
+  );
+  const transform = plugin();
+  const fakeFile = { message() {} };
+  const makeInline = (tex) => ({
+    type: 'root',
+    children: [{ type: 'element', tagName: 'code', properties: { className: ['language-math', 'math-inline'] }, children: [{ type: 'text', value: tex }] }],
+  });
+  const makeDisplay = (tex) => ({
+    type: 'root',
+    children: [{
+      type: 'element',
+      tagName: 'pre',
+      properties: {},
+      children: [{ type: 'element', tagName: 'code', properties: { className: ['language-math', 'math-display'] }, children: [{ type: 'text', value: tex }] }],
+    }],
+  });
+
+  // First inline render is a miss; repeated renders hit cache.
+  const a1 = makeInline('K_{34}');
+  const a2 = makeInline('K_{34}');
+  transform(a1, fakeFile);
+  transform(a2, fakeFile);
+  assert.equal(misses, 1, 'identical inline formula renders once');
+  assert.equal(a1.children[0].properties.className[0], 'katex');
+  assert.equal(a2.children[0].properties.className[0], 'katex');
+
+  // Same TeX in display mode uses a distinct cache key and produces katex-display.
+  const d1 = makeDisplay('K_{34}');
+  transform(d1, fakeFile);
+  assert.equal(misses, 2, 'display mode does not collide with inline cache entry');
+  assert.equal(d1.children[0].properties.className[0], 'katex-display');
+
+  // Touch inline K_{34} so display K_{34} becomes LRU, then insert a third formula to evict display K_{34}.
+  transform(makeInline('K_{34}'), fakeFile);
+  assert.equal(misses, 2, 'touching inline K_{34} hits cache');
+  transform(makeInline('q'), fakeFile);
+  assert.equal(misses, 3, 'third distinct formula misses and evicts LRU');
+  transform(makeInline('K_{34}'), fakeFile);
+  assert.equal(misses, 3, 'recently touched inline K_{34} remains cached');
+  transform(makeDisplay('K_{34}'), fakeFile);
+  assert.equal(misses, 4, 'evicted display K_{34} misses when requested again');
+
+  // Oversized formula bypasses cache without evicting existing entries.
+  const huge = 'x+'.repeat(40) + '1';
+  transform(makeInline(huge), fakeFile);
+  transform(makeInline(huge), fakeFile);
+  assert.equal(misses, 6, 'oversized formulas are not cached');
+  transform(makeInline('K_{34}'), fakeFile);
+  assert.equal(misses, 6, 'oversized formula did not evict bounded cache entries');
 });
 
 test('the build carries the license of everything bundled in it', () => {
   const dist = join(viewerDir, 'dist');
   const sections = readFileSync(join(dist, 'THIRD_PARTY_LICENSES.md'), 'utf8').split(/^## /m).slice(1);
   assert.ok(sections.some((section) => section.startsWith('react - ')));
+  assert.ok(sections.some((section) => section.startsWith('katex - ')));
   const bare = sections.filter((section) => !section.slice(section.indexOf('\n')).trim()).map((section) => section.split(' - ')[0]);
-  assert.deepEqual(bare, ['@lobehub/icons-static-svg'], 'its package has no license file, so the viewer ships one');
+  assert.deepEqual(
+    bare,
+    ['@lobehub/icons-static-svg', 'rehype-katex', 'remark-math'],
+    'packages that omit their license file from npm tarballs ship copies beside the bundle',
+  );
   assert.match(readFileSync(join(dist, 'LICENSE-lobe-icons.txt'), 'utf8'), /MIT License\s+Copyright \(c\) \d+ LobeHub/);
+  assert.match(readFileSync(join(dist, 'LICENSE-remark-math.txt'), 'utf8'), /MIT License\)\s+Copyright \(c\) \d+ Junyoung Choi/);
 });
 
 test('the viewer build refuses a Node builtin instead of shipping an empty stand-in', { timeout: 120_000 }, async () => {

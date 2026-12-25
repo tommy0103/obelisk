@@ -12,9 +12,24 @@ import { TextMessagePartProvider } from '@assistant-ui/react';
 import { MarkdownTextPrimitive, type CodeHeaderProps } from '@assistant-ui/react-markdown';
 import type { ComponentProps } from 'react';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import { CopyButton } from './copy.tsx';
+import { preprocessMath } from './math-preprocess.ts';
+import { createCachedKatexPlugin } from './rehype-katex-cached.ts';
 
-const remarkPlugins = [remarkGfm];
+// KaTeX runs on untrusted third-party agent prose: keep `trust: false` (blocks
+// \href, \url, \includegraphics, \htmlClass, \htmlStyle), bound macro expansion
+// and sizes against DoS, and silence strict Unicode warnings (e.g. CJK in \text).
+const rehypeKatexCached = createCachedKatexPlugin({
+  trust: false,
+  strict: 'ignore',
+  maxExpand: 1000,
+  maxSize: 10,
+  errorColor: 'var(--err)',
+});
+
+const remarkPlugins = [remarkGfm, remarkMath];
+const rehypePlugins: NonNullable<ComponentProps<typeof MarkdownTextPrimitive>['rehypePlugins']> = [rehypeKatexCached];
 
 function CodeHeader({ language, code }: CodeHeaderProps) {
   return (
@@ -40,7 +55,9 @@ export function MarkdownPart({ className }: { className?: string }) {
   return (
     <MarkdownTextPrimitive
       className={className ? `md ${className}` : 'md'}
+      preprocess={preprocessMath}
       remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
       components={components}
       smooth={false}
     />
