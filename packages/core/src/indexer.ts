@@ -5,6 +5,7 @@
 import { RetryableSourceReadError } from './providers/source-read-error.ts';
 import { existsSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { prepareRetainedSnapshot } from './snapshot.ts';
 import { DB_PATH, installSchema, openDb, openReadDb, openWriterLeaseDb } from './db.ts';
 import {
@@ -171,8 +172,10 @@ const APP_HEARTBEAT_FRESH_MS = 60000;
 
 function shouldSkipBuild(db: NodeSqliteDb, { now = Date.now(), ignoreRecentBuild = false, ignoreDaemonOwnership = false }: BuildCheckOptions = {}) {
   if (!ignoreDaemonOwnership) {
-    const appHeartbeat = db.prepare("SELECT mtime FROM index_state WHERE jsonl_path='__app_heartbeat__'").get();
-    if (appHeartbeat && now - appHeartbeat.mtime < APP_HEARTBEAT_FRESH_MS) {
+    const daemonHeartbeat = db.prepare(
+      "SELECT MAX(mtime) AS mtime FROM index_state WHERE jsonl_path IN ('__app_heartbeat__', '__serve_heartbeat__')",
+    ).get();
+    if (daemonHeartbeat && typeof daemonHeartbeat.mtime === 'number' && now - daemonHeartbeat.mtime < APP_HEARTBEAT_FRESH_MS) {
       return { skip: true, reason: 'daemon_active' };
     }
   }
@@ -183,6 +186,24 @@ function shouldSkipBuild(db: NodeSqliteDb, { now = Date.now(), ignoreRecentBuild
     }
   }
   return { skip: false };
+}
+
+function isDesktopAppHeartbeatFresh(dbPath = DB_PATH, now = Date.now()): boolean {
+  if (!existsSync(dbPath)) return false;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout=250');
+    const row = db
+      .prepare("SELECT mtime FROM index_state WHERE jsonl_path='__app_heartbeat__'")
+      .get();
+    return Boolean(row && typeof row.mtime === 'number' && now - row.mtime < APP_HEARTBEAT_FRESH_MS);
+  } catch (error) {
+    if (isMissingIndexStateTable(error)) return false;
+    return false;
+  } finally {
+    db?.close();
+  }
 }
 
 function isMissingIndexStateTable(error: unknown): boolean {
@@ -539,4 +560,4 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
   }
 }
 
-export { buildIndex, ensureReadableSchema, healWorkflowParentLinks, inferProjectPath, refreshSessionProjectPaths, shouldSkipBuild };
+export { buildIndex, ensureReadableSchema, healWorkflowParentLinks, inferProjectPath, isDesktopAppHeartbeatFresh, refreshSessionProjectPaths, shouldSkipBuild };
