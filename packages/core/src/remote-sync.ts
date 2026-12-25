@@ -8,11 +8,13 @@
 //   - Preserves remote history on local `.jsonl` tombstone cleanup (ADR-0019 §3)
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+
+import { isPathWithin } from '../../adaptive-watcher/src/index.ts';
 
 import {
   CAS_COMPRESSED_TURN_SPILL_BYTES,
@@ -59,6 +61,9 @@ export const FAST_LANE_MAX_BYTES = 512 * 1024;
 export const DEFAULT_FAST_FLUSH_BUDGET_MS = 1500;
 export const DEFAULT_BULK_CHUNK_TARGET_BYTES = 4 * 1024 * 1024;
 export const HOT_TAIL_RETENTION_MS = 24 * 60 * 60 * 1000;
+const SYNC_HEARTBEAT_FRESH_MS = 60_000;
+const RECENT_SYNC_DEBOUNCE_MS = 30_000;
+const HOT_PREQUERY_PROBE_LIMIT = 8;
 
 const SYNC_STATE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -71,6 +76,7 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
   session_id TEXT NOT NULL,
   cursor TEXT,
   mtime REAL NOT NULL DEFAULT 0,
+  file_size INTEGER NOT NULL DEFAULT -1,
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS synced_sessions (
@@ -126,6 +132,10 @@ function openSyncStateDb(
   const db = new DatabaseSync(syncDbPath);
   configureConnection(db, { busyTimeoutMs: 1000 });
   db.exec(SYNC_STATE_SCHEMA);
+  const cursorCols = db.prepare('PRAGMA table_info(sync_cursors)').all();
+  if (!cursorCols.some((col) => col.name === 'file_size')) {
+    db.exec('ALTER TABLE sync_cursors ADD COLUMN file_size INTEGER NOT NULL DEFAULT -1');
+  }
 
   const prevUrl = db.prepare("SELECT value FROM sync_meta WHERE key = 'remote_url'").get()?.value;
   const prevMachine = db.prepare("SELECT value FROM sync_meta WHERE key = 'machine_id'").get()?.value;
@@ -203,6 +213,21 @@ function parseCursorMtime(cursor: Cursor): number {
   if (typeof cursor !== 'string') return 0;
   const first = Number(cursor.split(':')[0]);
   return Number.isFinite(first) ? first : 0;
+}
+
+function observedUnitStat(
+  unitKey: string,
+  cursor: Cursor,
+): { readonly mtimeMs: number; readonly fileSize: number } {
+  try {
+    const st = statSync(unitKey);
+    if (!st.isDirectory()) {
+      return { mtimeMs: st.mtimeMs, fileSize: st.size };
+    }
+  } catch {
+    // Virtual unit key (e.g. SQLite-backed session) or deleted transcript.
+  }
+  return { mtimeMs: parseCursorMtime(cursor), fileSize: -1 };
 }
 
 function estimateUnitMtimeMs(unit: IndexUnit): number {
@@ -337,10 +362,11 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
   const identity = loadOrCreateMachineIdentity({ dataDir });
   const codec = preferredUsfCodec();
 
+  let configuredRoots: Record<string, string | undefined> = {};
   let registry = options.providerRegistry;
   if (!registry) {
     const settingsRead = readPersistedProviderSettings(settingsPath);
-    registry = createConfiguredBuiltinProviderRuntime(
+    const runtime = createConfiguredBuiltinProviderRuntime(
       settingsRead.ok ? settingsRead.settings : {},
       {
         homeDir,
@@ -348,7 +374,9 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         openHermesStore: openHermesStoreWithNodeSqlite,
         openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
       },
-    ).registry;
+    );
+    configuredRoots = runtime.roots;
+    registry = runtime.registry;
   }
 
   const syncDb = openSyncStateDb(dataDir, options.target.url, identity.machine_id);
@@ -363,7 +391,28 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
   try {
     const readCursorStmt = syncDb.prepare('SELECT cursor FROM sync_cursors WHERE unit_key = ?');
     const upsertCursorStmt = syncDb.prepare(
-      'INSERT OR REPLACE INTO sync_cursors (unit_key, provider, session_id, cursor, mtime, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO sync_cursors (unit_key, provider, session_id, cursor, mtime, file_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    const recordUnitCursor = (
+      unitKey: string,
+      providerName: string,
+      sessionId: string,
+      cursor: Cursor,
+      nowMs: number,
+    ) => {
+      const obs = observedUnitStat(unitKey, cursor);
+      upsertCursorStmt.run(
+        unitKey,
+        providerName,
+        sessionId,
+        cursor,
+        obs.mtimeMs,
+        obs.fileSize,
+        nowMs,
+      );
+    };
+    const countSessionCursorsStmt = syncDb.prepare(
+      'SELECT COUNT(*) AS c FROM sync_cursors WHERE provider = ? AND session_id = ?',
     );
     const deleteCursorStmt = syncDb.prepare('DELETE FROM sync_cursors WHERE unit_key = ?');
     const readSyncedSessionStmt = syncDb.prepare(
@@ -394,8 +443,51 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
     const workBySession = new Map<string, DiscoveredSessionWork>();
     const explicitDeletions = new Set<string>();
 
+    const absoluteChangedVariants: Array<readonly [string, string]> | null =
+      !full
+      && options.changedPaths !== undefined
+      && options.changedPaths.length > 0
+      && options.changedPaths.every((p) => isAbsolute(p))
+        ? options.changedPaths.map((p) => {
+            const lex = resolve(p);
+            let phys = lex;
+            try {
+              phys = realpathSync(lex);
+            } catch {
+              // File may have been unlinked; lexical path remains authoritative.
+            }
+            return [lex, phys] as const;
+          })
+        : null;
+
+    const pathVariantsOverlap = (candidateBase: string): boolean => {
+      if (!absoluteChangedVariants) return true;
+      const baseLex = resolve(candidateBase);
+      let basePhys = baseLex;
+      try {
+        basePhys = realpathSync(baseLex);
+      } catch {
+        // Directory/file may not exist yet on disk.
+      }
+      for (const [cLex, cPhys] of absoluteChangedVariants) {
+        if (
+          isPathWithin(baseLex, cLex)
+          || isPathWithin(cLex, baseLex)
+          || isPathWithin(basePhys, cPhys)
+          || isPathWithin(cPhys, basePhys)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     for (const provider of registry.list()) {
       if (provider.retired) continue;
+      if (Date.now() >= deadline) {
+        budgetReached = true;
+        break;
+      }
       const indexedSessions: IndexedSession[] = listProviderSessionsStmt
         .all(provider.name)
         .map((r) => ({
@@ -405,6 +497,28 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
               ? r.jsonl_path
               : String(r.unit_key),
         }));
+
+      if (absoluteChangedVariants !== null) {
+        const explicitRoot = configuredRoots[provider.name];
+        const effectiveRoot = explicitRoot ?? provider.descriptor.defaultRoot;
+        const targets = effectiveRoot ? provider.watchTargets(effectiveRoot) : [];
+        if (
+          targets.length === 0
+          && provider.descriptor.requiresExplicitRoot
+          && !explicitRoot
+          && indexedSessions.length === 0
+        ) {
+          continue;
+        }
+        if (targets.length > 0) {
+          const touchesTarget = targets.some((t) => pathVariantsOverlap(t.path));
+          const touchesIndexed =
+            !touchesTarget && indexedSessions.some((s) => pathVariantsOverlap(s.jsonlPath));
+          if (!touchesTarget && !touchesIndexed) {
+            continue;
+          }
+        }
+      }
 
       let units: IndexUnit[];
       try {
@@ -441,14 +555,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         if (!unit.sessionId) {
           // Observation-only unit: advance cursor immediately.
           const { cursor } = drainUnitRecordsFull(provider, unit);
-          upsertCursorStmt.run(
-            unit.key,
-            provider.name,
-            '',
-            cursor,
-            parseCursorMtime(cursor),
-            Date.now(),
-          );
+          recordUnitCursor(unit.key, provider.name, '', cursor, Date.now());
           continue;
         }
 
@@ -470,11 +577,23 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
     }
 
     // For Claude multi-file sessions (main + subagents + workflows), discover sibling units
-    // AT MOST ONCE per sync pass (and skip completely when `full === true`, which already scanned all units).
+    // AT MOST ONCE per sync pass — and ONLY when a discovered Claude session actually has a
+    // `<sessionId>/` sibling directory on disk, a subagent/workflow unit, or >1 stored cursor.
     if (!full && Date.now() < deadline) {
       let claudeProvider: ProviderAdapter | undefined;
       for (const work of workBySession.values()) {
-        if (work.provider.name === 'claude') {
+        if (work.provider.name !== 'claude') continue;
+        const needsSiblingExpansion =
+          work.units.some(
+            (u) =>
+              u.isSubagent === true
+              || (u.meta as { kind?: unknown } | undefined)?.kind === 'workflow'
+              || (u.meta as { kind?: unknown } | undefined)?.kind === 'orphan-family'
+              || (u.key.toLowerCase().endsWith('.jsonl')
+                && existsSync(join(dirname(u.key), basename(u.key).slice(0, -'.jsonl'.length)))),
+          )
+          || Number(countSessionCursorsStmt.get('claude', work.sessionId)?.c ?? 0) > 1;
+        if (needsSiblingExpansion) {
           claudeProvider = work.provider;
           break;
         }
@@ -570,14 +689,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         if (parsedDeletions.has(work.sessionId) && allRecords.length === 0) {
           const now = Date.now();
           for (const [uKey, uCur] of unitCursors) {
-            upsertCursorStmt.run(
-              uKey,
-              work.provider.name,
-              work.sessionId,
-              uCur,
-              parseCursorMtime(uCur),
-              now,
-            );
+            recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
           }
           continue;
         }
@@ -592,14 +704,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       if (!hit) {
         const now = Date.now();
         for (const [uKey, uCur] of unitCursors) {
-          upsertCursorStmt.run(
-            uKey,
-            work.provider.name,
-            work.sessionId,
-            uCur,
-            parseCursorMtime(uCur),
-            now,
-          );
+          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
         }
         continue;
       }
@@ -621,14 +726,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       if (!full && prevRow !== undefined && prevHeadId === nextHeadId) {
         const now = Date.now();
         for (const [uKey, uCur] of unitCursors) {
-          upsertCursorStmt.run(
-            uKey,
-            work.provider.name,
-            work.sessionId,
-            uCur,
-            parseCursorMtime(uCur),
-            now,
-          );
+          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
         }
         continue;
       }
@@ -832,16 +930,15 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         sessionsSynced++;
         const now = Date.now();
         for (const [uKey, uCur] of unitCursors) {
-          upsertCursorStmt.run(
-            uKey,
-            work.provider.name,
-            work.sessionId,
-            uCur,
-            parseCursorMtime(uCur),
-            now,
-          );
+          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
         }
       }
+    }
+
+    if (!budgetReached && !options.changedPaths) {
+      syncDb
+        .prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('__last_sync__', ?)")
+        .run(String(Date.now()));
     }
   } finally {
     syncDb.close();
@@ -858,18 +955,138 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
   };
 }
 
+type PreQuerySyncDecision =
+  | { readonly mode: 'skip' }
+  | { readonly mode: 'hot-paths'; readonly changedPaths: readonly string[] }
+  | { readonly mode: 'cold' };
+
+function inspectPreQuerySyncState(
+  dataDir: string,
+  remoteUrl: string,
+  nowMs = Date.now(),
+): PreQuerySyncDecision {
+  const syncDbPath = join(dataDir, 'sync-state.sqlite');
+  if (!existsSync(syncDbPath)) return { mode: 'cold' };
+  try {
+    const db = new DatabaseSync(syncDbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout=250');
+      const storedUrl = db
+        .prepare("SELECT value FROM sync_meta WHERE key = 'remote_url'")
+        .get()?.value;
+      if (storedUrl !== remoteUrl) return { mode: 'cold' };
+
+      const hbRaw = Number(
+        db.prepare("SELECT value FROM sync_meta WHERE key = '__sync_heartbeat__'").get()?.value ?? 0,
+      );
+      const lastRaw = Number(
+        db.prepare("SELECT value FROM sync_meta WHERE key = '__last_sync__'").get()?.value ?? 0,
+      );
+      const daemonFresh =
+        Number.isFinite(hbRaw) && hbRaw > 0 && nowMs - hbRaw < SYNC_HEARTBEAT_FRESH_MS;
+      const recentSync =
+        Number.isFinite(lastRaw) && lastRaw > 0 && nowMs - lastRaw < RECENT_SYNC_DEBOUNCE_MS;
+      if (!daemonFresh && !recentSync) {
+        return { mode: 'cold' };
+      }
+
+      const hasFileSizeCol = db
+        .prepare('PRAGMA table_info(sync_cursors)')
+        .all()
+        .some((col) => col.name === 'file_size');
+
+      const rows = db
+        .prepare(
+          `SELECT s.jsonl_path AS path, c.mtime AS mtime, ${hasFileSizeCol ? 'c.file_size' : '-1'} AS file_size
+           FROM synced_sessions s
+           LEFT JOIN sync_cursors c ON c.unit_key = s.jsonl_path
+           WHERE s.jsonl_path IS NOT NULL AND s.jsonl_path != ''
+           ORDER BY s.updated_at DESC
+           LIMIT ?`,
+        )
+        .all(HOT_PREQUERY_PROBE_LIMIT);
+
+      const changedPaths: string[] = [];
+      for (const row of rows) {
+        const filePath = typeof row.path === 'string' ? row.path : '';
+        if (!filePath) continue;
+        let st;
+        try {
+          st = statSync(filePath);
+        } catch {
+          continue;
+        }
+        if (st.isDirectory()) continue;
+        const prevMtime = typeof row.mtime === 'number' ? row.mtime : 0;
+        const prevSize = typeof row.file_size === 'number' ? row.file_size : -1;
+        const changed =
+          prevSize >= 0
+            ? st.size !== prevSize || Math.abs(st.mtimeMs - prevMtime) > 0.001
+            : prevMtime <= 0 || Math.abs(st.mtimeMs - prevMtime) >= 1;
+        if (changed) {
+          changedPaths.push(filePath);
+        }
+      }
+
+      return changedPaths.length > 0 ? { mode: 'hot-paths', changedPaths } : { mode: 'skip' };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return { mode: 'cold' };
+  }
+}
+
+function writeSyncDaemonHeartbeat(dataDir: string, remoteUrl: string): void {
+  const identity = loadOrCreateMachineIdentity({ dataDir });
+  const db = openSyncStateDb(dataDir, remoteUrl, identity.machine_id);
+  try {
+    db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('__sync_heartbeat__', ?)").run(
+      String(Date.now()),
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function clearSyncDaemonHeartbeat(dataDir: string): void {
+  const syncDbPath = join(dataDir, 'sync-state.sqlite');
+  if (!existsSync(syncDbPath)) return;
+  try {
+    const db = new DatabaseSync(syncDbPath);
+    try {
+      configureConnection(db, { busyTimeoutMs: 250 });
+      db.prepare("DELETE FROM sync_meta WHERE key = '__sync_heartbeat__'").run();
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Best effort on shutdown.
+  }
+}
+
 export async function flushFastLaneBeforeQuery(options: {
   readonly target: ResolvedRemoteTarget;
   readonly dataDir?: string;
   readonly settingsPath?: string;
+  readonly homeDir?: string;
+  readonly providerRegistry?: ProviderRegistry;
   readonly budgetMs?: number;
 }): Promise<void> {
   const budgetMs = Math.max(100, options.budgetMs ?? DEFAULT_FAST_FLUSH_BUDGET_MS);
+  const dataDir = options.dataDir ?? resolveObeliskPaths().dataDir;
+  const decision = inspectPreQuerySyncState(dataDir, options.target.url);
+  if (decision.mode === 'skip') {
+    return;
+  }
   try {
     await runRemoteSyncOnce({
       target: options.target,
-      ...(options.dataDir ? { dataDir: options.dataDir } : {}),
+      dataDir,
       ...(options.settingsPath ? { settingsPath: options.settingsPath } : {}),
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+      ...(options.providerRegistry ? { providerRegistry: options.providerRegistry } : {}),
+      ...(decision.mode === 'hot-paths' ? { changedPaths: decision.changedPaths } : {}),
       lane: 'fast-only',
       budgetMs,
       signal: AbortSignal.timeout(budgetMs),
@@ -922,9 +1139,10 @@ export function createRemoteSyncWatchRunner({
   const effectiveReconcileMs =
     reconcileMs ?? (hasNativeParcelWatcher() ? undefined : 5_000);
 
-  return createWatchRunner({
+  const runner = createWatchRunner({
     watchTargets,
     ...(effectiveReconcileMs !== undefined ? { reconcileMs: effectiveReconcileMs } : {}),
+    writeHeartbeat: () => writeSyncDaemonHeartbeat(dataDir, target.url),
     runBatch: async ({ changedPaths }) => {
       try {
         await runRemoteSyncOnce({
@@ -945,4 +1163,16 @@ export function createRemoteSyncWatchRunner({
       }
     },
   });
+
+  const origStop = runner.stop.bind(runner);
+  return {
+    ...runner,
+    async stop() {
+      try {
+        await origStop();
+      } finally {
+        clearSyncDaemonHeartbeat(dataDir);
+      }
+    },
+  };
 }
