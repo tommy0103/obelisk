@@ -18,6 +18,7 @@ import {
   readdirSync,
   statSync,
 } from 'node:fs';
+import { exactStatSync } from './exact-stat.ts';
 import { homedir } from 'node:os';
 import {
   basename,
@@ -205,7 +206,7 @@ function firstTranscriptEvent(path: string): JsonObject | null {
 }
 
 function transcriptSignature(path: string): { signature: string; mtimeMs: number } {
-  const stat = statSync(path);
+  const stat = exactStatSync(path);
   return {
     signature: [stat.mtimeMs, stat.ctimeMs, stat.size, stat.dev, stat.ino].join(':'),
     mtimeMs: stat.mtimeMs,

@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs, { appendFileSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -19,6 +19,7 @@ import {
   createAntigravityCliProvider,
   createAntigravityProvider,
 } from '../packages/core/src/providers/antigravity.ts';
+import { exactStatSync } from '../packages/core/src/providers/exact-stat.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { RetryableSourceReadError } from '../packages/core/src/providers/source-read-error.ts';
 import { createProviderIndexPlan, indexProviderPlan } from '../packages/core/src/provider-indexing.ts';
@@ -247,7 +248,7 @@ test('antigravity-cli keeps the cursor and marker it persisted before the parser
   const convId = '0d0d0d0d-1111-4222-8333-444444444444';
   createSummaryDb(rootDir, [{ id: convId, title: 'CLI title' }]);
   const transcript = writeTranscript(rootDir, convId, 'CLI request');
-  const stat = statSync(transcript);
+  const stat = exactStatSync(transcript);
   // Literal values written by the antigravity-cli provider before this change.
   const meta = Buffer.from(JSON.stringify(['CLI title', null, 0])).toString('base64url');
   const legacyCursor = `${stat.mtimeMs}:0:antigravity-cli-snapshot-v1:${stat.ctimeMs}:${stat.size}:${stat.ino}:${meta}`;

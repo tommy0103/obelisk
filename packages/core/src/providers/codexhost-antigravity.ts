@@ -7,6 +7,7 @@
 
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { exactStatSync } from './exact-stat.ts';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 
@@ -141,18 +142,21 @@ function validateHistory(history: JsonObject, path: string): void {
   }
 }
 
-function signature(path: string): string {
-  const stat = statSync(path);
-  return [stat.mtimeMs, stat.ctimeMs, stat.size, stat.dev, stat.ino].join(':');
+function signature(path: string): { sig: string; mtimeMs: number } {
+  const stat = exactStatSync(path);
+  return {
+    sig: [stat.mtimeMs, stat.ctimeMs, stat.size, stat.dev, stat.ino].join(':'),
+    mtimeMs: stat.mtimeMs,
+  };
 }
 
 function readStableJson(path: string): { value: JsonObject; signature: string; mtimeMs: number } {
   const before = signature(path);
   const value = object(JSON.parse(readFileSync(path, 'utf8')));
   const after = signature(path);
-  if (before !== after) throw new Error(`Source changed while reading: ${path}`);
+  if (before.sig !== after.sig) throw new Error(`Source changed while reading: ${path}`);
   if (value === null) throw new Error(`Expected JSON object: ${path}`);
-  return { value, signature: after, mtimeMs: statSync(path).mtimeMs };
+  return { value, signature: after.sig, mtimeMs: after.mtimeMs };
 }
 
 function sessionId(hostThreadId: string, cwd: string): string {

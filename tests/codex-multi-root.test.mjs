@@ -3379,3 +3379,47 @@ test('valid base64url JSON payloads with invalid field types or numeric domains 
     assert.ok(plan.retainedSessions.some(s => s.sessionId === `codex:${id}`));
   }
 });
+
+test('scope migration with a retained sibling still publishes the reclaimed bare root after retracting migrating children', () => {
+  const home = makeTempDir('obelisk-codex-migration-retained-sort-');
+  const custom = join(home, 'custom');
+  const defaultRoot = join(home, '.codex');
+  const sharedParent = '019ed000-0000-7000-8000-000000000791';
+  const migratingChild = '019ed000-0000-7000-8000-000000000792';
+  const retainedParent = '019ed000-0000-7000-8000-000000000793';
+  const retainedChild = '019ed000-0000-7000-8000-000000000794';
+
+  writeRollout(custom, { id: sharedParent, userText: 'custom parent' });
+  writeRollout(custom, { id: migratingChild, parentThreadId: sharedParent, userText: 'custom child' });
+  const retainedParentPath = writeRollout(custom, { id: retainedParent, userText: 'retained parent' });
+  writeRollout(custom, { id: retainedChild, parentThreadId: retainedParent, userText: 'retained child' });
+
+  const db = freshDb();
+  try {
+    const initial = createCodexProvider({ rootDir: custom, homeDir: home });
+    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, initial) }).complete, true);
+
+    // Leave retainedChild orphaned so discover() calls ctx.retainSession() for retainedParent
+    // during the same pass that custom migrates sharedParent+migratingChild and defaultRoot reclaims bare sharedParent.
+    unlinkSync(retainedParentPath);
+    writeRollout(defaultRoot, { id: sharedParent, userText: 'default reclaimed parent' });
+
+    const multi = createCodexProvider({ roots: [custom, defaultRoot], homeDir: home });
+    const plan = planCodex(db, multi);
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.ok(plan.retainedSessions.some(s => s.sessionId === `codex:${retainedParent}`));
+    indexProviderPlanStrict({ db, plan });
+
+    const scopedParent = `codex:${codexRootScope(custom, home)}:${sharedParent}`;
+    const bareParent = `codex:${sharedParent}`;
+    const hasMessage = db.prepare('SELECT 1 FROM messages WHERE session_id=? AND text=?');
+    assert.ok(hasMessage.get(scopedParent, 'custom parent'), 'migrated scoped parent exists');
+    assert.ok(hasMessage.get(scopedParent, 'custom child'), 'migrated scoped child exists');
+    assert.ok(hasMessage.get(bareParent, 'default reclaimed parent'), 'reclaimed bare parent must survive migrating child retraction');
+    assert.ok(db.prepare('SELECT 1 FROM sessions WHERE id=?').get(bareParent), 'reclaimed bare session row exists');
+    assert.ok(hasMessage.get(`codex:${retainedParent}`, 'retained parent'), 'retained session history stays intact');
+    assert.ok(hasMessage.get(`codex:${retainedParent}`, 'retained child'), 'retained child history stays intact');
+  } finally {
+    db.close();
+  }
+});
