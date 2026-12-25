@@ -21,7 +21,7 @@ import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:p
 import { fileURLToPath } from 'node:url';
 
 import {
-  normalizeObservedCwd, normalizeTranscriptTimestamp, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson,
+  normalizeObservedCwd, normalizeTranscriptTimestamp, projectSlugFromPath, resolveToolPath, sourceInventoryIssue, trunc, truncJson,
   usageFieldsOf, type UsageFields,
 } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
@@ -357,6 +357,54 @@ function userRequestText(content: unknown): string | null {
     .trim() || null;
 }
 
+const ANTIGRAVITY_FILE_TOOLS = new Set([
+  'read_file', 'edit_file', 'write_file', 'view_file', 'view_file_outline', 'view_code_item',
+  'replace_file_content', 'multi_replace_file_content', 'write_to_file',
+  'Read', 'Edit', 'Write', 'NotebookEdit',
+]);
+
+function isBatchEditTool(toolName: string): boolean {
+  return toolName === 'apply_edits'
+    || toolName.endsWith('_apply_edits')
+    || toolName.endsWith('_edit_file');
+}
+
+function extractAntigravityToolFilePath(
+  toolName: string,
+  argObject: JsonObject | null,
+  sessionCwd: string | null,
+): string | null {
+  if (argObject === null) return null;
+  const rawCwd = text(argObject.cwd)?.trim() || null;
+  const baseCwd = rawCwd ?? sessionCwd;
+  const paths = new Set<string>();
+  const directKeys: string[] = ['Path', 'AbsolutePath', 'TargetFile'];
+  if (ANTIGRAVITY_FILE_TOOLS.has(toolName)) {
+    directKeys.push('file_path', 'filePath');
+  }
+  for (const key of directKeys) {
+    if (!Object.prototype.hasOwnProperty.call(argObject, key)) continue;
+    const raw = text(argObject[key]);
+    if (raw === null) continue;
+    const resolved = resolveToolPath(raw, baseCwd);
+    if (resolved === null) return null;
+    paths.add(resolved);
+    if (paths.size > 1) return null;
+  }
+  if (isBatchEditTool(toolName) && Array.isArray(argObject.edits) && argObject.edits.length > 0) {
+    for (const candidate of argObject.edits) {
+      const entry = object(candidate);
+      const editPath = text(entry?.path);
+      if (editPath === null) return null;
+      const resolved = resolveToolPath(editPath, baseCwd);
+      if (resolved === null) return null;
+      paths.add(resolved);
+      if (paths.size > 1) return null;
+    }
+  }
+  return paths.size === 1 ? [...paths][0]! : null;
+}
+
 function decodeArgs(args: unknown): unknown {
   const value = object(args);
   if (value === null) return args ?? {};
@@ -546,10 +594,11 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
           const callId = callIdOf(uuid, callIndex);
           const args = decodeArgs(call.args);
           const argObject = object(args);
-          const pathArg = text(argObject?.Path) ?? text(argObject?.AbsolutePath);
+          const toolName = text(call.name) ?? 'tool';
+          const pathArg = extractAntigravityToolFilePath(toolName, argObject, cwd);
           out.push({
             kind: 'tool_call', id: callId, message_uuid: uuid, session_id: id,
-            name: text(call.name) ?? 'tool', presentation: 'default',
+            name: toolName, presentation: 'default',
             input_json: truncJson(args) ?? '{}', file_path: pathArg,
           });
         }
