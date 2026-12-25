@@ -49,7 +49,7 @@ import {
   type UsfItem,
   type UsfRunItem,
 } from './usf.ts';
-import { decodeUsfTurnPayload, type UsfCompressionCodec } from './usf-codec.ts';
+import { decodeStoredUsfTurnRow } from './cas-blobs.ts';
 import { computeUsfTurnId, sha256Hex } from './usf-hash.ts';
 import {
   detectTraceFormat,
@@ -814,7 +814,7 @@ function decodeSelfContainedTurnsWithChildren(
       );
     }
     turns.push(
-      decodeUsfTurnPayload(turnRow.payload as Uint8Array, String(turnRow.codec) as UsfCompressionCodec),
+      decodeStoredUsfTurnRow(db, String(turnRow.codec), turnRow.payload as Uint8Array),
     );
   }
 

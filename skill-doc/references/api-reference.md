@@ -67,7 +67,8 @@ List helpers accept a session ID string or numeric limit; `overview` accepts a
 project string or numeric limit. `recent` shares the `sessions` option names.
 
 The shared list options are `sessionId`, `sessions`, `project`, `after`,
-`before`, `branch`, `source`, and `limit`. `memories` also accepts `query`;
+`before`, `branch`, `source`, and `limit`. `memories` also accepts `query` and
+`includeContent`;
 `failures` and `summaries` also accept `includeInactive`. `overview` accepts
 `project`, `limit`, `projectLimit`, and `memoryLimit`. `context` and `trace`
 accept `includeInactive`; `raw` accepts `offset`, `limit`, and `includeInactive`.
@@ -119,7 +120,7 @@ whose message names the helper and the offending value.
 | `recent` | `recent(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit` |
 | `summaries` | `summaries(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `includeInactive` |
 | `raw` | `raw(uuid, opts?)` | `offset`, `limit`, `includeInactive` |
-| `memories` | `memories(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `query` |
+| `memories` | `memories(optsOrSessionIdOrLimit?)` | `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `query`, `includeContent` |
 | `overview` | `overview(optsOrProjectOrLimit?)` | `project`, `limit`, `projectLimit`, `memoryLimit` |
 <!-- query-help-options:end -->
 
@@ -469,18 +470,20 @@ Active registered markdown memory records. Passing a string is treated as
 | `opts.branch` | `string` | Exact source session branch |
 | `opts.source` | `string` | Provider filter through the source session |
 | `opts.limit` | `number` | Max rows, default 50 |
+| `opts.includeContent` | `boolean` | Inline full markdown text from `path` as `content` (`null` if unavailable), default false |
 
 Returns:
 
 ```js
-Array<memory_row & { rank?: number }>
+Array<memory_row & { rank?: number, content?: string | null }>
 ```
 
 Archived memories are omitted. Without `query`, rows are newest first. With
 `query`, rows are ordered by safe FTS rank first, then `created_at` descending.
 Lower rank sorts earlier. Translate non-English requests into concise English
-query terms before calling `memories()`. Read the markdown file at `path` for
-full content.
+query terms before calling `memories()`. Pass `{ includeContent: true }` (or
+call `raw(memory.id)`) to read the full markdown body directly through Obelisk
+(including cross-machine memories hosted on a remote `obelisk serve` store).
 
 ---
 
@@ -528,7 +531,7 @@ lines).
 
 | Param | Type | Description |
 | --- | --- | --- |
-| `uuid` | `string` | `messages.uuid` (or `tool_use_id` / `summaries.id` on USF-stored sessions) |
+| `uuid` | `string` | `messages.uuid`, `memories.id`, or `tool_use_id` / `summaries.id` on USF-stored sessions |
 | `opts.offset` | `number` | Character offset into the raw payload, default 0 |
 | `opts.limit` | `number` | Max characters, default 10000 |
 | `opts.includeInactive` | `boolean` | Allow a superseded target, default false |

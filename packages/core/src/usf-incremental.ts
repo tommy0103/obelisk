@@ -8,6 +8,7 @@ import { statSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { withTextLimit } from './parsing.ts';
+import { decodeStoredUsfTurnRow } from './cas-blobs.ts';
 import { deleteSession, persist, redirectSessionMemories } from './persist.ts';
 import { getSessionStorageMode, persistUsf } from './persist-usf.ts';
 import type { LocalMachineStamp } from './machine-identity.ts';
@@ -35,7 +36,6 @@ import {
   buildUsfItemsFromRecords,
   clampSubsetUsage,
   computeUsfTurnId,
-  decodeUsfTurnPayload,
   isPlainUsfAssistantRecord,
   isUsfTime,
   normalizeUsfCwd,
@@ -47,7 +47,6 @@ import {
   type UsfAgentRun,
   type UsfAssistantItem,
   type UsfAssistantPart,
-  type UsfCompressionCodec,
   type UsfContent,
   type UsfEnvelope,
   type UsfItem,
@@ -219,10 +218,7 @@ function decodeStoredTurn(db: SqliteDb, sessionId: string, turnId: string): UsfT
   if (!row) {
     throw new Error(`Missing stored USF turn "${turnId}" for self-contained session "${sessionId}"`);
   }
-  return decodeUsfTurnPayload(
-    row.payload as Uint8Array,
-    String(row.codec) as UsfCompressionCodec,
-  );
+  return decodeStoredUsfTurnRow(db, String(row.codec), row.payload as Uint8Array);
 }
 
 function upsertCrossSessionSubagents(db: SqliteDb, subagents: readonly SubagentRecord[]): void {

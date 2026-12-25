@@ -41,10 +41,14 @@ import {
   type UsfWorkflowRun,
 } from './usf.ts';
 import {
-  decodeUsfTurnPayload,
   encodeUsfTurnPayload,
   type UsfCompressionCodec,
 } from './usf-codec.ts';
+import {
+  decodeStoredUsfTurnRow,
+  encodeCasTurnPointer,
+  type CasBlobRecord,
+} from './cas-blobs.ts';
 
 export type { UsfCompressionCodec };
 
@@ -58,6 +62,8 @@ export interface PersistUsfOptions {
     readonly machineId: string;
     readonly machineName?: string | null;
   };
+  readonly casBlobs?: ReadonlyMap<string, CasBlobRecord>;
+  readonly blobsDir?: string;
 }
 
 export interface ProjectUsfOptions {
@@ -1705,9 +1711,11 @@ export function persistUsf(
       if (prevNonZeroTurnIds.has(entry.ref)) continue;
       const row = st.getUsfTurn.get(storedSessionId, entry.ref);
       if (row) {
-        const decoded = decodeUsfTurnPayload(
+        const decoded = decodeStoredUsfTurnRow(
+          db,
+          String(row.codec),
           row.payload as Uint8Array,
-          String(row.codec) as UsfCompressionCodec,
+          options.blobsDir,
         );
         assertLeadingActiveUserTurn(envelope.session.id, i, decoded);
       }
@@ -1747,9 +1755,11 @@ export function persistUsf(
         if (!isTurnRef(entry)) return entry;
         const row = st.getUsfTurn.get(storedSessionId, entry.ref);
         if (!row) throw new Error(`Missing USF turn payload "${entry.ref}"`);
-        return decodeUsfTurnPayload(
+        return decodeStoredUsfTurnRow(
+          db,
+          String(row.codec),
           row.payload as Uint8Array,
-          String(row.codec) as UsfCompressionCodec,
+          options.blobsDir,
         );
       });
 
@@ -1763,8 +1773,20 @@ export function persistUsf(
           const alreadyStored = Boolean(st.hasUsfTurn.get(storedSessionId, turn.id));
           if (!alreadyStored) {
             const { minAt, maxAt } = computeTurnTimeSpan(turn);
-            const payload = encodeUsfTurnPayload(turn, codec);
-            st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            const casHit = options.casBlobs?.get(turn.id);
+            if (casHit) {
+              st.insertUsfTurn.run(
+                storedSessionId,
+                turn.id,
+                `${casHit.codec}+cas`,
+                minAt,
+                maxAt,
+                encodeCasTurnPointer(casHit),
+              );
+            } else {
+              const payload = encodeUsfTurnPayload(turn, codec);
+              st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            }
             turnsWritten++;
           } else {
             turnsReused++;
@@ -1803,9 +1825,11 @@ export function persistUsf(
         if (hit !== undefined) return hit;
         const row = st.getUsfTurn.get(storedSessionId, turnId);
         if (!row) return null;
-        const decoded = decodeUsfTurnPayload(
+        const decoded = decodeStoredUsfTurnRow(
+          db,
+          String(row.codec),
           row.payload as Uint8Array,
-          String(row.codec) as UsfCompressionCodec,
+          options.blobsDir,
         );
         decodedTurnCache.set(turnId, decoded);
         return decoded;
@@ -2037,8 +2061,20 @@ export function persistUsf(
           const existed = Boolean(st.hasUsfTurn.get(storedSessionId, turn.id));
           if (!existed) {
             const { minAt, maxAt } = computeTurnTimeSpan(turn);
-            const payload = encodeUsfTurnPayload(turn, codec);
-            st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            const casHit = options.casBlobs?.get(turn.id);
+            if (casHit) {
+              st.insertUsfTurn.run(
+                storedSessionId,
+                turn.id,
+                `${casHit.codec}+cas`,
+                minAt,
+                maxAt,
+                encodeCasTurnPointer(casHit),
+              );
+            } else {
+              const payload = encodeUsfTurnPayload(turn, codec);
+              st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            }
             turnsWritten++;
           } else {
             turnsReused++;
@@ -2222,9 +2258,10 @@ function scanSelfContainedTurns<T>(
       const turnId = String(row.turn_id);
       if (checkedTurnIds.has(turnId)) continue;
       checkedTurnIds.add(turnId);
-      const turn = decodeUsfTurnPayload(
+      const turn = decodeStoredUsfTurnRow(
+        db,
+        String(row.codec),
         row.payload as Uint8Array,
-        String(row.codec) as UsfCompressionCodec,
       );
       const hit = visitor(turn);
       if (hit !== null) return hit;
