@@ -261,6 +261,9 @@ export function traceComposition(session: UsfSession): TraceComposition {
       unseen = addAll(unseen, { kind: singleBreakdown(owner ? 'subagent' : 'thinking', weight), model: singleBreakdown(model, weight), action: singleBreakdown(NONE, weight) });
     };
     for (const item of list) {
+      // Inherited parent context inside a forked subagent stays in Local Raw Records,
+      // but must not inflate Overview Subagents or distort reasoning corrections.
+      if (owner && item.state === 'hidden') continue;
       const top = owner?.item ?? item;
       const push = (category: ContentCategory, text: string, model = NONE, action: string = NONE) => {
         const weight = estimateTokens(text);
