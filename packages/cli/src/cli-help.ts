@@ -233,8 +233,10 @@ Server Options:
   --token <secret>                   Set an explicit >= 24-char Bearer token (stored only as SHA-256 in server.json)
   --rotate-token                     Generate and activate a new 256-bit Bearer token
   --disable-remote-query             Accept sync/search/attune while disabling remote --query script execution
+  --enable-remote-query              Re-enable remote --query script execution in server.json
   --machine-name <name>              Set this server's human-readable machine name in machine.json
   --no-local-watch                   Disable local provider file watching on the server host
+  --local-watch                      Re-enable local provider file watching in server.json
   --no-autostart                     With "serve start", run a background daemon without registering OS login autostart
   --json                             With "serve start" or "serve status", emit machine-readable JSON
   --help, -h                         Show this help message and exit

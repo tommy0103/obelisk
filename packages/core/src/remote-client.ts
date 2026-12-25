@@ -410,7 +410,9 @@ export async function collectClientAttuneFiles(
   script: string,
   cwd = process.cwd(),
 ): Promise<Record<string, string>> {
-  const candidatePaths = new Set<string>();
+  const rememberedPaths = new Set<string>();
+  const fallbackPaths = new Set<string>();
+  let dryRunCompleted = false;
 
   // 1. Dry-run VM path probe: execute script against no-op remember/forget stubs to capture dynamic paths.
   try {
@@ -418,7 +420,7 @@ export async function collectClientAttuneFiles(
     const probeSandbox = {
       remember: (rec: unknown) => {
         const p = (rec as { path?: unknown } | null)?.path;
-        if (typeof p === 'string' && p.trim()) candidatePaths.add(p.trim());
+        if (typeof p === 'string' && p.trim()) rememberedPaths.add(p.trim());
         return {
           id: 'mem-probe',
           path: typeof p === 'string' ? p : '',
@@ -451,44 +453,61 @@ export async function collectClientAttuneFiles(
     };
     const ctx = createContext(probeSandbox);
     await runInNewContext(`(async()=>{${script}})()`, ctx, { timeout: 1000 });
+    dryRunCompleted = true;
   } catch {
-    // Any runtime branch error during local dry-run is ignored; real evaluation happens on the server.
-  }
-
-  // 2. Static string-literal fallback scan for `.md` / `.markdown` or `path: "..."` literals.
-  const literalRe = /(["'`])((?:\\.|(?!\1)[^\\\r\n])+)\1/g;
-  for (const match of script.matchAll(literalRe)) {
-    const raw = match[2]?.trim();
-    if (!raw || raw.length > 1024) continue;
-    if (/\.(?:md|markdown|txt)$/i.test(raw) || raw.includes('/')) {
-      candidatePaths.add(raw);
+    // Only when the dry-run probe aborted early (e.g. control flow depended on real server state),
+    // scan explicit `path: "..."` object property literals as a fallback — never arbitrary strings
+    // in `summary` or `reason`!
+    const propPathRe = /\bpath\s*:\s*(["'`])((?:\\.|(?!\1)[^\\\r\n])+)\1/g;
+    for (const match of script.matchAll(propPathRe)) {
+      const raw = match[2]?.trim();
+      if (raw && raw.length <= 1024) {
+        fallbackPaths.add(raw);
+      }
     }
   }
 
   const clientFiles: Record<string, string> = {};
   let totalBytes = 0;
 
-  for (const candidate of candidatePaths) {
+  const tryBundle = (candidate: string, strictSizeError: boolean): void => {
     const resolved = isAbsolute(candidate) ? normalize(candidate) : resolve(cwd, candidate);
     let st;
     try {
       st = statSync(resolved);
     } catch {
-      continue;
+      return;
     }
-    if (!st.isFile()) continue;
+    if (!st.isFile()) return;
     if (st.size > MAX_CLIENT_MEMORY_FILE_BYTES) {
-      throw new Error(
-        `remember() memory file "${resolved}" (${st.size} bytes) exceeds 1 MiB remote upload limit`,
-      );
+      if (strictSizeError) {
+        throw new Error(
+          `remember() memory file "${resolved}" (${st.size} bytes) exceeds 1 MiB remote upload limit`,
+        );
+      }
+      return;
     }
     if (totalBytes + st.size > MAX_BUNDLED_ATTUNE_TOTAL_BYTES) {
-      throw new Error('Bundled --attune memory files exceed 8 MiB single-request limit');
+      if (strictSizeError) {
+        throw new Error('Bundled --attune memory files exceed 8 MiB single-request limit');
+      }
+      return;
     }
     const content = readFileSync(resolved, 'utf8');
     totalBytes += Buffer.byteLength(content, 'utf8');
     clientFiles[candidate] = content;
     clientFiles[resolved.replace(/\\/g, '/')] = content;
+  };
+
+  for (const p of rememberedPaths) {
+    tryBundle(p, true);
+  }
+  if (!dryRunCompleted) {
+    for (const p of fallbackPaths) {
+      if (!rememberedPaths.has(p)) {
+        tryBundle(p, false);
+      }
+    }
   }
 
   return clientFiles;

@@ -148,11 +148,17 @@ export function ensureServerAuthConfig({
   explicitToken,
   rotateToken = false,
   defaults,
+  serverMachine,
 }: {
   readonly dataDir?: string;
   readonly explicitToken?: string;
   readonly rotateToken?: boolean;
   readonly defaults?: ServerPersistedDefaults;
+  readonly serverMachine?: {
+    readonly machineId: string;
+    readonly machineSecret: string;
+    readonly machineName: string;
+  };
 } = {}): { readonly config: ServerAuthConfig; readonly issuedToken: string | null } {
   if (explicitToken !== undefined && explicitToken.trim().length < 24) {
     throw new Error('--token must be at least 24 characters of high-entropy secret material');
@@ -191,12 +197,39 @@ export function ensureServerAuthConfig({
     ...(defaults?.local_watch !== undefined ? { local_watch: defaults.local_watch } : {}),
   };
 
+  const mergedMachines: Record<string, RegisteredMachineRecord> = {
+    ...(existing?.machines ?? {}),
+  };
+  let serverMachineChanged = false;
+  if (serverMachine && isValidMachineId(serverMachine.machineId)) {
+    const serverSecretSha = sha256Hex(serverMachine.machineSecret.trim());
+    const prevSrv = mergedMachines[serverMachine.machineId];
+    if (
+      !prevSrv
+      || prevSrv.secret_sha256 !== serverSecretSha
+      || prevSrv.machine_name !== serverMachine.machineName
+      || prevSrv.revoked_at !== null
+    ) {
+      serverMachineChanged = true;
+      mergedMachines[serverMachine.machineId] = {
+        machine_id: serverMachine.machineId,
+        machine_name: serverMachine.machineName,
+        auth_mode: 'private',
+        role: 'full',
+        secret_sha256: serverSecretSha,
+        registered_at: prevSrv?.registered_at ?? nowIso,
+        last_seen_at: nowIso,
+        revoked_at: null,
+      };
+    }
+  }
+
   const next: ServerAuthConfig = {
     version: 1,
     token_sha256: tokenSha256,
     token_hint: tokenHint,
     ...mergedDefaults,
-    machines: existing?.machines ?? {},
+    machines: mergedMachines,
     created_at: existing?.created_at ?? nowIso,
     updated_at: nowIso,
   };
@@ -204,7 +237,8 @@ export function ensureServerAuthConfig({
   const needsWrite =
     existing === null
     || issuedToken !== null
-    || defaults !== undefined;
+    || defaults !== undefined
+    || serverMachineChanged;
   if (needsWrite) {
     writeServerConfigAtomic(serverPath, next);
   }

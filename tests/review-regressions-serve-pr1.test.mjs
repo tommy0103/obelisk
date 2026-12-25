@@ -1,0 +1,1083 @@
+// Copyright (C) 2026 tommy0103 and contributors.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Regression tests reproducing all Critical & Important findings from the
+// fresh-context whole-branch review of PR 1 (`feat/obelisk-serve`).
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { execFileSync, spawn } from 'node:child_process';
+import { request as httpRequest } from 'node:http';
+import {
+  appendFileSync,
+  copyFileSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { userInfo } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { deflateSync } from 'node:zlib';
+
+import { buildIndex as buildAppIndex } from '../app/src/main/indexer.ts';
+import { createAdaptiveWatcher } from '../packages/adaptive-watcher/src/index.ts';
+import {
+  buildWindowsSchtasksCommand,
+  isIsolatedOrCustomEnvironment,
+} from '../packages/cli/src/autostart.ts';
+import { writeCasBlobFromBuffer } from '../packages/core/src/cas-blobs.ts';
+import { openWriterLeaseDb } from '../packages/core/src/db.ts';
+import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
+import { collectClientAttuneFiles, registerRemoteMachine } from '../packages/core/src/remote-client.ts';
+import { createRemoteSyncWatchRunner, runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
+import { readServerAuthConfig } from '../packages/core/src/server-auth.ts';
+import { startObeliskServer } from '../packages/core/src/serve-http.ts';
+import { encodeSyncPushBody } from '../packages/core/src/sync-protocol.ts';
+import { computeUsfTurnId } from '../packages/core/src/usf.ts';
+import { acquireWriterLease, writerLockPathFor } from '../packages/core/src/writer-lease.ts';
+import { cliEntry, cliEnv, repoRoot, runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
+import { makeTempDir } from './temp-dirs.mjs';
+
+class TestDatabase {
+  constructor(dbPath) {
+    this.db = new DatabaseSync(dbPath);
+  }
+  get inTransaction() {
+    return Boolean(this.db.isTransaction);
+  }
+  get isTransaction() {
+    return Boolean(this.db.isTransaction);
+  }
+  pragma(statement) {
+    this.db.exec(`PRAGMA ${statement}`);
+  }
+  exec(sql) {
+    return this.db.exec(sql);
+  }
+  prepare(sql) {
+    return this.db.prepare(sql);
+  }
+  close() {
+    return this.db.close();
+  }
+}
+
+function makeTurn(userId, userText, asstId, asstText, at) {
+  const draft = {
+    items: [
+      { type: 'user', id: userId, at, content: userText },
+      { type: 'assistant', id: asstId, parent: userId, at, content: asstText },
+    ],
+  };
+  return { id: computeUsfTurnId(draft, 'local'), items: draft.items };
+}
+
+function runCliAsync(args, { home, env = {}, cwd = repoRoot } = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      process.execPath,
+      ['--disable-warning=ExperimentalWarning', cliEntry, ...args],
+      {
+        cwd,
+        env: cliEnv({ home, env }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', rejectPromise);
+    child.on('close', (status) => {
+      resolvePromise({ status, stdout, stderr });
+    });
+  });
+}
+
+function createIsolatedRegistryForHome(home) {
+  return createBuiltinProviderRegistry(
+    {
+      claude: join(home, '.claude'),
+      codex: join(home, '.codex'),
+      pi: join(home, '.pi', 'agent', 'sessions'),
+      omp: join(home, '.omp', 'agent', 'sessions'),
+      deepseek: join(home, '.dsh', 'sessions'),
+      dsbot: join(home, '.dsbot', 'sessions'),
+      kimi: join(home, '.kimi'),
+      antigravity: join(home, '.gemini', 'antigravity'),
+      'antigravity-cli': join(home, '.ag-cli'),
+      'codexhost-antigravity': join(home, '.codexhost'),
+      copilot: join(home, '.copilot'),
+      kiro: join(home, '.kiro'),
+      minimax: join(home, '.minimax'),
+      opencode: join(home, '.local', 'share', 'opencode', 'opencode.db'),
+      hermes: join(home, '.hermes', 'state.db'),
+      devin: join(home, '.local', 'share', 'devin', 'devin.db'),
+      zcode: join(home, '.zcode', 'zcode.db'),
+    },
+    { homeDir: home },
+  );
+}
+
+test('Critical #1 & #2 & Important #8: server_machine_id cannot be hijacked, HTTP attune cannot read host files outside memories/, trace-import blocks cross-machine forgery/overwrite, and Windows drive-letter client_files resolve cleanly', async () => {
+  const srvDir = makeTempDir('obelisk-rev-c12-srv-');
+  const secretHostFile = join(srvDir, 'host-secret.txt');
+  writeFileSync(secretHostFile, 'TOP_SECRET_SSH_KEY_MATERIAL');
+
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  const token = srv.issuedToken;
+  assert.ok(token);
+
+  try {
+    // 1. Attacker fetches /v1/health to learn server_machine_id and tries to claim it with attacker secret!
+    const healthRes = await fetch(`${srv.baseUrl}/v1/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const health = await healthRes.json();
+    const serverMachineId = health.server_machine_id;
+    assert.equal(serverMachineId, srv.serverMachine.machine_id);
+
+    const hijackRes = await fetch(`${srv.baseUrl}/v1/machines/register`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        machine_id: serverMachineId,
+        machine_secret: 'attacker_secret_0123456789abcdef0123456789abcdef',
+        machine_name: 'Attacker-Spoof',
+      }),
+    });
+    assert.equal(hijackRes.status, 409, 'Claiming server_machine_id with foreign secret must 409');
+
+    // 2. Even authenticated with the server's OWN machine_id + machine_secret over HTTP /v1/rpc/attune,
+    // referencing an arbitrary host file outside <dataDir>/memories/ must fail closed!
+    const hostReadRes = await fetch(`${srv.baseUrl}/v1/rpc/attune`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': srv.serverMachine.machine_id,
+        'x-obelisk-machine-secret': srv.serverMachine.machine_secret,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        script: `return remember({ path: ${JSON.stringify(secretHostFile)}, summary: 'Attempt arbitrary host file read' });`,
+      }),
+    });
+    assert.equal(hostReadRes.status, 400, 'HTTP attune must never read arbitrary host files');
+
+    // 3. Important #8: Windows drive-letter cwd + relative path resolves bundled client_files on POSIX server!
+    const winAttuneRes = await fetch(`${srv.baseUrl}/v1/rpc/attune`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': srv.serverMachine.machine_id,
+        'x-obelisk-machine-secret': srv.serverMachine.machine_secret,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        cwd: 'C:\\Users\\alice\\project',
+        script: 'return remember({ path: "docs\\\\decision.md", summary: "Windows path client bundle check" });',
+        client_files: {
+          'C:/Users/alice/project/docs/decision.md': '# Windows Memory\nCross-OS body.',
+        },
+      }),
+    });
+    assert.equal(winAttuneRes.status, 200);
+    const winMem = (await winAttuneRes.json()).result;
+    assert.ok(winMem.id.startsWith('mem-'));
+
+    // 4. Critical #2: Victim machine A pushes a session; Attacker machine B tries to forge origin.machine_id
+    // or wipe Victim A's session via POST /v1/rpc/trace-import!
+    const dirA = makeTempDir('obelisk-rev-c2-a-');
+    const dirB = makeTempDir('obelisk-rev-c2-b-');
+    const target = {
+      source: 'file',
+      url: srv.baseUrl,
+      authMode: 'private',
+      token,
+      autostart: false,
+    };
+    const regA = await registerRemoteMachine({ target, dataDir: dirA, machineName: 'Victim-A' });
+    const regB = await registerRemoteMachine({ target, dataDir: dirB, machineName: 'Attacker-B' });
+
+    const victimTurn = makeTurn('vu1', 'Victim question', 'va1', 'Victim precious answer', '2026-12-25T10:00:00.000Z');
+    const { buffer: pushBuf, encoding: pushEnc } = encodeSyncPushBody({
+      patches: [
+        {
+          session_id: 'ses-victim',
+          mode: 'envelope',
+          harness: { name: 'claude' },
+          turns: [victimTurn],
+        },
+      ],
+    });
+    const pushRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': regA.identity.machine_id,
+        'x-obelisk-machine-secret': regA.identity.machine_secret,
+        'content-type': 'application/json',
+        'content-encoding': pushEnc,
+      },
+      body: Buffer.from(pushBuf),
+    });
+    assert.equal(pushRes.status, 200);
+    const victimStoredId = `${regA.identity.machine_id}@ses-victim`;
+
+    // 4a. Machine B attempts to forge machineId = regA.identity.machine_id -> must reject 403!
+    const forgeRes = await fetch(`${srv.baseUrl}/v1/rpc/trace-import`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': regB.identity.machine_id,
+        'x-obelisk-machine-secret': regB.identity.machine_secret,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        machineId: regA.identity.machine_id,
+        envelopes: [
+          {
+            session: { usf: 1, id: victimStoredId, harness: { name: 'claude' }, turns: [] },
+          },
+        ],
+      }),
+    });
+    assert.equal(forgeRes.status, 403, 'Forging another machine_id in trace-import must 403');
+
+    // 4b. Machine B imports with default machineId='imported' targeting victim's exact stored session.id + turns: []!
+    const wipeAttemptRes = await fetch(`${srv.baseUrl}/v1/rpc/trace-import`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': regB.identity.machine_id,
+        'x-obelisk-machine-secret': regB.identity.machine_secret,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        envelopes: [
+          {
+            session: { usf: 1, id: victimStoredId, harness: { name: 'claude' }, turns: [] },
+          },
+        ],
+      }),
+    });
+    assert.equal(wipeAttemptRes.status, 200);
+
+    // Verify Victim A's session still has its turn intact and untouched!
+    const checkSearch = await fetch(`${srv.baseUrl}/v1/rpc/search`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': regA.identity.machine_id,
+        'x-obelisk-machine-secret': regA.identity.machine_secret,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ text: 'Victim precious answer' }),
+    });
+    const hits = await checkSearch.json();
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].session.id, victimStoredId);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Critical #3: live local self-contained sessions stamped by obelisk serve stay unfenced when Core CLI and Desktop Obelisk.app take over indexing', async () => {
+  const home = makeTempDir('obelisk-rev-c3-home-');
+  const dataDir = join(home, '.obelisk');
+  const dbPath = join(dataDir, 'obelisk.sqlite');
+  const settingsPath = join(dataDir, 'settings.json');
+  mkdirSync(dataDir, { recursive: true });
+
+  writeFileSync(
+    settingsPath,
+    JSON.stringify({
+      sessionStorageMode: 'self-contained',
+    }),
+  );
+
+  const sessionFile = seedLocalClaudeSession(home, {
+    sessionId: 'live-server-ses',
+    replyText: 'Turn 1 from serve watcher',
+  });
+
+  // 1. Run `obelisk serve start` in isolated `home` so local watcher stamps `sessions.machine_id = serverMachineId`,
+  // wait until `session_count === 1`, then `obelisk serve stop`!
+  const isoEnv = { OBELISK_HOME: dataDir };
+  const started = await runCliAsync(
+    ['serve', 'start', '--host', '127.0.0.1', '--port', '0', '--machine-name', 'Workstation-Server'],
+    { home, env: isoEnv },
+  );
+  assert.equal(started.status, 0, started.stderr || started.stdout);
+  try {
+    const waitDeadline = Date.now() + 5000;
+    let indexedCount = 0;
+    while (Date.now() < waitDeadline) {
+      const st = await runCliAsync(['serve', 'status', '--json'], { home, env: isoEnv });
+      const parsed = JSON.parse(st.stdout);
+      indexedCount = Number(parsed.health?.session_count ?? 0);
+      if (indexedCount >= 1) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(indexedCount, 1, 'obelisk serve local watcher indexed live-server-ses');
+  } finally {
+    await runCliAsync(['serve', 'stop'], { home, env: isoEnv });
+  }
+
+  // 2. Append Turn 2 to the live local transcript, then run Core CLI `--query` (refreshQueryIndex -> buildIndex)
+  appendFileSync(
+    sessionFile,
+    [
+      JSON.stringify({
+        type: 'user',
+        uuid: 'live-server-ses-u2',
+        parentUuid: 'live-server-ses-a1',
+        sessionId: 'live-server-ses',
+        timestamp: '2026-07-01T10:01:00.000Z',
+        cwd: '/work/trace-proj',
+        message: { role: 'user', content: 'Prompt 2 for Core CLI takeover' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'live-server-ses-a2',
+        parentUuid: 'live-server-ses-u2',
+        sessionId: 'live-server-ses',
+        timestamp: '2026-07-01T10:01:02.000Z',
+        cwd: '/work/trace-proj',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Turn 2 indexed by Core CLI takeover' }],
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const qPath = join(home, 'q-c3.mjs');
+  writeFileSync(qPath, `return sessions().find(s => s.id === 'live-server-ses');`);
+  const cliRes = runCli(['--query', qPath], {
+    home,
+    env: { OBELISK_HOME: dataDir },
+  });
+  assert.equal(cliRes.status, 0, cliRes.stderr || cliRes.stdout);
+  assert.equal(JSON.parse(cliRes.stdout).message_count, 4, 'Core CLI must not freeze server-stamped local session');
+
+  // 3. Append Turn 3, then run Desktop `app/src/main/indexer.ts` incremental build AND manual force rebuild!
+  appendFileSync(
+    sessionFile,
+    [
+      JSON.stringify({
+        type: 'user',
+        uuid: 'live-server-ses-u3',
+        parentUuid: 'live-server-ses-a2',
+        sessionId: 'live-server-ses',
+        timestamp: '2026-07-01T10:02:00.000Z',
+        cwd: '/work/trace-proj',
+        message: { role: 'user', content: 'Prompt 3 for Desktop App takeover' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'live-server-ses-a3',
+        parentUuid: 'live-server-ses-u3',
+        sessionId: 'live-server-ses',
+        timestamp: '2026-07-01T10:02:02.000Z',
+        cwd: '/work/trace-proj',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Turn 3 indexed by Desktop App takeover' }],
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  buildAppIndex({
+    claudeDir: join(home, '.claude'),
+    dbPath,
+    sessionStorageMode: 'self-contained',
+    DatabaseImpl: TestDatabase,
+  });
+
+  const checkDb1 = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row1 = checkDb1.prepare('SELECT message_count FROM sessions WHERE id = ?').get('live-server-ses');
+    assert.equal(Number(row1.message_count), 6, 'Desktop incremental build must update server-stamped local session');
+  } finally {
+    checkDb1.close();
+  }
+
+  // Simulate Desktop manual force rebuild into temp DB preserving from `dbPath`!
+  const rebuiltTempDb = join(dataDir, 'obelisk.rebuild.sqlite');
+  buildAppIndex({
+    claudeDir: join(home, '.claude'),
+    dbPath: rebuiltTempDb,
+    preserveDbPath: dbPath,
+    force: true,
+    sessionStorageMode: 'self-contained',
+    DatabaseImpl: TestDatabase,
+  });
+  const checkDb2 = new DatabaseSync(rebuiltTempDb, { readOnly: true });
+  try {
+    const row2 = checkDb2.prepare('SELECT message_count FROM sessions WHERE id = ?').get('live-server-ses');
+    assert.equal(Number(row2.message_count), 6, 'Desktop force rebuild must not freeze server-stamped local session');
+  } finally {
+    checkDb2.close();
+  }
+});
+
+test('Critical #4: /v1/rpc/attune serializes through Writer Worker under writer.lock.sqlite so Desktop atomic DB swap loses zero memories and HTTP event loop stays responsive', async () => {
+  const srvDir = makeTempDir('obelisk-rev-c4-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  const token = srv.issuedToken;
+
+  try {
+    // Simulate Desktop `Obelisk.app` holding `writer.lock.sqlite` while building a replacement DB snapshot!
+    const lockPath = writerLockPathFor(srv.dbPath);
+    const externalLease = acquireWriterLease({
+      lockPath,
+      openDb: openWriterLeaseDb,
+      waitMs: 1000,
+    });
+    assert.ok(externalLease, 'Acquired simulated Desktop rebuild writer lease');
+
+    const replacementDbPath = join(srvDir, 'obelisk.desktop-rebuild.sqlite');
+    copyFileSync(srv.dbPath, replacementDbPath);
+
+    let attuneResolved = false;
+    const attunePromise = fetch(`${srv.baseUrl}/v1/rpc/attune`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': srv.serverMachine.machine_id,
+        'x-obelisk-machine-secret': srv.serverMachine.machine_secret,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        cwd: '/Users/alice/app',
+        script: `return remember({ path: 'mem.md', summary: 'Memory written during Desktop rebuild swap' });`,
+        client_files: { '/Users/alice/app/mem.md': '# Rebuild survivor\nSaved under writer lease!' },
+      }),
+    }).then(async (r) => {
+      attuneResolved = true;
+      return { status: r.status, body: await r.json() };
+    });
+
+    // Give attune request 80ms to reach the server and block waiting for `writer.lock.sqlite` in Writer Worker.
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(attuneResolved, false, 'Attune mutation must wait for writer.lock.sqlite instead of writing unlocked DB');
+
+    // Meanwhile, HTTP event loop must remain completely unblocked (`GET /v1/health` responds fast)!
+    const t0 = performance.now();
+    const healthDuringLock = await fetch(`${srv.baseUrl}/v1/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(healthDuringLock.status, 200);
+    assert.ok(performance.now() - t0 < 250, 'HTTP main thread must not block on Atomics.wait');
+
+    // Complete Desktop atomic `replaceDbWithTemp` swap and release `writer.lock.sqlite`!
+    rmSync(`${srv.dbPath}-wal`, { force: true });
+    rmSync(`${srv.dbPath}-shm`, { force: true });
+    renameSync(replacementDbPath, srv.dbPath);
+    externalLease.release();
+
+    const attuneOut = await attunePromise;
+    assert.equal(attuneOut.status, 200, JSON.stringify(attuneOut.body));
+
+    // Verify the committed memory actually lives in the NEW swapped `srv.dbPath`!
+    const verifyDb = new DatabaseSync(srv.dbPath, { readOnly: true });
+    try {
+      const memRow = verifyDb.prepare('SELECT id, summary FROM memories WHERE id = ?').get(attuneOut.body.result.id);
+      assert.ok(memRow, 'Memory committed after lease release must exist in the swapped DB');
+    } finally {
+      verifyDb.close();
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Critical #5 & #6: CAS rejects mismatched magic-byte codec headers and zip-bombs > 64 MiB, and collectClientAttuneFiles ignores unrelated path literals', async () => {
+  const srvDir = makeTempDir('obelisk-rev-c56-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  const token = srv.issuedToken;
+
+  try {
+    // 1. Critical #5c: Uploading valid deflate bytes while lying `X-Obelisk-Blob-Codec: zstd` must 400!
+    const deflateBytes = deflateSync(Buffer.from('{"id":"lt1_fake","items":[]}', 'utf8'));
+    const sha = createHash('sha256').update(deflateBytes).digest('hex');
+    const badCodecPut = await fetch(`${srv.baseUrl}/v1/blobs/${sha}`, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': srv.serverMachine.machine_id,
+        'x-obelisk-machine-secret': srv.serverMachine.machine_secret,
+        'x-obelisk-blob-codec': 'zstd',
+      },
+      body: deflateBytes,
+    });
+    assert.equal(badCodecPut.status, 400, 'Mismatched codec header vs magic bytes must be rejected');
+
+    // 2. Critical #5a: Zip-bomb CAS blob (> 64 MiB inflated from tiny compressed payload) is rejected without OOM!
+    const giantZeros = Buffer.alloc(68 * 1024 * 1024, 0x61); // 68 MiB > 64 MiB cap, compresses to ~68 KiB!
+    const compressedBomb = deflateSync(giantZeros);
+    const bombRecord = writeCasBlobFromBuffer({
+      blobsDir: join(srvDir, 'blobs'),
+      payload: compressedBomb,
+      codec: 'deflate',
+    });
+
+    const { buffer: bombPushBuf, encoding: bombPushEnc } = encodeSyncPushBody({
+      patches: [
+        {
+          session_id: 'ses-bomb',
+          mode: 'envelope',
+          harness: { name: 'claude' },
+          turns: [
+            {
+              cas_ref: {
+                turn_id: 'lt1_' + '0'.repeat(64),
+                sha256: bombRecord.sha256,
+                codec: 'deflate',
+                bytes: bombRecord.bytes,
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const bombPushRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': srv.serverMachine.machine_id,
+        'x-obelisk-machine-secret': srv.serverMachine.machine_secret,
+        'content-type': 'application/json',
+        'content-encoding': bombPushEnc,
+      },
+      body: Buffer.from(bombPushBuf),
+    });
+    assert.equal(bombPushRes.status, 200);
+    const bombBody = await bombPushRes.json();
+    assert.equal(bombBody.results[0].ok, false, 'Zip-bomb CAS turn > 64 MiB must fail closed without OOM');
+
+    // 3. Critical #6: `collectClientAttuneFiles` only bundles files actually passed to `remember({ path })`!
+    const clientCwd = makeTempDir('obelisk-rev-c6-cwd-');
+    writeFileSync(join(clientCwd, 'real-memory.md'), '# Real Memory\nKeep me.');
+    writeFileSync(join(clientCwd, 'secret-config.json'), '{"api_key":"DO_NOT_UPLOAD"}');
+    writeFileSync(join(clientCwd, 'huge-asset.bin'), Buffer.alloc(2 * 1024 * 1024, 0x78)); // 2 MiB > 1 MiB
+
+    const script = `
+      const summary = "Investigated ./huge-asset.bin and ./secret-config.json during audit";
+      return remember({ path: "./real-memory.md", summary });
+    `;
+    const bundled = await collectClientAttuneFiles(script, clientCwd);
+    const bundledKeys = Object.keys(bundled);
+    assert.ok(bundledKeys.some((k) => k.includes('real-memory.md')));
+    assert.equal(
+      bundledKeys.some((k) => k.includes('secret-config.json') || k.includes('huge-asset.bin')),
+      false,
+      `Unreferenced path literals in summary must never be read or uploaded: ${JSON.stringify(bundledKeys)}`,
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Important #1 & #4: /v1/rpc/trace-export releases readDb when client disconnects under backpressure, and QueryPool allows multi-step scripts exceeding single stepTimeoutMs', async () => {
+  const srvDir = makeTempDir('obelisk-rev-i14-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+    queryStepTimeoutMs: 600,
+    queryTimeoutSec: 5,
+  });
+  const token = srv.issuedToken;
+
+  try {
+    // Seed 20 sizeable sessions so trace-export exceeds socket write buffer and enters `drain` wait.
+    const bigText = 'STREAM_BACKPRESSURE_PAYLOAD_' + 'Z'.repeat(80_000);
+    const patches = Array.from({ length: 20 }, (_, i) => ({
+      session_id: `ses-stream-${i}`,
+      mode: 'envelope',
+      harness: { name: 'claude' },
+      turns: [makeTurn(`u-${i}`, 'Prompt', `a-${i}`, bigText, '2026-12-25T10:00:00.000Z')],
+    }));
+    const { buffer: pBuf, encoding: pEnc } = encodeSyncPushBody({ patches });
+    const pRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': srv.serverMachine.machine_id,
+        'x-obelisk-machine-secret': srv.serverMachine.machine_secret,
+        'content-type': 'application/json',
+        'content-encoding': pEnc,
+      },
+      body: Buffer.from(pBuf),
+    });
+    assert.equal(pRes.status, 200);
+
+    // Connect raw http.request, pause reading after first chunk so server hits `res.write() === false`, then destroy socket!
+    await new Promise((resolveDone, rejectDone) => {
+      const req = httpRequest(
+        `${srv.baseUrl}/v1/rpc/trace-export`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'x-obelisk-machine-id': srv.serverMachine.machine_id,
+            'x-obelisk-machine-secret': srv.serverMachine.machine_secret,
+            'content-type': 'application/json',
+          },
+        },
+        (res) => {
+          res.once('data', () => {
+            res.pause();
+            setTimeout(() => {
+              req.destroy();
+              resolveDone();
+            }, 60);
+          });
+        },
+      );
+      req.on('error', () => resolveDone());
+      req.on('timeout', () => rejectDone(new Error('timeout')));
+      req.end(JSON.stringify({ filter: { all: true } }));
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Important #4: Run a multi-step query whose cumulative synchronous work (~800ms across 4 steps)
+    // exceeds `queryStepTimeoutMs` (600ms) while each step stays < 600ms!
+    const multiStepScript = `
+      let count = 0;
+      for (let i = 0; i < 4; i++) {
+        const t0 = Date.now();
+        while (Date.now() - t0 < 200) {}
+        count += sessions({ limit: 5 }).length;
+      }
+      return count;
+    `;
+    const qRes = await fetch(`${srv.baseUrl}/v1/rpc/query`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': srv.serverMachine.machine_id,
+        'x-obelisk-machine-secret': srv.serverMachine.machine_secret,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ script: multiStepScript }),
+    });
+    assert.equal(qRes.status, 200, await qRes.clone().text());
+    assert.equal((await qRes.json()).result, 20);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Important #2 & #3: runRemoteSyncOnce discovers Claude siblings in O(1), prioritizes newest sessions in Fast Lane, and flushes parsed delete-session records', async () => {
+  const srvDir = makeTempDir('obelisk-rev-i23-srv-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  const token = srv.issuedToken;
+
+  try {
+    const clientHome = makeTempDir('obelisk-rev-i23-cli-');
+    const clientDataDir = join(clientHome, '.obelisk');
+    const target = {
+      source: 'file',
+      url: srv.baseUrl,
+      authMode: 'private',
+      token,
+      autostart: false,
+    };
+    const reg = await registerRemoteMachine({ target, dataDir: clientDataDir, machineName: 'Laptop-Fast' });
+
+    // Seed 6 old Claude sessions + 1 brand-new Claude session with newest mtime!
+    for (let i = 0; i < 6; i++) {
+      const f = seedLocalClaudeSession(clientHome, {
+        sessionId: `old-ses-${i}`,
+        replyText: `Old reply ${i}`,
+      });
+      const oldDate = new Date('2026-01-01T00:00:00.000Z');
+      utimesSync(f, oldDate, oldDate);
+    }
+    const newestFile = seedLocalClaudeSession(clientHome, {
+      sessionId: 'newest-live-ses',
+      replyText: 'Brand new live session first',
+    });
+    const newDate = new Date('2026-12-25T12:00:00.000Z');
+    utimesSync(newestFile, newDate, newDate);
+
+    // Wrap Claude provider to count `discover({ force: true })` calls AND record sync order!
+    const baseReg = createIsolatedRegistryForHome(clientHome);
+    const claude = baseReg.get('claude');
+    let forceDiscoverCalls = 0;
+    const syncedOrder = [];
+    const wrappedClaude = {
+      ...claude,
+      discover(ctx) {
+        if (ctx.force) forceDiscoverCalls++;
+        return claude.discover(ctx);
+      },
+      parse(unit, cursor) {
+        if (unit.sessionId) syncedOrder.push(unit.sessionId);
+        return claude.parse(unit, cursor);
+      },
+    };
+    const customRegistry = {
+      list: () => [wrappedClaude],
+      get: (id) => (id === 'claude' ? wrappedClaude : undefined),
+      catalog: () => baseReg.catalog(),
+    };
+
+    await runRemoteSyncOnce({
+      target,
+      dataDir: clientDataDir,
+      homeDir: clientHome,
+      providerRegistry: customRegistry,
+    });
+    assert.ok(
+      forceDiscoverCalls <= 1,
+      `Expected at most 1 force-discover call for 7 Claude sessions, got ${forceDiscoverCalls}`,
+    );
+    assert.equal(syncedOrder[0], 'newest-live-ses', 'Newest mtime session must sync first');
+
+    // Important #3: A provider emitting `{ kind: 'delete-session' }` during `parse()` deletes the remote session!
+    let emitDelete = true;
+    const deleteRecordRegistry = {
+      list: () => [
+        {
+          name: 'claude',
+          retired: false,
+          descriptor: { id: 'claude', name: 'Claude', defaultRoot: clientHome },
+          watchTargets: () => [],
+          discover: () =>
+            emitDelete
+              ? [{ key: 'del-parse-unit', sessionId: 'old-ses-0' }]
+              : [],
+          parse() {
+            let emitted = false;
+            return {
+              next() {
+                if (!emitted) {
+                  emitted = true;
+                  return {
+                    done: false,
+                    value: { kind: 'delete-session', sessionId: 'old-ses-0' },
+                  };
+                }
+                return { done: true, value: '2:1' };
+              },
+            };
+          },
+        },
+      ],
+    };
+
+    const delStats = await runRemoteSyncOnce({
+      target,
+      dataDir: clientDataDir,
+      homeDir: clientHome,
+      providerRegistry: deleteRecordRegistry,
+    });
+    emitDelete = false;
+    assert.equal(delStats.deletionsSent, 1, 'delete-session record emitted during parse() must be pushed');
+
+    const checkDeleted = await fetch(`${srv.baseUrl}/v1/rpc/search`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-obelisk-machine-id': reg.identity.machine_id,
+        'x-obelisk-machine-secret': reg.identity.machine_secret,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ text: 'Old reply 0' }),
+    });
+    assert.deepEqual(await checkDeleted.json(), []);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Important #5, #6 & #7: pure-Node polling fallback promotes hot files on all OSes, autostart honors XDG inside HOME & VBS hidden launcher, and serve handles EADDRINUSE + reversible flags', async () => {
+  // 1. Important #5: AdaptiveWatcher with missing @parcel/watcher enables hot-file polling even when hotPolling is omitted (Linux included)!
+  const watchDir = makeTempDir('obelisk-rev-i5-watch-');
+  const hotFile = join(watchDir, 'live.jsonl');
+  writeFileSync(hotFile, '{"line":1}\n');
+  const invalidations = [];
+  const watcher = createAdaptiveWatcher({
+    targets: [{ kind: 'tree', path: watchDir, filter: /\.jsonl$/ }],
+    pollIntervalMs: 40,
+    loadSubscribe: async () => {
+      const err = new Error("Cannot find package '@parcel/watcher'");
+      err.code = 'ERR_MODULE_NOT_FOUND';
+      throw err;
+    },
+    onInvalidate: (inv) => invalidations.push(inv),
+    logger: { warn: () => {} },
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 30));
+    watcher.promote([hotFile]);
+    await new Promise((r) => setTimeout(r, 70));
+    appendFileSync(hotFile, '{"line":2}\n');
+    const deadline = Date.now() + 1000;
+    while (Date.now() < deadline && invalidations.length === 0) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(invalidations.length >= 1, 'Promoted hot file must be polled when @parcel/watcher is absent');
+  } finally {
+    await watcher.close();
+  }
+
+  // Also check `createRemoteSyncWatchRunner` syncs a newly created transcript via fallback reconcile!
+  const srvDir = makeTempDir('obelisk-rev-i57-srv-');
+  const srvHome = makeTempDir('obelisk-rev-i57-srvhome-');
+  const srvEnv = {
+    HOME: srvHome,
+    USERPROFILE: srvHome,
+    OBELISK_HOME: srvDir,
+  };
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  try {
+    const cliHome = makeTempDir('obelisk-rev-i57-clihome-');
+    const cliDataDir = join(cliHome, '.obelisk');
+    const target = {
+      source: 'file',
+      url: srv.baseUrl,
+      authMode: 'private',
+      token: srv.issuedToken,
+      autostart: false,
+    };
+    await registerRemoteMachine({ target, dataDir: cliDataDir });
+    const syncRunner = createRemoteSyncWatchRunner({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: createIsolatedRegistryForHome(cliHome),
+      reconcileMs: 80,
+    });
+    syncRunner.start({ buildOnStart: true });
+    try {
+      seedLocalClaudeSession(cliHome, {
+        sessionId: 'polled-new-ses',
+        replyText: 'Polled without native watcher',
+      });
+      const pollDeadline = Date.now() + 2000;
+      let found = false;
+      while (Date.now() < pollDeadline) {
+        const res = await fetch(`${srv.baseUrl}/v1/rpc/search`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${srv.issuedToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ text: 'Polled without native watcher' }),
+        });
+        const hits = await res.json();
+        if (Array.isArray(hits) && hits.length === 1) {
+          found = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      assert.equal(found, true, 'Remote sync runner must discover newly created sessions via reconcile');
+    } finally {
+      await syncRunner.stop();
+    }
+
+    // 2. Important #7a: Running foreground `obelisk serve --port <srv.port>` against already-running same-dataDir server exits 0 with onboarding command!
+    const dupServe = await runCliAsync(['serve', '--host', '127.0.0.1', '--port', String(srv.port)], {
+      home: srvHome,
+      env: srvEnv,
+    });
+    assert.equal(dupServe.status, 0, dupServe.stderr || dupServe.stdout);
+    assert.match(dupServe.stdout, /already running/i);
+    assert.match(dupServe.stdout, /obelisk remote set/);
+  } finally {
+    await srv.close();
+  }
+
+  // 3. Important #7b: `--no-local-watch` & `--disable-remote-query` can be reversed via `--local-watch` & `--enable-remote-query`!
+  const toggleHome = makeTempDir('obelisk-rev-i7-toggle-');
+  const toggleDataDir = join(toggleHome, '.obelisk');
+  const toggleEnv = {
+    HOME: toggleHome,
+    USERPROFILE: toggleHome,
+    OBELISK_HOME: toggleDataDir,
+  };
+  try {
+    const s1 = await runCliAsync(
+      ['serve', 'start', '--host', '127.0.0.1', '--port', '0', '--no-local-watch', '--disable-remote-query'],
+      { home: toggleHome, env: toggleEnv },
+    );
+    assert.equal(s1.status, 0, s1.stderr || s1.stdout);
+    assert.equal(readServerAuthConfig(toggleDataDir)?.local_watch, false);
+    assert.equal(readServerAuthConfig(toggleDataDir)?.disable_remote_query, true);
+
+    const s2 = await runCliAsync(
+      ['serve', 'start', '--host', '127.0.0.1', '--port', '0', '--local-watch', '--enable-remote-query'],
+      { home: toggleHome, env: toggleEnv },
+    );
+    assert.equal(s2.status, 0, s2.stderr || s2.stdout);
+    assert.equal(readServerAuthConfig(toggleDataDir)?.local_watch, true);
+    assert.equal(readServerAuthConfig(toggleDataDir)?.disable_remote_query, false);
+  } finally {
+    await runCliAsync(['serve', 'stop'], { home: toggleHome, env: toggleEnv });
+  }
+
+  // 4. Important #6: Standard XDG_CONFIG_HOME inside real account HOME is NOT treated as isolated,
+  // whereas an explicit custom dataDir outside account HOME IS treated as isolated; Windows VBS launcher stays < 261 chars!
+  const realHome = userInfo().homedir;
+  assert.equal(
+    isIsolatedOrCustomEnvironment(
+      {
+        HOME: realHome,
+        USERPROFILE: realHome,
+        XDG_CONFIG_HOME: join(realHome, '.config'),
+        XDG_DATA_HOME: join(realHome, '.local', 'share'),
+      },
+      join(realHome, '.obelisk'),
+    ),
+    false,
+    'Standard XDG dirs inside real user HOME must allow OS autostart',
+  );
+  assert.equal(
+    isIsolatedOrCustomEnvironment(
+      { HOME: realHome, USERPROFILE: realHome },
+      '/tmp/isolated-custom-datadir',
+    ),
+    true,
+    'Custom dataDir outside real user default dataDir must isolate from host OS services',
+  );
+
+  const winVbs = buildWindowsSchtasksCommand({
+    kind: 'sync',
+    nodePath: 'C:\\Users\\verylongusername\\AppData\\Local\\fnm_multishells\\123456_7890\\node.exe',
+    cliEntryPath:
+      'C:\\Users\\verylongusername\\AppData\\Local\\pnpm\\global\\5\\.pnpm\\@obelisk-apps+cli@0.5.0\\node_modules\\@obelisk-apps\\cli\\dist\\cli\\src\\obelisk.js',
+    vbsLauncherPath: 'C:\\Users\\verylongusername\\.obelisk\\autostart-sync.vbs',
+  });
+  const trArg = winVbs.createArgs[winVbs.createArgs.indexOf('/TR') + 1];
+  assert.ok(trArg.length < 261, `Expected Windows schtasks /TR < 261 chars, got ${trArg.length}: ${trArg}`);
+  assert.match(trArg, /wscript\.exe/i);
+  assert.match(winVbs.vbsContent ?? '', /__daemon-sync/);
+  assert.match(winVbs.vbsContent ?? '', /,\s*0,\s*False/);
+
+  // 5. Important #5 (tarball): Offline `npm pack` + `npm install --global --omit=optional` runs compiled
+  // `serve-writer-worker.js` and `query-worker.js` end-to-end without `@parcel/watcher` installed!
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const packRoot = makeTempDir('obelisk-rev-i5-pack-');
+  const packDir = join(packRoot, 'pack');
+  const prefix = join(packRoot, 'prefix');
+  const npmCache = join(packRoot, 'cache');
+  mkdirSync(packDir, { recursive: true });
+  const npmEnv = { ...process.env, npm_config_cache: npmCache };
+  const packed = JSON.parse(
+    execFileSync(
+      npmCmd,
+      ['pack', '--workspace', '@obelisk-apps/cli', '--pack-destination', packDir, '--json', '--ignore-scripts'],
+      { cwd: repoRoot, env: npmEnv, encoding: 'utf8', shell: process.platform === 'win32' },
+    ),
+  );
+  const tarball = join(packDir, packed[0].filename);
+  execFileSync(
+    npmCmd,
+    ['install', '--global', '--prefix', prefix, tarball, '--ignore-scripts', '--omit=optional'],
+    { cwd: repoRoot, env: npmEnv, encoding: 'utf8', shell: process.platform === 'win32', stdio: 'pipe' },
+  );
+  const installedBin =
+    process.platform === 'win32' ? join(prefix, 'obelisk.cmd') : join(prefix, 'bin', 'obelisk');
+  const pSrvHome = join(packRoot, 'srv-home');
+  const pCliHome = join(packRoot, 'cli-home');
+  mkdirSync(pSrvHome, { recursive: true });
+  mkdirSync(pCliHome, { recursive: true });
+  seedLocalClaudeSession(pCliHome, {
+    sessionId: 'packed-omit-opt-ses',
+    replyText: 'Compiled tarball worker reply without parcel watcher',
+  });
+  const pSrvEnv = cliEnv({ home: pSrvHome, env: { OBELISK_HOME: join(pSrvHome, '.obelisk') } });
+  const pCliEnv = cliEnv({ home: pCliHome, env: { OBELISK_HOME: join(pCliHome, '.obelisk') } });
+  try {
+    const srvStartOut = execFileSync(
+      installedBin,
+      ['serve', 'start', '--host', '127.0.0.1', '--port', '0', '--no-local-watch'],
+      { cwd: packRoot, env: pSrvEnv, encoding: 'utf8', shell: process.platform === 'win32' },
+    );
+    const m = /obelisk remote set (http:\/\/127\.0\.0\.1:\d+) --token (obk_[A-Za-z0-9_-]+)/.exec(srvStartOut);
+    assert.ok(m, `Packed CLI serve start failed:\n${srvStartOut}`);
+    execFileSync(installedBin, ['remote', 'set', m[1], '--token', m[2]], {
+      cwd: packRoot,
+      env: pCliEnv,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+    const qFile = join(pCliHome, 'packed-q.mjs');
+    writeFileSync(qFile, "return search('Compiled tarball worker reply').length;");
+    const qOut = execFileSync(installedBin, ['--query', qFile], {
+      cwd: packRoot,
+      env: pCliEnv,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+    assert.equal(JSON.parse(qOut), 1, 'Installed --omit=optional tarball must sync & run compiled query-worker.js');
+  } finally {
+    try {
+      execFileSync(installedBin, ['remote', 'clear'], {
+        cwd: packRoot,
+        env: pCliEnv,
+        stdio: 'ignore',
+        shell: process.platform === 'win32',
+      });
+    } catch {
+      // Ignore cleanup error.
+    }
+    try {
+      execFileSync(installedBin, ['serve', 'stop'], {
+        cwd: packRoot,
+        env: pSrvEnv,
+        stdio: 'ignore',
+        shell: process.platform === 'win32',
+      });
+    } catch {
+      // Ignore cleanup error.
+    }
+  }
+});

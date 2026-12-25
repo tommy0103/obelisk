@@ -78,14 +78,35 @@ function casBlobPathFor(blobsDir: string, sha256: string, codec: UsfCompressionC
 function detectCodecFromMagic(firstBytes: Uint8Array): UsfCompressionCodec {
   if (
     firstBytes.length >= 4
-    && firstBytes[0] === 0x28
-    && firstBytes[1] === 0xb5
-    && firstBytes[2] === 0x2f
-    && firstBytes[3] === 0xfd
+    && ((firstBytes[0] === 0x28
+      && firstBytes[1] === 0xb5
+      && firstBytes[2] === 0x2f
+      && firstBytes[3] === 0xfd)
+      || ((firstBytes[0]! & 0xf0) === 0x50
+        && firstBytes[1] === 0x2a
+        && firstBytes[2] === 0x4d
+        && firstBytes[3] === 0x18))
   ) {
     return 'zstd';
   }
   return 'deflate';
+}
+
+function validateDeclaredCasCodec(
+  explicitCodec: UsfCompressionCodec | undefined,
+  headBytes: Uint8Array,
+  totalBytes: number,
+): UsfCompressionCodec {
+  if (totalBytes < 2) {
+    throw new Error('CAS blob payload is empty or truncated');
+  }
+  const magicCodec = detectCodecFromMagic(headBytes);
+  if (explicitCodec !== undefined && explicitCodec !== magicCodec) {
+    throw new Error(
+      `CAS blob codec mismatch: declared "${explicitCodec}" does not match payload magic "${magicCodec}"`,
+    );
+  }
+  return magicCodec;
 }
 
 export function hasCasBlob(blobsDir: string, sha256: string): CasBlobRecord | null {
@@ -181,7 +202,11 @@ export async function writeCasBlobFromStream({
       );
     }
 
-    const resolvedCodec = explicitCodec ?? detectCodecFromMagic(headSample.subarray(0, headFilled));
+    const resolvedCodec = validateDeclaredCasCodec(
+      explicitCodec,
+      headSample.subarray(0, headFilled),
+      totalBytes,
+    );
     const finalPath = casBlobPathFor(absDir, expectedSha256, resolvedCodec);
     renameSync(stagingPath, finalPath);
     return {
@@ -216,6 +241,11 @@ export function writeCasBlobFromBuffer({
   readonly payload: Uint8Array;
   readonly codec: UsfCompressionCodec;
 }): CasBlobRecord {
+  const validatedCodec = validateDeclaredCasCodec(
+    codec,
+    payload.subarray(0, Math.min(4, payload.byteLength)),
+    payload.byteLength,
+  );
   const sha256 = createHash('sha256').update(payload).digest('hex');
   const existing = hasCasBlob(blobsDir, sha256);
   if (existing !== null) return existing;
@@ -227,11 +257,11 @@ export function writeCasBlobFromBuffer({
     stagingDir,
     `${process.pid}-${Date.now()}-${randomBytes(8).toString('hex')}.tmp`,
   );
-  const finalPath = casBlobPathFor(absDir, sha256, codec);
+  const finalPath = casBlobPathFor(absDir, sha256, validatedCodec);
   try {
     writeFileSync(stagingPath, payload, { mode: 0o600 });
     renameSync(stagingPath, finalPath);
-    return { sha256, codec, bytes: payload.byteLength, path: finalPath };
+    return { sha256, codec: validatedCodec, bytes: payload.byteLength, path: finalPath };
   } catch (err) {
     try {
       rmSync(stagingPath, { force: true });

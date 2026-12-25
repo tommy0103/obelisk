@@ -36,7 +36,7 @@ import {
   resolveSessionStorageMode,
 } from './provider-settings.ts';
 import type { SessionStorageMode } from './persist-usf.ts';
-import type { LocalMachineStamp } from './machine-identity.ts';
+import { readExistingMachineStamp, type LocalMachineStamp } from './machine-identity.ts';
 import { coreSchemaNeedsMigration } from './schema-migrations.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
@@ -363,12 +363,13 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           throw indexAccessFailure(error);
         }
       }
+      const effectiveLocalMachine = localMachine ?? readExistingMachineStamp(dirname(DB_PATH));
       const providerPlan = createProviderIndexPlan(db, registry, {
         force,
         ...(changedPaths ? { changedPaths } : {}),
         readMode,
         sessionStorageMode: effectiveStorageMode,
-        ...(localMachine ? { localMachine } : {}),
+        ...(effectiveLocalMachine ? { localMachine: effectiveLocalMachine } : {}),
       });
       const incompleteProviders = [...providerPlan.incompleteProviders].sort();
       const inventoryIssues = [...providerPlan.inventoryIssues];

@@ -8,7 +8,8 @@
 //   - Preserves remote history on local `.jsonl` tombstone cleanup (ADR-0019 §3)
 
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -204,6 +205,55 @@ function parseCursorMtime(cursor: Cursor): number {
   return Number.isFinite(first) ? first : 0;
 }
 
+function estimateUnitMtimeMs(unit: IndexUnit): number {
+  const metaCursor = (unit.meta as { currentCursor?: unknown } | undefined)?.currentCursor;
+  if (typeof metaCursor === 'string') {
+    const parsed = parseCursorMtime(metaCursor);
+    if (parsed > 0) return parsed;
+  }
+  try {
+    return statSync(unit.key).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+let cachedHasNativeParcelWatcher: boolean | undefined;
+function hasNativeParcelWatcher(): boolean {
+  if (cachedHasNativeParcelWatcher !== undefined) return cachedHasNativeParcelWatcher;
+  try {
+    const req = createRequire(import.meta.url);
+    req.resolve('@parcel/watcher');
+    cachedHasNativeParcelWatcher = true;
+  } catch {
+    cachedHasNativeParcelWatcher = false;
+  }
+  return cachedHasNativeParcelWatcher;
+}
+
+function readRecentSyncedWatchHints(dataDir: string, limit = 32): string[] {
+  const syncDbPath = join(dataDir, 'sync-state.sqlite');
+  if (!existsSync(syncDbPath)) return [];
+  try {
+    const db = new DatabaseSync(syncDbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout=250');
+      const rows = db
+        .prepare(
+          "SELECT jsonl_path FROM synced_sessions WHERE jsonl_path IS NOT NULL AND jsonl_path != '' ORDER BY updated_at DESC LIMIT ?",
+        )
+        .all(limit);
+      return rows
+        .map((r) => (typeof r.jsonl_path === 'string' ? r.jsonl_path : ''))
+        .filter((p) => p.length > 0 && existsSync(p));
+    } finally {
+      db.close();
+    }
+  } catch {
+    return [];
+  }
+}
+
 interface PreparedTurnWireItem {
   readonly turnId: string;
   readonly wireInput: SyncTurnInput;
@@ -338,7 +388,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       readonly provider: ProviderAdapter;
       readonly sessionId: string;
       readonly units: IndexUnit[];
-      readonly newestHint: number;
+      newestMtime: number;
     }
 
     const workBySession = new Map<string, DiscoveredSessionWork>();
@@ -402,47 +452,71 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
           continue;
         }
 
+        const unitMtime = estimateUnitMtimeMs(unit);
         const mapKey = `${provider.name}\0${unit.sessionId}`;
         const existing = workBySession.get(mapKey);
         if (existing) {
           existing.units.push(unit);
+          if (unitMtime > existing.newestMtime) existing.newestMtime = unitMtime;
         } else {
           workBySession.set(mapKey, {
             provider,
             sessionId: unit.sessionId,
             units: [unit],
-            newestHint: workBySession.size,
+            newestMtime: unitMtime,
           });
         }
       }
     }
 
-    // For Claude multi-file sessions (main + subagents + workflows), include all sibling units of the modified session.
-    for (const work of workBySession.values()) {
-      if (work.provider.name !== 'claude') continue;
-      try {
-        const allClaudeUnits = work.provider.discover({
-          force: true,
-          readMode: 'normal',
-          snapshotRequired: false,
-          lastCursor: () => null,
-          previousCursor: (k) => readStoredCursor(k),
-          indexedSessions: () => [],
-        });
-        const existingKeys = new Set(work.units.map((u) => u.key));
-        for (const candidate of allClaudeUnits) {
-          if (candidate.sessionId === work.sessionId && !existingKeys.has(candidate.key)) {
-            work.units.push(candidate);
-            existingKeys.add(candidate.key);
-          }
+    // For Claude multi-file sessions (main + subagents + workflows), discover sibling units
+    // AT MOST ONCE per sync pass (and skip completely when `full === true`, which already scanned all units).
+    if (!full && Date.now() < deadline) {
+      let claudeProvider: ProviderAdapter | undefined;
+      for (const work of workBySession.values()) {
+        if (work.provider.name === 'claude') {
+          claudeProvider = work.provider;
+          break;
         }
-      } catch {
-        // Proceed with discovered units.
+      }
+      if (claudeProvider) {
+        try {
+          const allClaudeUnits = claudeProvider.discover({
+            force: true,
+            readMode: 'normal',
+            snapshotRequired: false,
+            lastCursor: () => null,
+            previousCursor: (k) => readStoredCursor(k),
+            indexedSessions: () => [],
+          });
+          const siblingsBySession = new Map<string, IndexUnit[]>();
+          for (const candidate of allClaudeUnits) {
+            if (!candidate.sessionId) continue;
+            const list = siblingsBySession.get(candidate.sessionId);
+            if (list) list.push(candidate);
+            else siblingsBySession.set(candidate.sessionId, [candidate]);
+          }
+          for (const work of workBySession.values()) {
+            if (work.provider.name !== 'claude') continue;
+            const siblings = siblingsBySession.get(work.sessionId);
+            if (!siblings) continue;
+            const existingKeys = new Set(work.units.map((u) => u.key));
+            for (const candidate of siblings) {
+              if (!existingKeys.has(candidate.key)) {
+                work.units.push(candidate);
+                existingKeys.add(candidate.key);
+              }
+            }
+          }
+        } catch {
+          // Proceed with discovered units.
+        }
       }
     }
 
-    if (explicitDeletions.size > 0) {
-      const delIds = [...explicitDeletions];
+    const flushPendingDeletions = async (idsToDelete: ReadonlySet<string>): Promise<void> => {
+      if (idsToDelete.size === 0) return;
+      const delIds = [...idsToDelete];
       const delRes = await remotePushSync({
         target: options.target,
         dataDir,
@@ -454,9 +528,13 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       for (const delId of delIds) {
         deleteSyncedSessionStmt.run(delId);
       }
-    }
+    };
 
-    const workItems = [...workBySession.values()];
+    await flushPendingDeletions(explicitDeletions);
+    explicitDeletions.clear();
+
+    // Sort newest mtime first so `fast-only` pre-query flushes sync active live sessions first!
+    const workItems = [...workBySession.values()].sort((a, b) => b.newestMtime - a.newestMtime);
 
     for (const work of workItems) {
       if (Date.now() >= deadline) {
@@ -466,6 +544,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
 
       const allRecords: TranscriptRecord[] = [];
       const unitCursors = new Map<string, Cursor>();
+      const parsedDeletions = new Set<string>();
       let skipWork = false;
 
       for (const unit of work.units) {
@@ -473,9 +552,9 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
           const { records, cursor } = drainUnitRecordsFull(work.provider, unit);
           unitCursors.set(unit.key, cursor);
           for (const rec of records) {
-            if (rec.kind === 'delete-session' && rec.sessionId !== work.sessionId) {
-              explicitDeletions.add(rec.sessionId);
-            } else if (rec.kind !== 'delete-session') {
+            if (rec.kind === 'delete-session') {
+              parsedDeletions.add(rec.sessionId);
+            } else {
               allRecords.push(rec);
             }
           }
@@ -485,6 +564,24 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         }
       }
       if (skipWork) continue;
+
+      if (parsedDeletions.size > 0) {
+        await flushPendingDeletions(parsedDeletions);
+        if (parsedDeletions.has(work.sessionId) && allRecords.length === 0) {
+          const now = Date.now();
+          for (const [uKey, uCur] of unitCursors) {
+            upsertCursorStmt.run(
+              uKey,
+              work.provider.name,
+              work.sessionId,
+              uCur,
+              parseCursorMtime(uCur),
+              now,
+            );
+          }
+          continue;
+        }
+      }
 
       const assembled = assembleUsf(allRecords);
       const hit =
@@ -650,8 +747,6 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
 
           // Checkpoint progressive prefix immediately so interrupted Bulk Lane backfills resume cleanly!
           const prefixTurnIds = nextTurnIds.slice(0, activePrefixLen);
-          const tailTurn = turns[Math.max(0, activePrefixLen - 1)];
-          const hotBlob = tailTurn ? encodeUsfTurnPayload(tailTurn, codec) : null;
           upsertSyncedSessionStmt.run(
             work.sessionId,
             work.provider.name,
@@ -659,8 +754,8 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
             sourceRef,
             activeHead,
             JSON.stringify(prefixTurnIds),
-            hotBlob,
-            hotBlob ? codec : null,
+            null,
+            null,
             Date.now(),
           );
           continue;
@@ -714,8 +809,6 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
             turnsReused += healed.turns_reused;
             activeHead = healed.head_id;
             activePrefixLen = nextTurnIds.length;
-            const tailTurn = turns[turns.length - 1];
-            const hotBlob = tailTurn ? encodeUsfTurnPayload(tailTurn, codec) : null;
             upsertSyncedSessionStmt.run(
               work.sessionId,
               work.provider.name,
@@ -723,8 +816,8 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
               sourceRef,
               activeHead,
               JSON.stringify(nextTurnIds),
-              hotBlob,
-              hotBlob ? codec : null,
+              null,
+              null,
               Date.now(),
             );
             break;
@@ -793,24 +886,31 @@ export function createRemoteSyncWatchRunner({
   dataDir = resolveObeliskPaths().dataDir,
   settingsPath = join(dataDir, 'settings.json'),
   homeDir = homedir(),
+  providerRegistry,
+  reconcileMs,
   onError,
 }: {
   readonly target: ResolvedRemoteTarget;
   readonly dataDir?: string;
   readonly settingsPath?: string;
   readonly homeDir?: string;
+  readonly providerRegistry?: ProviderRegistry;
+  readonly reconcileMs?: number;
   readonly onError?: (err: unknown) => void;
 }): WatchRunner {
   const settingsRead = readPersistedProviderSettings(settingsPath);
-  const { roots, registry } = createConfiguredBuiltinProviderRuntime(
-    settingsRead.ok ? settingsRead.settings : {},
-    {
-      homeDir,
-      openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
-      openHermesStore: openHermesStoreWithNodeSqlite,
-      openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
-    },
-  );
+  const runtime = providerRegistry
+    ? { roots: {} as Record<string, string | undefined>, registry: providerRegistry }
+    : createConfiguredBuiltinProviderRuntime(
+        settingsRead.ok ? settingsRead.settings : {},
+        {
+          homeDir,
+          openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+          openHermesStore: openHermesStoreWithNodeSqlite,
+          openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+        },
+      );
+  const { roots, registry } = runtime;
   const watchTargets = registry
     .list()
     .filter((provider) => !provider.retired)
@@ -819,8 +919,12 @@ export function createRemoteSyncWatchRunner({
       return root ? provider.watchTargets(root) : [];
     });
 
+  const effectiveReconcileMs =
+    reconcileMs ?? (hasNativeParcelWatcher() ? undefined : 5_000);
+
   return createWatchRunner({
     watchTargets,
+    ...(effectiveReconcileMs !== undefined ? { reconcileMs: effectiveReconcileMs } : {}),
     runBatch: async ({ changedPaths }) => {
       try {
         await runRemoteSyncOnce({
@@ -831,7 +935,10 @@ export function createRemoteSyncWatchRunner({
           providerRegistry: registry,
           ...(changedPaths ? { changedPaths } : {}),
         });
-        return { complete: true };
+        return {
+          complete: true,
+          watchHints: readRecentSyncedWatchHints(dataDir),
+        };
       } catch (err) {
         onError?.(err);
         return { deferred: true };
