@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, posix, relative, resolve, win32 } from 'node:path';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 import {
   TRANSCRIPT_FILE_FILTER, trunc, truncJson, readLines, readLinesIter, tryRealpath, extractHarnessKind,
@@ -2357,7 +2358,47 @@ function usableSourceIdentity(stat: CodexStats): boolean {
     && /^\d+$/.test(stat.inoExact) && BigInt(stat.inoExact) > 0n;
 }
 
+const CODEX_BLOOM_ZLIB_PREFIX = 'z:';
+const EMPTY_BLOOM = Buffer.alloc(CODEX_DEDUP_BLOOM_BYTES);
+const CODEX_DEDUP_BLOOM_RAW_B64_LEN = EMPTY_BLOOM.toString('base64url').length;
+const EMPTY_BLOOM_ENCODED = `${CODEX_BLOOM_ZLIB_PREFIX}${deflateSync(EMPTY_BLOOM).toString('base64url')}`;
+
+function encodeBloom(filter: Buffer): string {
+  if (filter.equals(EMPTY_BLOOM)) return EMPTY_BLOOM_ENCODED;
+  const compressed = deflateSync(filter);
+  const compressedValue = `${CODEX_BLOOM_ZLIB_PREFIX}${compressed.toString('base64url')}`;
+  return compressedValue.length < CODEX_DEDUP_BLOOM_RAW_B64_LEN
+    ? compressedValue
+    : filter.toString('base64url');
+}
+
 function decodeBloom(value: unknown): Buffer | null {
+  if (value === EMPTY_BLOOM_ENCODED) return emptyBloom();
+  if (typeof value === 'string' && value.startsWith(CODEX_BLOOM_ZLIB_PREFIX)) {
+    // Reject compressed payloads that are not strictly smaller than raw
+    // base64url before decoding/inflating (blocks empty-stored-block bombs).
+    if (value.length >= CODEX_DEDUP_BLOOM_RAW_B64_LEN) return null;
+    const compressed = decodeStrictBase64Url(value.slice(CODEX_BLOOM_ZLIB_PREFIX.length));
+    if (compressed === null) return null;
+    try {
+      const inflated: unknown = inflateSync(compressed, {
+        maxOutputLength: CODEX_DEDUP_BLOOM_BYTES,
+        info: true,
+      });
+      if (
+        !isRecord(inflated)
+        || !Buffer.isBuffer(inflated.buffer)
+        || !isRecord(inflated.engine)
+        || typeof inflated.engine.bytesWritten !== 'number'
+      ) {
+        return null;
+      }
+      if (inflated.engine.bytesWritten !== compressed.length) return null;
+      return inflated.buffer.length === CODEX_DEDUP_BLOOM_BYTES ? inflated.buffer : null;
+    } catch {
+      return null;
+    }
+  }
   const filter = decodeStrictBase64Url(value);
   return filter !== null && filter.length === CODEX_DEDUP_BLOOM_BYTES ? filter : null;
 }
@@ -4140,8 +4181,8 @@ export function* parse(
         indexedTitle: indexedMeta?.indexedTitle,
         indexedUpdatedAt: indexedMeta?.indexedUpdatedAt ?? undefined,
         chunkHashes: checkpointFingerprint.chunkHashes,
-        eventMessageBloom: eventMessageBloom.toString('base64url'),
-        responseMessageBloom: responseMessageBloom.toString('base64url'),
+        eventMessageBloom: encodeBloom(eventMessageBloom),
+        responseMessageBloom: encodeBloom(responseMessageBloom),
         openCallMessageUuids: Object.fromEntries(openCallMessageUuids),
         terminated,
         currentCwd,
