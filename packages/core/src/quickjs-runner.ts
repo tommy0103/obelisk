@@ -20,8 +20,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type {
   QuickJSContext,
   QuickJSHandle,
+  QuickJSSyncVariant,
   QuickJSWASMModule,
-  QuickJSVariant,
 } from 'quickjs-emscripten-core';
 
 import { QUERY_CONTRACT } from './query-contract.ts';
@@ -36,12 +36,36 @@ const QUICKJS_RUNTIME_MEMORY_LIMIT_BYTES = 28 * 1024 * 1024;
 /** 512 KiB C/JS evaluation stack ceiling. */
 const QUICKJS_MAX_STACK_SIZE_BYTES = 512 * 1024;
 
+// `@obelisk/core` compiles with `lib: ["ES2023"]` (intentionally omitting DOM types);
+// declare the narrow standard WebAssembly runtime surface used on Node >= 22.13.
+interface WasmCompiledModule {
+  readonly __brand?: 'WebAssembly.Module';
+}
+interface WasmLinearMemory {
+  readonly buffer: ArrayBuffer;
+}
+interface WasmRuntimeInstance {
+  readonly exports: Record<string, unknown>;
+}
+const HostWebAssembly = (
+  globalThis as unknown as {
+    WebAssembly: {
+      Module: new (bytes: ArrayBufferView | ArrayBuffer) => WasmCompiledModule;
+      Memory: new (descriptor: { initial: number; maximum?: number }) => WasmLinearMemory;
+      Instance: new (
+        mod: WasmCompiledModule,
+        imports?: Record<string, Record<string, unknown>>,
+      ) => WasmRuntimeInstance;
+    };
+  }
+).WebAssembly;
+
 interface LoadedQuickJsEngine {
-  readonly compiledModule: WebAssembly.Module;
-  readonly baseVariant: QuickJSVariant;
+  readonly compiledModule: WasmCompiledModule;
+  readonly baseVariant: QuickJSSyncVariant;
   readonly quickJsRawLoader: (moduleArg?: Record<string, unknown>) => Promise<unknown>;
   readonly newQuickJSWASMModuleFromVariant: (
-    variant: QuickJSVariant,
+    variant: QuickJSSyncVariant,
   ) => Promise<QuickJSWASMModule>;
 }
 
@@ -72,7 +96,7 @@ function resolveBundledQuickJsDir(): string | null {
 
 async function loadQuickJsEngine(): Promise<LoadedQuickJsEngine> {
   if (cachedEnginePromise !== null) return cachedEnginePromise;
-  cachedEnginePromise = (async () => {
+  const loading: Promise<LoadedQuickJsEngine> = (async () => {
     const bundledDir = resolveBundledQuickJsDir();
     if (bundledDir !== null) {
       const coreUrl = pathToFileURL(
@@ -93,15 +117,15 @@ async function loadQuickJsEngine(): Promise<LoadedQuickJsEngine> {
       const [coreMod, variantMod, emscriptenMod] = await Promise.all([
         import(coreUrl) as Promise<{
           newQuickJSWASMModuleFromVariant: (
-            variant: QuickJSVariant,
+            variant: QuickJSSyncVariant,
           ) => Promise<QuickJSWASMModule>;
         }>,
-        import(variantUrl) as Promise<{ default: QuickJSVariant }>,
+        import(variantUrl) as Promise<{ default: QuickJSSyncVariant }>,
         import(emscriptenUrl) as Promise<{
           default: (moduleArg?: Record<string, unknown>) => Promise<unknown>;
         }>,
       ]);
-      const compiledModule = new WebAssembly.Module(readFileSync(wasmPath));
+      const compiledModule = new HostWebAssembly.Module(readFileSync(wasmPath));
       return {
         compiledModule,
         baseVariant: variantMod.default,
@@ -118,51 +142,62 @@ async function loadQuickJsEngine(): Promise<LoadedQuickJsEngine> {
       import('@jitl/quickjs-ng-wasmfile-release-sync'),
       import('@jitl/quickjs-ng-wasmfile-release-sync/emscripten-module'),
     ]);
-    const compiledModule = new WebAssembly.Module(readFileSync(wasmPath));
+    const unwrappedVariant = (
+      (variantMod as unknown as { default?: { default?: QuickJSSyncVariant } | QuickJSSyncVariant })
+        .default && 'importFFI' in ((variantMod as unknown as { default: object }).default)
+        ? (variantMod as unknown as { default: QuickJSSyncVariant }).default
+        : ((variantMod as unknown as { default: { default: QuickJSSyncVariant } }).default.default)
+    );
+    const unwrappedEmscripten = (
+      typeof (emscriptenMod as unknown as { default?: unknown }).default === 'function'
+        ? (emscriptenMod as unknown as { default: (m?: Record<string, unknown>) => Promise<unknown> }).default
+        : (emscriptenMod as unknown as { default: { default: (m?: Record<string, unknown>) => Promise<unknown> } }).default.default
+    );
+    const compiledModule = new HostWebAssembly.Module(readFileSync(wasmPath));
     return {
       compiledModule,
-      baseVariant: variantMod.default,
-      quickJsRawLoader: emscriptenMod.default as unknown as (
-        moduleArg?: Record<string, unknown>,
-      ) => Promise<unknown>,
+      baseVariant: unwrappedVariant,
+      quickJsRawLoader: unwrappedEmscripten,
       newQuickJSWASMModuleFromVariant: coreMod.newQuickJSWASMModuleFromVariant,
     };
   })();
-  return cachedEnginePromise;
+  cachedEnginePromise = loading;
+  return loading;
 }
 
 async function instantiateIsolatedQuickJsModule(engine: LoadedQuickJsEngine): Promise<{
   readonly qjs: QuickJSWASMModule;
-  readonly wasmMemory: WebAssembly.Memory;
+  readonly wasmMemory: WasmLinearMemory;
 }> {
-  const wasmMemory = new WebAssembly.Memory({
+  const wasmMemory = new HostWebAssembly.Memory({
     initial: QUICKJS_WASM_INITIAL_PAGES,
     maximum: QUICKJS_WASM_MAX_PAGES,
   });
 
-  const isolatedVariant: QuickJSVariant = {
+  const customLoader = ((moduleArg: Record<string, unknown> = {}) =>
+    engine.quickJsRawLoader({
+      ...moduleArg,
+      wasmMemory,
+      noExitRuntime: true,
+      print: () => {},
+      printErr: () => {},
+      instantiateWasm(
+        imports: Record<string, Record<string, unknown>>,
+        successCallback: (
+          instance: WasmRuntimeInstance,
+          mod: WasmCompiledModule,
+        ) => void,
+      ) {
+        const instance = new HostWebAssembly.Instance(engine.compiledModule, imports);
+        successCallback(instance, engine.compiledModule);
+        return instance.exports;
+      },
+    })) as unknown as Awaited<ReturnType<QuickJSSyncVariant['importModuleLoader']>>;
+
+  const isolatedVariant: QuickJSSyncVariant = {
     type: 'sync',
     importFFI: engine.baseVariant.importFFI,
-    importModuleLoader: async () =>
-      ((moduleArg: Record<string, unknown> = {}) =>
-        engine.quickJsRawLoader({
-          ...moduleArg,
-          wasmMemory,
-          noExitRuntime: true,
-          print: () => {},
-          printErr: () => {},
-          instantiateWasm(
-            imports: WebAssembly.Imports,
-            successCallback: (
-              instance: WebAssembly.Instance,
-              mod: WebAssembly.Module,
-            ) => void,
-          ) {
-            const instance = new WebAssembly.Instance(engine.compiledModule, imports);
-            successCallback(instance, engine.compiledModule);
-            return instance.exports;
-          },
-        })) as unknown as Awaited<ReturnType<QuickJSVariant['importModuleLoader']>>,
+    importModuleLoader: () => Promise.resolve(customLoader),
   };
 
   const qjs = await engine.newQuickJSWASMModuleFromVariant(isolatedVariant);
@@ -538,7 +573,7 @@ export function createQuickJsWasmScriptRunner(): ScriptRunner {
     const scheduledTimers = new Map<number, number>();
     const emittedChunks: string[] = [];
     let emittedUtf8Bytes = 0;
-    let oversizeBytes: number | null = null;
+    let oversizeBytes: number | null;
     let preludeObjHandle: QuickJSHandle | null = null;
     let fireTimerHandle: QuickJSHandle | null = null;
     let serializeFnHandle: QuickJSHandle | null = null;

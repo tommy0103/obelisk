@@ -54,11 +54,13 @@ Server** (`obelisk serve`) and **Remote-Primary Client Runtime**
      (`crypto.timingSafeEqual`) before reading a single request body byte and
      sets `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` while
      rejecting `OPTIONS` CORS preflights (`405`).
-   - Layer 2 (`--public` Bastion mode) builds on the pluggable `ScriptRunner`
-     seam in stacked follow-up PRs: QuickJS-NG WASM zero-RCE query isolation
-     (`32 MiB` WASM linear memory cap) followed by TLS (`ECDSA P-384`), 5-minute
-     single-use `obelisk serve pair [--role full|ingest-only]` tokens, and
-     client Ed25519 request signing.
+   - Both Layer 1 and Layer 2 execute all remote `/v1/rpc/query` and
+     `/v1/rpc/attune` CodeAct scripts inside the 4-layer **QuickJS-NG WASM**
+     sandbox (`packages/core/src/quickjs-runner.ts`, bundled offline into
+     `packages/cli/dist/quickjs/` with zero runtime npm dependencies), completely
+     eliminating server-side V8 `node:vm` execution. Layer 2 (`--public` Bastion
+     mode) adds TLS (`ECDSA P-384`), 5-minute single-use `obelisk serve pair
+     [--role full|ingest-only]` tokens, and client Ed25519 request signing in PR 3.
 
 2. **Machine identity (`machine.json`), `<machine_id>@<session_id>` remote scoping, and local unfencing.**
    - `<dataDir>/machine.json` (`0600`) persists `{ machine_id: "m_<32-hex>", machine_secret, machine_name, host_fingerprint }`.
@@ -105,10 +107,16 @@ Server** (`obelisk serve`) and **Remote-Primary Client Runtime**
      held file handles or orphaned WAL sidecars.
    - Remote `--query` and `--attune` scripts execute inside a pooled read-only
      child-process `QueryPool` (`low=2`, `medium=4` default, `high=8`, `1..32`,
-     `60s` idle reap, `enableDefensive(true)`, `16 MiB` serialized response cap,
-     `30s` per-step stall `SIGKILL` watchdog + `120s` total timeout), keeping a
-     pluggable `ScriptRunner` seam for WASM isolation and brokering `--attune`
-     mutations over synchronous frame IPC to the parent HTTP server.
+     `60s` idle reap, Node `--permission` read-only allowlist excluding
+     `<dataDir>/server.json` and `machine.json` with zero `fs.write` /
+     `child_process` / `worker_threads` permissions, `enableDefensive(true)`,
+     `16 MiB` streaming serialized response cap, `30s` per-step JS interrupt /
+     `SIGKILL` watchdog + `120s` total timeout). Each execution instantiates a
+     fresh ephemeral QuickJS-NG `WebAssembly.Instance` capped at `512` pages
+     (`32 MiB` hard linear memory ceiling, discarded on return) communicating
+     with the host exclusively via pure JSON strings (`__obelisk_host_call`) and
+     brokering `--attune` mutations over synchronous frame IPC to the parent
+     HTTP server.
 
 5. **Cross-machine hosted memories (`memories/<machine_id>/`) and dual-lane client sync.**
    - Remote `--attune` `remember()` calls bundle referenced local Markdown files

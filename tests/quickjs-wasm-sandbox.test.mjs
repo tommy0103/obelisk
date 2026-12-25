@@ -3,9 +3,11 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { buildQueryWorkerPermissionArgs } from '../packages/core/src/query-pool.ts';
 import { createQuickJsWasmScriptRunner } from '../packages/core/src/quickjs-runner.ts';
 import { registerRemoteMachine, remoteAttune, remoteQuery } from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
@@ -281,6 +283,127 @@ test('obelisk serve /v1/rpc/query and /v1/rpc/attune execute on QuickJS-NG WASM 
       script: `return raw(${JSON.stringify(attuneOut.id)}).text;`,
     });
     assert.match(recalled, /Zero host V8 RCE/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('QueryPool spawns query-worker under Node --permission blocking server.json, machine.json, fs.write, child_process, and worker_threads while allowing empty-HOME startup and post-boot memories/ reads', async () => {
+  const emptyHome = makeTempDir('obelisk-perm-home-');
+  const srvDataDir = join(emptyHome, '.obelisk');
+  mkdirSync(srvDataDir, { recursive: true });
+  const serverJsonPath = join(srvDataDir, 'server.json');
+  const machineJsonPath = join(srvDataDir, 'machine.json');
+  const settingsJsonPath = join(srvDataDir, 'settings.json');
+  const dbPath = join(srvDataDir, 'obelisk.sqlite');
+  writeFileSync(serverJsonPath, '{"token_sha256":"secret_hash"}');
+  writeFileSync(machineJsonPath, '{"machine_secret":"secret_mac"}');
+  writeFileSync(settingsJsonPath, '{}');
+
+  const permArgs = buildQueryWorkerPermissionArgs({
+    dbPath,
+    settingsPath: settingsJsonPath,
+    homeDir: emptyHome,
+  });
+  assert.ok(
+    permArgs.some((a) => a === '--permission' || a === '--experimental-permission'),
+    `Expected Node permission flag in worker args, got: ${JSON.stringify(permArgs)}`,
+  );
+
+  // Prove at the OS/Node process boundary that a process spawned with `permArgs`
+  // CANNOT read `server.json` or `machine.json`, CANNOT write anywhere, CANNOT spawn
+  // child processes, and CANNOT spawn worker_threads, even if code ran outside WASM!
+  const probeScript = `
+    const fs = require('node:fs');
+    const cp = require('node:child_process');
+    const wt = require('node:worker_threads');
+    const checkDenied = (fn) => {
+      try {
+        fn();
+        return false;
+      } catch (err) {
+        return err && err.code === 'ERR_ACCESS_DENIED';
+      }
+    };
+    const report = {
+      permissionActive: typeof process.permission?.has === 'function',
+      serverJsonDenied: checkDenied(() => fs.readFileSync(${JSON.stringify(serverJsonPath)}, 'utf8')),
+      machineJsonDenied: checkDenied(() => fs.readFileSync(${JSON.stringify(machineJsonPath)}, 'utf8')),
+      remoteJsonDenied: checkDenied(() => fs.existsSync(${JSON.stringify(join(srvDataDir, 'remote.json'))})),
+      writeDenied: checkDenied(() => fs.writeFileSync(${JSON.stringify(join(srvDataDir, 'memories', 'escape.txt'))}, 'x')),
+      tmpWriteDenied: checkDenied(() => fs.writeFileSync(${JSON.stringify(join(emptyHome, 'escape.txt'))}, 'x')),
+      childDenied: checkDenied(() => cp.spawnSync(process.execPath, ['-v'])),
+      workerDenied: checkDenied(() => new wt.Worker('1+1', { eval: true })),
+      nonExistentPiAllowed: fs.existsSync(${JSON.stringify(join(emptyHome, '.pi', 'agent', 'settings.json'))}) === false,
+      settingsReadable: fs.readFileSync(${JSON.stringify(settingsJsonPath)}, 'utf8') === '{}',
+    };
+    process.stdout.write(JSON.stringify(report));
+  `;
+
+  const probe = spawnSync(process.execPath, [...permArgs, '-e', probeScript], {
+    encoding: 'utf8',
+    env: { TZ: 'UTC', HOME: emptyHome, USERPROFILE: emptyHome, OBELISK_HOME: srvDataDir },
+  });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+  assert.deepEqual(JSON.parse(probe.stdout), {
+    permissionActive: true,
+    serverJsonDenied: true,
+    machineJsonDenied: true,
+    remoteJsonDenied: true,
+    writeDenied: true,
+    tmpWriteDenied: true,
+    childDenied: true,
+    workerDenied: true,
+    nonExistentPiAllowed: true,
+    settingsReadable: true,
+  });
+
+  // Also prove a warm 1-worker QueryPool booted BEFORE `memories/` has any files can
+  // still read newly persisted hosted memories via `raw(memId)` on that same warm worker!
+  const liveSrvHome = makeTempDir('obelisk-perm-live-');
+  const liveSrvDataDir = join(liveSrvHome, '.obelisk');
+  const srv = await startObeliskServer({
+    dataDir: liveSrvDataDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+    queryConcurrency: 1,
+  });
+  const cliHome = makeTempDir('obelisk-perm-cli-');
+  const cliDataDir = join(cliHome, '.obelisk');
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: false,
+  };
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Perm-Client' });
+    // Warm the single worker before any memory file exists in `memories/`.
+    const warmCount = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: 'return sessions().length;',
+    });
+    assert.equal(warmCount, 0);
+
+    // Now write a hosted memory and read it back on the SAME warm `--permission` worker!
+    const noteDir = join(cliHome, 'notes');
+    mkdirSync(noteDir, { recursive: true });
+    writeFileSync(join(noteDir, 'post-boot.md'), '# Created After Worker Boot\n\nReadable under wildcard.\n');
+    const mem = await remoteAttune({
+      target,
+      dataDir: cliDataDir,
+      cwd: noteDir,
+      script: `return remember({ path: 'post-boot.md', project: 'perm-test', summary: 'Memory created after warm worker boot' });`,
+    });
+    const text = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: `return raw(${JSON.stringify(mem.id)}).text;`,
+    });
+    assert.match(text, /Readable under wildcard/);
   } finally {
     await srv.close();
   }
