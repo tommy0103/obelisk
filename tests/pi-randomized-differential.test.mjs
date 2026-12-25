@@ -8,13 +8,10 @@ import { dirname, join } from 'node:path';
 
 import { createPiProvider } from '../packages/core/src/providers/pi.ts';
 import {
-  buildCodingAgentContextEntries,
   buildCodingAgentSessionPath,
-  buildAgentCoreSessionPath,
-  defaultAgentCoreContextEntryTransform,
   PI_CONTEXT_ORACLE_VERSION,
   pi083LeafId,
-  projectCanonicalEvidence,
+  projectBranchEvidence,
 } from './fixtures/pi/pi-0.83.0-context-oracle.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -37,9 +34,9 @@ function timestamp(caseIndex, entryIndex) {
   return new Date(Date.UTC(2026, 7, 2, 12, caseIndex % 30, entryIndex)).toISOString();
 }
 
-function actualEvidence(records) {
+function actualEvidence(records, visibility = 'visible') {
   return records.flatMap((record) => {
-    if (record.kind === 'message' && record.visibility === 'visible') {
+    if (record.kind === 'message' && record.visibility === visibility) {
       return [JSON.stringify({
         kind: 'message',
         source: null,
@@ -47,7 +44,7 @@ function actualEvidence(records) {
         content: record.text,
       })];
     }
-    if (record.kind === 'summary' && record.visibility === 'visible') {
+    if (record.kind === 'summary' && record.visibility === visibility) {
       return [JSON.stringify({
         kind: 'summary',
         source: record.source,
@@ -167,7 +164,7 @@ function createCase(random, caseIndex, totals) {
   };
 }
 
-test('fixed-seed randomized differential matches vendored Pi 0.83.0 context oracles', () => {
+test('fixed-seed randomized differential matches vendored Pi 0.83.0 active branch oracle', () => {
   assert.equal(PI_CONTEXT_ORACLE_VERSION, '0.83.0');
   const random = randomGenerator(SEED);
   const root = makeTempDir('obelisk-pi-randomized-differential-');
@@ -205,13 +202,6 @@ test('fixed-seed randomized differential matches vendored Pi 0.83.0 context orac
     const entries = generated[caseIndex].entries;
     const leafId = pi083LeafId(entries);
     const fullPath = buildCodingAgentSessionPath(entries, leafId);
-    const codingAgentContext = buildCodingAgentContextEntries(entries, leafId);
-    const agentCoreContext = defaultAgentCoreContextEntryTransform(
-      buildAgentCoreSessionPath(entries, leafId),
-    );
-    // Pi 0.83's CLI owns legacy firstKeptEntryId semantics. retainedTail is the
-    // agent-core storage checkpoint format, so mixed/new chains use its bounded
-    // storage path before the context transform.
     let checkpointIndex = -1;
     for (let index = 0; index < fullPath.length; index++) {
       const entry = fullPath[index];
@@ -227,13 +217,16 @@ test('fixed-seed randomized differential matches vendored Pi 0.83.0 context orac
         totals.mixedCheckpointLegacyCases++;
       }
     }
-    const expectedContext = checkpointIndex >= 0
-      ? agentCoreContext
-      : codingAgentContext;
+    const parsed = drain(provider.parse(unit, null));
     assert.deepEqual(
-      actualEvidence(drain(provider.parse(unit, null))),
-      projectCanonicalEvidence(entries, expectedContext),
-      `seed 0x${SEED.toString(16)}, case ${caseIndex}`,
+      actualEvidence(parsed, 'visible'),
+      projectBranchEvidence(entries, fullPath, { visibility: 'visible' }),
+      `visible seed 0x${SEED.toString(16)}, case ${caseIndex}`,
+    );
+    assert.deepEqual(
+      actualEvidence(parsed, 'inactive'),
+      projectBranchEvidence(entries, fullPath, { visibility: 'inactive' }),
+      `inactive seed 0x${SEED.toString(16)}, case ${caseIndex}`,
     );
   }
 

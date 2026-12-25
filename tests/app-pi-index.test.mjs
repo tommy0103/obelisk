@@ -116,6 +116,134 @@ for (const [source, createProvider, oldMarker] of [
   });
 }
 
+for (const [source, createProvider, oldMarker] of [
+  ['pi', createPiProvider, '__pi_canonical_transcript_v10__'],
+  ['omp', createOmpProvider, '__omp_canonical_transcript_v2__'],
+]) {
+  test(`${source} replays compacted sessions once after marker upgrade so pre-compaction active-branch history becomes visible`, () => {
+    const home = makeTempDir(`obelisk-${source}-compaction-replay-`);
+    const root = join(home, 'sessions');
+    const sessionPath = join(
+      root,
+      '--tmp-compacted-project--',
+      '2026-10-23T21-25-48-884Z_01a16aa7-ded4-71c8-abb4-c8f5a096cc86.jsonl',
+    );
+    mkdirSync(dirname(sessionPath), { recursive: true });
+    const records = [
+      {
+        type: 'session',
+        version: 3,
+        id: '01a16aa7-ded4-71c8-abb4-c8f5a096cc86',
+        timestamp: '2026-10-23T21:25:48.884Z',
+        cwd: '/tmp/compacted-project',
+      },
+      {
+        type: 'message',
+        id: 'msg-1',
+        parentId: null,
+        timestamp: '2026-10-23T21:26:00.000Z',
+        message: { role: 'user', content: 'early compacted prompt', timestamp: Date.parse('2026-10-23T21:26:00.000Z') },
+      },
+      {
+        type: 'compaction',
+        id: 'cmp-1',
+        parentId: 'msg-1',
+        timestamp: '2026-10-23T21:44:24.823Z',
+        summary: 'First compaction summary',
+        firstKeptEntryId: 'msg-1',
+        tokensBefore: 1200,
+      },
+      {
+        type: 'message',
+        id: 'msg-2',
+        parentId: 'cmp-1',
+        timestamp: '2026-10-23T21:50:00.000Z',
+        message: { role: 'user', content: 'middle compacted prompt', timestamp: Date.parse('2026-10-23T21:50:00.000Z') },
+      },
+      {
+        type: 'compaction',
+        id: 'cmp-2',
+        parentId: 'msg-2',
+        timestamp: '2026-10-23T21:57:17.582Z',
+        summary: 'Second compaction summary',
+        firstKeptEntryId: 'msg-2',
+        tokensBefore: 2400,
+        retainedTail: [
+          { role: 'user', content: 'middle compacted prompt', timestamp: Date.parse('2026-10-23T21:50:00.000Z') },
+        ],
+      },
+      {
+        type: 'message',
+        id: 'msg-3',
+        parentId: 'cmp-2',
+        timestamp: '2026-10-23T21:58:00.000Z',
+        message: { role: 'user', content: 'post-compaction prompt', timestamp: Date.parse('2026-10-23T21:58:00.000Z') },
+      },
+    ];
+    writeFileSync(sessionPath, `${records.map(record => JSON.stringify(record)).join('\n')}\n`);
+    const provider = createProvider({ rootDir: root });
+    assert.notEqual(provider.indexVersionMarker, oldMarker);
+    const options = {
+      ...indexOptions(home, root),
+      providerRegistry: createProviderRegistry([provider]),
+      providerRoots: { [source]: root },
+    };
+    const sessionId = provider.discover({ lastCursor: () => null })[0].sessionId;
+    buildIndex(options);
+
+    let db = new TestDatabase(options.dbPath);
+    // Simulate pre-upgrade stored state where pre-compaction rows were marked inactive
+    // and in-place `cmp-2.retainedTail` had emitted a duplicate `:tail:0000:block:0000` row.
+    db.prepare("UPDATE messages SET visibility='inactive' WHERE session_id=? AND text != 'post-compaction prompt'")
+      .run(sessionId);
+    db.prepare(`
+      INSERT INTO messages (uuid, session_id, type, role, text, content_type, is_meta, visibility, timestamp, source)
+      VALUES (?, ?, 'user', 'user', 'middle compacted prompt', 'text', 0, 'visible', '2026-10-23T21:50:00.000Z', ?)
+    `).run(`${sessionId}:entry:000004:message:tail:0000:block:0000`, sessionId, source);
+    db.prepare("UPDATE summaries SET visibility='inactive' WHERE session_id=? AND content='First compaction summary'")
+      .run(sessionId);
+    db.prepare('UPDATE sessions SET message_count=2 WHERE id=?').run(sessionId);
+    db.prepare('UPDATE index_state SET jsonl_path=? WHERE jsonl_path=?')
+      .run(oldMarker, provider.indexVersionMarker);
+    db.close();
+
+    const replay = buildIndex(options);
+    assert.deepEqual(replay.affectedSessionIds, [sessionId]);
+    db = new TestDatabase(options.dbPath);
+    assert.equal(
+      db.prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id=? AND uuid LIKE '%:tail:%'").get(sessionId).c,
+      0,
+    );
+    assert.deepEqual(
+      db.prepare('SELECT text, visibility FROM messages WHERE session_id=? ORDER BY timestamp')
+        .all(sessionId)
+        .map(row => [row.text, row.visibility]),
+      [
+        ['early compacted prompt', 'visible'],
+        ['middle compacted prompt', 'visible'],
+        ['post-compaction prompt', 'visible'],
+      ],
+    );
+    assert.deepEqual(
+      db.prepare('SELECT content, visibility FROM summaries WHERE session_id=? ORDER BY timestamp')
+        .all(sessionId)
+        .map(row => [row.content, row.visibility]),
+      [
+        ['First compaction summary', 'visible'],
+        ['Second compaction summary', 'visible'],
+      ],
+    );
+    assert.equal(db.prepare('SELECT message_count FROM sessions WHERE id=?').get(sessionId).message_count, 3);
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS c FROM index_state WHERE jsonl_path=?')
+        .get(provider.indexVersionMarker).c,
+      1,
+    );
+    db.close();
+    assert.deepEqual(buildIndex(options).affectedSessionIds, []);
+  });
+}
+
 test('app build indexes Pi through the registry and replays complete session snapshots', () => {
   const home = makeTempDir('obelisk-pi-index-');
   const piDir = join(home, 'pi-sessions');
