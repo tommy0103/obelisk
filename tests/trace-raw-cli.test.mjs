@@ -21,6 +21,25 @@ function runQueryJson(home, scriptBody) {
   return JSON.parse(res.stdout);
 }
 
+test('Antigravity trace convert keeps one generation and dates its result at the output step', () => {
+  // Two adjacent Desktop transcript_full.jsonl rows. Replaced text, arguments,
+  // model, counts and step numbers; shifted both times by the same amount.
+  const input = readFileSync(new URL('./fixtures/antigravity/planner-response.jsonl', import.meta.url), 'utf8');
+  const home = makeTempDir('obelisk-planner-response-');
+  for (const source of ['antigravity', 'antigravity-cli']) {
+    const res = runCli(['trace', 'convert', '-', '--from', source, '--to', 'usf', '--profile', 'local'], { home, input });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const items = JSON.parse(res.stdout).session.turns.flatMap(turn => turn.items);
+    assert.deepEqual(items.map(item => item.type), ['assistant'], source);
+    const [step] = items;
+    assert.equal(step.at, '2026-01-01T00:00:02.000Z');
+    assert.equal(step.model, 'sample-model');
+    assert.deepEqual(step.usage, { input: 100, cached: 90, output: 5 });
+    assert.deepEqual(step.content.map(part => part.type), ['reasoning', 'text', 'tool_call']);
+    assert.deepEqual(step.content[2].result, { at: '2026-01-01T00:00:15.000Z', content: 'sample' });
+  }
+});
+
 test('obelisk trace import ingests relocated Claude session + sibling subagents/workflows as self-contained and survives source deletion & --build', () => {
   const home = makeTempDir('obelisk-raw-claude-home-');
   const archiveDir = makeTempDir('obelisk-raw-claude-archive-');
