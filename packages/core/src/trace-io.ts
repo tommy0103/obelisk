@@ -70,7 +70,7 @@ import { runRetryableWriteTransaction } from './write-coordinator.ts';
 import { acquireWriterLease, writerLockPathFor } from './writer-lease.ts';
 
 const APP_HEARTBEAT_FRESH_MS = 60_000;
-const WINDOWS_RESERVED_NAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)/i;
+const WINDOWS_RESERVED_NAME_RE = /^(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)/i;
 
 export interface TraceSessionFilter {
   readonly sessionIds?: readonly string[];
@@ -1397,8 +1397,8 @@ function trimDotsAndWhitespace(value: string): string {
 
 /** Produce a cross-platform safe, path-traversal-proof file basename for `--out-dir` trace exports. */
 export function sanitizeTraceFilenameBase(sessionId: string, usedLowerNames: Set<string>): string {
-  // eslint-disable-next-line no-control-regex -- intentionally strips ASCII control characters from untrusted session IDs
-  let clean = trimDotsAndWhitespace(sessionId.replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, '_'));
+  // eslint-disable-next-line no-control-regex -- intentionally strips ASCII control and Unicode bidi formatting characters from untrusted session IDs
+  let clean = trimDotsAndWhitespace(sessionId.replace(/[\\/:*?"<>|\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, '_'));
   let wasReserved = false;
   if (!clean || clean === '.' || clean === '..' || WINDOWS_RESERVED_NAME_RE.test(clean)) {
     wasReserved = true;
