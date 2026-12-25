@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   normalizeObservedCwd, normalizeTranscriptTimestamp, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson,
+  usageFieldsOf, type UsageFields,
 } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
@@ -84,14 +85,10 @@ interface TranscriptSnapshot extends ConversationMeta {
   readonly lines: readonly string[];
 }
 
-interface Usage {
-  inputTokens: number | null;
-  outputTokens: number | null;
-}
-
-interface MessageOptions extends Partial<Usage> {
+interface MessageOptions {
   harnessKind?: HarnessKind | null;
   model?: string | null;
+  usage?: UsageFields;
 }
 
 type SummariesReadResult =
@@ -127,14 +124,23 @@ function inside(root: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-// Antigravity reports input_tokens separately from cache_read_tokens;
-// Obelisk stores the total input tokens.
-function usageOf(step: JsonObject): Usage {
-  const input = numberOrNull(step.input_tokens);
-  return {
-    inputTokens: input === null ? null : input + (numberOrNull(step.cache_read_tokens) ?? 0),
-    outputTokens: numberOrNull(step.output_tokens),
-  };
+function nonNegNumberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+// Antigravity reports uncached input_tokens separately from cache_read_tokens;
+// Obelisk stores total input_tokens alongside cached_tokens.
+function usageOf(step: JsonObject): UsageFields {
+  const uncached = nonNegNumberOrNull(step.input_tokens);
+  const cached = nonNegNumberOrNull(step.cache_read_tokens);
+  const input = uncached === null && cached === null ? null : (uncached ?? 0) + (cached ?? 0);
+  return usageFieldsOf({
+    input,
+    cached: step.cache_read_tokens,
+    output: nonNegNumberOrNull(step.output_tokens),
+    reasoning: undefined,
+    hasThinking: false,
+  });
 }
 
 function hasMedia(step: JsonObject): boolean {
@@ -481,14 +487,14 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
     body: string | null,
     contentType: string,
     timestamp: string | null,
-    { harnessKind = null, model = null, inputTokens = null, outputTokens = null }: MessageOptions = {},
+    { harnessKind = null, model = null, usage = { input_tokens: null, output_tokens: null } }: MessageOptions = {},
   ): void => {
     const isMeta: 0 | 1 = harnessKind === null || (role === 'user' && harnessKind === 'task') ? 0 : 1;
     const message: MessageRecord = {
       kind: 'message', uuid, session_id: id, type: role, parent_uuid: parent,
       timestamp, role, text: body === null ? null : trunc(escapeNul(body)), content_type: contentType,
       is_meta: isMeta, harness_kind: harnessKind, visibility: 'visible',
-      model, is_sidechain: 0, agent_id: null, input_tokens: inputTokens, output_tokens: outputTokens,
+      model, is_sidechain: 0, agent_id: null, ...usage,
       cwd, skill: null, source,
     };
     out.push(message);
@@ -520,12 +526,12 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
 
     if (type === 'PLANNER_RESPONSE') {
       // Suffixes sort in the order the parts are emitted.
-      let usage: Usage = usageOf(step);
+      let usage: UsageFields = usageOf(step);
       const model = text(step.model) || null;
       const takeUsage = (): MessageOptions => {
         const current = usage;
-        usage = { inputTokens: null, outputTokens: null };
-        return { model, ...current };
+        usage = { input_tokens: null, output_tokens: null };
+        return { model, usage: current };
       };
       const thinking = text(step.thinking);
       if (thinking) addMessage(`${base}:1-thinking`, 'assistant', thinking, 'thinking', at, takeUsage());
@@ -574,8 +580,8 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
 
     const harnessKind = (type !== null ? HARNESS_STEPS[type] : undefined) ?? 'other';
     const body = text(step.content) ?? text(step.error);
-    const usage = type === 'CHECKPOINT' ? usageOf(step) : {};
-    addMessage(`${base}:${harnessKind}`, 'system', body, body === null ? 'unknown' : 'text', at, { harnessKind, ...usage });
+    const usage = type === 'CHECKPOINT' ? usageOf(step) : undefined;
+    addMessage(`${base}:${harnessKind}`, 'system', body, body === null ? 'unknown' : 'text', at, { harnessKind, ...(usage ? { usage } : {}) });
   }
 
   // Pin workspace even if no visible message projected.
