@@ -1410,3 +1410,51 @@ test('recent() keeps default limit 10 while accepting sessions() option grammar'
   );
   db.close();
 });
+
+test('fileHistory() matches Windows drive-letter and slash variants via idx_tc_file without relaxing POSIX case or drive-relative paths', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  db.prepare(
+    "INSERT INTO sessions (id, title, project, started_at, ended_at, source) VALUES ('s1', 't', '-p', '2026-12-20T10:00:00Z', '2026-12-20T10:05:00Z', 'codex')",
+  ).run();
+  db.prepare(
+    "INSERT INTO messages (uuid, session_id, type, role, timestamp, visibility) VALUES ('m1','s1','assistant','assistant','2026-12-20T10:00:01Z','visible'), ('m2','s1','assistant','assistant','2026-12-20T10:00:02Z','visible'), ('m3','s1','assistant','assistant','2026-12-20T10:00:03Z','visible'), ('m4','s1','assistant','assistant','2026-12-20T10:00:04Z','visible'), ('m5','s1','assistant','assistant','2026-12-20T10:00:05Z','visible')",
+  ).run();
+  db.prepare(
+    "INSERT INTO tool_calls (id, message_uuid, session_id, name, file_path) VALUES ('tc1','m1','s1','edit_file','D:\\repo\\src\\a.ts'), ('tc2','m2','s1','edit_file','d:/repo/src/a.ts'), ('tc3','m3','s1','edit_file','/Repo/src/a.ts'), ('tc4','m4','s1','edit_file','D:\\a.ts'), ('tc5','m5','s1','edit_file','d:a.ts')",
+  ).run();
+
+  const captured = [];
+  const tracedDb = new Proxy(db, {
+    get(target, prop) {
+      if (prop !== 'prepare') {
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+      return (sql) => {
+        captured.push(sql);
+        return target.prepare(sql);
+      };
+    },
+  });
+  const api = createQueryApi(tracedDb);
+  for (const variant of ['d:\\repo\\src\\a.ts', 'D:/repo/src/a.ts', 'D:\\repo/src\\a.ts', 'd://repo//src/a.ts']) {
+    assert.deepEqual(api.fileHistory(variant).map(r => r.toolCall.id), ['tc1', 'tc2'], variant);
+  }
+  const fileSql = captured.find(sql => sql.includes('tc.file_path IN'));
+  assert.ok(fileSql, 'expected IN predicate for Windows drive-rooted path');
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${fileSql}`).all('d:\\repo\\src\\a.ts', 'D:\\repo\\src\\a.ts', 'D:/repo/src/a.ts', 'd:/repo/src/a.ts', 200);
+  assert.ok(
+    plan.some(row => /SEARCH tc USING INDEX idx_tc_file \(file_path=\?\)/.test(String(row.detail))),
+    `expected idx_tc_file index search, got: ${JSON.stringify(plan)}`,
+  );
+
+  // Bare drive-relative paths stay isolated from drive-rooted paths.
+  assert.deepEqual(api.fileHistory('D:\\a.ts').map(r => r.toolCall.id), ['tc4']);
+  assert.deepEqual(api.fileHistory('d:a.ts').map(r => r.toolCall.id), ['tc5']);
+
+  // POSIX paths stay strictly case-sensitive.
+  assert.deepEqual(api.fileHistory('/repo/src/a.ts'), []);
+  assert.deepEqual(api.fileHistory('/Repo/src/a.ts').map(r => r.toolCall.id), ['tc3']);
+  db.close();
+});
