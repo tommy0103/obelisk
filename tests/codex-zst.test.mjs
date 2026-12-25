@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process';
 
 import { createCodexParseMetrics, createCodexProvider, parse } from '../packages/core/src/providers/codex.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
-import { createProviderIndexPlan, indexProviderPlanStrict } from '../packages/core/src/provider-indexing.ts';
+import { createProviderIndexPlan, indexProviderPlanStrict, readProviderSessionProvenance, writeProviderIndexMarkers } from '../packages/core/src/provider-indexing.ts';
 import { persist } from '../packages/core/src/persist.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import {
@@ -2304,3 +2304,639 @@ async function setupRoundedInodeArchives(t, prefix) {
     },
   };
 }
+
+// A volume that gets a new device number after Codex has compressed the indexed
+// rollouts leaves no file at any recorded path to vouch for the store (#394).
+for (const variant of ['unchanged', 'rewritten']) {
+  test(`device-shifted root whose indexed rollout was compressed: ${variant} content ${variant === 'unchanged' ? 'still discovers new rollouts' : 'stays blocked'}`, async t => {
+    const root = makeTempDir('obelisk-codex-zst-shift-compressed-');
+    const dir = join(root, 'sessions', '2026', '06', '10');
+    mkdirSync(dir, { recursive: true });
+    const idA = '019ed394-0000-7000-8000-00000000000a';
+    const idB = '019ed394-0000-7000-8000-00000000000b';
+    const plainA = join(dir, `rollout-${idA}.jsonl`);
+    const lines = (id, message) => [
+      { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: { id, cwd: '/proj', cli_version: '1.0' } },
+      { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message } },
+    ];
+    writePlainRollout(plainA, lines(idA, 'alpha'));
+
+    // As in the report, the plain rollout is indexed under the other device
+    // number and every later pass sees the real one.
+    let devOffset = 1n;
+    const shift = real => (p, opts) => {
+      const st = real(p, opts);
+      if (st && devOffset !== 0n && String(p).startsWith(root)) {
+        st.dev += typeof st.dev === 'bigint' ? devOffset : Number(devOffset);
+      }
+      return st;
+    };
+    const fsMock = t.mock.module('node:fs', {
+      namedExports: {
+        closeSync: fs.closeSync,
+        existsSync: fs.existsSync,
+        fstatSync: fs.fstatSync,
+        lstatSync: shift(fs.lstatSync),
+        openSync: fs.openSync,
+        readdirSync: fs.readdirSync,
+        readSync: fs.readSync,
+        realpathSync: fs.realpathSync,
+        statSync: shift(fs.statSync),
+      },
+    });
+    t.after(() => fsMock.restore());
+    const { createCodexProvider: mockProvider } = await import(`../packages/core/src/providers/codex.ts?shift-compressed-${variant}`);
+
+    const db = freshDb();
+    const registry = createProviderRegistry([mockProvider({ rootDir: root })]);
+    const index = () => {
+      const plan = createProviderIndexPlan(db, registry, { readMode: 'strict' });
+      db.exec('BEGIN');
+      indexProviderPlanStrict({ db, plan });
+      db.exec('COMMIT');
+      return plan;
+    };
+    const sessionCount = () => db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE source='codex'").get().n;
+    try {
+      index();
+      assert.equal(sessionCount(), 1);
+
+      devOffset = 0n;
+      writeCompressedRollout(`${plainA}.zst`, lines(idA, variant === 'unchanged' ? 'alpha' : 'omega'));
+      unlinkSync(plainA);
+      writeCompressedRollout(join(dir, `rollout-${idB}.jsonl.zst`), lines(idB, 'bravo'));
+
+      for (const pass of ['first', 'second']) {
+        const plan = index();
+        if (variant === 'unchanged') {
+          assert.deepEqual(plan.inventoryIssues, [], `${pass} pass has no warning`);
+          assert.equal(sessionCount(), 2, `${pass} pass finds the new rollout`);
+        } else {
+          assert.equal(plan.incompleteProviders.has('codex'), true, `${pass} pass reports the mismatch`);
+          assert.equal(sessionCount(), 1, `${pass} pass indexes nothing from the root`);
+        }
+      }
+    } finally {
+      db.close();
+    }
+  });
+}
+
+// Start with the checked-in Codex recording. Change only the identifiers,
+// prompt, timestamps and (for family cases) the parent relationship.
+async function deviceShiftIndex(t, tag, rootSet = false) {
+  const homeDir = makeTempDir('obelisk-codex-394-');
+  const root = join(homeDir, '.codex');
+  const dir = join(root, 'sessions', '2026', '12', '01');
+  mkdirSync(dir, { recursive: true });
+  const fixture = readFileSync(new URL('./fixtures/codex/real-rollout-structural-sanitized.jsonl', import.meta.url), 'utf8')
+    .split('\n').slice(0, 10);
+  const id = key => `019ed394-0000-7000-8000-00000000000${key}`;
+  const write = (key, parent) => {
+    const file = join(dir, `rollout-${id(key)}.jsonl`);
+    writePlainRollout(file, fixture.map((line, n) => {
+      const event = JSON.parse(line.replaceAll('p-0067', `original-${key}`));
+      event.timestamp = `2026-12-01T00:00:0${n}.000Z`;
+      if (!n) {
+        Object.assign(event.payload, { id: id(key), timestamp: event.timestamp, cwd: '/example' });
+        if (parent) event.payload.source = { subagent: { thread_spawn: { parent_thread_id: id(parent) } } };
+      }
+      return event;
+    }));
+    return file;
+  };
+  let shifted = true;
+  const opened = [];
+  const denied = new Set();
+  const fsMock = t.mock.module('node:fs', { namedExports: {
+    closeSync: fs.closeSync,
+    existsSync: fs.existsSync,
+    fstatSync: fs.fstatSync,
+    lstatSync: fs.lstatSync,
+    readdirSync: fs.readdirSync,
+    readSync: fs.readSync,
+    realpathSync: fs.realpathSync,
+    statSync(path, options) {
+      const stat = fs.statSync(path, options);
+      if (shifted && stat && String(path).startsWith(root)) stat.dev += options?.bigint ? 1n : 1;
+      return stat;
+    },
+    openSync(path, ...args) {
+      if (denied.has(path)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      if (String(path).endsWith('.zst')) opened.push(path);
+      return fs.openSync(path, ...args);
+    },
+  } });
+  t.after(() => fsMock.restore());
+  // Count the actual archive opens in parsing.ts as well as the provider.
+  const parsing = await import(`../packages/core/src/parsing.ts?394-${tag}`);
+  const parsingMock = t.mock.module(new URL('../packages/core/src/parsing.ts', import.meta.url).href,
+    { namedExports: { ...parsing } });
+  t.after(() => parsingMock.restore());
+  const { createCodexProvider: create } = await import(`../packages/core/src/providers/codex.ts?394-${tag}`);
+  const registry = createProviderRegistry([create(rootSet ? { homeDir, roots: [root] } : { homeDir, rootDir: root })]);
+  const db = freshDb();
+  t.after(() => db.close());
+  const plan = options => createProviderIndexPlan(db, registry, { readMode: 'strict', ...options });
+  const apply = (next = plan()) => {
+    db.exec('BEGIN');
+    try {
+      const result = indexProviderPlanStrict({ db, plan: next });
+      writeProviderIndexMarkers(db, next, result);
+      db.exec('COMMIT');
+      return next;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  };
+  return {
+    root, write, opened, denied, plan, apply, id,
+    owner: key => db.prepare('SELECT session_id FROM subagents WHERE agent_id=?').get(`codex:${id(key)}`)?.session_id,
+    spawns: key => db.prepare("SELECT COUNT(*) AS n FROM tool_calls WHERE session_id=? AND name='Agent'").get(`codex:${id(key)}`).n,
+    title: key => db.prepare('SELECT title FROM sessions WHERE id=?').get(`codex:${id(key)}`)?.title,
+    shift() { assert.deepEqual(apply().inventoryIssues, []); shifted = false; },
+    texts: () => db.prepare("SELECT text FROM messages WHERE role='user' AND (text LIKE 'original-%' OR text LIKE 'modified-%') ORDER BY text")
+      .all().map(row => row.text),
+    cursor: path => db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path)?.cursor,
+    setCursor: (path, cursor) => db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(cursor, path),
+    path: key => db.prepare('SELECT jsonl_path FROM sessions WHERE id=?').get(`codex:${id(key)}`)?.jsonl_path,
+  };
+}
+
+function compressAfterShift(file, rewrite = false) {
+  const original = readFileSync(file, 'utf8');
+  writeFileSync(`${file}.zst`, zstdCompressSync(rewrite ? original.replaceAll('original-', 'modified-') : original));
+  unlinkSync(file);
+  return () => writeFileSync(`${file}.zst`, zstdCompressSync(original));
+}
+
+for (const fault of ['missing', 'unreadable']) {
+  test(`a confirmed root keeps discovering new rollouts when its last old witness is ${fault}`, async t => {
+    const s = await deviceShiftIndex(t, fault, fault === 'unreadable');
+    const a = s.write('a');
+    const c = s.write('c');
+    s.shift();
+    const old = s.cursor(a);
+    const witness = s.cursor(c);
+    const bytes = readFileSync(a);
+    if (fault === 'missing') unlinkSync(a);
+    else s.denied.add(a);
+    s.apply();
+    assert.notEqual(s.cursor(c), witness);
+    const b = s.write('b');
+    for (const options of [{ changedPaths: [b] }, {}]) {
+      const plan = s.apply(s.plan(options));
+      assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c']);
+      assert.equal(s.path('b'), b, 'the default owner keeps bare IDs');
+      assert.equal(plan.incompleteProviders.has('codex'), true);
+      assert.equal(s.cursor(a), old);
+    }
+    assert.equal(s.plan({ force: true }).incompleteProviders.has('codex'), true);
+    if (fault === 'unreadable') {
+      s.denied.clear();
+      unlinkSync(a);
+    }
+    writeFileSync(`${a}.zst`, zstdCompressSync(bytes));
+    assert.deepEqual(s.apply().inventoryIssues, []);
+    assert.equal(s.path('a'), `${a}.zst`);
+    assert.equal(s.plan().items.length, 0);
+  });
+}
+
+for (const changed of ['parent', 'child']) {
+  test(`one verified archive cannot authorize a rewritten ${changed} in a different Codex family`, async t => {
+    const s = await deviceShiftIndex(t, changed);
+    const a = s.write('a');
+    const child = s.write('d', 'a');
+    const c = s.write('c');
+    s.shift();
+    const old = [s.cursor(a), s.cursor(child)];
+    const healParent = compressAfterShift(a, changed === 'parent');
+    const healChild = compressAfterShift(child, changed === 'child');
+    compressAfterShift(c);
+    const b = s.write('b');
+    for (const options of [{ changedPaths: [`${a}.zst`, `${c}.zst`, b] }, {}]) {
+      const plan = s.apply(s.plan(options));
+      assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d']);
+      assert.equal(plan.incompleteProviders.has('codex'), true);
+      assert.deepEqual([s.cursor(a), s.cursor(child)], old);
+      assert.equal(s.path('a'), a);
+      assert.equal(s.path('c'), `${c}.zst`);
+    }
+    if (changed === 'parent') healParent();
+    else healChild();
+    assert.deepEqual(s.apply().inventoryIssues, []);
+    assert.equal(s.path('a'), `${a}.zst`);
+    assert.ok(s.cursor(`${child}.zst`));
+    assert.equal(s.plan().items.length, 0);
+  });
+}
+
+test('a shifted archive replaced between discovery and publication cannot rebind the indexed session', async t => {
+  const s = await deviceShiftIndex(t, 'race');
+  const a = s.write('a');
+  s.shift();
+  const old = s.cursor(a);
+  const bytes = readFileSync(a, 'utf8');
+  compressAfterShift(a);
+  const plan = s.plan();
+  assert.equal(plan.items.length, 1);
+  writeFileSync(`${a}.zst`, zstdCompressSync(bytes.replaceAll('original-', 'modified-')));
+  assert.throws(() => s.apply(plan), /changed|recovery/i);
+  assert.equal(s.cursor(a), old);
+  assert.deepEqual(s.texts(), ['original-a']);
+});
+
+test('unwitnessed shifted archives are checked once each per discovery and retried next time', async t => {
+  const s = await deviceShiftIndex(t, 'opens');
+  const files = Array.from('01234567', key => s.write(key));
+  s.shift();
+  for (const file of files) compressAfterShift(file, true);
+  s.write('b');
+  for (let i = 0; i < 2; i++) {
+    s.opened.length = 0;
+    const plan = s.plan();
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(plan.items.length, 0);
+    assert.deepEqual(s.opened.sort(), files.map(path => `${path}.zst`).sort());
+  }
+});
+
+test('a shifted missing session cannot be reclaimed by a different path with the same thread ID', async t => {
+  const s = await deviceShiftIndex(t, 'collision');
+  const a = s.write('a');
+  s.write('c');
+  s.shift();
+  const old = s.cursor(a);
+  const replacement = join(s.root, 'sessions', 'rollout-copy.jsonl');
+  writeFileSync(replacement, readFileSync(a, 'utf8').replaceAll('original-', 'modified-'));
+  unlinkSync(a);
+  s.write('b');
+  for (let i = 0; i < 2; i++) {
+    assert.equal(s.apply().incompleteProviders.has('codex'), true);
+    assert.equal(s.path('a'), a);
+    assert.equal(s.cursor(a), old);
+    assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c']);
+  }
+});
+
+test('a new directory with the same path and matching archived bytes still blocks discovery', async t => {
+  const s = await deviceShiftIndex(t, 'replacement');
+  const a = s.write('a');
+  s.shift();
+  const bytes = readFileSync(a);
+  fs.renameSync(s.root, `${s.root}-old`);
+  mkdirSync(join(s.root, 'sessions', '2026', '12', '01'), { recursive: true });
+  writeFileSync(`${a}.zst`, zstdCompressSync(bytes));
+  s.write('b');
+  const plan = s.apply();
+  assert.equal(plan.incompleteProviders.has('codex'), true);
+  assert.equal(plan.items.length, 0);
+  assert.deepEqual(s.texts(), ['original-a']);
+});
+
+test('session index title changes still reach a settled sibling during device recovery', async t => {
+  const s = await deviceShiftIndex(t, 'title');
+  s.write('a');
+  const child = s.write('d', 'a');
+  s.write('c');
+  s.shift();
+  unlinkSync(child);
+  assert.equal(s.apply().incompleteProviders.has('codex'), true);
+  const index = join(s.root, 'session_index.jsonl');
+  writeFileSync(index, JSON.stringify({ id: s.id('c'), thread_name: 'Updated title' }) + '\n');
+  s.apply(s.plan({ changedPaths: [index] }));
+  assert.equal(s.title('c'), 'Updated title');
+  assert.deepEqual(s.texts(), ['original-a', 'original-c', 'original-d']);
+});
+
+test('a moved child with no proof cannot replace the original family during device recovery', async t => {
+  const s = await deviceShiftIndex(t, 'moved-child');
+  const a = s.write('a');
+  const child = s.write('d', 'a');
+  s.write('c');
+  s.shift();
+  const old = s.cursor(a);
+  compressAfterShift(a);
+  compressAfterShift(child, true);
+  const archiveDir = join(s.root, 'archived_sessions');
+  mkdirSync(archiveDir);
+  fs.renameSync(`${child}.zst`, join(archiveDir, 'rollout-moved.jsonl.zst'));
+  const b = s.write('b');
+  for (const options of [{ changedPaths: [b] }, {}]) {
+    const plan = s.apply(s.plan(options));
+    assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d']);
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(s.cursor(a), old);
+  }
+});
+
+function appendRecordedPrompt(path, prompt) {
+  const lines = readFileSync(path, 'utf8').split('\n').slice(5, 7);
+  fs.appendFileSync(path, lines.map(line => line.replaceAll(/original-\w/g, prompt)).join('\n') + '\n');
+}
+
+for (const mode of ['intact', 'appended']) {
+  test(`a partial cooperative-append fingerprint advances a ${mode} compressed rollout after device renumber`, async t => {
+    const s = await deviceShiftIndex(t, `tail-${mode}`);
+    const a = s.write('a');
+    const child = s.write('d', 'a');
+    s.apply();
+    appendRecordedPrompt(a, 'original-tail');
+    appendRecordedPrompt(child, 'original-child-tail');
+    s.apply(s.plan({ readMode: 'normal' }));
+    s.shift();
+    assert.deepEqual(s.texts(), ['original-a', 'original-child-tail', 'original-d', 'original-tail']);
+    if (mode === 'appended') {
+      appendRecordedPrompt(a, 'original-extra');
+    }
+    compressAfterShift(a);
+    compressAfterShift(child);
+    const b = s.write('b');
+    const expected = mode === 'appended'
+      ? ['original-a', 'original-b', 'original-child-tail', 'original-d', 'original-extra', 'original-tail']
+      : ['original-a', 'original-b', 'original-child-tail', 'original-d', 'original-tail'];
+    const plan = s.apply(s.plan({ changedPaths: [b] }));
+    assert.deepEqual(plan.inventoryIssues, []);
+    assert.equal(plan.incompleteProviders.has('codex'), false);
+    assert.deepEqual(s.texts(), expected);
+    assert.equal(s.path('a'), `${a}.zst`);
+    assert.ok(s.cursor(`${a}.zst`));
+    assert.ok(s.cursor(`${child}.zst`));
+    assert.equal(s.plan().items.length, 0);
+  });
+}
+
+test('a partial fingerprint witnesses the directory but cannot publish a truncated cooperative tail', async t => {
+  const s = await deviceShiftIndex(t, 'tail-truncated');
+  const a = s.write('a');
+  s.apply();
+  const initial = readFileSync(a);
+  appendRecordedPrompt(a, 'original-tail');
+  s.apply(s.plan({ readMode: 'normal' }));
+  s.shift();
+  const old = s.cursor(a);
+  assert.deepEqual(s.texts(), ['original-a', 'original-tail']);
+  writeFileSync(`${a}.zst`, zstdCompressSync(initial));
+  unlinkSync(a);
+  const b = s.write('b');
+  for (const options of [{ changedPaths: [b] }, {}]) {
+    const plan = s.apply(s.plan(options));
+    assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-tail']);
+    assert.equal(plan.incompleteProviders.has('codex'), true);
+    assert.equal(s.cursor(a), old);
+  }
+});
+
+test('a shifted checkpoint whose chunk hashes cannot match skips decompressing its archive', async t => {
+  const s = await deviceShiftIndex(t, 'skip-unhashable');
+  const a = s.write('a');
+  s.shift();
+  const old = s.cursor(a);
+  const [base, store] = old.split(':codex-store-v1:');
+  const parts = base.split(':');
+  const state = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+  state.chunkHashes = [];
+  parts[5] = Buffer.from(JSON.stringify(state)).toString('base64url');
+  s.setCursor(a, `${parts.join(':')}:codex-store-v1:${store}`);
+  compressAfterShift(a);
+  s.opened.length = 0;
+  const plan = s.plan();
+  assert.equal(plan.incompleteProviders.has('codex'), true);
+  assert.equal(plan.items.length, 0);
+  assert.deepEqual(s.opened, []);
+});
+
+test('a settled sibling can still switch to an archive while another family is awaiting recovery', async t => {
+  const s = await deviceShiftIndex(t, 'settled-archive');
+  s.write('a');
+  const child = s.write('d', 'a');
+  const c = s.write('c');
+  s.shift();
+  unlinkSync(child);
+  assert.equal(s.apply().incompleteProviders.has('codex'), true);
+  appendRecordedPrompt(c, 'original-later');
+  compressAfterShift(c);
+  const b = s.write('b');
+  for (const options of [{ changedPaths: [`${c}.zst`, b] }, {}]) {
+    assert.equal(s.apply(s.plan(options)).incompleteProviders.has('codex'), true);
+    assert.equal(s.path('c'), `${c}.zst`);
+    assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d', 'original-later']);
+  }
+});
+
+function writeGuardianAtNewPath(s, key) {
+  const file = s.write(key);
+  const [first, ...rest] = readFileSync(file, 'utf8').trimEnd().split('\n');
+  const header = JSON.parse(first);
+  header.payload.source = { subagent: { other: 'guardian' } };
+  const path = join(s.root, 'sessions', `rollout-guardian-${key}.jsonl`);
+  writeFileSync(path, [JSON.stringify(header), ...rest, ''].join('\n'));
+  unlinkSync(file);
+  return path;
+}
+
+for (const target of ['parent', 'child']) {
+  test(`a guardian at a different path cannot retract an isolated ${target} while unrelated sessions advance`, async t => {
+    const s = await deviceShiftIndex(t, `guardian-${target}`, true);
+    const a = s.write('a');
+    const d = s.write('d', 'a');
+    s.write('c');
+    s.shift();
+    const cursors = [s.cursor(a), s.cursor(d)];
+    unlinkSync(a);
+    unlinkSync(d);
+    assert.equal(s.apply().incompleteProviders.has('codex'), true);
+    const guardian = writeGuardianAtNewPath(s, target === 'parent' ? 'a' : 'd');
+    const unrelated = writeGuardianAtNewPath(s, 'e');
+    const b = s.write('b');
+    for (const options of [{ changedPaths: [guardian, unrelated, b] }, {}]) {
+      const plan = s.apply(s.plan(options));
+      assert.ok(plan.retainedSessions.some(row => row.sessionId === `codex:${s.id('a')}`));
+      assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d']);
+      assert.equal(s.path('a'), a);
+      assert.deepEqual([s.cursor(a), s.cursor(d)], cursors);
+      assert.equal(s.cursor(guardian), undefined);
+      assert.ok(s.cursor(unrelated), 'an unrelated guardian remains eligible');
+    }
+  });
+}
+
+test('a guardian cannot switch targets after discovery to retract a retained session', async t => {
+  const s = await deviceShiftIndex(t, 'guardian-retarget', true);
+  const a = s.write('a');
+  s.write('c');
+  s.shift();
+  unlinkSync(a);
+  s.apply();
+  const guardian = writeGuardianAtNewPath(s, 'e');
+  const plan = s.plan();
+  writeFileSync(guardian, readFileSync(guardian, 'utf8').replaceAll(s.id('e'), s.id('a')));
+  assert.throws(() => s.apply(plan), /rollout target changed/i);
+  s.apply();
+  assert.deepEqual(s.texts(), ['original-a', 'original-c']);
+  assert.equal(s.cursor(guardian), undefined);
+});
+
+// Append the parent-side spawn event from the App indexer fixture. Codex can
+// publish it before the child has created a rollout of its own.
+function writeParentWithSpawn(s, parent = 'a') {
+  const file = s.write(parent);
+  fs.appendFileSync(file, JSON.stringify({
+    timestamp: '2026-12-01T00:00:10.000Z',
+    type: 'event_msg',
+    payload: {
+      type: 'collab_agent_spawn_end', call_id: 'call_spawn_1',
+      sender_thread_id: s.id(parent), new_thread_id: s.id('d'),
+      new_agent_nickname: 'Plato', new_agent_role: 'worker',
+      prompt: 'inspect app-side codex indexing', status: 'pending_init',
+    },
+  }) + '\n');
+  return file;
+}
+
+for (const mode of ['plain', 'compressed', 'pending', 'pending during parent compression']) {
+  test(`a spawn link alone permits device recovery (first child rollout: ${mode})`, async t => {
+    const s = await deviceShiftIndex(t, `spawn-${mode}`);
+    const a = writeParentWithSpawn(s);
+    s.shift();
+    const old = s.cursor(a);
+    const parent = mode === 'pending during parent compression' ? `${a}.zst` : a;
+    if (parent !== a) compressAfterShift(a);
+    if (mode.startsWith('pending')) {
+      assert.deepEqual(s.apply().inventoryIssues, []);
+      assert.equal(s.path('a'), parent);
+      assert.ok(s.cursor(parent));
+      assert.notEqual(s.cursor(parent), old);
+    }
+    const d = s.write('d', 'a');
+    if (mode === 'compressed') compressAfterShift(d);
+    const child = mode === 'compressed' ? `${d}.zst` : d;
+    for (const options of [{ changedPaths: [child] }, {}]) {
+      const plan = s.apply(s.plan(options));
+      assert.deepEqual(s.texts(), ['original-a', 'original-d']);
+      assert.deepEqual(plan.inventoryIssues, []);
+      assert.ok(s.cursor(child));
+      assert.notEqual(s.cursor(parent), old);
+    }
+  });
+}
+
+for (const conflict of ['wrong parent', 'previously indexed child']) {
+  test(`a spawn link cannot authorize a ${conflict} at a new path during device recovery`, async t => {
+    const s = await deviceShiftIndex(t, `spawn-${conflict}`);
+    const a = writeParentWithSpawn(s);
+    s.write('c');
+    const previous = conflict === 'previously indexed child' ? s.write('d', 'a') : null;
+    s.shift();
+    const old = s.cursor(a);
+    const before = s.texts();
+    const d = previous ?? s.write('d', 'c');
+    const moved = join(s.root, 'sessions', 'rollout-moved.jsonl');
+    writeFileSync(moved, readFileSync(d, 'utf8').replaceAll('original-', 'modified-'));
+    unlinkSync(d);
+    for (const options of [{ changedPaths: [moved] }, {}]) {
+      assert.equal(s.apply(s.plan(options)).incompleteProviders.has('codex'), true);
+      assert.deepEqual(s.texts(), before);
+      assert.equal(s.cursor(a), old);
+      assert.equal(s.cursor(moved), undefined);
+    }
+  });
+}
+
+test('attached provenance distinguishes pending links from message-only and metric-only children', t => {
+  const db = freshDb();
+  t.after(() => db.close());
+  db.exec(`
+    ATTACH ':memory:' AS previous_obelisk;
+    CREATE TABLE previous_obelisk.sessions AS SELECT * FROM sessions;
+    CREATE TABLE previous_obelisk.subagents AS SELECT * FROM subagents;
+    CREATE TABLE previous_obelisk.messages AS SELECT * FROM messages;
+    INSERT INTO previous_obelisk.sessions(id, source, jsonl_path) VALUES ('p', 'codex', '/rollout.jsonl');
+    INSERT INTO previous_obelisk.subagents(session_id,agent_id,parent_tool_use_id,duration_ms,total_tokens) VALUES
+      ('p','pending','t1',NULL,NULL), ('p','tool','t2',NULL,NULL), ('p','duration','t3',0,NULL),
+      ('p','tokens','t4',NULL,1), ('p','unknown',NULL,NULL,NULL);
+    INSERT INTO previous_obelisk.messages(session_id,agent_id,content_type) VALUES ('p','tool','tool_use');
+  `);
+  const [session] = readProviderSessionProvenance(db, 'previous_obelisk');
+  assert.deepEqual(session.linkOnlyMemberSessionIds, new Set(['pending']));
+  assert.equal(session.memberSessionIds.length, 5);
+  db.exec('DROP TABLE previous_obelisk.messages');
+  const [legacy] = readProviderSessionProvenance(db, 'previous_obelisk');
+  assert.equal(legacy.linkOnlyMemberSessionIds, undefined);
+  assert.equal(legacy.memberSessionIds.length, 5);
+});
+
+for (const role of ['parent', 'child']) {
+  test(`a new path cannot reassign an isolated ${role}'s message IDs`, async t => {
+    const s = await deviceShiftIndex(t, `isolated-${role}-reassigned`, true);
+    const a = s.write('a');
+    const d = s.write('d', 'a');
+    s.write('c');
+    s.shift();
+    const old = [s.cursor(a), s.cursor(d)];
+    unlinkSync(a);
+    unlinkSync(d);
+    s.apply();
+    const moved = join(s.root, 'sessions', 'rollout-moved.jsonl');
+    const src = role === 'parent' ? s.write('a', 'c') : s.write('d');
+    writeFileSync(moved, readFileSync(src, 'utf8').replaceAll('original-', 'modified-'));
+    unlinkSync(src);
+    const b = s.write('b');
+    for (const options of [{ changedPaths: [moved, b] }, {}]) {
+      assert.equal(s.apply(s.plan(options)).incompleteProviders.has('codex'), true);
+      assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d']);
+      assert.deepEqual([s.cursor(a), s.cursor(d)], old);
+      assert.equal(s.path('d'), undefined);
+      assert.equal(s.cursor(moved), undefined);
+    }
+  });
+}
+
+for (const before of ['guardian', 'ordinary rollout', 'child']) {
+  test(`${before} cannot switch to a retained owner between discovery and parsing`, async t => {
+    const s = await deviceShiftIndex(t, `retarget-${before}`, true);
+    const a = s.write('a');
+    s.write('c');
+    s.shift();
+    unlinkSync(a);
+    s.apply();
+    const file = before === 'guardian' ? writeGuardianAtNewPath(s, 'e')
+      : s.write('e', before === 'child' ? 'c' : undefined);
+    const plan = s.plan({ changedPaths: [file] });
+    if (before === 'child') {
+      writeFileSync(file, readFileSync(file, 'utf8').replaceAll(s.id('c'), s.id('a')));
+    } else {
+      writeFileSync(file, readFileSync(s.write('a'), 'utf8').replaceAll('original-', 'modified-'));
+      unlinkSync(a);
+    }
+    assert.throws(() => s.apply(plan), /target changed/i);
+    s.apply();
+    assert.deepEqual(s.texts(), ['original-a', 'original-c']);
+    assert.equal(s.path('a'), a);
+    assert.equal(s.cursor(file), undefined);
+  });
+}
+
+test('a conflicting spawn event remains visible without reassigning a retained child', async t => {
+  const s = await deviceShiftIndex(t, 'retained-spawn', true);
+  const a = writeParentWithSpawn(s);
+  const d = s.write('d', 'a');
+  s.write('c');
+  s.shift();
+  unlinkSync(a);
+  unlinkSync(d);
+  s.apply();
+  const b = writeParentWithSpawn(s, 'b');
+  s.apply(s.plan({ changedPaths: [b] }));
+  assert.equal(s.owner('d'), `codex:${s.id('a')}`);
+  assert.equal(s.spawns('b'), 1);
+  const guardian = writeGuardianAtNewPath(s, 'd');
+  for (const options of [{ changedPaths: [guardian] }, {}]) {
+    assert.equal(s.apply(s.plan(options)).incompleteProviders.has('codex'), true);
+    assert.deepEqual(s.texts(), ['original-a', 'original-b', 'original-c', 'original-d']);
+    assert.equal(s.cursor(guardian), undefined);
+    assert.equal(s.owner('d'), `codex:${s.id('a')}`);
+  }
+});

@@ -40,10 +40,23 @@ function writeRollout(rootDir, id, metaExtra) {
   return path;
 }
 
-// `${mtime}:${lines}:${size}:${ctimeMs}:${ino}` — see codexCursorSignatureDiffers.
+// `${mtime}:${lines}:${size}:${ctimeMs}:${ino}:codex-basic-v2:${dev}` — see codexCursorSignatureDiffers.
+// Use bigint stats and codex-basic-v2 so NTFS inodes above Number.MAX_SAFE_INTEGER
+// are not rejected by safeLegacyIdentity on the legacy 5-part cursor format.
 function cursorFor(path, overrides = {}) {
-  const s = statSync(path);
-  return [overrides.mtimeMs ?? s.mtimeMs, 2, overrides.size ?? s.size, s.ctimeMs, s.ino].join(':');
+  const s = statSync(path, { bigint: true });
+  const millis = (ns) => Number(ns / 1_000_000_000n) * 1000 + Number(ns % 1_000_000_000n) / 1_000_000;
+  const dev = String(BigInt.asUintN(64, BigInt(s.dev)));
+  const ino = String(BigInt.asUintN(64, BigInt(s.ino)));
+  return [
+    overrides.mtimeMs ?? millis(s.mtimeNs),
+    2,
+    overrides.size ?? Number(s.size),
+    millis(s.ctimeNs),
+    ino,
+    'codex-basic-v2',
+    dev,
+  ].join(':');
 }
 
 function discoverWith(rootDir, cursors) {

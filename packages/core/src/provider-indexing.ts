@@ -352,12 +352,28 @@ export function readUsfRetainedSessions(
 
 export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'previous_obelisk' = 'main'): ProviderSessionProvenance[] {
   const members = new Map<string, string[]>();
-  if (db.prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type='table' AND name='subagents'`).get()) {
-    for (const row of db.prepare(`SELECT session_id, agent_id FROM ${schema}.subagents`).all()) {
+  const links = new Map<string, Set<string>>();
+  const columns = new Set(db.prepare(`PRAGMA ${schema}.table_info(subagents)`).all().map(row => row.name));
+  if (columns.size > 0) {
+    // Upserting the child preserves its parent tool link. Only classify the
+    // link as pending when there is no independent child contribution.
+    // Old snapshots without this evidence keep all members protected.
+    const canCheckLinks = ['parent_tool_use_id', 'duration_ms', 'total_tokens'].every(name => columns.has(name))
+      && db.prepare(`PRAGMA ${schema}.table_info(messages)`).all().some(row => row.name === 'agent_id');
+    const linkOnly = canCheckLinks ? `CASE
+      WHEN s.parent_tool_use_id IS NOT NULL AND s.duration_ms IS NULL AND s.total_tokens IS NULL
+      THEN NOT EXISTS (SELECT 1 FROM ${schema}.messages m WHERE m.agent_id = s.agent_id)
+      ELSE 0 END` : '0';
+    for (const row of db.prepare(`SELECT s.session_id, s.agent_id, ${linkOnly} AS link_only FROM ${schema}.subagents s`).all()) {
       if (typeof row.session_id !== 'string' || typeof row.agent_id !== 'string') continue;
       const ids = members.get(row.session_id) ?? [];
       ids.push(row.agent_id);
       members.set(row.session_id, ids);
+      if (row.link_only) {
+        const pending = links.get(row.session_id) ?? new Set<string>();
+        pending.add(row.agent_id);
+        links.set(row.session_id, pending);
+      }
     }
   }
   const hasSource = db.prepare(`PRAGMA ${schema}.table_info(sessions)`).all().some(column => column.name === 'source');
@@ -378,6 +394,7 @@ export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'pr
     sessionId: String(row.id),
     jsonlPath: String(row.jsonl_path),
     memberSessionIds: members.get(String(row.id)) ?? [],
+    linkOnlyMemberSessionIds: links.get(String(row.id)),
   }));
 }
 
@@ -417,7 +434,9 @@ export function createProviderIndexPlan(
   for (const provider of registry.list()) {
     const indexedSessions = provenance
       .filter((session) => session.source === provider.name)
-      .map(({ sessionId, jsonlPath, memberSessionIds }) => ({ sessionId, jsonlPath, memberSessionIds }));
+      .map(({ sessionId, jsonlPath, memberSessionIds, linkOnlyMemberSessionIds }) => ({
+        sessionId, jsonlPath, memberSessionIds, linkOnlyMemberSessionIds,
+      }));
     const marker = provider.indexVersionMarker;
     const markerMissing = marker !== undefined && !db.prepare(
       'SELECT jsonl_path FROM index_state WHERE jsonl_path = ?',
