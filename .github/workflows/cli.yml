@@ -40,6 +40,9 @@ jobs:
       - name: Verify CLI package and runtime contract
         run: node --experimental-test-module-mocks --test tests/cli-package.test.mjs tests/runtime-cli-envelope.test.mjs tests/runtime.test.mjs tests/codex-index.test.mjs tests/trace-cli.test.mjs tests/trace-raw-cli.test.mjs tests/session-storage-mode-config.test.mjs
 
+      - name: Verify headless server, multi-machine sync, and autostart contracts
+        run: node --experimental-strip-types --experimental-sqlite --experimental-test-module-mocks --test tests/machine-identity.test.mjs tests/cas-and-hosted-memories.test.mjs tests/serve-sync-writer.test.mjs tests/serve-http-rpc.test.mjs tests/remote-primary-sync.test.mjs tests/serve-remote-cli-autostart.test.mjs
+
       - name: Verify DSH plugin package
         run: |
           npm run build:core

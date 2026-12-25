@@ -129,7 +129,7 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   const tarball = join(packDir, metadata.filename);
   execFileSync(
     npmCommand,
-    ['install', '--global', '--prefix', prefix, tarball, '--ignore-scripts'],
+    ['install', '--global', '--prefix', prefix, tarball, '--ignore-scripts', '--omit=optional'],
     {
       cwd: repoRoot,
       env: npmEnv,

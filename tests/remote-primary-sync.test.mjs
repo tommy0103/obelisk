@@ -377,8 +377,8 @@ test('multi-machine remote-primary sync, tombstone preservation, CAS spill, Bulk
               meta: { mode: 'guardian-retract' }, // non-tombstone!
             },
           ],
-          *parse() {
-            return '1:1';
+          parse() {
+            return { next: () => ({ done: true, value: '1:1' }) };
           },
         },
       ],

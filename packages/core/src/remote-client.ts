@@ -346,11 +346,13 @@ export async function remoteSearch({
   readonly opts?: Record<string, unknown>;
   readonly invocationNonce?: string | readonly (string | { value: string; strict?: boolean })[];
 }): Promise<unknown> {
-  const res = await fetchWithNetworkErrorContext(
-    `${target.url}/v1/rpc/search`,
-    {
+  const res = await fetchAuthenticatedWithLazyRegister({
+    target,
+    dataDir,
+    path: '/v1/rpc/search',
+    buildInit: (identity) => ({
       method: 'POST',
-      headers: buildAuthHeaders(target, undefined, {
+      headers: buildAuthHeaders(target, identity, {
         'content-type': 'application/json',
       }),
       body: JSON.stringify({
@@ -358,9 +360,8 @@ export async function remoteSearch({
         ...(opts ? { opts } : {}),
         ...(invocationNonce !== undefined ? { invocationNonce } : {}),
       }),
-    },
-    target.url,
-  );
+    }),
+  });
   if (!res.ok) {
     const errInfo = await parseErrorResponse(res, target.url);
     throwRemoteRpcError(errInfo);
@@ -381,12 +382,13 @@ export async function remoteQuery({
   readonly cwd?: string;
   readonly invocationNonce?: string | readonly (string | { value: string; strict?: boolean })[];
 }): Promise<unknown> {
-  void dataDir;
-  const res = await fetchWithNetworkErrorContext(
-    `${target.url}/v1/rpc/query`,
-    {
+  const res = await fetchAuthenticatedWithLazyRegister({
+    target,
+    dataDir,
+    path: '/v1/rpc/query',
+    buildInit: (identity) => ({
       method: 'POST',
-      headers: buildAuthHeaders(target, undefined, {
+      headers: buildAuthHeaders(target, identity, {
         'content-type': 'application/json',
       }),
       body: JSON.stringify({
@@ -394,9 +396,8 @@ export async function remoteQuery({
         cwd,
         ...(invocationNonce !== undefined ? { invocationNonce } : {}),
       }),
-    },
-    target.url,
-  );
+    }),
+  });
   if (!res.ok) {
     const errInfo = await parseErrorResponse(res, target.url);
     throwRemoteRpcError(errInfo);
@@ -540,18 +541,18 @@ export async function remoteTraceExport({
   readonly filter: TraceSessionFilter;
   readonly allowUnavailable?: boolean;
 }): Promise<UsfEnvelope[]> {
-  void dataDir;
-  const res = await fetchWithNetworkErrorContext(
-    `${target.url}/v1/rpc/trace-export`,
-    {
+  const res = await fetchAuthenticatedWithLazyRegister({
+    target,
+    dataDir,
+    path: '/v1/rpc/trace-export',
+    buildInit: (identity) => ({
       method: 'POST',
-      headers: buildAuthHeaders(target, undefined, {
+      headers: buildAuthHeaders(target, identity, {
         'content-type': 'application/json',
       }),
       body: JSON.stringify({ filter, allowUnavailable }),
-    },
-    target.url,
-  );
+    }),
+  });
   if (!res.ok) {
     const errInfo = await parseErrorResponse(res, target.url);
     throwRemoteRpcError(errInfo);

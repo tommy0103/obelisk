@@ -31,7 +31,7 @@ import {
 export const MAX_SYNC_PUSH_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
 export const MAX_SYNC_INFLIGHT_CONCURRENT = 2;
 export const MAX_SYNC_INFLIGHT_COMPRESSED_BYTES = 16 * 1024 * 1024;
-export const DEFAULT_ACTIVE_SESSION_HEADS_CAPACITY = 512;
+const DEFAULT_ACTIVE_SESSION_HEADS_CAPACITY = 512;
 
 export type SyncWireEncoding = 'identity' | 'deflate' | 'zstd';
 

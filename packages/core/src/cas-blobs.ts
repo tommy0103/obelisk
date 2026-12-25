@@ -32,7 +32,7 @@ import type { UsfTurn } from './usf-model.ts';
 export const CAS_RAW_TURN_SPILL_BYTES = 4 * 1024 * 1024;
 export const CAS_COMPRESSED_TURN_SPILL_BYTES = 2 * 1024 * 1024;
 export const CAS_STREAM_CHUNK_BYTES = 64 * 1024;
-export const CAS_MAX_BLOB_BYTES = 256 * 1024 * 1024;
+const CAS_MAX_BLOB_BYTES = 256 * 1024 * 1024;
 export const MAX_CLIENT_MEMORY_FILE_BYTES = 1024 * 1024;
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -64,7 +64,7 @@ export function shouldSpillTurnToCas({
   return rawBytes > CAS_RAW_TURN_SPILL_BYTES || compressedBytes > CAS_COMPRESSED_TURN_SPILL_BYTES;
 }
 
-export function casBlobExtension(codec: UsfCompressionCodec): 'zst' | 'deflate' {
+function casBlobExtension(codec: UsfCompressionCodec): 'zst' | 'deflate' {
   return codec === 'zstd' ? 'zst' : 'deflate';
 }
 
@@ -300,7 +300,7 @@ export function decodeStoredUsfTurnRow(
     const text = Buffer.isBuffer(payload)
       ? payload.toString('utf8')
       : Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8');
-    let parsed: { sha256?: unknown; bytes?: unknown } | null = null;
+    let parsed: { sha256?: unknown; bytes?: unknown };
     try {
       parsed = JSON.parse(text) as { sha256?: unknown; bytes?: unknown };
     } catch (err) {

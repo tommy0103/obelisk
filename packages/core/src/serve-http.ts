@@ -94,13 +94,11 @@ import type { UsfEnvelope } from './usf-model.ts';
 import { createWatchRunner, type WatchRunner } from './watch-runner.ts';
 import { runRetryableWriteTransaction } from './write-coordinator.ts';
 
-export { parseQueryConcurrency, parseQueryTimeoutSec };
-
 export const DEFAULT_SERVE_HOST = '127.0.0.1';
 export const DEFAULT_SERVE_PORT = 7432;
-export const MAX_QUERY_SCRIPT_BYTES = 256 * 1024;
-export const MAX_ATTUNE_BODY_BYTES = 10 * 1024 * 1024;
-export const MAX_TRACE_IMPORT_BODY_BYTES = 64 * 1024 * 1024;
+const MAX_QUERY_SCRIPT_BYTES = 256 * 1024;
+const MAX_ATTUNE_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_TRACE_IMPORT_BODY_BYTES = 64 * 1024 * 1024;
 const MAX_SMALL_JSON_BODY_BYTES = 64 * 1024;
 const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
 const CJK_TEXT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
