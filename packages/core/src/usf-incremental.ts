@@ -10,6 +10,7 @@ import { dirname } from 'node:path';
 import { withTextLimit } from './parsing.ts';
 import { deleteSession, persist, redirectSessionMemories } from './persist.ts';
 import { getSessionStorageMode, persistUsf } from './persist-usf.ts';
+import type { LocalMachineStamp } from './machine-identity.ts';
 import { RetryableSourceReadError } from './providers/source-read-error.ts';
 import type {
   Cursor,
@@ -340,6 +341,7 @@ function isSessionFencedOrForeign(
   db: SqliteDb,
   sessionId: string,
   providerName?: string,
+  localMachineId?: string | null,
 ): boolean {
   const s = db.prepare('SELECT source, machine_id, jsonl_path FROM sessions WHERE id = ?').get(sessionId);
   if (s !== undefined && providerName !== undefined) {
@@ -351,10 +353,12 @@ function isSessionFencedOrForeign(
     if (s === undefined) return true;
     const turnsStored = Number(u.turns_stored) === 1;
     const machineId = typeof s.machine_id === 'string' ? s.machine_id : '';
+    const isForeignMachine =
+      machineId.length > 0 && machineId !== (localMachineId ?? '');
     const jsonlPath = typeof s.jsonl_path === 'string' ? s.jsonl_path : '';
     if (
       !turnsStored
-      || machineId.length > 0
+      || isForeignMachine
       || jsonlPath.length === 0
       || jsonlPath.startsWith('usf://')
     ) {
@@ -368,9 +372,10 @@ function retractNestedRunFromSelfContainedSessions(
   db: SqliteDb,
   retractedId: string,
   providerName?: string,
+  localMachine?: LocalMachineStamp,
 ): { readonly blockedByFence: boolean } {
   if (!retractedId) return { blockedByFence: false };
-  if (isSessionFencedOrForeign(db, retractedId, providerName)) {
+  if (isSessionFencedOrForeign(db, retractedId, providerName, localMachine?.machineId)) {
     return { blockedByFence: true };
   }
   const ownerIds = new Set<string>();
@@ -391,7 +396,7 @@ function retractNestedRunFromSelfContainedSessions(
   let blockedByFence = false;
   const targetSet = new Set<string>([retractedId]);
   for (const ownerId of ownerIds) {
-    if (isSessionFencedOrForeign(db, ownerId, providerName)) {
+    if (isSessionFencedOrForeign(db, ownerId, providerName, localMachine?.machineId)) {
       blockedByFence = true;
       continue;
     }
@@ -450,6 +455,7 @@ function retractNestedRunFromSelfContainedSessions(
     persistUsf(db, envelope, {
       storeTurns: true,
       ...(localSourceRef ? { localSourceRef } : {}),
+      ...(localMachine ? { localMachine } : {}),
     });
   }
   return { blockedByFence };
@@ -509,6 +515,7 @@ function applyMemoryRedirectsAndRetractions(
   uuidAliases?: ReadonlyMap<string, string>,
   isTombstone = false,
   providerName?: string,
+  localMachine?: LocalMachineStamp,
 ): void {
   const redirect = unit.redirectRetractedSessionMemories;
   const getMessage = db.prepare('SELECT 1 FROM messages WHERE uuid = ? AND session_id = ?');
@@ -574,9 +581,9 @@ function applyMemoryRedirectsAndRetractions(
     // explicit non-tombstone retractions from live units (e.g. legacy guardian cleanup) delete the superseded session.
     if (!isTombstone || getSessionStorageMode(db, oldId) !== 'self-contained') {
       if (!isTombstone) {
-        const { blockedByFence } = retractNestedRunFromSelfContainedSessions(db, oldId, providerName);
+        const { blockedByFence } = retractNestedRunFromSelfContainedSessions(db, oldId, providerName, localMachine);
         if (blockedByFence) continue;
-      } else if (isSessionFencedOrForeign(db, oldId, providerName)) {
+      } else if (isSessionFencedOrForeign(db, oldId, providerName, localMachine?.machineId)) {
         continue;
       }
       deleteSession(db, oldId);
@@ -1335,7 +1342,11 @@ function writeChildTailCheckpointsFromRecords(
   }
 }
 
-function readProviderIndexedSessionsForUpgrade(db: SqliteDb, providerName: string): IndexedSession[] {
+function readProviderIndexedSessionsForUpgrade(
+  db: SqliteDb,
+  providerName: string,
+  localMachineId?: string | null,
+): IndexedSession[] {
   const members = new Map<string, string[]>();
   for (const row of db.prepare('SELECT session_id, agent_id FROM subagents').all()) {
     if (typeof row.session_id !== 'string' || typeof row.agent_id !== 'string') continue;
@@ -1345,9 +1356,9 @@ function readProviderIndexedSessionsForUpgrade(db: SqliteDb, providerName: strin
   }
   return db
     .prepare(
-      "SELECT id, jsonl_path FROM sessions WHERE COALESCE(source, 'claude') = ? AND (machine_id IS NULL OR machine_id = '') AND jsonl_path IS NOT NULL AND jsonl_path != ''",
+      "SELECT id, jsonl_path FROM sessions WHERE COALESCE(source, 'claude') = ? AND (machine_id IS NULL OR machine_id = '' OR machine_id = ?) AND jsonl_path IS NOT NULL AND jsonl_path != ''",
     )
-    .all(providerName)
+    .all(providerName, localMachineId ?? '')
     .map((row) => ({
       sessionId: String(row.id),
       jsonlPath: String(row.jsonl_path),
@@ -1413,6 +1424,7 @@ const upgradeDiscoveryCache = new WeakMap<SqliteDb, Map<ProviderAdapter, IndexUn
 function discoverProviderUnitsForUpgradeCached(
   db: SqliteDb,
   provider: ProviderAdapter,
+  localMachineId?: string | null,
 ): IndexUnit[] {
   let byProvider = upgradeDiscoveryCache.get(db);
   if (!byProvider) {
@@ -1422,7 +1434,7 @@ function discoverProviderUnitsForUpgradeCached(
   const cached = byProvider.get(provider);
   if (cached) return cached;
 
-  const indexedSessions = readProviderIndexedSessionsForUpgrade(db, provider.name);
+  const indexedSessions = readProviderIndexedSessionsForUpgrade(db, provider.name, localMachineId);
   let incompleteIssue: { path: string; error: string } | null = null;
   const discovered = provider.discover({
     force: true,
@@ -1447,6 +1459,7 @@ function upgradeExternalSessionToSelfContained(
   db: SqliteDb,
   provider: ProviderAdapter,
   triggerUnit: IndexUnit,
+  localMachine?: LocalMachineStamp,
 ): Cursor {
   const targetSessionId = triggerUnit.sessionId;
   const preservedCrossLinks = readCrossSessionChildLinks(db, targetSessionId);
@@ -1454,7 +1467,7 @@ function upgradeExternalSessionToSelfContained(
   let familyUnits: IndexUnit[];
   // Only Claude splits a single session across separate main/subagent/workflow IndexUnits.
   if (provider.name === 'claude' && !isOrphanFamilyUnit(triggerUnit)) {
-    const discovered = discoverProviderUnitsForUpgradeCached(db, provider);
+    const discovered = discoverProviderUnitsForUpgradeCached(db, provider, localMachine?.machineId);
     familyUnits = discovered.filter(
       (u) => u.sessionId === targetSessionId || u.key === triggerUnit.key,
     );
@@ -1506,7 +1519,7 @@ function upgradeExternalSessionToSelfContained(
         ...(hit.workspace ? { workspace: hit.workspace } : {}),
         session: hit.session,
       },
-      { storeTurns: true, localSourceRef },
+      { storeTurns: true, localSourceRef, ...(localMachine ? { localMachine } : {}) },
     );
     if (!res.ok) {
       throw new Error(`Failed to upgrade session "${targetSessionId}" to self-contained: missing turn refs`);
@@ -1522,6 +1535,7 @@ function upgradeExternalSessionToSelfContained(
     persistUsf(db, envelope, {
       storeTurns: true,
       localSourceRef: isOrphanFamilyUnit(triggerUnit) ? triggerUnit.key : (localSourceRef || triggerUnit.key),
+      ...(localMachine ? { localMachine } : {}),
     });
   }
 
@@ -2299,6 +2313,7 @@ function foldSameSessionChildUnit(
   records: readonly TranscriptRecord[],
   prevSession: SqliteRow | undefined,
   prevTurnIds: readonly string[],
+  localMachine?: LocalMachineStamp,
 ): void {
   const targetSessionId = unit.sessionId;
   const sessionRec = records.find(
@@ -2506,6 +2521,7 @@ function foldSameSessionChildUnit(
       persistUsf(db, envelope, {
         storeTurns: true,
         localSourceRef: resolveChildOrOrphanLocalSourceRef(localSourceRef, unit),
+        ...(localMachine ? { localMachine } : {}),
       });
       return;
     }
@@ -2525,6 +2541,7 @@ function foldSameSessionChildUnit(
     persistUsf(db, envelope, {
       storeTurns: true,
       localSourceRef: resolveChildOrOrphanLocalSourceRef(localSourceRef, unit),
+      ...(localMachine ? { localMachine } : {}),
     });
     return;
   }
@@ -2905,6 +2922,7 @@ function foldSameSessionChildUnit(
     persistUsf(db, envelope, {
       storeTurns: true,
       localSourceRef: resolveChildOrOrphanLocalSourceRef(localSourceRef, unit),
+      ...(localMachine ? { localMachine } : {}),
     });
     return;
   }
@@ -3007,6 +3025,7 @@ function foldSameSessionChildUnit(
   persistUsf(db, envelope, {
     storeTurns: true,
     localSourceRef: resolveChildOrOrphanLocalSourceRef(localSourceRef, unit),
+    ...(localMachine ? { localMachine } : {}),
   });
 }
 
@@ -3018,6 +3037,7 @@ function foldMainTranscriptDelta(
   prevSession: SqliteRow | undefined,
   prevUsf: SqliteRow,
   prevTurnIds: readonly string[],
+  localMachine?: LocalMachineStamp,
 ): void {
   const targetSessionId = unit.sessionId;
   const sessionRec = records.find(
@@ -3133,6 +3153,7 @@ function foldMainTranscriptDelta(
         attachSession ? [...childRecs, carrySessionRec] : childRecs,
         freshPrevSession(),
         readFreshTurnIds(),
+        localMachine,
       );
     }
     if (sameSessionWorkflowRecords.length > 0) {
@@ -3144,6 +3165,7 @@ function foldMainTranscriptDelta(
         carrySessionRec !== null ? [...sameSessionWorkflowRecords, carrySessionRec] : sameSessionWorkflowRecords,
         freshPrevSession(),
         readFreshTurnIds(),
+        localMachine,
       );
     }
   };
@@ -3219,7 +3241,11 @@ function foldMainTranscriptDelta(
       nextTurns,
       normalizedDetected,
     );
-    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+    persistUsf(db, envelope, {
+      storeTurns: true,
+      localSourceRef: localSourceRef || unit.key,
+      ...(localMachine ? { localMachine } : {}),
+    });
     flushInlineChildDeltas();
     return;
   }
@@ -3301,7 +3327,11 @@ function foldMainTranscriptDelta(
     [...prefixRefs, ...suffixInputs],
     normalizedDetected,
   );
-  persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
+  persistUsf(db, envelope, {
+    storeTurns: true,
+    localSourceRef: localSourceRef || unit.key,
+    ...(localMachine ? { localMachine } : {}),
+  });
   flushInlineChildDeltas();
 }
 
@@ -3335,6 +3365,7 @@ export function persistSelfContainedUnit(
   provider: ProviderAdapter,
   unit: IndexUnit,
   cursor: Cursor,
+  localMachine?: LocalMachineStamp,
 ): Cursor {
   // 1. Control / observation units carry no session rows — intercept non-tombstone
   //    `delete-session` retractions so owning self-contained sessions strip the retracted
@@ -3345,9 +3376,9 @@ export function persistSelfContainedUnit(
     const allowedUnitRetractIds: string[] = [];
     for (const retId of unit.retractSessionIds ?? []) {
       if (!unitTombstone) {
-        const { blockedByFence } = retractNestedRunFromSelfContainedSessions(db, retId, provider.name);
+        const { blockedByFence } = retractNestedRunFromSelfContainedSessions(db, retId, provider.name, localMachine);
         if (!blockedByFence) allowedUnitRetractIds.push(retId);
-      } else if (!isSessionFencedOrForeign(db, retId, provider.name)) {
+      } else if (!isSessionFencedOrForeign(db, retId, provider.name, localMachine?.machineId)) {
         allowedUnitRetractIds.push(retId);
       }
     }
@@ -3365,12 +3396,13 @@ export function persistSelfContainedUnit(
                 db,
                 step.value.sessionId,
                 provider.name,
+                localMachine,
               );
               if (blockedByFence) {
                 step = rawGen.next();
                 continue;
               }
-            } else if (isSessionFencedOrForeign(db, step.value.sessionId, provider.name)) {
+            } else if (isSessionFencedOrForeign(db, step.value.sessionId, provider.name, localMachine?.machineId)) {
               step = rawGen.next();
               continue;
             }
@@ -3389,7 +3421,7 @@ export function persistSelfContainedUnit(
         }
       }
     }
-    return persist(db, effectiveUnit, interceptControlDeletes());
+    return persist(db, effectiveUnit, interceptControlDeletes(), localMachine ? { localMachine } : {});
   }
 
   const targetSessionId = unit.sessionId;
@@ -3408,9 +3440,9 @@ export function persistSelfContainedUnit(
   const unitIsTombstone = isProviderTombstoneUnit(unit);
   if (prevSession !== undefined && !alreadySelfContained) {
     if (unitIsTombstone) {
-      return persist(db, unit, provider.parse(unit, cursor));
+      return persist(db, unit, provider.parse(unit, cursor), localMachine ? { localMachine } : {});
     }
-    return upgradeExternalSessionToSelfContained(db, provider, unit);
+    return upgradeExternalSessionToSelfContained(db, provider, unit, localMachine);
   }
 
   // If an earlier sibling unit in the same batch upgraded the whole family at `cursor = null`,
@@ -3440,14 +3472,17 @@ export function persistSelfContainedUnit(
           const retRow = db.prepare('SELECT jsonl_path, machine_id FROM sessions WHERE id = ?').get(retId);
           const retPath = typeof retRow?.jsonl_path === 'string' ? retRow.jsonl_path : '';
           if (retPath && !isLocalBackingPathMissing(retPath)) {
-            db.prepare("UPDATE sessions SET machine_id = 'local' WHERE id = ? AND (machine_id IS NULL OR machine_id = '')").run(retId);
+            db.prepare("UPDATE sessions SET machine_id = COALESCE(NULLIF(machine_id, ''), 'local'), jsonl_path = ? WHERE id = ?").run(
+              `usf://local-retained/${retId}`,
+              retId,
+            );
           }
           db.prepare('DELETE FROM index_state WHERE jsonl_path = ?').run(unit.key);
           deleteUnitTailCheckpoint(db, unit.key);
         } else {
           const blockedByFence = !tombstone
-            ? retractNestedRunFromSelfContainedSessions(db, retId, provider.name).blockedByFence
-            : isSessionFencedOrForeign(db, retId, provider.name);
+            ? retractNestedRunFromSelfContainedSessions(db, retId, provider.name, localMachine).blockedByFence
+            : isSessionFencedOrForeign(db, retId, provider.name, localMachine?.machineId);
           if (!blockedByFence) deleteSession(db, retId);
           deleteUnitTailCheckpoint(db, unit.key);
           if (!tombstone) writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
@@ -3475,15 +3510,19 @@ export function persistSelfContainedUnit(
       provider.name,
       turnRefs,
     );
-    persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
-    applyMemoryRedirectsAndRetractions(db, unit, retractedIds, undefined, unitIsTombstone, provider.name);
+    persistUsf(db, envelope, {
+      storeTurns: true,
+      localSourceRef: localSourceRef || unit.key,
+      ...(localMachine ? { localMachine } : {}),
+    });
+    applyMemoryRedirectsAndRetractions(db, unit, retractedIds, undefined, unitIsTombstone, provider.name, localMachine);
     writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
     return nextCursor;
   }
 
   // 5. Case C: Same-session child subagent / workflow unit -> O(delta + |T_j|), single-turn patch!
   if (classification.kind === 'same-session-child') {
-    foldSameSessionChildUnit(db, provider, unit, effectiveCursor, records, prevSession, prevTurnIds);
+    foldSameSessionChildUnit(db, provider, unit, effectiveCursor, records, prevSession, prevTurnIds, localMachine);
     applyMemoryRedirectsAndRetractions(
       db,
       unit,
@@ -3491,6 +3530,7 @@ export function persistSelfContainedUnit(
       retractedIds.size > 0 ? computeAllUuidAliases(targetSessionId, records) : undefined,
       unitIsTombstone,
       provider.name,
+      localMachine,
     );
     writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
     return nextCursor;
@@ -3498,7 +3538,7 @@ export function persistSelfContainedUnit(
 
   // 6. Case B: Main transcript incremental delta -> O(delta + |T_k|), tail-turn patch!
   if (classification.kind === 'main-delta' && alreadySelfContained && prevUsf !== undefined) {
-    foldMainTranscriptDelta(db, provider, unit, records, prevSession, prevUsf, prevTurnIds);
+    foldMainTranscriptDelta(db, provider, unit, records, prevSession, prevUsf, prevTurnIds, localMachine);
     applyMemoryRedirectsAndRetractions(
       db,
       unit,
@@ -3506,6 +3546,7 @@ export function persistSelfContainedUnit(
       retractedIds.size > 0 ? computeAllUuidAliases(targetSessionId, records) : undefined,
       unitIsTombstone,
       provider.name,
+      localMachine,
     );
     writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
     return nextCursor;
@@ -3573,7 +3614,7 @@ export function persistSelfContainedUnit(
           turns: turnsWithRefs,
         },
       },
-      { storeTurns: true, localSourceRef },
+      { storeTurns: true, localSourceRef, ...(localMachine ? { localMachine } : {}) },
     );
     if (!res.ok) {
       throw new Error(`Failed to persist self-contained session "${targetSessionId}": missing turn refs`);
@@ -3589,6 +3630,7 @@ export function persistSelfContainedUnit(
     persistUsf(db, envelope, {
       storeTurns: true,
       localSourceRef: isOrphanFamilyUnit(unit) ? unit.key : (localSourceRef || unit.key),
+      ...(localMachine ? { localMachine } : {}),
     });
   }
 
@@ -3608,6 +3650,7 @@ export function persistSelfContainedUnit(
     retractedIds.size > 0 ? computeAllUuidAliases(targetSessionId, ownRecords) : undefined,
     unitIsTombstone,
     provider.name,
+    localMachine,
   );
   writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
   return nextCursor;
