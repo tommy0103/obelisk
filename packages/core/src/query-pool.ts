@@ -7,9 +7,14 @@
 //   1. Single-step JS / C `sqlite3_step` stall watchdog (default 30s -> SIGKILL)
 //   2. Total script execution timeout (default 120s, configurable via `--query-timeout`)
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isPathWithin } from '../../adaptive-watcher/src/index.ts';
+import { readPersistedProviderSettings } from './provider-settings.ts';
 import {
   MAX_QUERY_RESPONSE_BYTES,
   type AttuneOpReplyFrame,
@@ -139,6 +144,193 @@ function resolveQueryWorkerPath(): { readonly path: string; readonly isTs: boole
   return { path: fileURLToPath(url), isTs: ext === '.ts' };
 }
 
+function tryRealpath(rawPath: string): string {
+  try {
+    return realpathSync(rawPath);
+  } catch {
+    return resolve(rawPath);
+  }
+}
+
+let cachedPermissionFlag: '--permission' | '--experimental-permission' | null | undefined;
+function detectNodePermissionFlag(): '--permission' | '--experimental-permission' | null {
+  if (cachedPermissionFlag !== undefined) return cachedPermissionFlag;
+  for (const candidate of ['--permission', '--experimental-permission'] as const) {
+    const probe = spawnSync(
+      process.execPath,
+      [candidate, '--allow-fs-read=*', '-e', 'process.exit(0)'],
+      { stdio: 'ignore', windowsHide: true },
+    );
+    if (probe.status === 0) {
+      cachedPermissionFlag = candidate;
+      return candidate;
+    }
+  }
+  cachedPermissionFlag = null;
+  return null;
+}
+
+const KNOWN_PROVIDER_HOME_ENTRIES: readonly { readonly name: string; readonly isFile?: boolean }[] = [
+  { name: '.claude' },
+  { name: '.claude.json', isFile: true },
+  { name: '.codex' },
+  { name: '.pi' },
+  { name: '.omp' },
+  { name: '.dsh' },
+  { name: '.dsbot' },
+  { name: '.kimi' },
+  { name: '.gemini' },
+  { name: '.ag-cli' },
+  { name: '.codexhost' },
+  { name: '.copilot' },
+  { name: '.hermes' },
+  { name: '.opencode' },
+  { name: '.kiro' },
+  { name: '.minimax' },
+  { name: '.devin' },
+  { name: '.zcode' },
+  { name: '.config' },
+  { name: '.local' },
+  { name: 'Library' },
+  { name: 'AppData' },
+];
+
+/**
+ * Builds Node `--permission` read-only CLI flags for `query-worker`, granting zero
+ * `fs.write`, `child_process`, `worker_threads`, or native addon capabilities while
+ * carving `<dataDir>` out of readable ancestor trees so `<dataDir>/server.json`,
+ * `<dataDir>/machine.json`, `<dataDir>/remote.json`, and `<dataDir>/tls/` remain
+ * unreadable (`ERR_ACCESS_DENIED`) even at the OS/Node runtime layer.
+ *
+ * @internal Exported for tests.
+ */
+export function buildQueryWorkerPermissionArgs(params: {
+  readonly dbPath: string;
+  readonly settingsPath?: string;
+  readonly workerPath?: string;
+  readonly homeDir?: string;
+}): string[] {
+  const permFlag = detectNodePermissionFlag();
+  if (permFlag === null) return [];
+
+  const resolvedDbPath = resolve(params.dbPath);
+  const lexicalDataDir = dirname(resolvedDbPath);
+  const canonicalDataDir = tryRealpath(lexicalDataDir);
+  const effectiveWorkerPath = params.workerPath ?? resolveQueryWorkerPath().path;
+
+  const allow = new Set<string>();
+
+  const isInsideDataDir = (candidatePath: string): boolean => {
+    const abs = resolve(candidatePath);
+    const real = tryRealpath(abs);
+    return (
+      real === canonicalDataDir
+      || abs === lexicalDataDir
+      || isPathWithin(canonicalDataDir, real)
+      || isPathWithin(lexicalDataDir, abs)
+    );
+  };
+
+  const addExactFile = (targetPath: string) => {
+    const abs = resolve(targetPath);
+    allow.add(abs);
+    try {
+      allow.add(realpathSync(abs));
+    } catch {
+      const parentReal = tryRealpath(dirname(abs));
+      allow.add(join(parentReal, basename(abs)));
+    }
+  };
+
+  const addDirAndContents = (dirPath: string) => {
+    const abs = resolve(dirPath);
+    allow.add(abs);
+    allow.add(join(abs, '*'));
+    try {
+      const real = realpathSync(abs);
+      allow.add(real);
+      allow.add(join(real, '*'));
+    } catch {
+      const parentReal = tryRealpath(dirname(abs));
+      const realTarget = join(parentReal, basename(abs));
+      allow.add(realTarget);
+      allow.add(join(realTarget, '*'));
+    }
+  };
+
+  const addTreeExcludingDataDir = (rawRoot: string | undefined, depth = 0) => {
+    if (!rawRoot || depth > 3) return;
+    const lexRoot = resolve(rawRoot);
+    if (isInsideDataDir(lexRoot)) return;
+    const realRoot = tryRealpath(lexRoot);
+    if (isPathWithin(realRoot, canonicalDataDir) || isPathWithin(lexRoot, lexicalDataDir)) {
+      let entries: string[];
+      try {
+        entries = readdirSync(realRoot);
+      } catch {
+        return;
+      }
+      for (const name of entries) {
+        addTreeExcludingDataDir(join(realRoot, name), depth + 1);
+      }
+      return;
+    }
+    addDirAndContents(lexRoot);
+  };
+
+  // 1. Node runtime & worker code / WASM assets
+  addTreeExcludingDataDir(resolve(dirname(tryRealpath(process.execPath)), '..'));
+  const realWorker = tryRealpath(effectiveWorkerPath);
+  addTreeExcludingDataDir(resolve(dirname(realWorker), '../../..'));
+
+  // 2. Home directories & standard provider locations (carving out `<dataDir>`)
+  const candidateHomes = new Set<string>([homedir()]);
+  for (const h of [params.homeDir, process.env['HOME'], process.env['USERPROFILE']]) {
+    if (typeof h === 'string' && h.trim()) candidateHomes.add(resolve(h.trim()));
+  }
+  for (const h of candidateHomes) {
+    addTreeExcludingDataDir(h);
+    for (const entry of KNOWN_PROVIDER_HOME_ENTRIES) {
+      const subPath = join(h, entry.name);
+      if (isInsideDataDir(subPath)) continue;
+      if (entry.isFile) addExactFile(subPath);
+      else addDirAndContents(subPath);
+    }
+  }
+
+  // 3. Configured custom providerRoots from settings.json (if outside `<dataDir>`)
+  const settingsRead = readPersistedProviderSettings(params.settingsPath);
+  if (settingsRead.ok) {
+    const providerRoots = settingsRead.settings.providerRoots;
+    if (providerRoots && typeof providerRoots === 'object') {
+      for (const val of Object.values(providerRoots)) {
+        if (typeof val === 'string' && val.trim()) {
+          addTreeExcludingDataDir(val.trim());
+        } else if (Array.isArray(val)) {
+          for (const item of val) {
+            if (typeof item === 'string' && item.trim()) {
+              addTreeExcludingDataDir(item.trim());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Strictly allowlisted read-only targets inside `<dataDir>`
+  //    (`server.json`, `machine.json`, `remote.json`, `tls/`, and `audit.jsonl` stay excluded!)
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    addExactFile(`${resolvedDbPath}${suffix}`);
+  }
+  if (params.settingsPath) {
+    addExactFile(params.settingsPath);
+  }
+  addDirAndContents(join(canonicalDataDir, 'blobs'));
+  addDirAndContents(join(canonicalDataDir, 'memories'));
+
+  return [permFlag, ...[...allow].map((p) => `--allow-fs-read=${p}`)];
+}
+
 function encodeStdinReplyFrame(reply: AttuneOpReplyFrame): Buffer {
   const body = Buffer.from(JSON.stringify(reply), 'utf8');
   const header = Buffer.allocUnsafe(4);
@@ -155,6 +347,14 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
   );
   const idleReapMs = Math.max(1000, options.idleReapMs ?? DEFAULT_QUERY_IDLE_REAP_MS);
   const workerSpec = resolveQueryWorkerPath();
+  const realWorkerPath = tryRealpath(workerSpec.path);
+  const workerDir = dirname(realWorkerPath);
+  const canonicalDataDir = tryRealpath(dirname(resolve(options.dbPath)));
+  const permissionArgs = buildQueryWorkerPermissionArgs({
+    dbPath: options.dbPath,
+    ...(options.settingsPath ? { settingsPath: options.settingsPath } : {}),
+    workerPath: realWorkerPath,
+  });
 
   const workers = new Set<PooledChild>();
   const waitQueue: ActivePoolTask[] = [];
@@ -293,14 +493,27 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
       execArgv.push('--experimental-strip-types');
     }
 
-    const proc = spawn(process.execPath, [...execArgv, workerSpec.path], {
-      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-      env: {
-        TZ: process.env.TZ ?? 'UTC',
-        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    const memoriesDir = join(canonicalDataDir, 'memories');
+    const safeWorkerCwd = existsSync(memoriesDir) ? tryRealpath(memoriesDir) : workerDir;
+
+    const proc = spawn(
+      process.execPath,
+      [...execArgv, ...permissionArgs, realWorkerPath],
+      {
+        cwd: safeWorkerCwd,
+        stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+        env: {
+          TZ: process.env.TZ ?? 'UTC',
+          OBELISK_HOME: canonicalDataDir,
+          ...(process.env['HOME'] ? { HOME: tryRealpath(process.env['HOME']) } : {}),
+          ...(process.env['USERPROFILE']
+            ? { USERPROFILE: tryRealpath(process.env['USERPROFILE']) }
+            : {}),
+          ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+        },
+        windowsHide: true,
       },
-      windowsHide: true,
-    });
+    );
 
     const pooled: PooledChild = {
       proc,

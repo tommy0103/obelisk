@@ -122,6 +122,10 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   assert.ok(paths.includes('dist/cli/src/obelisk.js'));
   assert.ok(paths.includes('dist/core/src/serve-writer-worker.js'));
   assert.ok(paths.includes('dist/core/src/query-worker.js'));
+  assert.ok(paths.includes('dist/core/src/quickjs-runner.js'));
+  assert.ok(paths.includes('dist/quickjs/quickjs-emscripten-core/index.mjs'));
+  assert.ok(paths.includes('dist/quickjs/quickjs-ng-wasmfile-release-sync/emscripten-module.wasm'));
+  assert.ok(paths.includes('dist/quickjs/THIRD_PARTY_LICENSES.md'));
   assert.ok(paths.includes('dist/core/src/schema.sql'));
   assert.ok(paths.includes('dist/viewer/index.html'));
   assert.ok(paths.includes('dist/viewer/THIRD_PARTY_LICENSES.md'));
@@ -222,4 +226,74 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   assert.deepEqual(evidence.hits.toSorted(), ['redacted assistant response', 'redacted user request']);
   assert.equal(JSON.parse(evidence.raw.text).item.text, 'redacted assistant response');
   assert.equal(evidence.raw.hasMore, false);
+
+  // Exercise `obelisk serve` + `obelisk remote` + QuickJS-NG WASM sandbox from the
+  // standalone installed tarball (`--omit=optional`, zero workspace `node_modules`).
+  const srvHome = join(root, 'srv-home');
+  const remoteCliHome = join(root, 'remote-cli-home');
+  mkdirSync(srvHome, { recursive: true });
+  mkdirSync(remoteCliHome, { recursive: true });
+  const srvEnv = {
+    ...process.env,
+    HOME: srvHome,
+    USERPROFILE: srvHome,
+    OBELISK_HOME: join(srvHome, '.obelisk'),
+  };
+  const remoteCliEnv = {
+    ...process.env,
+    HOME: remoteCliHome,
+    USERPROFILE: remoteCliHome,
+    OBELISK_HOME: join(remoteCliHome, '.obelisk'),
+  };
+  try {
+    const started = spawnSync(
+      installedBin,
+      ['serve', 'start', '--host', '127.0.0.1', '--port', '0', '--no-local-watch'],
+      { cwd: root, env: srvEnv, encoding: 'utf8', shell: process.platform === 'win32' },
+    );
+    assert.equal(started.status, 0, started.stderr || started.stdout);
+    const onboarding = /obelisk remote set (http:\/\/127\.0\.0\.1:\d+) --token (obk_[A-Za-z0-9_-]+)/.exec(
+      started.stdout,
+    );
+    assert.ok(onboarding, `Expected onboarding line in:\n${started.stdout}`);
+
+    const remoteSet = spawnSync(
+      installedBin,
+      ['remote', 'set', onboarding[1], '--token', onboarding[2]],
+      { cwd: root, env: remoteCliEnv, encoding: 'utf8', shell: process.platform === 'win32' },
+    );
+    assert.equal(remoteSet.status, 0, remoteSet.stderr || remoteSet.stdout);
+
+    const wasmQueryPath = join(remoteCliHome, 'wasm-pack-query.mjs');
+    writeFileSync(
+      wasmQueryPath,
+      'return { sessions: sessions().length, wasmIsolated: typeof Buffer === "undefined" && typeof process === "undefined", sorted: [3, 1, 2].toSorted() };',
+    );
+    const remoteRes = spawnSync(installedBin, ['--query', wasmQueryPath], {
+      cwd: root,
+      env: remoteCliEnv,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+      timeout: 30_000,
+    });
+    assert.equal(remoteRes.status, 0, remoteRes.stderr || remoteRes.stdout);
+    assert.deepEqual(JSON.parse(remoteRes.stdout), {
+      sessions: 0,
+      wasmIsolated: true,
+      sorted: [1, 2, 3],
+    });
+  } finally {
+    spawnSync(installedBin, ['remote', 'clear'], {
+      cwd: root,
+      env: remoteCliEnv,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+    spawnSync(installedBin, ['serve', 'stop'], {
+      cwd: root,
+      env: srvEnv,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+  }
 });

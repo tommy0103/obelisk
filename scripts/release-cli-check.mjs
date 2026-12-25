@@ -46,9 +46,11 @@ try {
     if (!match) throw new Error(`Installed CLI did not emit onboarding token:\n${started}`);
     execFileSync(join(prefix, 'bin/obelisk'), ['remote', 'set', match[1], '--token', match[2]], { cwd: root, env: cliEnv, encoding: 'utf8' });
     const queryFile = join(cliHome, 'q.mjs');
-    execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(queryFile)}, 'return sessions().length;')`]);
-    const count = execFileSync(join(prefix, 'bin/obelisk'), ['--query', queryFile], { cwd: root, env: cliEnv, encoding: 'utf8' }).trim();
-    if (count !== '0') throw new Error(`Unexpected remote query count from packed CLI: ${count}`);
+    execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(queryFile)}, 'return { count: sessions().length, wasmIsolated: typeof Buffer === "undefined" && typeof process === "undefined", sorted: [2, 1].toSorted() };')`]);
+    const out = JSON.parse(execFileSync(join(prefix, 'bin/obelisk'), ['--query', queryFile], { cwd: root, env: cliEnv, encoding: 'utf8' }));
+    if (out.count !== 0 || out.wasmIsolated !== true || out.sorted.join(',') !== '1,2') {
+      throw new Error(`Unexpected remote WASM query output from packed CLI: ${JSON.stringify(out)}`);
+    }
   } finally {
     try { execFileSync(join(prefix, 'bin/obelisk'), ['remote', 'clear'], { cwd: root, env: cliEnv, stdio: 'ignore' }); } catch { /* ignore cleanup error */ }
     try { execFileSync(join(prefix, 'bin/obelisk'), ['serve', 'stop'], { cwd: root, env: srvEnv, stdio: 'ignore' }); } catch { /* ignore cleanup error */ }
