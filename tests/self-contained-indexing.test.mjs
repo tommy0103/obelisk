@@ -16,8 +16,10 @@ import {
 } from '../packages/core/src/provider-indexing.ts';
 import { createClaudeProvider } from '../packages/core/src/providers/claude.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
+import { createQueryApi } from '../packages/core/src/query.ts';
 import { prepareRetainedSnapshot } from '../packages/core/src/snapshot.ts';
 import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
+import { serializeTrace } from '../packages/core/src/usf-interop.ts';
 import { configureConnection, nodeSqliteTransactionAdapter, runWriteTransaction } from '../packages/core/src/tx.ts';
 import { runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { upstreamMessage, upstreamSession, upstreamStore } from './opencode-test-helpers.mjs';
@@ -778,17 +780,37 @@ test('cross-session started_by=agent subagent units (opencode) converge in disco
       { providerRegistry: registry },
     );
     const turn0Items = parentEnv.session.turns[0].items;
+    const spawnCallId = `${parentRow.id}:m:000002:msg_p_a1:c:0001:tool:call:call_sub_oc_1`;
     const nestedRun = turn0Items
       .filter((it) => it.type === 'assistant' && Array.isArray(it.content))
       .flatMap((it) => it.content)
-      .filter((p) => p.type === 'tool_call')
+      .filter((p) => p.type === 'tool_call' && p.id === spawnCallId)
       .flatMap((p) => p.runs ?? [])[0];
-    const standaloneRun = turn0Items.find((it) => it.type === 'run')?.run;
-    const agentRun = nestedRun ?? standaloneRun;
-    assert.ok(agentRun, 'Child self-contained session must be stitched into parent export');
-    assert.equal(agentRun.kind, 'agent');
-    assert.equal(agentRun.items.length, 2);
-    assert.equal(agentRun.items[1].content, 'Found 3 entrypoints in packages/core.');
+    assert.ok(nestedRun, 'Child self-contained session must nest inside parent task tool_call.runs[]');
+    assert.equal(nestedRun.kind, 'agent');
+    assert.equal(nestedRun.items.length, 2);
+    assert.equal(nestedRun.items[1].content, 'Found 3 entrypoints in packages/core.');
+
+    // Standalone child export emits origin.parent in local profile and strips origin in published profile
+    const [childEnv] = exportIndexedSessionsAsUsf(
+      rawDb,
+      selectIndexedSessions(rawDb, { sessionIds: [childRow.id] }),
+      { providerRegistry: registry },
+    );
+    assert.deepEqual(childEnv.origin?.parent, {
+      session_id: parentRow.id,
+      tool_call_id: spawnCallId,
+    });
+    const publishedChildJson = serializeTrace([childEnv], { format: 'usf', profile: 'published' });
+    assert.equal(publishedChildJson.includes(parentRow.id), false);
+    assert.equal(publishedChildJson.includes(spawnCallId), false);
+
+    // Self-contained Topology B subagent queries report accurate non-zero counts
+    const query = createQueryApi(rawDb, { providerRegistry: registry });
+    const subs = query.subagents(parentRow.id);
+    assert.equal(subs.length, 1);
+    assert.equal(subs[0].parent_tool_use_id, spawnCallId);
+    assert.equal(subs[0].messageCount, 2);
   } finally {
     rawDb.close();
   }

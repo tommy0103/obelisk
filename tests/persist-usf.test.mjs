@@ -41,8 +41,14 @@ import { coreSchemaNeedsMigration, migrateCoreSchemaColumns } from '../packages/
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { prepareRetainedSnapshot } from '../packages/core/src/snapshot.ts';
 import { configureConnection, nodeSqliteTransactionAdapter, runWriteTransaction } from '../packages/core/src/tx.ts';
+import {
+  exportIndexedSessionsAsUsf,
+  selectIndexedSessions,
+} from '../packages/core/src/trace-io.ts';
+import { serializeTrace } from '../packages/core/src/usf-interop.ts';
 import { USF_VERSION, assembleUsf } from '../packages/core/src/usf.ts';
 import { computeUsfTurnId, decodeUsfTurnPayload } from '../packages/core/src/usf-codec.ts';
+import { runCli } from './cli-test-helpers.mjs';
 import { upstreamMessage, upstreamSession, upstreamStore } from './opencode-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -1651,5 +1657,430 @@ test('SessionStorageMode enforces strict two-way raw() and Desktop db:getMessage
     }
   } finally {
     close();
+  }
+});
+
+test('persistUsf COALESCE preserves subagent/workflow metadata, reconstructs UsfOrigin.parent links with collision scoping, exports standalone child provenance, and exposes Topology B subagents in query and Desktop IPC', () => {
+  const { dir, dbPath, writeDb, openReader, close } = openTestPair('persist-usf-parent-prov-');
+  try {
+    const childTaskItems = [
+      { type: 'system', id: 'ct_1', at: '2026-06-20T10:00:01.000Z', kind: 'task', content: 'Inspect persistence layer' },
+      {
+        type: 'assistant',
+        id: 'ca_1',
+        at: '2026-06-20T10:00:03.000Z',
+        model: 'claude-sonnet-4-6',
+        usage: { input: 150, output: 50 },
+        content: [
+          {
+            type: 'tool_call',
+            id: 'ctc_read_1',
+            name: 'read',
+            input: { path: 'src/persist-usf.ts' },
+            file: 'src/persist-usf.ts',
+            result: { at: '2026-06-20T10:00:03.500Z', content: 'export function persistUsf() {}' },
+          },
+          { type: 'text', text: 'Persistence layer checked.' },
+        ],
+      },
+    ];
+    const childTurn = { id: computeUsfTurnId({ items: childTaskItems }, 'local'), items: childTaskItems };
+
+    // 1. Strict validation of malformed envelope.origin.parent
+    for (const badParent of [
+      null,
+      'parent-id',
+      {},
+      { session_id: '' },
+      { tool_call_id: 'tc-only' },
+      { session_id: 'p1', tool_call_id: '' },
+      { session_id: 'p1', unknown_key: 'x' },
+    ]) {
+      assert.throws(
+        () => persistUsf(writeDb, {
+          origin: { machine_id: 'local', parent: badParent },
+          session: { usf: USF_VERSION, id: 'bad_child', harness: { name: 'opencode' }, started_by: 'agent', turns: [childTurn] },
+        }),
+        /origin\.parent/i,
+      );
+    }
+
+    // 2. COALESCE preservation on upsertSub and upsertWf: partial/unlinked updates must not overwrite existing non-null columns
+    const richSubItems = [
+      { type: 'user', id: 'co_u1', at: '2026-06-20T09:00:00.000Z', content: 'start' },
+      {
+        type: 'assistant',
+        id: 'co_a1',
+        at: '2026-06-20T09:00:01.000Z',
+        content: [
+          {
+            type: 'tool_call',
+            id: 'co_tc_sub',
+            name: 'Task',
+            input: {},
+            runs: [
+              {
+                kind: 'agent',
+                id: 'co_sub_1',
+                name: 'explore',
+                description: 'Rich subagent',
+                duration_ms: 1200,
+                tokens: 340,
+                items: [{ type: 'assistant', id: 'co_sub_m1', content: 'step 1' }],
+              },
+              {
+                kind: 'workflow',
+                id: 'co_wf_1',
+                name: 'audit-flow',
+                task_id: 'wf_task_1',
+                script: 'run()',
+                result: { ok: true },
+                status: 'completed',
+                duration_ms: 2400,
+                tokens: 500,
+                agents: [],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const coTurn0 = { id: computeUsfTurnId({ items: richSubItems }, 'local'), items: richSubItems };
+    const sparseFollowUpItems = [
+      { type: 'user', id: 'co_u2', at: '2026-06-20T09:01:00.000Z', content: 'continue' },
+      {
+        type: 'run',
+        id: 'co_run_item_2',
+        run: {
+          kind: 'agent',
+          id: 'co_sub_1',
+          items: [{ type: 'assistant', id: 'co_sub_m2', content: 'step 2' }],
+        },
+      },
+      {
+        type: 'run',
+        id: 'co_wf_item_2',
+        run: {
+          kind: 'workflow',
+          id: 'co_wf_1',
+          agents: [],
+        },
+      },
+    ];
+    const coTurn1 = { id: computeUsfTurnId({ items: sparseFollowUpItems }, 'local'), items: sparseFollowUpItems };
+    persistUsf(writeDb, {
+      session: { usf: USF_VERSION, id: 'co_ses', harness: { name: 'claude' }, turns: [coTurn0] },
+    });
+    persistUsf(writeDb, {
+      session: { usf: USF_VERSION, id: 'co_ses', harness: { name: 'claude' }, turns: [{ ref: coTurn0.id }, coTurn1] },
+    });
+    const keptSub = writeDb.prepare('SELECT * FROM subagents WHERE agent_id = ?').get('co_sub_1');
+    assert.equal(keptSub.parent_tool_use_id, 'co_tc_sub');
+    assert.equal(keptSub.agent_type, 'explore');
+    assert.equal(keptSub.description, 'Rich subagent');
+    assert.equal(keptSub.duration_ms, 1200);
+    assert.equal(keptSub.total_tokens, 340);
+    const keptWf = writeDb.prepare('SELECT * FROM workflows WHERE run_id = ?').get('co_wf_1');
+    assert.equal(keptWf.parent_tool_use_id, 'co_tc_sub', 'workflows COALESCE preserves parent_tool_use_id');
+    assert.equal(keptWf.workflow_name, null, 'ADR-0001: workflows retain whole-row replacement on mutable columns');
+    assert.equal(keptWf.duration_ms, null);
+
+    // 3. Import standalone child BEFORE parent via real `obelisk trace import` CLI -> reconstructs subagents row & round-trips origin.parent
+    const standaloneChildTrace = serializeTrace([
+      {
+        origin: {
+          machine_id: 'm_serve01',
+          machine_name: 'Remote Worker',
+          source_ref: '/srv/opencode.db#ses:imp_child',
+          parent: { session_id: 'imp_parent', tool_call_id: 'imp_tc_1' },
+        },
+        workspace: { project: 'quiet-zero', cwd: '/srv/quiet-zero' },
+        session: {
+          usf: USF_VERSION,
+          id: 'imp_child',
+          harness: { name: 'opencode', version: '2.0.32' },
+          title: 'Inspect Persistence',
+          started_by: 'agent',
+          turns: [childTurn],
+        },
+      },
+    ], { format: 'usf', profile: 'local' });
+    const childTraceFile = join(dir, 'standalone-child.usf.json');
+    writeFileSync(childTraceFile, standaloneChildTrace);
+
+    writeDb.close();
+    const impCli = runCli(['trace', 'import', childTraceFile], {
+      home: dir,
+      env: { OBELISK_HOME: dir },
+    });
+    assert.equal(impCli.status, 0, `trace import failed: ${impCli.stderr}`);
+    assert.deepEqual(JSON.parse(String(impCli.stdout)).importedSessions, ['imp_child']);
+
+    const expCliLocal = runCli(
+      ['trace', 'export', '--session-id', 'imp_child', '--format', 'usf', '--profile', 'local'],
+      { home: dir, env: { OBELISK_HOME: dir } },
+    );
+    assert.equal(expCliLocal.status, 0, `trace export local failed: ${expCliLocal.stderr}`);
+    assert.deepEqual(JSON.parse(String(expCliLocal.stdout)).origin?.parent, {
+      session_id: 'imp_parent',
+      tool_call_id: 'imp_tc_1',
+    });
+
+    const expCliPub = runCli(
+      ['trace', 'export', '--session-id', 'imp_child', '--format', 'usf', '--profile', 'published'],
+      { home: dir, env: { OBELISK_HOME: dir } },
+    );
+    assert.equal(expCliPub.status, 0, `trace export published failed: ${expCliPub.stderr}`);
+    assert.equal(String(expCliPub.stdout).includes('imp_parent'), false);
+    assert.equal(String(expCliPub.stdout).includes('imp_tc_1'), false);
+
+    const checkDb = new DatabaseSync(dbPath);
+    configureConnection(checkDb, { busyTimeoutMs: 250 });
+    try {
+      const subRowBeforeParent = checkDb.prepare('SELECT * FROM subagents WHERE agent_id = ?').get('imp_child');
+      assert.ok(subRowBeforeParent, 'importing standalone child with origin.parent must reconstruct subagents row');
+      assert.equal(subRowBeforeParent.session_id, 'imp_parent');
+      assert.equal(subRowBeforeParent.parent_tool_use_id, 'imp_tc_1');
+
+      // Re-exporting standalone child before parent is imported preserves origin.parent losslessly (including under non-null machine_id m_serve01)
+      const [reExportedBeforeParent] = exportIndexedSessionsAsUsf(
+        checkDb,
+        selectIndexedSessions(checkDb, { sessionIds: ['imp_child'] }),
+      );
+      assert.deepEqual(reExportedBeforeParent.origin?.parent, {
+        session_id: 'imp_parent',
+        tool_call_id: 'imp_tc_1',
+      });
+
+      // Now persist parent session from same machine m_serve01 with tool call imp_tc_1 -> stitches imp_child into imp_tc_1.runs[]
+      const parentItems = [
+        { type: 'user', id: 'pu_1', at: '2026-06-20T10:00:00.000Z', content: 'Audit persistence' },
+        {
+          type: 'assistant',
+          id: 'pa_1',
+          at: '2026-06-20T10:00:00.500Z',
+          content: [
+            {
+              type: 'tool_call',
+              id: 'imp_tc_1',
+              name: 'task',
+              input: { description: 'Inspect Persistence' },
+              result: { at: '2026-06-20T10:00:04.000Z', content: 'done' },
+            },
+          ],
+        },
+      ];
+      const parentTurn = { id: computeUsfTurnId({ items: parentItems }, 'local'), items: parentItems };
+      persistUsf(checkDb, {
+        origin: { machine_id: 'm_serve01', machine_name: 'Remote Worker', source_ref: '/srv/opencode.db#ses:imp_parent' },
+        workspace: { project: 'quiet-zero', cwd: '/srv/quiet-zero' },
+        session: {
+          usf: USF_VERSION,
+          id: 'imp_parent',
+          harness: { name: 'opencode', version: '2.0.32' },
+          title: 'Parent Audit',
+          turns: [parentTurn],
+        },
+      });
+
+      const [exportedParent] = exportIndexedSessionsAsUsf(
+        checkDb,
+        selectIndexedSessions(checkDb, { sessionIds: ['imp_parent'] }),
+      );
+      const stitchedRuns = exportedParent.session.turns[0].items[1].content[0].runs;
+      assert.equal(stitchedRuns?.length, 1);
+      assert.equal(stitchedRuns[0].id, 'imp_child');
+      assert.equal(stitchedRuns[0].items.length, 2);
+
+      // Standalone child export still carries verified origin.parent under non-null machine_id m_serve01
+      const [exportedChildWithParent] = exportIndexedSessionsAsUsf(
+        checkDb,
+        selectIndexedSessions(checkDb, { sessionIds: ['imp_child'] }),
+      );
+      assert.deepEqual(exportedChildWithParent.origin?.parent, {
+        session_id: 'imp_parent',
+        tool_call_id: 'imp_tc_1',
+      });
+
+      // 4. Topology B visibility in query API and Desktop IPC (self-contained child has messages.agent_id IS NULL)
+      const reader = openReader();
+      try {
+        const query = createQueryApi(reader);
+        const subs = query.subagents('imp_parent');
+        assert.equal(subs.length, 1);
+        assert.equal(subs[0].agent_id, 'imp_child');
+        assert.equal(subs[0].messageCount, 2, 'subagents() must count standalone Topology B child messages');
+        assert.equal(subs[0].total_tokens, 200, 'subagents() must derive 150+50 tokens for Topology B child');
+        assert.equal(
+          query.subagents({ sessionId: 'imp_parent', after: '2026-06-20T10:00:00.000Z', before: '2026-06-20T10:00:05.000Z' }).length,
+          1,
+          'subagents() time window filters must see Topology B child timestamps',
+        );
+        const viaParentAgentFilter = query.messages({ sessionId: 'imp_parent', agentId: 'imp_child', includeMeta: true });
+        assert.equal(viaParentAgentFilter.messages.length, 2, 'messages({ sessionId: parent, agentId: child }) must return Topology B child messages');
+        const viaSelfAgentFilter = query.messages({ sessionId: 'imp_child', agentId: 'imp_child', includeMeta: true });
+        assert.equal(viaSelfAgentFilter.messages.length, 2, 'messages({ sessionId: child, agentId: child }) must also work in self-contained mode');
+        const ctx = query.context('ca_1');
+        assert.ok(ctx?.subagent, 'context(childMsgUuid) must attach cross-session subagent row');
+        assert.equal(ctx.subagent.session_id, 'imp_parent');
+        assert.equal(ctx.subagent.total_tokens, 200);
+      } finally {
+        reader.close();
+      }
+
+      const ipcHandlers = new Map();
+      registerSessionQueryHandlers({
+        ipcMain: { handle(ch, fn) { ipcHandlers.set(ch, fn); } },
+        getDb: () => checkDb,
+        getRuntimePaths: () => ({ providerRegistry: createProviderRegistry([]), providerRoots: {} }),
+        getIndexerWorker: () => null,
+        runAppDbWrite: () => true,
+      });
+      assert.equal(ipcHandlers.get('db:getSubagentMessages')(null, 'imp_child').length, 2);
+      assert.equal(ipcHandlers.get('db:getSubagentToolCalls')(null, 'imp_child').length, 1);
+      assert.equal(ipcHandlers.get('db:getSubagentToolResults')(null, 'imp_child').length, 1);
+
+      // 5. Collision scoping: importing another machine's (imp_parent, imp_child) links mac-b:imp_child -> mac-b:imp_parent
+      const childBItems = [
+        { type: 'system', id: 'ct_1', at: '2026-06-21T10:00:01.000Z', kind: 'task', content: 'Distinct machine B child task' },
+        { type: 'assistant', id: 'ca_1', at: '2026-06-21T10:00:02.000Z', content: 'Distinct machine B child answer' },
+      ];
+      const childBTurn = { id: computeUsfTurnId({ items: childBItems }, 'local'), items: childBItems };
+      const parentBItems = [
+        { type: 'user', id: 'pu_1', at: '2026-06-21T10:00:00.000Z', content: 'Distinct machine B parent prompt' },
+        {
+          type: 'assistant',
+          id: 'pa_1',
+          at: '2026-06-21T10:00:00.500Z',
+          content: [{ type: 'tool_call', id: 'imp_tc_1', name: 'task', input: {} }],
+        },
+      ];
+      const parentBTurn = { id: computeUsfTurnId({ items: parentBItems }, 'local'), items: parentBItems };
+      // Child arrives BEFORE parent on colliding IDs!
+      const bChildRes = persistUsf(checkDb, {
+        origin: { machine_id: 'mac-b', parent: { session_id: 'imp_parent', tool_call_id: 'imp_tc_1' } },
+        session: { usf: USF_VERSION, id: 'imp_child', harness: { name: 'opencode' }, started_by: 'agent', turns: [childBTurn] },
+      });
+      const bParentRes = persistUsf(checkDb, {
+        origin: { machine_id: 'mac-b' },
+        session: { usf: USF_VERSION, id: 'imp_parent', harness: { name: 'opencode' }, turns: [parentBTurn] },
+      });
+      assert.equal(bChildRes.sessionId, 'mac-b:imp_child');
+      assert.equal(bParentRes.sessionId, 'mac-b:imp_parent');
+      const bSubRow = checkDb.prepare('SELECT * FROM subagents WHERE agent_id = ?').get('mac-b:imp_child');
+      assert.equal(bSubRow.session_id, 'mac-b:imp_parent');
+      assert.equal(bSubRow.parent_tool_use_id, 'mac-b:imp_parent:imp_tc_1');
+
+      // Collision-scoped export stitches mac-b:imp_child into mac-b:imp_parent tool_call.runs[] AND round-trips cleanly into a fresh DB
+      const [expColParent, expColChild] = exportIndexedSessionsAsUsf(
+        checkDb,
+        selectIndexedSessions(checkDb, { sessionIds: ['mac-b:imp_parent', 'mac-b:imp_child'] }),
+      );
+      const colRuns = expColParent.session.turns[0].items[1].content[0].runs;
+      assert.equal(colRuns?.length, 1, 'collision-scoped parent export must stitch child into tool_call.runs[]');
+      assert.equal(colRuns[0].id, 'mac-b:imp_child');
+      assert.deepEqual(expColChild.origin?.parent, {
+        session_id: 'mac-b:imp_parent',
+        tool_call_id: 'imp_tc_1',
+      }, 'collision-scoped standalone child export must emit the parent turn tool_call.id');
+
+      // Importing BOTH stitched parent envelope AND standalone child envelope into a fresh DB must not double-count Topology B rows
+      const freshPair = openTestPair('persist-usf-both-imported-');
+      try {
+        persistUsf(freshPair.writeDb, expColParent);
+        persistUsf(freshPair.writeDb, expColChild);
+        const freshIpc = new Map();
+        registerSessionQueryHandlers({
+          ipcMain: { handle(ch, fn) { freshIpc.set(ch, fn); } },
+          getDb: () => freshPair.writeDb,
+          getRuntimePaths: () => ({ providerRegistry: createProviderRegistry([]), providerRoots: {} }),
+          getIndexerWorker: () => null,
+          runAppDbWrite: () => true,
+        });
+        assert.equal(freshIpc.get('db:getSubagentMessages')(null, 'mac-b:imp_child').length, 2, 'must not duplicate inline + standalone subagent messages');
+        const freshReader = freshPair.openReader();
+        try {
+          const fq = createQueryApi(freshReader);
+          assert.equal(fq.subagents('mac-b:imp_parent')[0].messageCount, 2, 'subagents() messageCount must not double-count');
+          assert.equal(fq.messages({ sessionId: 'mac-b:imp_parent', agentId: 'mac-b:imp_child', includeMeta: true }).messages.length, 2);
+          assert.equal(fq.messages({ sessionId: 'mac-b:imp_child', agentId: 'mac-b:imp_child', includeMeta: true }).messages.length, 2);
+        } finally {
+          freshReader.close();
+        }
+      } finally {
+        freshPair.close();
+      }
+
+      // Asymmetric collision: only child ID collides while unique parent arrives AFTER child -> must link to unprefixed unique-parent-c
+      const cSharedRes = persistUsf(checkDb, {
+        origin: { machine_id: 'mac-c', parent: { session_id: 'unique_parent_c', tool_call_id: 'imp_tc_1' } },
+        session: { usf: USF_VERSION, id: 'imp_child', harness: { name: 'opencode' }, started_by: 'agent', turns: [childBTurn] },
+      });
+      const cUniqueParentRes = persistUsf(checkDb, {
+        origin: { machine_id: 'mac-c' },
+        session: { usf: USF_VERSION, id: 'unique_parent_c', harness: { name: 'opencode' }, turns: [parentBTurn] },
+      });
+      assert.equal(cSharedRes.sessionId, 'mac-c:imp_child');
+      assert.equal(cUniqueParentRes.sessionId, 'unique_parent_c');
+      assert.equal(
+        checkDb.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get('mac-c:imp_child').session_id,
+        'unique_parent_c',
+        'colliding child arriving before non-colliding parent must link to unprefixed parent ID',
+      );
+
+      // Re-importing standalone child with origin.parent omitting tool_call_id clears stale parent_tool_use_id
+      persistUsf(checkDb, {
+        origin: { machine_id: 'm_serve01', parent: { session_id: 'imp_parent' } },
+        session: { usf: USF_VERSION, id: 'imp_child', harness: { name: 'opencode' }, started_by: 'agent', turns: [childTurn] },
+      });
+      assert.equal(
+        checkDb.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id = ?').get('imp_child').parent_tool_use_id,
+        null,
+        'explicit origin.parent without tool_call_id clears previous parent_tool_use_id',
+      );
+
+      // 6. Guards: non-agent fork, self-parenting, wrong-session tool_call_id, and cross-machine/source parent mismatch
+      const userForkTurn = makeSimpleTurn(91, { text: 'user fork session' });
+      persistUsf(checkDb, {
+        origin: { machine_id: 'local', parent: { session_id: 'imp_parent' } },
+        session: { usf: USF_VERSION, id: 'fork_non_agent', harness: { name: 'opencode' }, turns: [userForkTurn] },
+      });
+      assert.equal(checkDb.prepare('SELECT * FROM subagents WHERE agent_id = ?').get('fork_non_agent'), undefined);
+
+      persistUsf(checkDb, {
+        origin: { machine_id: 'local', parent: { session_id: 'self_parent_child' } },
+        session: { usf: USF_VERSION, id: 'self_parent_child', harness: { name: 'opencode' }, started_by: 'agent', turns: [childTurn] },
+      });
+      assert.equal(checkDb.prepare('SELECT * FROM subagents WHERE agent_id = ?').get('self_parent_child'), undefined);
+
+      // Point parent_tool_use_id at a tool call owned by co_ses (different session) -> export keeps parent.session_id but omits tool_call_id
+      persistUsf(checkDb, {
+        origin: { machine_id: 'm_serve01', parent: { session_id: 'imp_parent', tool_call_id: 'co_tc_sub' } },
+        session: { usf: USF_VERSION, id: 'wrong_tc_child', harness: { name: 'opencode' }, started_by: 'agent', turns: [childTurn] },
+      });
+      const [wrongTcExport] = exportIndexedSessionsAsUsf(
+        checkDb,
+        selectIndexedSessions(checkDb, { sessionIds: ['wrong_tc_child'] }),
+      );
+      assert.deepEqual(wrongTcExport.origin?.parent, { session_id: 'imp_parent' });
+      assert.equal(Object.hasOwn(wrongTcExport.origin.parent, 'tool_call_id'), false);
+
+      // Cross-source mismatch in subagents table (claude parent vs opencode child) -> export omits origin.parent
+      persistUsf(checkDb, {
+        origin: { machine_id: 'local' },
+        session: { usf: USF_VERSION, id: 'mismatch_child', harness: { name: 'opencode' }, started_by: 'agent', turns: [childTurn] },
+      });
+      checkDb.prepare('INSERT INTO subagents (agent_id, session_id) VALUES (?, ?)').run('mismatch_child', 'co_ses');
+      const [mismatchExport] = exportIndexedSessionsAsUsf(
+        checkDb,
+        selectIndexedSessions(checkDb, { sessionIds: ['mismatch_child'] }),
+      );
+      assert.equal(mismatchExport.origin?.parent, undefined);
+    } finally {
+      checkDb.close();
+    }
+    void dir;
+  } finally {
+    try { close(); } catch { /* writeDb already closed before importExternalTraceIntoDb */ }
   }
 });

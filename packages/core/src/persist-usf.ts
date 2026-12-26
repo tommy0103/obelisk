@@ -98,6 +98,7 @@ interface PreparedStatements {
   readonly upsertTc: SqliteStatement;
   readonly upsertTr: SqliteStatement;
   readonly upsertSub: SqliteStatement;
+  readonly upsertOriginParentSub: SqliteStatement;
   readonly upsertWf: SqliteStatement;
   readonly upsertWa: SqliteStatement;
   readonly upsertSum: SqliteStatement;
@@ -112,6 +113,7 @@ interface PreparedStatements {
   readonly clearTc: SqliteStatement;
   readonly clearMsg: SqliteStatement;
   readonly clearSub: SqliteStatement;
+  readonly healChildSubToolLink: SqliteStatement;
   readonly clearWa: SqliteStatement;
   readonly clearWf: SqliteStatement;
   readonly clearSum: SqliteStatement;
@@ -267,11 +269,22 @@ function getStatements(db: SqliteDb): PreparedStatements {
       VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(agent_id) DO UPDATE SET
         session_id = excluded.session_id,
+        parent_tool_use_id = COALESCE(excluded.parent_tool_use_id, subagents.parent_tool_use_id),
+        agent_type = COALESCE(excluded.agent_type, subagents.agent_type),
+        description = COALESCE(excluded.description, subagents.description),
+        duration_ms = COALESCE(excluded.duration_ms, subagents.duration_ms),
+        total_tokens = COALESCE(excluded.total_tokens, subagents.total_tokens)
+    `),
+    upsertOriginParentSub: db.prepare(`
+      INSERT INTO subagents (agent_id, session_id, parent_tool_use_id, agent_type, description, duration_ms, total_tokens)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(agent_id) DO UPDATE SET
+        session_id = excluded.session_id,
         parent_tool_use_id = excluded.parent_tool_use_id,
-        agent_type = excluded.agent_type,
-        description = excluded.description,
-        duration_ms = excluded.duration_ms,
-        total_tokens = excluded.total_tokens
+        agent_type = COALESCE(excluded.agent_type, subagents.agent_type),
+        description = COALESCE(excluded.description, subagents.description),
+        duration_ms = COALESCE(excluded.duration_ms, subagents.duration_ms),
+        total_tokens = COALESCE(excluded.total_tokens, subagents.total_tokens)
     `),
     upsertWf: db.prepare(`
       INSERT INTO workflows (
@@ -281,7 +294,7 @@ function getStatements(db: SqliteDb): PreparedStatements {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(run_id) DO UPDATE SET
         session_id = excluded.session_id,
-        parent_tool_use_id = excluded.parent_tool_use_id,
+        parent_tool_use_id = COALESCE(excluded.parent_tool_use_id, workflows.parent_tool_use_id),
         task_id = excluded.task_id,
         script = excluded.script,
         result_json = excluded.result_json,
@@ -333,7 +346,14 @@ function getStatements(db: SqliteDb): PreparedStatements {
     clearTr: db.prepare('DELETE FROM tool_results WHERE session_id = ?'),
     clearTc: db.prepare('DELETE FROM tool_calls WHERE session_id = ?'),
     clearMsg: db.prepare('DELETE FROM messages WHERE session_id = ? OR agent_id = ?'),
-    clearSub: db.prepare('DELETE FROM subagents WHERE session_id = ? OR agent_id = ?'),
+    clearSub: db.prepare(`
+      DELETE FROM subagents
+      WHERE session_id = ?
+        AND (agent_id = session_id OR NOT EXISTS (SELECT 1 FROM sessions cs WHERE cs.id = subagents.agent_id))
+    `),
+    healChildSubToolLink: db.prepare(
+      'UPDATE subagents SET parent_tool_use_id = ? WHERE session_id = ? AND parent_tool_use_id = ?',
+    ),
     clearWa: db.prepare('DELETE FROM workflow_agents WHERE session_id = ?'),
     clearWf: db.prepare('DELETE FROM workflows WHERE session_id = ?'),
     clearSum: db.prepare('DELETE FROM summaries WHERE session_id = ?'),
@@ -1186,11 +1206,26 @@ function validateEnvelopeAndTurns(envelope: UsfEnvelope): void {
       throw new Error('Invalid USF envelope.origin: must be an object');
     }
     const originObj = envelope.origin as unknown as Record<string, unknown>;
-    assertAllowedKeys('envelope.origin', originObj, ['machine_id', 'machine_name', 'source_ref']);
+    assertAllowedKeys('envelope.origin', originObj, ['machine_id', 'machine_name', 'source_ref', 'parent']);
     if (typeof originObj.machine_id !== 'string' || originObj.machine_id.length === 0) {
       throw new Error('Invalid USF envelope.origin: "machine_id" must be non-empty text');
     }
     assertOptionalStringFields('envelope.origin', originObj, ['machine_name', 'source_ref']);
+    if (Object.hasOwn(originObj, 'parent') && originObj.parent !== undefined) {
+      if (!originObj.parent || typeof originObj.parent !== 'object' || Array.isArray(originObj.parent)) {
+        throw new Error('Invalid USF envelope.origin.parent: must be an object');
+      }
+      const parentObj = originObj.parent as Record<string, unknown>;
+      assertAllowedKeys('envelope.origin.parent', parentObj, ['session_id', 'tool_call_id']);
+      if (typeof parentObj.session_id !== 'string' || parentObj.session_id.length === 0) {
+        throw new Error('Invalid USF envelope.origin.parent: "session_id" must be non-empty text');
+      }
+      if (Object.hasOwn(parentObj, 'tool_call_id') && parentObj.tool_call_id !== undefined) {
+        if (typeof parentObj.tool_call_id !== 'string' || parentObj.tool_call_id.length === 0) {
+          throw new Error('Invalid USF envelope.origin.parent: "tool_call_id" must be non-empty text');
+        }
+      }
+    }
   }
   if (envelope.workspace !== undefined) {
     if (!envelope.workspace || typeof envelope.workspace !== 'object' || Array.isArray(envelope.workspace)) {
@@ -1541,6 +1576,10 @@ function writeProjectedRows(st: PreparedStatements, projected: ProjectedTurnsOut
   }
   for (const tc of projected.toolCalls) {
     st.upsertTc.run(tc.id, tc.message_uuid, tc.session_id, tc.name, tc.presentation, tc.input_json, tc.file_path);
+    const tcPrefix = `${tc.session_id}:`;
+    if (tc.id.startsWith(tcPrefix)) {
+      st.healChildSubToolLink.run(tc.id, tc.session_id, tc.id.slice(tcPrefix.length));
+    }
   }
   for (const tr of projected.toolResults) {
     st.upsertTr.run(tr.tool_use_id, tr.message_uuid, tr.session_id, tr.content, tr.file_path, tr.is_error);
@@ -1687,7 +1726,7 @@ export function persistUsf(
       st.clearTr.run(storedSessionId);
       st.clearTc.run(storedSessionId);
       st.clearMsg.run(storedSessionId, storedSessionId);
-      st.clearSub.run(storedSessionId, storedSessionId);
+      st.clearSub.run(storedSessionId);
       st.clearWa.run(storedSessionId);
       st.clearWf.run(storedSessionId);
       st.clearSum.run(storedSessionId);
@@ -1928,7 +1967,7 @@ export function persistUsf(
         st.clearTr.run(storedSessionId);
         st.clearTc.run(storedSessionId);
         st.clearMsg.run(storedSessionId, storedSessionId);
-        st.clearSub.run(storedSessionId, storedSessionId);
+        st.clearSub.run(storedSessionId);
         st.clearWa.run(storedSessionId);
         st.clearWf.run(storedSessionId);
         st.clearSum.run(storedSessionId);
@@ -2110,6 +2149,89 @@ export function persistUsf(
       envelope.workspace?.repo
         ?? (typeof prevSession?.repo === 'string' ? prevSession.repo : null),
     );
+
+    const originParent = envelope.origin?.parent;
+    if (
+      envelope.session.started_by === 'agent'
+      && originParent !== undefined
+      && originParent.session_id !== envelope.session.id
+    ) {
+      const rawChildId = envelope.session.id;
+      const rawParentId = originParent.session_id;
+      const machineId = envelope.origin?.machine_id ?? null;
+      const childPrefix =
+        sessionPrefixed && storedSessionId.endsWith(`:${rawChildId}`)
+          ? storedSessionId.slice(0, storedSessionId.length - rawChildId.length)
+          : '';
+      const vacancyCandidates = [
+        ...new Set([
+          rawParentId,
+          ...(machineId ? [`${machineId}:${rawParentId}`, `${machineId}:${source}:${rawParentId}`] : [`${source}:${rawParentId}`]),
+        ]),
+      ];
+      const existingParentCandidates = [
+        ...new Set([...(childPrefix ? [`${childPrefix}${rawParentId}`] : []), ...vacancyCandidates]),
+      ];
+
+      let resolvedParentId: string | null = null;
+      for (const cand of existingParentCandidates) {
+        const existingParent = st.getSession.get(cand);
+        if (!existingParent) continue;
+        const pSource = typeof existingParent.source === 'string' && existingParent.source ? existingParent.source : 'claude';
+        const pMachine = typeof existingParent.machine_id === 'string' && existingParent.machine_id ? existingParent.machine_id : null;
+        if (pSource === source && pMachine === machineId) {
+          resolvedParentId = cand;
+          break;
+        }
+      }
+      if (resolvedParentId === null) {
+        for (const cand of vacancyCandidates) {
+          if (st.getSession.get(cand) === undefined) {
+            resolvedParentId = cand;
+            break;
+          }
+        }
+      }
+      if (resolvedParentId === null) {
+        let suffix = 2;
+        const fallbackBase = machineId && machineId.length > 0 ? `${machineId}:${source}` : source;
+        while (st.getSession.get(`${fallbackBase}#${suffix}:${rawParentId}`) !== undefined) suffix++;
+        resolvedParentId = `${fallbackBase}#${suffix}:${rawParentId}`;
+      }
+
+      if (resolvedParentId !== storedSessionId) {
+        let resolvedToolId: string | null = null;
+        if (originParent.tool_call_id !== undefined) {
+          const rawTc = originParent.tool_call_id;
+          const prefixedTc = `${resolvedParentId}:${rawTc}`;
+          const directOwner = st.tcOwner.get(rawTc);
+          const prefixedOwner = st.tcOwner.get(prefixedTc);
+          const parentExists = st.getSession.get(resolvedParentId) !== undefined;
+          const parentIsPrefixed = resolvedParentId !== rawParentId;
+
+          if (directOwner && String(directOwner.session_id) === resolvedParentId) {
+            resolvedToolId = rawTc;
+          } else if (prefixedOwner && String(prefixedOwner.session_id) === resolvedParentId) {
+            resolvedToolId = prefixedTc;
+          } else if (parentIsPrefixed && !rawTc.startsWith(`${resolvedParentId}:`)) {
+            resolvedToolId = prefixedTc;
+          } else if (!parentExists && directOwner && String(directOwner.session_id) !== resolvedParentId) {
+            resolvedToolId = prefixedTc;
+          } else {
+            resolvedToolId = rawTc;
+          }
+        }
+        st.upsertOriginParentSub.run(
+          storedSessionId,
+          resolvedParentId,
+          resolvedToolId,
+          null,
+          envelope.session.title ?? null,
+          null,
+          null,
+        );
+      }
+    }
 
     return {
       ok: true,

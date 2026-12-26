@@ -38,7 +38,7 @@ import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
 import { createBuiltinProviderRegistry } from './providers/builtins.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
-import type { IndexUnit, ProviderAdapter, TranscriptRecord } from './providers/types.ts';
+import type { IndexUnit, ProviderAdapter, SubagentRecord, TranscriptRecord } from './providers/types.ts';
 import type { SqliteDb, SqliteRow } from './sqlite-types.ts';
 import { nodeSqliteTransactionAdapter } from './tx.ts';
 import {
@@ -62,6 +62,7 @@ import {
   validateUsf,
   type UsfEnvelope,
   type UsfOrigin,
+  type UsfOriginParent,
   type UsfSession,
   type UsfTurn,
   type UsfWorkspace,
@@ -751,13 +752,155 @@ function buildWorkspaceFromRow(row: IndexedSessionRow, fallback?: UsfWorkspace):
   };
 }
 
-function buildOriginFromRow(row: IndexedSessionRow, fallbackSourceRef?: string): UsfOrigin | undefined {
+function collectToolCallIdsInStoredUsfTurns(db: SqliteDb, sessionId: string): Set<string> | null {
+  if (getSessionStorageMode(db, sessionId) !== 'self-contained') return null;
+  const usfMeta = db.prepare('SELECT turn_ids_json FROM usf_sessions WHERE session_id = ?').get(sessionId);
+  if (!usfMeta || typeof usfMeta.turn_ids_json !== 'string') return null;
+  let turnIds: unknown;
+  try {
+    turnIds = JSON.parse(usfMeta.turn_ids_json);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(turnIds)) return null;
+  const ids = new Set<string>();
+  const getTurnStmt = db.prepare('SELECT codec, payload FROM usf_turns WHERE session_id = ? AND turn_id = ?');
+  const visitItems = (items: readonly UsfItem[]) => {
+    for (const item of items) {
+      if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call') {
+            ids.add(part.id);
+            for (const r of part.runs ?? []) {
+              if (r.kind === 'agent') visitItems(r.items);
+              else for (const ag of r.agents) visitItems(ag.items);
+            }
+          }
+        }
+      } else if (item.type === 'run') {
+        if (item.run.kind === 'agent') visitItems(item.run.items);
+        else for (const ag of item.run.agents) visitItems(ag.items);
+      }
+    }
+  };
+  for (const rawTurnId of turnIds) {
+    const turnRow = getTurnStmt.get(sessionId, String(rawTurnId));
+    if (!turnRow) continue;
+    try {
+      const turn = decodeUsfTurnPayload(turnRow.payload as Uint8Array, String(turnRow.codec) as UsfCompressionCodec);
+      visitItems(turn.items);
+    } catch {
+      // Ignore corrupt turn BLOBs during optional tool_call_id unprefixing; export validation handles errors on parent export.
+    }
+  }
+  return ids;
+}
+
+function resolveOriginParent(
+  db: SqliteDb,
+  row: IndexedSessionRow,
+  fallbackSubagent?: SubagentRecord,
+): UsfOriginParent | undefined {
+  if (row.started_by !== 'agent') return undefined;
+  const hasSubagents = Boolean(
+    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'subagents'").get(),
+  );
+  let parentSessionId: string | null = null;
+  let rawToolCallId: string | null = null;
+
+  if (hasSubagents) {
+    const subRow = db
+      .prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ? AND session_id != ?')
+      .get(row.id, row.id);
+    if (subRow && typeof subRow.session_id === 'string' && subRow.session_id.length > 0) {
+      parentSessionId = subRow.session_id;
+      rawToolCallId =
+        typeof subRow.parent_tool_use_id === 'string' && subRow.parent_tool_use_id.length > 0
+          ? subRow.parent_tool_use_id
+          : null;
+    }
+  }
+  if (!parentSessionId && fallbackSubagent && fallbackSubagent.session_id && fallbackSubagent.session_id !== row.id) {
+    parentSessionId = fallbackSubagent.session_id;
+    rawToolCallId =
+      typeof fallbackSubagent.parent_tool_use_id === 'string' && fallbackSubagent.parent_tool_use_id.length > 0
+        ? fallbackSubagent.parent_tool_use_id
+        : null;
+  } else if (
+    parentSessionId
+    && !rawToolCallId
+    && fallbackSubagent
+    && fallbackSubagent.session_id === parentSessionId
+    && typeof fallbackSubagent.parent_tool_use_id === 'string'
+    && fallbackSubagent.parent_tool_use_id.length > 0
+  ) {
+    rawToolCallId = fallbackSubagent.parent_tool_use_id;
+  }
+
+  if (!parentSessionId || parentSessionId === row.id) return undefined;
+
+  const sessionColumns = new Set(
+    db.prepare('PRAGMA table_info(sessions)').all().map((c) => String(c.name)),
+  );
+  const parentSourceExpr = sessionColumns.has('source') ? "COALESCE(source, 'claude')" : "'claude'";
+  const parentMachineExpr = sessionColumns.has('machine_id') ? 'machine_id' : 'NULL AS machine_id';
+  const parentRow = db
+    .prepare(`SELECT id, ${parentSourceExpr} AS source, ${parentMachineExpr} FROM sessions WHERE id = ?`)
+    .get(parentSessionId);
+
+  const hasToolCalls = Boolean(
+    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'tool_calls'").get(),
+  );
+
+  let verifiedToolCallId: string | undefined;
+  if (parentRow) {
+    const parentSource = typeof parentRow.source === 'string' && parentRow.source ? parentRow.source : 'claude';
+    const parentMachine = typeof parentRow.machine_id === 'string' ? parentRow.machine_id : '';
+    const childMachine = row.machine_id ?? '';
+    if (parentSource !== row.source || parentMachine !== childMachine) {
+      return undefined;
+    }
+    if (rawToolCallId && hasToolCalls) {
+      const owned = db
+        .prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id = ?')
+        .get(rawToolCallId, parentSessionId);
+      if (owned) {
+        verifiedToolCallId = rawToolCallId;
+        const parentPrefix = `${parentSessionId}:`;
+        if (rawToolCallId.startsWith(parentPrefix)) {
+          const unprefixed = rawToolCallId.slice(parentPrefix.length);
+          const storedTurnToolIds = collectToolCallIdsInStoredUsfTurns(db, parentSessionId);
+          if (storedTurnToolIds && !storedTurnToolIds.has(rawToolCallId) && storedTurnToolIds.has(unprefixed)) {
+            verifiedToolCallId = unprefixed;
+          }
+        }
+      }
+    }
+  } else if (rawToolCallId) {
+    const ownedElsewhere = hasToolCalls
+      ? db.prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id != ?').get(rawToolCallId, parentSessionId)
+      : undefined;
+    if (!ownedElsewhere) verifiedToolCallId = rawToolCallId;
+  }
+
+  return {
+    session_id: parentSessionId,
+    ...(verifiedToolCallId ? { tool_call_id: verifiedToolCallId } : {}),
+  };
+}
+
+function buildOriginFromRow(
+  row: IndexedSessionRow,
+  fallbackSourceRef?: string,
+  parent?: UsfOriginParent,
+): UsfOrigin | undefined {
   const sourceRef = fallbackSourceRef ?? (row.jsonl_path || undefined);
-  if (!row.machine_id && !sourceRef) return undefined;
+  if (!row.machine_id && !sourceRef && !parent) return undefined;
   return {
     machine_id: row.machine_id || 'local',
     ...(row.machine_name ? { machine_name: row.machine_name } : {}),
     ...(sourceRef ? { source_ref: sourceRef } : {}),
+    ...(parent ? { parent } : {}),
   };
 }
 
@@ -867,33 +1010,39 @@ function decodeSelfContainedTurnsWithChildren(
 
     let attachedToToolCall = false;
     if (parentTcId) {
-      for (let tIdx = 0; tIdx < turns.length; tIdx++) {
-        const turn = turns[tIdx]!;
-        let hitTurn = false;
-        const nextItems = turn.items.map((item): UsfItem => {
-          if (item.type !== 'assistant' || !Array.isArray(item.content)) return item;
-          let hitItem = false;
-          const nextParts = item.content.map((part): UsfAssistantPart => {
-            if (part.type !== 'tool_call' || part.id !== parentTcId) return part;
-            hitItem = true;
-            hitTurn = true;
-            return { ...part, runs: [...(part.runs ?? []), agentRun] };
+      const candidateTcIds = parentTcId.startsWith(`${sessionId}:`)
+        ? [parentTcId, parentTcId.slice(sessionId.length + 1)]
+        : [parentTcId];
+      for (const targetTcId of candidateTcIds) {
+        if (attachedToToolCall) break;
+        for (let tIdx = 0; tIdx < turns.length; tIdx++) {
+          const turn = turns[tIdx]!;
+          let hitTurn = false;
+          const nextItems = turn.items.map((item): UsfItem => {
+            if (item.type !== 'assistant' || !Array.isArray(item.content)) return item;
+            let hitItem = false;
+            const nextParts = item.content.map((part): UsfAssistantPart => {
+              if (part.type !== 'tool_call' || part.id !== targetTcId) return part;
+              hitItem = true;
+              hitTurn = true;
+              return { ...part, runs: [...(part.runs ?? []), agentRun] };
+            });
+            return hitItem ? { ...item, content: nextParts } : item;
           });
-          return hitItem ? { ...item, content: nextParts } : item;
-        });
-        if (hitTurn) {
-          const draft = {
-            items: nextItems,
-            ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
-          };
-          const updatedTurn: UsfTurn = {
-            id: computeUsfTurnId(draft, 'local'),
-            ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
-            items: nextItems,
-          };
-          turns = turns.map((t, idx) => (idx === tIdx ? updatedTurn : t));
-          attachedToToolCall = true;
-          break;
+          if (hitTurn) {
+            const draft = {
+              items: nextItems,
+              ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
+            };
+            const updatedTurn: UsfTurn = {
+              id: computeUsfTurnId(draft, 'local'),
+              ...(turn.duration_ms !== undefined ? { duration_ms: turn.duration_ms } : {}),
+              items: nextItems,
+            };
+            turns = turns.map((t, idx) => (idx === tIdx ? updatedTurn : t));
+            attachedToToolCall = true;
+            break;
+          }
         }
       }
     }
@@ -950,7 +1099,7 @@ function decodeSelfContainedTurnsWithChildren(
 function exportSelfContainedSession(db: SqliteDb, row: IndexedSessionRow): UsfEnvelope {
   const turns = decodeSelfContainedTurnsWithChildren(db, row.id, new Set<string>());
   const workspace = buildWorkspaceFromRow(row);
-  const origin = buildOriginFromRow(row);
+  const origin = buildOriginFromRow(row, undefined, resolveOriginParent(db, row));
 
   return {
     ...(origin ? { origin } : {}),
@@ -1141,8 +1290,11 @@ export function exportIndexedSessionsAsUsf(
           unavailable(row);
           continue;
         }
+        const parsedSubagent = allRecords.find(
+          (r): r is SubagentRecord => r.kind === 'subagent' && r.agent_id === row.id && r.session_id !== row.id,
+        );
         const workspace = buildWorkspaceFromRow(row, hit.workspace);
-        const origin = buildOriginFromRow(row, hit.source_ref);
+        const origin = buildOriginFromRow(row, hit.source_ref, resolveOriginParent(db, row, parsedSubagent));
         const title = hit.session.title ?? (row.title || undefined);
         outById.set(row.id, {
           ...(origin ? { origin } : {}),
@@ -1310,6 +1462,7 @@ export function importExternalTraceIntoDb(
       machine_id: effectiveMachineId,
       ...(effectiveMachineName ? { machine_name: effectiveMachineName } : {}),
       ...(env.origin?.source_ref ? { source_ref: env.origin.source_ref } : {}),
+      ...(env.origin?.parent ? { parent: env.origin.parent } : {}),
     };
     return {
       origin,

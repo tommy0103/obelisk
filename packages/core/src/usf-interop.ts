@@ -23,6 +23,7 @@ import {
   type UsfEnvelope,
   type UsfItem,
   type UsfOrigin,
+  type UsfOriginParent,
   type UsfOrphanToolResultItem,
   type UsfProfile,
   type UsfRun,
@@ -335,12 +336,43 @@ function sanitizeWorkspace(value: unknown): UsfWorkspace | undefined {
   };
 }
 
+function sanitizeOriginParent(value: unknown): UsfOriginParent | undefined {
+  if (!isPlainObject(value) || typeof value.session_id !== 'string' || !value.session_id) return undefined;
+  const toolCallId = typeof value.tool_call_id === 'string' && value.tool_call_id ? value.tool_call_id : undefined;
+  return {
+    session_id: value.session_id,
+    ...(toolCallId ? { tool_call_id: toolCallId } : {}),
+  };
+}
+
+function validateStrictUsfOriginParent(value: unknown): void {
+  if (value === undefined) return;
+  if (!isPlainObject(value)) {
+    throw new Error('Invalid USF envelope.origin.parent: must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== 'session_id' && key !== 'tool_call_id') {
+      throw new Error(`Invalid USF envelope.origin.parent: unknown field "${key}"`);
+    }
+  }
+  if (typeof value.session_id !== 'string' || value.session_id.length === 0) {
+    throw new Error('Invalid USF envelope.origin.parent: "session_id" must be non-empty text');
+  }
+  if (Object.hasOwn(value, 'tool_call_id') && value.tool_call_id !== undefined) {
+    if (typeof value.tool_call_id !== 'string' || value.tool_call_id.length === 0) {
+      throw new Error('Invalid USF envelope.origin.parent: "tool_call_id" must be non-empty text');
+    }
+  }
+}
+
 function sanitizeOrigin(value: unknown): UsfOrigin | undefined {
   if (!isPlainObject(value) || typeof value.machine_id !== 'string' || !value.machine_id) return undefined;
+  const parent = sanitizeOriginParent(value.parent);
   return {
     machine_id: value.machine_id,
     ...(typeof value.machine_name === 'string' && value.machine_name ? { machine_name: value.machine_name } : {}),
     ...(typeof value.source_ref === 'string' && value.source_ref ? { source_ref: value.source_ref } : {}),
+    ...(parent ? { parent } : {}),
   };
 }
 
@@ -2699,6 +2731,9 @@ function parseUsfObject(raw: unknown): UsfEnvelope {
   let rawSession: Record<string, unknown>;
 
   if (isPlainObject(raw.session) && raw.session.usf === USF_VERSION) {
+    if (isPlainObject(raw.origin) && Object.hasOwn(raw.origin, 'parent')) {
+      validateStrictUsfOriginParent(raw.origin.parent);
+    }
     origin = sanitizeOrigin(raw.origin);
     workspace = sanitizeWorkspace(raw.workspace);
     rawSession = raw.session;

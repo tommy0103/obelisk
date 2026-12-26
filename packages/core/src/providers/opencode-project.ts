@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { normalizeObservedCwd, projectSlugFromPath, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
 import type { IndexUnit, MessageRecord, MessageVisibility, SessionRecord, SubagentRecord, SummaryRecord, TranscriptRecord } from './types.ts';
-import type { SessionRow, SessionMessageRow, MessageRow, PartRow } from './opencode-source.ts';
+import { readSessionEntry, sourceTables, type SessionRow, type SessionMessageRow, type MessageRow, type PartRow } from './opencode-source.ts';
 import { isRecord, transcriptObject, modernMessageData, legacyMessageData, legacyPartData, str, parseModelRef, completedCompaction } from './opencode-decode.ts';
 import { opencodeSessionId } from './opencode-identity.ts';
 
@@ -40,6 +40,7 @@ export function fingerprintSession(
   v2Messages?: readonly SessionMessageRow[],
   v1Messages?: readonly MessageRow[],
   v1Parts?: readonly PartRow[],
+  parentLink: ParentTaskLink | null = null,
 ): string {
   const hash = createHash('sha256');
   hash.update(JSON.stringify([
@@ -56,6 +57,9 @@ export function fingerprintSession(
     session.agent,
     session.model,
     isSubagent,
+    ...(parentLink !== null && (parentLink.toolCallId !== null || parentLink.durationMs !== null)
+      ? [parentLink.toolCallId, parentLink.durationMs]
+      : []),
   ]));
   if (format === 'v2' && v2Messages) {
     for (const m of v2Messages) {
@@ -73,6 +77,221 @@ export function fingerprintSession(
 }
 
 const FILE_TOOLS = new Set(['read', 'edit', 'write', 'apply_patch', 'patch']);
+const TASK_METADATA_SESSION_RE = /<task_metadata>[\s\S]*?\bsession_id:\s*([^\s<]+)[\s\S]*?<\/task_metadata>/;
+
+export interface ParentTaskLink {
+  readonly toolCallId: string | null;
+  readonly durationMs: number | null;
+}
+
+function extractToolStateText(state: Record<string, unknown>): string {
+  if (typeof state.content === 'string') return state.content;
+  if (Array.isArray(state.content)) {
+    return state.content
+      .map((c) => (isRecord(c) && typeof c.text === 'string' ? c.text : JSON.stringify(c)))
+      .join('\n');
+  }
+  if (state.output !== undefined && state.output !== null) {
+    return typeof state.output === 'string' ? state.output : JSON.stringify(state.output);
+  }
+  return '';
+}
+
+function extractTaskChildSessionId(
+  toolName: string,
+  state: Record<string, unknown>,
+  input: unknown,
+): string | null {
+  if (toolName.toLowerCase() !== 'task') return null;
+  if (isRecord(state.metadata)) {
+    const metaId = str(state.metadata.sessionId) ?? str(state.metadata.session_id);
+    if (metaId !== null) return metaId;
+  }
+  const outText = extractToolStateText(state);
+  if (outText.length > 0) {
+    const match = TASK_METADATA_SESSION_RE.exec(outText);
+    if (match?.[1]) return match[1];
+  }
+  if (isRecord(input)) {
+    const inId = str(input.task_id) ?? str(input.session_id) ?? str(input.sessionId);
+    if (inId !== null) return inId;
+  }
+  return null;
+}
+
+function extractToolStateDurationMs(state: Record<string, unknown>): number | null {
+  if (!isRecord(state.time)) return null;
+  const start = state.time.start;
+  const end = state.time.end;
+  if (typeof start !== 'number' || typeof end !== 'number' || !Number.isFinite(start) || !Number.isFinite(end) || end < start) {
+    return null;
+  }
+  const elapsed = Math.round(end - start);
+  return Number.isSafeInteger(elapsed) && elapsed >= 0 ? elapsed : null;
+}
+
+export function resolveParentTaskLink(
+  db: SqliteDb,
+  dbPath: string,
+  parentRawId: string,
+  childRawId: string,
+): ParentTaskLink {
+  let tables: Set<string>;
+  let parentEntry: ReturnType<typeof readSessionEntry>;
+  try {
+    tables = sourceTables(db);
+    parentEntry = readSessionEntry(db, tables, parentRawId);
+  } catch {
+    return { toolCallId: null, durationMs: null };
+  }
+  if (!parentEntry) return { toolCallId: null, durationMs: null };
+
+  const parentSessionId = opencodeSessionId(parentRawId, dbPath);
+  let parentRevert: RevertInfo | null = null;
+  try {
+    parentRevert = parseRevert(parentEntry.row.revert);
+  } catch {
+    parentRevert = null;
+  }
+
+  let inactiveFallback: ParentTaskLink | null = null;
+
+  if (parentEntry.format === 'v2') {
+    const pMessages = db
+      .prepare('SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? ORDER BY seq, time_created, id')
+      .all(parentRawId) as unknown as SessionMessageRow[];
+    let activeCutIndex = -1;
+    if (parentRevert?.messageID) {
+      activeCutIndex = pMessages.findIndex((m) => m.id === parentRevert!.messageID);
+    }
+    for (let mIdx = 0; mIdx < pMessages.length; mIdx++) {
+      const m = pMessages[mIdx]!;
+      if (m.type !== 'assistant') continue;
+      let data: Record<string, unknown>;
+      try {
+        data = modernMessageData(m);
+      } catch {
+        continue;
+      }
+      const isActive = activeCutIndex === -1 || mIdx < activeCutIndex;
+      const content = Array.isArray(data.content) ? data.content : [];
+      for (let cIdx = 0; cIdx < content.length; cIdx++) {
+        const item = content[cIdx];
+        if (!isRecord(item) || str(item.type) !== 'tool') continue;
+        const callId = str(item.id);
+        const toolName = str(item.name);
+        if (callId === null || toolName === null) continue;
+        const state = isRecord(item.state) ? item.state : {};
+        const input = state.input ?? {};
+        if (extractTaskChildSessionId(toolName, state, input) !== childRawId) continue;
+        const blockKey = String(cIdx).padStart(4, '0');
+        const uuid = `${parentSessionId}:m:${String(m.seq).padStart(6, '0')}:${encodeURIComponent(m.id)}:c:${blockKey}:tool`;
+        const hit: ParentTaskLink = {
+          toolCallId: `${uuid}:call:${encodeURIComponent(callId)}`,
+          durationMs: extractToolStateDurationMs(state),
+        };
+        if (isActive) return hit;
+        if (!inactiveFallback) inactiveFallback = hit;
+      }
+    }
+    return inactiveFallback ?? { toolCallId: null, durationMs: null };
+  }
+
+  const pMessages = db
+    .prepare('SELECT id, session_id, time_created, time_updated, data FROM message WHERE session_id = ? ORDER BY time_created, id')
+    .all(parentRawId) as unknown as MessageRow[];
+  const pParts = db
+    .prepare('SELECT id, message_id, session_id, time_created, time_updated, data FROM part WHERE session_id = ? ORDER BY id')
+    .all(parentRawId) as unknown as PartRow[];
+  const partsByMsg = new Map<string, PartRow[]>();
+  for (const part of pParts) {
+    const list = partsByMsg.get(part.message_id) ?? [];
+    list.push(part);
+    partsByMsg.set(part.message_id, list);
+  }
+  let revertMsgIdx = -1;
+  if (parentRevert?.messageID) {
+    revertMsgIdx = pMessages.findIndex((m) => m.id === parentRevert!.messageID);
+  }
+
+  for (let mIdx = 0; mIdx < pMessages.length; mIdx++) {
+    const m = pMessages[mIdx]!;
+    let mData: Record<string, unknown>;
+    try {
+      mData = legacyMessageData(m);
+    } catch {
+      continue;
+    }
+    if ((str(mData.role) ?? 'user') !== 'assistant') continue;
+    const isAtRevert = revertMsgIdx !== -1 && mIdx === revertMsgIdx;
+    const isAfterRevert = revertMsgIdx !== -1 && mIdx > revertMsgIdx;
+    let revertPartFound = false;
+    const mParts = partsByMsg.get(m.id) ?? [];
+    for (let pIdx = 0; pIdx < mParts.length; pIdx++) {
+      const p = mParts[pIdx]!;
+      let pData: Record<string, unknown>;
+      try {
+        pData = legacyPartData(p);
+      } catch {
+        continue;
+      }
+      let isPartActive = true;
+      if (isAfterRevert) {
+        isPartActive = false;
+      } else if (isAtRevert) {
+        if (parentRevert?.partID === null) {
+          isPartActive = false;
+        } else if (p.id === parentRevert?.partID || revertPartFound) {
+          revertPartFound = true;
+          isPartActive = false;
+        }
+      }
+      if (str(pData.type) !== 'tool') continue;
+      const callId = str(pData.callID);
+      const toolName = str(pData.tool);
+      if (callId === null || toolName === null) continue;
+      const state = isRecord(pData.state) ? pData.state : {};
+      const input = state.input ?? {};
+      if (extractTaskChildSessionId(toolName, state, input) !== childRawId) continue;
+      const uuid = `${parentSessionId}:m:${String(mIdx).padStart(6, '0')}:${encodeURIComponent(m.id)}:p:${encodeURIComponent(p.id)}:tool`;
+      const hit: ParentTaskLink = {
+        toolCallId: `${uuid}:call:${encodeURIComponent(callId)}`,
+        durationMs: extractToolStateDurationMs(state),
+      };
+      if (isPartActive) return hit;
+      if (!inactiveFallback) inactiveFallback = hit;
+    }
+  }
+  return inactiveFallback ?? { toolCallId: null, durationMs: null };
+}
+
+function deriveSubagentSummaryMetrics(
+  records: readonly TranscriptRecord[],
+  startedAt: string | null,
+  endedAt: string | null,
+  parentDurationMs: number | null,
+): { durationMs: number | null; totalTokens: number | null } {
+  let tokenSum = 0;
+  let hasUsage = false;
+  for (const r of records) {
+    if (r.kind !== 'message') continue;
+    if (r.input_tokens !== null || r.output_tokens !== null) {
+      hasUsage = true;
+      tokenSum += (r.input_tokens ?? 0) + (r.output_tokens ?? 0);
+    }
+  }
+  let durationMs = parentDurationMs;
+  if (durationMs === null && startedAt !== null && endedAt !== null) {
+    const elapsed = Date.parse(endedAt) - Date.parse(startedAt);
+    if (Number.isSafeInteger(elapsed) && elapsed >= 0) {
+      durationMs = elapsed;
+    }
+  }
+  return {
+    durationMs,
+    totalTokens: hasUsage && Number.isSafeInteger(tokenSum) && tokenSum >= 0 ? tokenSum : null,
+  };
+}
 
 function toolFilePath(toolName: string, input: unknown): string | null {
   if (isRecord(input) && FILE_TOOLS.has(toolName.toLowerCase())) {
@@ -141,7 +360,10 @@ export function* parseV2(
     'SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? ORDER BY seq, time_created, id',
   ).all(meta.rawSessionId) as unknown as SessionMessageRow[];
 
-  const fingerprint = fingerprintSession('v2', session, isSubagent, messages);
+  const parentLink: ParentTaskLink = isSubagent && session.parent_id !== null
+    ? resolveParentTaskLink(db, meta.dbPath, session.parent_id, meta.rawSessionId)
+    : { toolCallId: null, durationMs: null };
+  const fingerprint = fingerprintSession('v2', session, isSubagent, messages, undefined, undefined, parentLink);
   const revert = parseRevert(session.revert);
 
   let activeCutIndex = -1;
@@ -707,16 +929,18 @@ export function* parseV2(
     previousMessageUuid = uuid;
   }
 
+  const resolvedEndedAt = endedAt ?? timestampOfMs(session.time_updated ?? session.time_created);
   if (isSubagent && session.parent_id !== null) {
+    const { durationMs, totalTokens } = deriveSubagentSummaryMetrics(records, startedAt, resolvedEndedAt, parentLink.durationMs);
     records.push({
       kind: 'subagent',
       agent_id: sessionId,
       session_id: opencodeSessionId(session.parent_id, meta.dbPath),
-      parent_tool_use_id: null,
+      parent_tool_use_id: parentLink.toolCallId,
       agent_type: session.agent ?? null,
       description: session.title ?? null,
-      duration_ms: null,
-      total_tokens: null,
+      duration_ms: durationMs,
+      total_tokens: totalTokens,
     } satisfies SubagentRecord);
   }
 
@@ -726,7 +950,7 @@ export function* parseV2(
     title: session.title ?? null,
     project: projectSlugFromPath(normalizeObservedCwd(session.directory)),
     started_at: startedAt,
-    ended_at: endedAt ?? timestampOfMs(session.time_updated ?? session.time_created),
+    ended_at: resolvedEndedAt,
     git_branch: gitBranch,
     version: session.version ?? null,
     message_count: visibleCount,
@@ -759,7 +983,10 @@ export function* parseV1(
     'SELECT id, message_id, session_id, time_created, time_updated, data FROM part WHERE session_id = ? ORDER BY id',
   ).all(meta.rawSessionId) as unknown as PartRow[];
 
-  const fingerprint = fingerprintSession('v1', session, isSubagent, undefined, messages, parts);
+  const parentLink: ParentTaskLink = isSubagent && session.parent_id !== null
+    ? resolveParentTaskLink(db, meta.dbPath, session.parent_id, meta.rawSessionId)
+    : { toolCallId: null, durationMs: null };
+  const fingerprint = fingerprintSession('v1', session, isSubagent, undefined, messages, parts, parentLink);
   const revert = parseRevert(session.revert);
 
   const partsByMessage = new Map<string, PartRow[]>();
@@ -1119,16 +1346,18 @@ export function* parseV1(
     }
   }
 
+  const resolvedEndedAt = endedAt ?? timestampOfMs(session.time_updated ?? session.time_created);
   if (isSubagent && session.parent_id !== null) {
+    const { durationMs, totalTokens } = deriveSubagentSummaryMetrics(records, startedAt, resolvedEndedAt, parentLink.durationMs);
     records.push({
       kind: 'subagent',
       agent_id: sessionId,
       session_id: opencodeSessionId(session.parent_id, meta.dbPath),
-      parent_tool_use_id: null,
+      parent_tool_use_id: parentLink.toolCallId,
       agent_type: session.agent ?? null,
       description: session.title ?? null,
-      duration_ms: null,
-      total_tokens: null,
+      duration_ms: durationMs,
+      total_tokens: totalTokens,
     } satisfies SubagentRecord);
   }
 
@@ -1138,7 +1367,7 @@ export function* parseV1(
     title: session.title ?? null,
     project: projectSlugFromPath(normalizeObservedCwd(session.directory)),
     started_at: startedAt,
-    ended_at: endedAt ?? timestampOfMs(session.time_updated ?? session.time_created),
+    ended_at: resolvedEndedAt,
     git_branch: gitBranch,
     version: session.version ?? null,
     message_count: visibleCount,
