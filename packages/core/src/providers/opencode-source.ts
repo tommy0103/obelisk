@@ -25,7 +25,7 @@ export interface SessionRow {
   model: string | null;
 }
 
-export interface SessionMessageRow {
+interface SessionMessageRow {
   id: string;
   session_id: string;
   type: string;
@@ -33,6 +33,28 @@ export interface SessionMessageRow {
   time_created: number;
   time_updated: number;
   data: string;
+}
+
+export interface SessionPartRow {
+  message_id: string;
+  session_id: string;
+  ordinal: number;
+  type: string;
+  call_id: string | null;
+  time_created: number;
+  time_updated: number;
+  data: string;
+}
+
+export function readModernRows(db: SqliteDb, tables: ReadonlySet<string>, sessionId: string, messageId?: string) {
+  const ids = messageId === undefined ? [sessionId] : [sessionId, messageId];
+  const messages = db.prepare(`SELECT id, session_id, type, seq, time_created, time_updated, data
+    FROM session_message WHERE session_id = ?${messageId === undefined ? '' : ' AND id = ?'}
+    ORDER BY seq, time_created, id`).all(...ids) as unknown as SessionMessageRow[];
+  const parts = tables.has('session_part') ? db.prepare(`SELECT message_id, session_id, ordinal, type, call_id, time_created, time_updated, data
+    FROM session_part WHERE session_id = ?${messageId === undefined ? '' : ' AND message_id = ?'}
+    ORDER BY message_id, ordinal`).all(...ids) as unknown as SessionPartRow[] : [];
+  return { format: 'v2' as const, messages, parts };
 }
 
 export interface MessageRow {
@@ -117,7 +139,7 @@ export interface ObservedSession extends DiscoveredSessionEntry {
 /** Relevant schema only: account/auth changes are not transcript migrations. */
 export function transcriptSchema(db: SqliteDb): string {
   return digest(db.prepare(`SELECT type, name, tbl_name, sql FROM sqlite_master
-    WHERE tbl_name IN ('session', 'session_v2', 'session_message', 'message', 'part', 'event_sequence')
+    WHERE tbl_name IN ('session', 'session_v2', 'session_message', 'session_part', 'message', 'part', 'event_sequence')
     ORDER BY type, name`).all());
 }
 
@@ -140,8 +162,15 @@ function observeEntry(
       db.prepare('SELECT id, session_id, time_created, time_updated FROM message WHERE session_id = ? ORDER BY id').all(entry.row.id),
       db.prepare('SELECT id, session_id, message_id, time_created, time_updated FROM part WHERE session_id = ? ORDER BY id').all(entry.row.id),
     ];
-  } else if (!eventOwned) {
-    members = db.prepare('SELECT id, session_id, type, seq, time_created, time_updated FROM session_message WHERE session_id = ? ORDER BY id').all(entry.row.id);
+  } else {
+    if (!eventOwned) {
+      members = db.prepare('SELECT id, session_id, type, seq, time_created, time_updated FROM session_message WHERE session_id = ? ORDER BY id').all(entry.row.id);
+    }
+    if (tables.has('session_part')) {
+      const parts = db.prepare(`SELECT message_id, ordinal, type, call_id, time_created, time_updated
+        FROM session_part WHERE session_id = ? ORDER BY message_id, ordinal`).all(entry.row.id);
+      if (parts.length > 0) members = [members, parts];
+    }
   }
   return { ...entry, isSubagent, manifest: digest([entry.format, entry.row, isSubagent, head ?? null, members]) };
 }

@@ -30,6 +30,8 @@ import { openOpencodeDatabaseWithNodeSqlite } from '../packages/core/src/provide
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { assembleUsf } from '../packages/core/src/usf.ts';
+import { persistUsf } from '../packages/core/src/persist-usf.ts';
+import { decodeUsfTurnPayload } from '../packages/core/src/usf-codec.ts';
 import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 import { createConfiguredBuiltinProviderRuntime } from '../packages/core/src/provider-settings.ts';
@@ -183,6 +185,118 @@ function createMemoryIndex() {
   db.exec(SCHEMA);
   return db;
 }
+
+function insertSessionPart(db, sessionId, messageId, ordinal, data, created = 1000, updated = created, callId = data.id ?? null) {
+  db.prepare(`INSERT INTO session_part
+    (session_id,message_id,ordinal,type,call_id,time_created,time_updated,data) VALUES (?,?,?,?,?,?,?,?)`)
+    .run(sessionId, messageId, ordinal, data.type, callId, created, updated, JSON.stringify(data));
+}
+
+test('captured split assistant rows produce the inline transcript, SQLite detail and lossless USF turns', () => {
+  const source = upstreamStore('v2.6.7');
+  const { db, provider } = source;
+  const { version, message: m, parts } = JSON.parse(readFileSync(
+    new URL('./fixtures/opencode/real-split-v2.6.6.json', import.meta.url), 'utf8'));
+  const idx = indexFixture(provider);
+  const usfDb = createMemoryIndex();
+  try {
+    upstreamSession(db, m.session_id, 'session_v2', null, version);
+    db.prepare('INSERT INTO session_message (id,session_id,type,seq,time_created,time_updated,data) VALUES (?,?,?,?,?,?,?)')
+      .run(m.id, m.session_id, m.type, m.seq, m.time_created, m.time_updated, JSON.stringify(m.data));
+    for (const p of parts) insertSessionPart(db, p.session_id, p.message_id, p.ordinal, p.data, p.time_created, p.time_updated, p.call_id);
+    const unit = discover(provider)[0];
+    const split = [...provider.parse(unit, null)];
+    assertHarnessConformance(split);
+    assert.deepEqual(split.filter(r => r.kind === 'message').map(r => [r.content_type, r.text]), [
+      ['thinking', 'sample reasoning'], ['text', 'sample text'], ['tool_use', null],
+    ]);
+    const call = split.find(r => r.kind === 'tool_call');
+    const result = split.find(r => r.kind === 'tool_result');
+    assert.equal(call.name, 'sample_tool');
+    assert.equal(result.tool_use_id, call.id);
+    assert.equal(result.message_uuid, call.message_uuid);
+    assert.equal(result.content, 'sample result');
+    idx.run();
+    assert.deepEqual(assembleSessionDetail(split), assembleSessionDetail({
+      session: idx.db.prepare('SELECT * FROM sessions').get(),
+      messages: idx.db.prepare('SELECT * FROM messages ORDER BY timestamp,rowid').all(),
+      toolCalls: idx.db.prepare('SELECT * FROM tool_calls').all(),
+      toolResults: idx.db.prepare('SELECT * FROM tool_results').all(),
+    }));
+    db.prepare('DELETE FROM session_part').run();
+    db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ ...m.data, content: parts.map(p => p.data) }));
+    const inline = [...provider.parse(discover(provider)[0], null)];
+    assert.deepEqual(split, inline);
+    const [assembled] = assembleUsf(split).sessions;
+    assert.deepEqual(assembled, assembleUsf(inline).sessions[0]);
+    const saved = persistUsf(usfDb, { origin: { machine_id: 'sample', source_ref: assembled.source_ref },
+      workspace: assembled.workspace, session: assembled.session });
+    assert.equal(saved.ok, true);
+    const turns = usfDb.prepare('SELECT codec,payload FROM usf_turns ORDER BY rowid').all()
+      .map(t => decodeUsfTurnPayload(t.payload, t.codec));
+    assert.deepEqual(turns, assembled.session.turns);
+  } finally { db.close(); idx.close(); usfDb.close(); }
+});
+
+test('mixed assistant blocks use merged indexes for records and untruncated raw; only the matching assistant owns parts', () => {
+  const source = upstreamStore('v2.6.7');
+  const { db } = source;
+  const { provider, reads, reset } = instrumentedProvider(source);
+  try {
+    for (const id of ['s', 'other']) upstreamSession(db, id, 'session_v2', null, '2.6.7');
+    const tail = { type: 'text', text: 'repeat' };
+    const blocks = [
+      { type: 'text', text: '' }, { type: 'future' }, { type: 'reasoning', text: 'r'.repeat(20000) },
+      { type: 'text', text: 'x'.repeat(20000) }, tail,
+      ...['streaming', 'running', 'completed', 'error'].map(status => ({
+        type: 'tool', id: `call-${status}`, name: 'read', state: { status, input: status === 'streaming' ? '{' : { path: 'sample' },
+          ...(status === 'completed' ? { content: [{ type: 'text', text: 'done' }] } : {}),
+          ...(status === 'error' ? { error: { message: 'sample error' } } : {}) },
+      })),
+    ];
+    upstreamMessage(db, 's', 'u', 'user', 1, { text: 'prompt' });
+    upstreamMessage(db, 's', 'a', 'assistant', 2, { content: [tail] });
+    for (const [i, b] of [...blocks.entries()].reverse()) insertSessionPart(db, 's', 'a', 2 * i + 1, b);
+    insertSessionPart(db, 's', 'u', 0, { type: 'text', text: 42 });
+    insertSessionPart(db, 'other', 'a', 100, { type: 'text', text: 'foreign' });
+    const unit = discover(provider).find(u => u.sessionId === opencodeSessionId('s', source.path));
+    const { values, cursor } = drain(provider.parse(unit, null));
+    const session = { id: unit.sessionId, jsonl_path: unit.key };
+    const raw = (suffix, c = cursor) => provider.raw({ source: 'opencode', session, messageUuid: `${unit.sessionId}:${suffix}`, cursor: c });
+    const base = 'm:000002:a:';
+    reset();
+    const msg = raw(`${base}msg`);
+    assert.equal(msg.messageText, null);
+    assert.deepEqual(JSON.parse(msg.text).message.data.content, [...blocks, tail]);
+    assert.equal(reads.payloadRows, 2 + blocks.length + 1, 'one session snapshot, no target reread');
+    reset();
+    assert.equal(raw(`${base}c:0002:think`, null).messageText, blocks[2].text);
+    assert.equal(reads.payloadRows, 1 + blocks.length, 'without a cursor only the target rows are read');
+    assert.equal(raw(`${base}c:0003:text`).messageText, blocks[3].text);
+    assert.equal(raw(`${base}c:0009:text`).messageText, 'repeat');
+    assert.equal(raw(`${base}c:0007:tool`).messageText, null);
+    assert.equal(raw(`${base}c:0001:text`), null);
+    assert.equal(raw('m:000001:u:msg').messageText, 'prompt');
+    const calls = values.filter(r => r.kind === 'tool_call');
+    const results = values.filter(r => r.kind === 'tool_result');
+    assert.deepEqual(calls.map(c => c.id.split(':call:').at(-1)), ['call-streaming', 'call-running', 'call-completed', 'call-error']);
+    assert.deepEqual(results.map(r => [r.tool_use_id, r.message_uuid, r.content, r.is_error]), [
+      [calls[2].id, calls[2].message_uuid, 'done', 0],
+      [calls[3].id, calls[3].message_uuid, '{"message":"sample error"}', 1],
+    ]);
+    db.prepare('UPDATE session_part SET data=? WHERE session_id=? AND ordinal=?').run(JSON.stringify({ type: 'text', text: 'REPEAT' }), 's', 9);
+    assert.equal(raw('m:000001:u:msg'), null, 'even an unrelated target rejects a cursor after a same-length part-only edit');
+    for (const inline of [{}, { content: 42 }]) {
+      db.prepare('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify(inline), 'a');
+      assert.equal(JSON.parse(raw(`${base}msg`, null).text).message.data.content.length, blocks.length);
+      assert.equal([...provider.parse(unit, null)].filter(r => r.kind === 'tool_call').length, 4);
+    }
+    db.prepare('DELETE FROM session_part WHERE session_id=?').run('s');
+    assert.throws(() => [...provider.parse(unit, null)], /invalid assistant payload at session_message a/);
+    db.prepare('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({ content: [...blocks, tail] }), 'a');
+    assert.deepEqual([...provider.parse(unit, null)], values);
+  } finally { db.close(); }
+});
 
 test('discover() respects default XDG data root, custom root, and OPENCODE_DB', () => {
   const home = makeTempDir('opencode-discover-root-');
@@ -808,16 +922,13 @@ test('ADR-0007 canonical transcript round-trip equals SQLite persistence assembl
 function indexFixture(provider, dbPath = ':memory:') {
   const db = new DatabaseSync(dbPath);
   db.exec(SCHEMA);
-  const registry = createProviderRegistry([provider]);
-  const run = (options = {}) => {
-    const plan = createProviderIndexPlan(db, registry, options);
+  const run = (options = {}, adapter = provider, onError = error => { throw error; }) => {
+    const plan = createProviderIndexPlan(db, createProviderRegistry([adapter]), options);
     const result = indexProviderPlan({
       db,
       plan,
       runTransaction: (_label, work) => runWriteTransaction(db, work),
-      onError: (error) => {
-        throw error;
-      },
+      onError,
     });
     return { plan, result };
   };
@@ -1918,14 +2029,14 @@ test('review regression: marker upgrade repairs existing canonical rows atomical
     assert.throws(() => idx.run(), /invalid JSON payload/);
     assert.deepEqual(idx.db.prepare('SELECT * FROM messages').all(), before);
     assert.equal(idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(key).cursor, '1000:0:v1:old-empty-fingerprint');
-    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'), undefined);
+    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v6__'), undefined);
     db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'native modern prompt' }));
     const replay = idx.run();
     assert.equal(replay.result.complete, true);
     assert.ok(replay.plan.replayKeys.has('opencode'));
     assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'native modern prompt');
     assert.equal(idx.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 1);
-    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'));
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v6__'));
     assert.equal(idx.run().plan.items.length, 0, 'the upgrade converges rather than replaying forever');
   } finally { db.close(); idx.close(); }
 });
@@ -1945,6 +2056,110 @@ test('review regression: hot hints are bounded, deduplicated and scoped to selec
     assert.deepEqual(readRecentTranscriptHints(idx.db, 64, disabled.registry), []);
     const changedRoot = createProviderRegistry([createOpencodeProvider({ rootDir: join(dir, 'new-root'), openDatabase: openDb })]);
     assert.deepEqual(readRecentTranscriptHints(idx.db, 64, changedRoot), []);
+  } finally { db.close(); idx.close(); }
+});
+
+test('v4 committed session cursors replay once under v6 without any source or manifest change', () => {
+  const { db, provider } = upstreamStore('v2.6.7');
+  const previous = { ...provider, indexVersionMarker: '__opencode_canonical_transcript_v4__' };
+  const idx = indexFixture(previous);
+  try {
+    upstreamSession(db, 's', 'session_v2', null, '2.6.7');
+    upstreamMessage(db, 's', 'm', 'assistant', 1, { content: [{ type: 'text', text: 'answer' }] });
+    idx.run();
+    assert.equal(idx.run().plan.items.length, 0);
+    const { plan, result } = idx.run({}, provider);
+    assert.ok(plan.replayKeys.has('opencode'));
+    assert.equal(transcriptItems(result.committed).length, 1);
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v6__'));
+    assert.equal(idx.run({}, provider).plan.items.length, 0);
+  } finally { db.close(); idx.close(); }
+});
+
+test('split replay replaces the old anchor, retains a damaged sibling and rejects unpublished query.raw content', () => {
+  const { db, provider, path } = upstreamStore('v2.6.7');
+  const previous = { ...provider, indexVersionMarker: '__opencode_canonical_transcript_v4__' };
+  const dest = join(makeTempDir('opencode-split-replay-'), 'index.sqlite');
+  const idx = indexFixture(previous, dest);
+  const reader = new DatabaseSync(dest, { readOnly: true });
+  const query = createQueryApi(reader, { providerRegistry: createProviderRegistry([provider]) });
+  const key = opencodeUnitKey(path, 'b');
+  const checkpoint = () => idx.db.prepare('SELECT cursor,replay_required FROM index_state WHERE jsonl_path=?').get(key);
+  try {
+    for (const id of ['a', 'b']) upstreamSession(db, id, 'session_v2', null, '2.6.6');
+    upstreamMessage(db, 'a', 'ma', 'assistant', 0, { content: [] });
+    upstreamMessage(db, 'b', 'mb', 'assistant', 0, { content: [{ type: 'text', text: 'published' }] });
+    upstreamMessage(db, 'b', 'broken', 'assistant', 1, { content: [] });
+    idx.run();
+    const cursor = checkpoint().cursor;
+    const uuid = idx.db.prepare("SELECT uuid FROM messages WHERE text='published'").get().uuid;
+    const anchor = idx.db.prepare('SELECT uuid FROM messages WHERE session_id=?').get(opencodeSessionId('a', path)).uuid;
+    assert.match(query.raw(uuid).text, /published/);
+    insertSessionPart(db, 'a', 'ma', 1, { type: 'text', text: 'restored' });
+    insertSessionPart(db, 'b', 'mb', 1, { type: 'text', text: 'unpublished' });
+    insertSessionPart(db, 'b', 'broken', 3, { type: 'text', text: 42 });
+    for (const [bad, expected] of [
+      [JSON.stringify({ type: 'text', text: 42 }), /invalid assistant payload at session_part broken:3$/],
+      ['{private', /invalid JSON payload at session_part broken:3$/],
+      [JSON.stringify({ type: 'tool', id: 'bad', state: {} }), /invalid assistant payload at session_part broken:3$/],
+    ]) {
+      db.prepare('UPDATE session_part SET data=? WHERE message_id=?').run(bad, 'broken');
+      const errors = [];
+      const { result } = idx.run({}, provider, error => { errors.push(error); return 'skip'; });
+      assert.equal(result.complete, false);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0].message, expected);
+      assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='restored'").get(), 'healthy sibling committed');
+      assert.equal(idx.db.prepare('SELECT 1 FROM messages WHERE uuid=?').get(anchor), undefined);
+      assert.deepEqual({ ...checkpoint() }, { cursor, replay_required: 1 });
+      assert.equal(idx.db.prepare('SELECT text FROM messages WHERE uuid=?').get(uuid).text, 'published');
+      assert.equal(query.raw(uuid), null);
+    }
+    db.prepare('UPDATE session_part SET data=? WHERE message_id=?').run(JSON.stringify({ type: 'text', text: 'fixed' }), 'broken');
+    assert.equal(idx.run({}, provider).result.complete, true);
+    assert.match(query.raw(uuid).text, /unpublished/);
+    assert.notEqual(checkpoint().cursor, cursor);
+    assert.equal(checkpoint().replay_required, 0);
+    assert.equal(idx.run({}, provider).plan.items.length, 0);
+  } finally { reader.close(); idx.close(); db.close(); }
+});
+
+test('live split updates and deletion of the last part restore inline/anchor records and retract stale FTS and tools', () => {
+  const { db, provider, path } = upstreamStore('v2.6.7');
+  const idx = indexFixture(provider);
+  const key = opencodeUnitKey(path, 's');
+  const cursor = () => idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(key).cursor;
+  const hits = term => idx.db.prepare('SELECT uuid FROM messages_fts WHERE messages_fts MATCH ?').all(term);
+  try {
+    upstreamSession(db, 's', 'session_v2', null, '2.6.7');
+    upstreamMessage(db, 's', 'm', 'assistant', 1, { content: [] });
+    upstreamMessage(db, 's', 'mix', 'assistant', 2, { content: [{ type: 'text', text: 'tail' }] });
+    idx.run();
+    insertSessionPart(db, 's', 'mix', 1, { type: 'text', text: 'prefix' });
+    insertSessionPart(db, 's', 'm', 0, { type: 'text', text: 'before' });
+    insertSessionPart(db, 's', 'm', 1, { type: 'tool', id: 'call', name: 'read', state: { status: 'completed', content: 'result' } });
+    idx.run();
+    assert.equal(hits('before').length, 1);
+    const before = cursor();
+    db.prepare('UPDATE session_part SET data=? WHERE message_id=? AND ordinal=0').run('{', 'm');
+    assert.throws(() => idx.run(), /session_part m:0$/);
+    assert.equal(cursor(), before);
+    assert.equal(hits('before').length, 1);
+    assert.equal(idx.db.prepare('SELECT content FROM tool_results').get().content, 'result');
+    db.prepare('UPDATE session_part SET data=? WHERE message_id=? AND ordinal=0').run(JSON.stringify({ type: 'text', text: 'edited' }), 'm');
+    idx.run();
+    assert.notEqual(cursor(), before);
+    assert.equal(hits('before').length, 0);
+    assert.equal(hits('edited').length, 1);
+    db.prepare('DELETE FROM session_part').run();
+    idx.run();
+    assert.equal(idx.db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, 1);
+    assert.deepEqual(idx.db.prepare('SELECT content_type,text FROM messages ORDER BY rowid').all().map(r => [r.content_type, r.text]),
+      [['unknown', null], ['text', 'tail']]);
+    assert.match(hits('tail')[0].uuid, /:c:0000:text$/);
+    assert.equal(hits('prefix OR edited').length, 0);
+    for (const table of ['tool_calls', 'tool_results']) assert.equal(idx.db.prepare(`SELECT 1 FROM ${table}`).get(), undefined);
+    assert.equal(idx.run().plan.items.length, 0);
   } finally { db.close(); idx.close(); }
 });
 
@@ -2091,6 +2306,75 @@ function instrumentedProvider(source) {
   const reset = () => { reads.payloadRows = reads.payloadBytes = reads.metadataRows = 0; reads.payloadSessions.clear(); };
   return { provider, reads, reset };
 }
+
+test('split census skips payload after restart and sees parts on a pinned-version session while a sibling advances its head', () => {
+  const source = upstreamStore('v2.6.7');
+  const { db } = source;
+  const { provider, reads, reset } = instrumentedProvider(source);
+  const idx = indexFixture(provider);
+  try {
+    for (const [id, version] of [['fork', '2.0.32'], ['active', '2.6.7'], ['unchanged', '2.6.6']]) {
+      upstreamSession(db, id, 'session_v2', null, version);
+      upstreamMessage(db, id, `m-${id}`, 'assistant', 1, { content: [] });
+      db.prepare('INSERT INTO event_sequence VALUES (?,?,?)').run(id, 1, 'owner');
+    }
+    insertSessionPart(db, 'unchanged', 'm-unchanged', 0, { type: 'text', text: 'unrelated' });
+    idx.run();
+    const restarted = instrumentedProvider(source);
+    assert.equal(idx.run({}, restarted.provider).plan.items.length, 0);
+    assert.equal(restarted.reads.payloadRows, 0);
+    insertSessionPart(db, 'fork', 'm-fork', 1, { type: 'text', text: 'inherited version' });
+    db.prepare('UPDATE event_sequence SET seq=seq+1 WHERE aggregate_id=?').run('active');
+    reset();
+    idx.run();
+    assert.deepEqual([...reads.payloadSessions].sort(), ['active', 'fork']);
+    assert.equal(reads.payloadRows, 3, 'two messages and one part');
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='inherited version'").get());
+    // A known write elsewhere must not mask removal of this fork's last part either.
+    db.prepare('DELETE FROM session_part WHERE session_id=?').run('fork');
+    db.prepare('UPDATE event_sequence SET seq=seq+1 WHERE aggregate_id=?').run('active');
+    idx.run();
+    assert.equal(idx.db.prepare("SELECT 1 FROM messages WHERE text='inherited version'").get(), undefined);
+    reset();
+    assert.equal(idx.run().plan.items.length, 0);
+    assert.equal(reads.payloadRows, 0);
+    db.exec('CREATE INDEX sample_part_type ON session_part(type)');
+    reset();
+    idx.run();
+    assert.deepEqual([...reads.payloadSessions].sort(), ['active', 'fork', 'unchanged'], 'part DDL invalidates the store');
+  } finally { db.close(); idx.close(); }
+});
+
+test('reverting a split assistant message and updating its child converge to the fresh index', () => {
+  const source = upstreamStore('v2.6.7');
+  const { db, provider } = source;
+  const idx = indexFixture(provider);
+  const fresh = indexFixture(provider);
+  try {
+    upstreamSession(db, 'parent', 'session_v2', null, '2.6.7');
+    upstreamSession(db, 'child', 'session_v2', 'parent', '2.6.7');
+    upstreamMessage(db, 'parent', 'prompt', 'user', 0, { text: 'prompt' });
+    upstreamMessage(db, 'parent', 'answer', 'assistant', 1, { content: [] });
+    upstreamMessage(db, 'child', 'sub', 'assistant', 0, { content: [] });
+    insertSessionPart(db, 'parent', 'answer', 0, { type: 'text', text: 'reverted' });
+    insertSessionPart(db, 'child', 'sub', 0, { type: 'text', text: 'child text' });
+    idx.run();
+    assert.equal(idx.db.prepare("SELECT visibility FROM messages WHERE text='reverted'").get().visibility, 'visible');
+    db.prepare('UPDATE session_v2 SET revert=? WHERE id=?').run(JSON.stringify({ messageID: 'answer' }), 'parent');
+    insertSessionPart(db, 'child', 'sub', 1, { type: 'tool', id: 'call', name: 'read', state: { status: 'completed', content: 'child result' } });
+    idx.run();
+    fresh.run();
+    assert.equal(idx.db.prepare("SELECT visibility FROM messages WHERE text='reverted'").get().visibility, 'inactive');
+    const child = opencodeSessionId('child', source.path);
+    assert.equal(idx.db.prepare('SELECT content FROM tool_results WHERE session_id=?').get(child).content, 'child result');
+    assert.equal(idx.db.prepare('SELECT session_id FROM subagents WHERE agent_id=?').get(child).session_id, opencodeSessionId('parent', source.path));
+    for (const [table, key] of [['messages', 'uuid'], ['sessions', 'id'], ['subagents', 'agent_id'], ['tool_calls', 'id'], ['tool_results', 'tool_use_id']]) {
+      const sql = `SELECT * FROM ${table} ORDER BY ${key}`;
+      assert.deepEqual(idx.db.prepare(sql).all(), fresh.db.prepare(sql).all(), table);
+    }
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { db.close(); idx.close(); fresh.close(); }
+});
 
 test('unchanged census reads zero payload; modern writes in mixed stores replay only affected history', () => {
   for (const historySize of [10, 100]) {
@@ -2578,7 +2862,7 @@ test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id,
 
     const run1 = idxV2.run();
     assert.equal(run1.result.complete, true);
-    assert.ok(run1.plan.replayKeys.has('opencode'), 'v3 marker triggers replay to v4');
+    assert.ok(run1.plan.replayKeys.has('opencode'), 'v3 marker triggers replay to v6');
 
     const subRow1 = idxV2.db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(childId);
     assert.equal(subRow1.parent_tool_use_id, expectedV2ToolCallId, 'non-task read tool must not hijack parent_tool_use_id');
@@ -2682,4 +2966,70 @@ test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id,
   assert.equal(v1Sub.duration_ms, 1200);
   assert.equal(v1Sub.total_tokens, 100);
   assertHarnessConformance(v1Records);
+});
+
+test('split and mixed V2 parent task blocks link subagents by merged parser IDs and share raw fingerprints', () => {
+  const source = upstreamStore('v2.6.7');
+  const { db, provider, path } = source;
+  const idx = indexFixture(provider);
+  const taskBlock = (id, child) => ({
+    type: 'tool',
+    id,
+    name: 'task',
+    state: {
+      status: 'completed',
+      input: { description: child },
+      metadata: { sessionId: child },
+      time: { start: 1000, end: 2500 },
+    },
+  });
+  const sessionId = rawId => opencodeSessionId(rawId, path);
+  const subLink = rawId => idx.db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id=?').get(sessionId(rawId)).parent_tool_use_id;
+  const parsedTaskCallIds = rawId => {
+    const unit = discover(provider).find(u => u.sessionId === sessionId(rawId));
+    return [...provider.parse(unit, null)].filter(r => r.kind === 'tool_call' && r.name === 'task').map(r => r.id);
+  };
+  try {
+    upstreamSession(db, 'p_split', 'session_v2', null, '2.6.7');
+    upstreamSession(db, 'c_split', 'session_v2', 'p_split', '2.6.7');
+    upstreamMessage(db, 'p_split', 'm_split', 'assistant', 1, { content: [] });
+    insertSessionPart(db, 'p_split', 'm_split', 7, taskBlock('call_split', 'c_split'));
+    upstreamMessage(db, 'c_split', 'mc_split', 'user', 1, { text: 'split child prompt' });
+
+    upstreamSession(db, 'p_mix', 'session_v2', null, '2.6.7');
+    upstreamSession(db, 'c_mix', 'session_v2', 'p_mix', '2.6.7');
+    upstreamMessage(db, 'p_mix', 'm_mix', 'assistant', 1, { content: [taskBlock('call_mix', 'c_mix')] });
+    insertSessionPart(db, 'p_mix', 'm_mix', 2, { type: 'text', text: 'part prefix' });
+    upstreamMessage(db, 'c_mix', 'mc_mix', 'user', 1, { text: 'mixed child prompt' });
+
+    assert.equal(idx.run().result.complete, true);
+    const q = createQueryApi(idx.db, { providerRegistry: createProviderRegistry([provider]) });
+    const expectedSplitId = `${sessionId('p_split')}:m:000001:m_split:c:0000:tool:call:call_split`;
+    const expectedMixId = `${sessionId('p_mix')}:m:000001:m_mix:c:0001:tool:call:call_mix`;
+    assert.equal(subLink('c_split'), expectedSplitId);
+    assert.equal(subLink('c_mix'), expectedMixId);
+    assert.deepEqual(parsedTaskCallIds('p_split'), [expectedSplitId]);
+    assert.deepEqual(parsedTaskCallIds('p_mix'), [expectedMixId]);
+
+    const splitChildUuid = idx.db.prepare('SELECT uuid FROM messages WHERE session_id=?').get(sessionId('c_split')).uuid;
+    assert.ok(q.raw(splitChildUuid), 'child raw cursor authenticates with split parent link in fingerprint');
+
+    db.prepare('UPDATE session_part SET data=? WHERE session_id=? AND message_id=?')
+      .run(JSON.stringify(taskBlock('call_split_renamed', 'c_split')), 'p_split', 'm_split');
+    assert.equal(q.raw(splitChildUuid), null, 'parent part edit invalidates child raw cursor before child reindex');
+    assert.equal(idx.run().result.complete, true);
+    const renamedSplitId = `${sessionId('p_split')}:m:000001:m_split:c:0000:tool:call:call_split_renamed`;
+    assert.equal(subLink('c_split'), renamedSplitId);
+    assert.deepEqual(parsedTaskCallIds('p_split'), [renamedSplitId]);
+    assert.ok(q.raw(splitChildUuid));
+
+    insertSessionPart(db, 'p_mix', 'm_mix', 9, { type: 'text', text: 'second part' });
+    assert.equal(idx.run().result.complete, true);
+    const shiftedMixId = `${sessionId('p_mix')}:m:000001:m_mix:c:0002:tool:call:call_mix`;
+    assert.equal(subLink('c_mix'), shiftedMixId, 'new part shifts inline task merged index');
+    assert.deepEqual(parsedTaskCallIds('p_mix'), [shiftedMixId]);
+  } finally {
+    db.close();
+    idx.close();
+  }
 });

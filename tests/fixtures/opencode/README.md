@@ -7,15 +7,16 @@ the actual schemas and modern writer used by these pinned official releases:
 
 - v1.19.3: `e3c4eb242585dcd77be1a867391b7c25fd47ce52`
 - v2.0.32: `843a6c514e606b436a7fe713422ace0a93ad3d61`
+- v2.6.7: `e78283a2217c8c7501c5b45a4687ab1781f8e8c2`
 
 ## Pinned upstream schema fixtures
 
-`upstream-v1.19.3.sql` and `upstream-v2.0.32.sql` contain the literal SQL passed
+The `upstream-*.sql` files contain the literal SQL passed
 to `tx.run()` in each commit's `packages/core/src/database/schema.gen.ts`, in
 source order, with template-literal backtick escapes and trailing whitespace removed. They retain the
 upstream MIT license and include the real constraints and indexes (notably
 `part_session_idx`). The tests create new on-disk stores from this SQL and insert
-only synthetic `/workspace/synthetic` data; no local history is read.
+only sanitized or synthetic data; no local history is read by the tests.
 
 The source contracts were checked in `packages/core/src/session/sql.ts` and
 `projector.ts`: v1.19.3 already writes modern `session_message` rows under the
@@ -27,6 +28,20 @@ from the metadata table name. Native shell fixtures follow
 at the pinned v2 commit, including structured Output and native exit states.
 
 ## Captured structure & schemas
+
+`real-split-v2.6.6.json` contains a field-allowlisted extract from a read-only
+OpenCode store. The session row reported `2.6.6`. The selected assistant message
+had empty inline content and exactly three parts: reasoning, text and a completed
+tool. The message and part rows retain their ordinal order, foreign-key and
+call-ID relationships, and relative times (shifted to a common origin). The
+session/project scaffolding used to load these rows is synthetic.
+
+All free text, identifiers, model, agent, tool name, arguments and result text
+are placeholders. Cost, token counts and sequence are normalized. Opaque
+`native` and `metadata` objects are empty; unlisted fields, including any bytes,
+URLs and provider-specific keys, are omitted. Only this sanitized sample is
+distributed under the repository license. The separate v2.6.7 DDL reproduces
+all 72 `tx.run()` statements from the pinned MIT-licensed upstream schema.
 
 The original row capture exercises these relational layouts:
 - Legacy: `session`, `message`, `part` tables covering user turns, assistant reasoning,

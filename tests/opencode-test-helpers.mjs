@@ -23,9 +23,9 @@ export function upstreamStore(version = 'v1.19.3', filename = 'opencode.db', dir
   return { dir, path, db, provider: createOpencodeProvider({ rootDir: dir, openDatabase: openDb }) };
 }
 
-export function upstreamSession(db, id, table = 'session', parent = null) {
+export function upstreamSession(db, id, table = 'session', parent = null, version = table === 'session' ? '1.19.3' : '2.0.32') {
   db.prepare(`INSERT INTO ${table} (id, project_id, slug, directory, title, version, time_created, time_updated, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(id, 'p', id, '/workspace/synthetic', id, table === 'session' ? '1.19.3' : '2.0.32', 1000, 1000, parent);
+    .run(id, 'p', id, '/workspace/synthetic', id, version, 1000, 1000, parent);
 }
 
 export function upstreamMessage(db, sessionId, id, type, seq, data) {
