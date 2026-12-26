@@ -1,7 +1,7 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -57,15 +57,15 @@ function fileReferenceCandidates({ rawPath, cwd, roots = [] }: FileReferenceQuer
 // Resolves to an existing file that lives inside one of the session's own roots. Transcript
 // text is untrusted input, so containment is checked after realpath — a symlink pointing out
 // of the project must not widen what the app will open.
-function resolveFileReference(query: FileReferenceQuery): string | null {
+async function resolveFileReference(query: FileReferenceQuery): Promise<string | null> {
   const roots = normalizeRoots([query.cwd, ...(query.roots || [])]);
   if (!roots.length) return null;
   for (const candidate of fileReferenceCandidates(query)) {
     if (!isWithinRoots(candidate, roots)) continue;
     try {
-      const real = fs.realpathSync(candidate);
+      const real = await fs.realpath(candidate);
       if (!isWithinRoots(real, roots)) continue;
-      if (fs.statSync(real).isFile()) return real;
+      if ((await fs.stat(real)).isFile()) return real;
     } catch {
       // Missing or unreadable candidate: try the next one.
     }
