@@ -1211,7 +1211,7 @@ test('codex parse() recovers response_item reasoning summaries, cached & reasoni
       messages: dbParentOnly.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid').all(parentSessionId),
       toolCalls: dbParentOnly.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(parentSessionId),
       toolResults: dbParentOnly.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(parentSessionId),
-      subagents: [],
+      subagents: dbParentOnly.prepare('SELECT * FROM subagents WHERE session_id = ? ORDER BY rowid').all(parentSessionId),
       workflows: [],
       summaries: [],
     }),
@@ -1233,7 +1233,7 @@ test('codex parse() recovers response_item reasoning summaries, cached & reasoni
     }
     incCursor = persist(dbInc, incUnit, parse(incUnit, incCursor));
   }
-  const fullDirectParentMsgs = directParent.filter(r => r.kind === 'message');
+  const fullDirectParentMsgs = directParent.filter(r => r.kind === 'message' && !r.agent_id);
   assert.deepEqual(
     fullDirectParentMsgs.map(m => incDirectMsgs.get(m.uuid)),
     fullDirectParentMsgs,
@@ -1241,7 +1241,7 @@ test('codex parse() recovers response_item reasoning summaries, cached & reasoni
   );
   assert.deepEqual(
     dbInc.prepare('SELECT uuid, content_type, text, input_tokens, output_tokens FROM messages ORDER BY rowid').all(),
-    dbParentOnly.prepare('SELECT uuid, content_type, text, input_tokens, output_tokens FROM messages ORDER BY rowid').all(),
+    dbParentOnly.prepare('SELECT uuid, content_type, text, input_tokens, output_tokens FROM messages WHERE agent_id IS NULL ORDER BY rowid').all(),
   );
 
   // 5. Backfill from literal __codex_canonical_transcript_v5__ repairs stale rows and converges
@@ -1895,12 +1895,15 @@ test('codex parse() hides inherited parent history in forked subagents, ignores 
   assert.equal(parentHits.length, 1, 'inherited hidden copy in subagent must not duplicate search hits');
   assert.equal(parentHits[0].message.uuid, `codex:${parentId}:000004`);
   const newTaskMsg = visibleChild[0];
-  const childCursor = dbFull.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(childPath).cursor;
+  const rootTreeCursor = dbFull.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(parentPath).cursor;
+  const childCursor = JSON.parse(
+    Buffer.from(rootTreeCursor.split(':codex-store-v1:')[0].split(':')[5], 'base64url').toString('utf8'),
+  ).treeMembers[childPath];
   const rawAgentMsg = provider.raw({
     messageUuid: newTaskMsg.uuid,
     agentId: `codex:${childId}`,
     session: { id: `codex:${parentId}`, jsonl_path: parentPath },
-    cursor: childCursor,
+    cursor: rootTreeCursor,
     cursorForPath: p => dbFull.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(p)?.cursor ?? null,
   });
   assert.match(rawAgentMsg?.messageText ?? '', /^Message Type: NEW_TASK/);
@@ -1917,7 +1920,7 @@ test('codex parse() hides inherited parent history in forked subagents, ignores 
       messages: dbParentOnly.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
       toolCalls: dbParentOnly.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
       toolResults: dbParentOnly.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
-      subagents: [],
+      subagents: dbParentOnly.prepare('SELECT * FROM subagents WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
       workflows: [],
       summaries: [],
     }),
@@ -2081,11 +2084,580 @@ test('codex parse() hides inherited parent history in forked subagents, ignores 
     timestamp: '2026-06-21T02:19:47.000Z',
     payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Appended after v6 cursor.' }] },
   }) + '\n');
-  const childUnit = units.find(u => u.key === childPath);
+  const childUnit = { key: childPath, sessionId: `codex:${parentId}`, meta: { source: 'codex', guardian: false, parentThreadId: parentId, threadRawId: childId } };
   const v6UpgradeMetrics = createCodexParseMetrics();
   const v6Upgraded = drain(parse(childUnit, v6Cursor, v6UpgradeMetrics));
   assert.equal(v6UpgradeMetrics.plan, 'snapshot', 'v6 cursor without forkedSubagentV1 must fall back to full snapshot on append');
   assert.equal(cursorState(v6Upgraded.ret).forkedSubagentV1, true, 'upgraded v7 cursor carries forkedSubagentV1: true');
   const upgradedSub = v6Upgraded.values.find(r => r.kind === 'subagent');
   assert.equal(upgradedSub?.duration_ms, 244_000, 'upgraded snapshot repairs poisoned v6 startedAt instead of preserving 17h duration');
+});
+
+test('ADR-0023 dual-format spawn_agent linking (UUID + 0.171+ task_name/agent_path), straddled append cursor, collab_agent_spawn_end dedup, and protectedThreadIds', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { persist } = await import('../packages/core/src/persist.ts');
+  const { assembleSessionDetail } = await import('../packages/core/src/session-detail.ts');
+  const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
+  const parentId = '019f1000-0000-7000-8000-000000000001';
+  const childUuidA = '019f1000-0000-7000-8000-00000000000a';
+  const childPathB = '019f1000-0000-7000-8000-00000000000b';
+  const childDedupC = '019f1000-0000-7000-8000-00000000000c';
+  const childProtectedD = '019f1000-0000-7000-8000-00000000000d';
+  const childErrE = '019f1000-0000-7000-8000-00000000000e';
+  const childStraddleF = '019f1000-0000-7000-8000-00000000000f';
+
+  // Verify checkpointMeta preserves thread_spawn.agent_path and thread_spawn.depth
+  const childCheckpointPath = writeFixture([
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-23T01:00:00.000Z',
+      payload: {
+        id: childPathB,
+        timestamp: '2026-06-23T01:00:00.000Z',
+        cwd: '/work/codex-tree',
+        agent_nickname: 'task_b',
+        agent_role: 'worker',
+        source: {
+          subagent: {
+            thread_spawn: {
+              parent_thread_id: parentId,
+              depth: 2,
+              agent_path: '/root/coordinator/task_b',
+              agent_nickname: 'task_b',
+              agent_role: 'worker',
+            },
+          },
+        },
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:01.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'B done.' }] },
+    },
+  ]);
+  const childParsed = drain(parse({ key: childCheckpointPath, sessionId: `codex:${parentId}`, isSubagent: true, agentId: `codex:${childPathB}` }, null));
+  const savedChildState = cursorState(childParsed.ret);
+  assert.equal(savedChildState.meta.source.subagent.thread_spawn.agent_path, '/root/coordinator/task_b');
+  assert.equal(savedChildState.meta.source.subagent.thread_spawn.depth, 2);
+
+  const prefixLines = [
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-23T01:00:00.000Z',
+      payload: { id: parentId, timestamp: '2026-06-23T01:00:00.000Z', cwd: '/work/codex-tree', cli_version: '0.179.0' },
+    },
+    { type: 'event_msg', timestamp: '2026-06-23T01:00:01.000Z', payload: { type: 'user_message', message: 'Spawn helper agents' } },
+    // Format A: pre-0.171 direct UUID output
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:02.000Z',
+      payload: {
+        type: 'function_call',
+        call_id: 'call_uuid_a',
+        name: 'spawn_agent',
+        arguments: JSON.stringify({ agent_type: 'explorer', message: 'Inspect module A' }),
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:02.500Z',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call_uuid_a',
+        output: JSON.stringify({ agent_id: childUuidA, nickname: 'Euclid' }),
+      },
+    },
+    // Format B: 0.171+ task_name path output (unique match in spawnDirectory)
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:03.000Z',
+      payload: {
+        type: 'function_call',
+        call_id: 'call_path_b',
+        name: 'spawn_agent',
+        arguments: JSON.stringify({ task_name: 'task_b', agent_type: 'worker', message: 'Implement B' }),
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:03.500Z',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call_path_b',
+        output: JSON.stringify({ task_name: '/root/coordinator/task_b' }),
+      },
+    },
+    // Format B ambiguous duplicate (null in spawnDirectory) -> must remain unlinked
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:04.000Z',
+      payload: {
+        type: 'function_call',
+        call_id: 'call_path_ambig',
+        name: 'spawn_agent',
+        arguments: JSON.stringify({ task_name: 'dup', agent_type: 'worker', message: 'Ambiguous' }),
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:04.500Z',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call_path_ambig',
+        output: JSON.stringify({ task_name: '/root/dup' }),
+      },
+    },
+    // Same call_id present on BOTH function_call(spawn_agent) AND event_msg(collab_agent_spawn_end) -> 1 tool_call row!
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:05.000Z',
+      payload: {
+        type: 'function_call',
+        call_id: 'call_both_c',
+        name: 'spawn_agent',
+        arguments: JSON.stringify({ agent_type: 'reviewer', message: 'Review C' }),
+      },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2026-06-23T01:00:05.200Z',
+      payload: {
+        type: 'collab_agent_spawn_end',
+        call_id: 'call_both_c',
+        new_thread_id: childDedupC,
+        new_agent_role: 'reviewer',
+        new_agent_nickname: 'Noether',
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:05.500Z',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call_both_c',
+        output: JSON.stringify({ agent_id: childDedupC, nickname: 'Noether' }),
+      },
+    },
+    // Protected thread ID -> tool_call & tool_result emit, subagent link is withheld
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:06.000Z',
+      payload: {
+        type: 'function_call',
+        call_id: 'call_prot_d',
+        name: 'spawn_agent',
+        arguments: JSON.stringify({ agent_type: 'worker', message: 'Protected' }),
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:06.500Z',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call_prot_d',
+        output: JSON.stringify({ agent_id: childProtectedD, nickname: 'Protected' }),
+      },
+    },
+    // Error output -> must not emit subagent link
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:07.000Z',
+      payload: {
+        type: 'function_call',
+        call_id: 'call_err_e',
+        name: 'spawn_agent',
+        arguments: JSON.stringify({ agent_type: 'worker', message: 'Failing spawn' }),
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:07.500Z',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call_err_e',
+        is_error: true,
+        output: JSON.stringify({ agent_id: childErrE }),
+      },
+    },
+    // Straddled spawn_agent call (output lands in next incremental append!)
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:08.000Z',
+      payload: {
+        type: 'function_call',
+        call_id: 'call_straddle_f',
+        name: 'spawn_agent',
+        arguments: JSON.stringify({ agent_type: 'explorer', message: 'Straddle F' }),
+      },
+    },
+  ];
+  const suffixLines = [
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:09.000Z',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call_straddle_f',
+        output: JSON.stringify({ agent_id: childStraddleF, nickname: 'Pascal' }),
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T01:00:10.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'All helpers dispatched.' }] },
+    },
+  ];
+
+  const parentPath = writeFixture(prefixLines);
+  const spawnDirectory = {
+    [`${parentId}\0/root/coordinator/task_b`]: childPathB,
+    [`${parentId}\0/root/dup`]: null,
+  };
+  const unit = {
+    key: parentPath,
+    sessionId: `codex:${parentId}`,
+    meta: {
+      source: 'codex',
+      threadRawId: parentId,
+      parentThreadId: null,
+      spawnDirectory,
+      protectedThreadIds: new Set([`codex:${childProtectedD}`]),
+    },
+  };
+
+  const dbInc = new DatabaseSync(':memory:');
+  dbInc.exec(schema);
+  const c1 = persist(dbInc, unit, parse(unit, null));
+  appendFileSync(parentPath, suffixLines.map(l => JSON.stringify(l)).join('\n') + '\n');
+  const appendMetrics = createCodexParseMetrics();
+  persist(dbInc, unit, parse(unit, c1, appendMetrics));
+  assert.equal(appendMetrics.plan, 'cooperative-append');
+
+  const fullDrain = drain(parse(unit, null));
+  assertHarnessConformance(fullDrain.values);
+
+  // Zero duplicate tool_call IDs in raw stream (ADR-0007 gate)
+  const rawToolCallIds = fullDrain.values.filter(r => r.kind === 'tool_call').map(r => r.id);
+  assert.equal(rawToolCallIds.length, new Set(rawToolCallIds).size, 'same-call_id function_call + collab_agent_spawn_end must not emit duplicate tool_call IDs');
+
+  const dbFull = new DatabaseSync(':memory:');
+  dbFull.exec(schema);
+  persist(dbFull, unit, parse(unit, null));
+
+  const expectedSubs = [
+    {
+      agent_id: `codex:${childUuidA}`,
+      session_id: `codex:${parentId}`,
+      parent_tool_use_id: `codex:${parentId}:call_uuid_a`,
+      agent_type: 'explorer',
+      description: 'Euclid',
+    },
+    {
+      agent_id: `codex:${childPathB}`,
+      session_id: `codex:${parentId}`,
+      parent_tool_use_id: `codex:${parentId}:call_path_b`,
+      agent_type: 'worker',
+      description: 'task_b',
+    },
+    {
+      agent_id: `codex:${childDedupC}`,
+      session_id: `codex:${parentId}`,
+      parent_tool_use_id: `codex:${parentId}:call_both_c`,
+      agent_type: 'reviewer',
+      description: 'Noether',
+    },
+    {
+      agent_id: `codex:${childStraddleF}`,
+      session_id: `codex:${parentId}`,
+      parent_tool_use_id: `codex:${parentId}:call_straddle_f`,
+      agent_type: 'explorer',
+      description: 'Pascal',
+    },
+  ];
+  assert.deepEqual(
+    dbFull.prepare('SELECT agent_id, session_id, parent_tool_use_id, agent_type, description FROM subagents ORDER BY agent_id').all().map(r => ({ ...r })),
+    expectedSubs,
+  );
+  assert.deepEqual(
+    dbInc.prepare('SELECT agent_id, session_id, parent_tool_use_id, agent_type, description FROM subagents ORDER BY agent_id').all().map(r => ({ ...r })),
+    expectedSubs,
+    'straddled cooperative-append must link spawn_agent output identically to full snapshot',
+  );
+  assert.deepEqual(
+    assembleSessionDetail(fullDrain.values),
+    assembleSessionDetail({
+      session: dbFull.prepare('SELECT * FROM sessions WHERE id = ?').get(`codex:${parentId}`),
+      messages: dbFull.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
+      toolCalls: dbFull.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
+      toolResults: dbFull.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
+      subagents: dbFull.prepare('SELECT * FROM subagents WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
+      workflows: [],
+      summaries: [],
+    }),
+  );
+});
+
+test('ADR-0023 multi-turn subagent task boundaries: send_input and post-turn MESSAGE emit harness_kind=task while mid-turn MESSAGE, preamble, and XML notices do not (full === line-by-line incremental)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { persist } = await import('../packages/core/src/persist.ts');
+  const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
+  const parentId = '019f2000-0000-7000-8000-000000000001';
+  const childId = '019f2000-0000-7000-8000-000000000002';
+  const childLines = [
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-23T02:00:00.000Z',
+      payload: {
+        id: childId,
+        timestamp: '2026-06-23T02:00:00.000Z',
+        cwd: '/work/sub-turns',
+        agent_nickname: 'Gauss',
+        agent_role: 'worker',
+        source: { subagent: { thread_spawn: { parent_thread_id: parentId, depth: 1, agent_path: '/root/gauss', agent_nickname: 'Gauss', agent_role: 'worker' } } },
+      },
+    },
+    // Session-start preamble before initial prompt -> must NOT be classified as send_input task!
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:00.100Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /work/sub-turns' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:00.200Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>\n  <cwd>/work/sub-turns</cwd>\n</environment_context>' }] },
+    },
+    // Turn 1: initial prompt (user_message event + item) -> tool call -> mid-turn MESSAGE (notification!) -> final_answer + task_complete
+    {
+      type: 'event_msg',
+      timestamp: '2026-06-23T02:00:01.000Z',
+      payload: { type: 'user_message', message: 'Initial task: audit auth flow' },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:01.000Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Initial task: audit auth flow' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:02.000Z',
+      payload: { type: 'function_call', call_id: 'call_t1', name: 'exec_command', arguments: '{"cmd":"rg auth"}' },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:03.000Z',
+      payload: {
+        type: 'agent_message',
+        content: [{ type: 'input_text', text: 'Message Type: MESSAGE\nTask name: /root/gauss\nSender: /root\nPayload:\nMid-turn heads-up' }],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:04.000Z',
+      payload: { type: 'function_call_output', call_id: 'call_t1', output: 'src/auth.ts' },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2026-06-23T02:00:05.000Z',
+      payload: { type: 'agent_message', phase: 'final_answer', message: 'Turn 1 complete.' },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:05.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Turn 1 complete.' }] },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2026-06-23T02:00:05.500Z',
+      payload: { type: 'task_complete', turn_id: 't1', duration_ms: 4500 },
+    },
+    // Turn 2: post-turn send_message (Message Type: MESSAGE after settlement -> task!) -> commentary (un-settles!) -> mid-turn MESSAGE (notification!) -> turn_aborted
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:10.000Z',
+      payload: {
+        type: 'agent_message',
+        content: [{ type: 'input_text', text: 'Message Type: MESSAGE\nTask name: /root/gauss\nSender: /root\nPayload:\nFollow-up task via send_message' }],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:11.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'Checking token refresh...' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:12.000Z',
+      payload: {
+        type: 'agent_message',
+        content: [{ type: 'input_text', text: 'Message Type: MESSAGE\nTask name: /root/gauss\nSender: /root\nPayload:\nAnother mid-turn note' }],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:13.000Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<turn_aborted>\nThe user interrupted the previous turn.\n</turn_aborted>' }] },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2026-06-23T02:00:13.100Z',
+      payload: { type: 'turn_aborted', reason: 'interrupted' },
+    },
+    // Turn 3: send_input (user-role response_item without user_message event -> task!), plus <subagent_notification> and skill envelope exclusions, ending in final_answer without task_complete
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:20.000Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Follow-up via send_input: focus only on refresh expiry' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:21.000Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<subagent_notification>\n{"agent_id":"helper","status":"completed"}\n</subagent_notification>' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:22.000Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Base directory for this skill: /skills/security\nCheck JWT exp.' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:25.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Turn 3 complete via final_answer.' }] },
+    },
+    // Turn 4: post-final_answer MESSAGE (settled by phase='final_answer' alone -> task!)
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:30.000Z',
+      payload: {
+        type: 'agent_message',
+        content: [{ type: 'input_text', text: 'Message Type: MESSAGE\nTask name: /root/gauss\nSender: /root\nPayload:\nFinal verification request' }],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T02:00:32.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Turn 4 verified.' }] },
+    },
+  ];
+
+  const fullPath = writeFixture(childLines);
+  const childUnit = { key: fullPath, sessionId: `codex:${parentId}`, isSubagent: true, agentId: `codex:${childId}` };
+  const fullParsed = drain(parse(childUnit, null));
+  // Combine with a synthetic root session record to run full USF + harness conformance
+  assertHarnessConformance([
+    {
+      kind: 'session',
+      id: `codex:${parentId}`,
+      title: 'Parent',
+      project: '-work-sub-turns',
+      started_at: '2026-06-23T02:00:00.000Z',
+      ended_at: '2026-06-23T02:00:32.000Z',
+      git_branch: null,
+      version: '0.179.0',
+      message_count: 1,
+      countMode: 'total',
+      jsonl_path: fullPath,
+      source: 'codex',
+    },
+    ...fullParsed.values,
+  ]);
+
+  const userMsgs = fullParsed.values.filter(r => r.kind === 'message' && r.role === 'user' && r.visibility === 'visible');
+  assert.deepEqual(
+    userMsgs.map(m => [m.is_meta, m.harness_kind, (m.text ?? '').split('\n')[0]]),
+    [
+      [1, 'other', '# AGENTS.md instructions for /work/sub-turns'],
+      [0, null, 'Initial task: audit auth flow'],
+      [1, 'notification', 'Message Type: MESSAGE'],
+      [1, 'task', 'Message Type: MESSAGE'],
+      [1, 'notification', 'Message Type: MESSAGE'],
+      [1, 'other', '<turn_aborted>'],
+      [1, 'task', 'Follow-up via send_input: focus only on refresh expiry'],
+      [1, 'other', '<subagent_notification>'],
+      [1, 'skill', 'Base directory for this skill: /skills/security'],
+      [1, 'task', 'Message Type: MESSAGE'],
+    ],
+  );
+
+  // Line-by-line incremental append equivalence
+  const incPath = join(makeTempDir('obelisk-codex-sub-turns-inc-'), `rollout-${childId}.jsonl`);
+  writeFileSync(incPath, '');
+  const incUnit = { key: incPath, sessionId: `codex:${parentId}`, isSubagent: true, agentId: `codex:${childId}` };
+  const dbInc = new DatabaseSync(':memory:');
+  dbInc.exec(schema);
+  let cur = null;
+  for (const line of childLines) {
+    appendFileSync(incPath, JSON.stringify(line) + '\n');
+    cur = persist(dbInc, incUnit, parse(incUnit, cur));
+  }
+  const dbFull = new DatabaseSync(':memory:');
+  dbFull.exec(schema);
+  persist(dbFull, childUnit, parse(childUnit, null));
+  assert.deepEqual(
+    dbInc.prepare('SELECT uuid, role, content_type, visibility, is_meta, harness_kind, text FROM messages ORDER BY uuid').all(),
+    dbFull.prepare('SELECT uuid, role, content_type, visibility, is_meta, harness_kind, text FROM messages ORDER BY uuid').all(),
+    'line-by-line incremental subagent parse must match full snapshot across send_input and post-turn MESSAGE boundaries',
+  );
+
+  // Non-forked 0.171+ subagent without event_msg: user_message (userMessageEvents === false)
+  // carrying multiple preamble wrappers (# AGENTS.md + <user_instructions> + <developer_instructions>) before NEW_TASK
+  const eventlessChildId = '019f2000-0000-7000-8000-000000000203';
+  const eventlessLines = [
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-23T03:00:00.000Z',
+      payload: {
+        id: eventlessChildId,
+        timestamp: '2026-06-23T03:00:00.000Z',
+        cwd: '/work/sub-turns',
+        agent_nickname: 'Noether',
+        agent_role: 'explorer',
+        source: { subagent: { thread_spawn: { parent_thread_id: parentId, depth: 1, agent_path: '/root/noether' } } },
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:00.100Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /work/sub-turns\n\n<INSTRUCTIONS>\nFollow rules.\n</INSTRUCTIONS>' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:00.200Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<user_instructions>\nKeep answers terse.\n</user_instructions>' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:00.300Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<developer_instructions>\nSandbox active.\n</developer_instructions>' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:01.000Z',
+      payload: {
+        type: 'agent_message',
+        content: [{ type: 'input_text', text: 'Message Type: NEW_TASK\nTask name: /root/noether\nSender: /root\nPayload:\nAudit token refresh.' }],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:02.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Audit done.' }] },
+    },
+  ];
+  const eventlessPath = writeFixture(eventlessLines);
+  const eventlessParsed = drain(parse({ key: eventlessPath, sessionId: `codex:${parentId}`, isSubagent: true, agentId: `codex:${eventlessChildId}` }, null));
+  const eventlessUsers = eventlessParsed.values.filter(r => r.kind === 'message' && r.role === 'user');
+  assert.deepEqual(
+    eventlessUsers.map(m => [m.is_meta, m.harness_kind, (m.text ?? '').split('\n')[0]]),
+    [
+      [1, 'other', '# AGENTS.md instructions for /work/sub-turns'],
+      [1, 'other', '<user_instructions>'],
+      [1, 'other', '<developer_instructions>'],
+      [1, 'task', 'Message Type: NEW_TASK'],
+    ],
+    'session-start preamble wrappers before NEW_TASK must never be misclassified as harness_kind=task',
+  );
 });

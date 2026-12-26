@@ -265,8 +265,16 @@ function assembleStandaloneUnits(
     const sourceRef = options.allowSourceRef
       ? (item.source_ref ?? options.fallbackSourceRef)
       : undefined;
+    const parent = item.detached ? item.parent : undefined;
+    const origin: UsfOrigin | undefined = sourceRef || parent
+      ? {
+          machine_id: 'imported',
+          ...(sourceRef ? { source_ref: sourceRef } : {}),
+          ...(parent ? { parent } : {}),
+        }
+      : undefined;
     return {
-      ...(sourceRef ? { origin: { machine_id: 'imported', source_ref: sourceRef } } : {}),
+      ...(origin ? { origin } : {}),
       ...(item.workspace ? { workspace: item.workspace } : {}),
       session: item.session,
     };

@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { readdirSync, statSync, type Dirent } from 'node:fs';
-import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
+import { codexDbId, isCodexCompressedPath, tryRealpath } from './parsing.ts';
 import { RetryableSourceReadError } from './providers/source-read-error.ts';
-import { persist } from './persist.ts';
+import { deleteSession, persist } from './persist.ts';
 import { getSessionStorageMode, type SessionStorageMode } from './persist-usf.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import type {
@@ -66,6 +67,14 @@ export interface ProviderIndexPlan {
   readonly skippedArtifacts: readonly ProviderInventoryIssue[];
   readonly sessionStorageMode?: SessionStorageMode;
   readonly preExistingSelfContainedIds?: ReadonlySet<string>;
+  readonly codexMigrationCleanup?: {
+    readonly inventoryComplete: boolean;
+    readonly configuredRoots: readonly string[];
+    readonly liveSessionIds: ReadonlySet<string>;
+    readonly liveUnitKeys: ReadonlySet<string>;
+    readonly retainedSessionIds: ReadonlySet<string>;
+    readonly retainedUnitKeys: ReadonlySet<string>;
+  };
 }
 
 export interface ProviderIndexResult {
@@ -213,7 +222,7 @@ function buildRetiredHintExclusion(
 
 export function readRecentTranscriptHints(db: SqliteDb, limit = WATCH_HINT_LIMIT, registry?: ProviderRegistry): string[] {
   const statement = db.prepare(
-    "SELECT jsonl_path FROM index_state WHERE jsonl_path NOT LIKE '\\_\\_%' ESCAPE '\\' ORDER BY mtime DESC",
+    "SELECT jsonl_path, cursor FROM index_state WHERE jsonl_path NOT LIKE '\\_\\_%' ESCAPE '\\' ORDER BY mtime DESC",
   );
   // Many session units may expand to one store. Budget after expansion rather
   // than truncating the unit census and starving the next channel. Both runtime
@@ -235,7 +244,8 @@ export function readRecentTranscriptHints(db: SqliteDb, limit = WATCH_HINT_LIMIT
     if (hints.length >= limit) break;
     const key = String(row.jsonl_path);
     if (shouldSkipRetired?.(key)) continue;
-    const providerFiles = adapters.flatMap(provider => provider.watchHints?.(key) ?? []);
+    const rowCursor = typeof row.cursor === 'string' ? row.cursor : null;
+    const providerFiles = adapters.flatMap(provider => provider.watchHints?.(key, rowCursor) ?? []);
     if (providerFiles.length > 0) {
       // An adapter may include a currently absent WAL: polling must also see
       // its creation when the writer resumes without a native notification.
@@ -249,7 +259,7 @@ export function readRecentTranscriptHints(db: SqliteDb, limit = WATCH_HINT_LIMIT
       continue; // deleted between build and hint collection
     }
     if (!isDirectory) {
-      add(key);
+      if (!isCodexCompressedPath(key)) add(key);
       continue;
     }
     for (const file of expandHintDirectory(key)) {
@@ -327,6 +337,45 @@ export function storedSessionCursor(
     : storedProviderCursor(db, unitKey);
 }
 
+const CODEX_TRANSCRIPT_DIR_MEMBER_RE = /(?:^|[/\\])(?:sessions|archived_sessions)[/\\]/;
+
+function isCodexTranscriptDirFile(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return (lower.endsWith('.jsonl') || isCodexCompressedPath(lower))
+    && CODEX_TRANSCRIPT_DIR_MEMBER_RE.test(filePath);
+}
+
+function isLegacyCodexPhantomSession(
+  sessionId: string,
+  source: string,
+  machineId: string,
+  jsonlPath: string,
+): boolean {
+  return sessionId.startsWith('codex:')
+    && source === 'unknown'
+    && machineId.length === 0
+    && jsonlPath.length > 0
+    && !jsonlPath.startsWith('usf://')
+    && isCodexTranscriptDirFile(jsonlPath);
+}
+
+function hasAnyStoredCodexState(db: SqliteDb): boolean {
+  if (db.prepare("SELECT 1 FROM index_state WHERE jsonl_path LIKE '__codex_canonical_transcript_v%' LIMIT 1").get()) {
+    return true;
+  }
+  for (const [table, col] of [
+    ['sessions', 'id'],
+    ['subagents', 'session_id'],
+    ['messages', 'session_id'],
+  ] as const) {
+    if (!db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`).get(table)) continue;
+    if (db.prepare(`SELECT 1 FROM ${table} WHERE ${col} LIKE 'codex:%' LIMIT 1`).get()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function classifyUsfSessions(
   db: SqliteDb,
   schema: 'main' | 'previous_obelisk' = 'main',
@@ -382,6 +431,10 @@ export function classifyUsfSessions(
     const turnsStored = Number(row.turns_stored) === 1;
     const machineId = typeof row.machine_id === 'string' ? row.machine_id : '';
     const jsonlPath = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';
+
+    if (isLegacyCodexPhantomSession(sessionId, String(row.source), machineId, jsonlPath)) {
+      continue;
+    }
 
     if (
       !hasSession
@@ -497,6 +550,10 @@ export function createProviderIndexPlan(
   }
   const provenance = (priorSessions ?? readProviderSessionProvenance(db))
     .filter((session) => !usfManagedIds.has(session.sessionId));
+  let codexMigrationInfo: {
+    inventoryComplete: boolean;
+    configuredRoots: string[];
+  } | null = null;
   for (const provider of registry.list()) {
     const indexedSessions = provenance
       .filter((session) => session.source === provider.name)
@@ -507,7 +564,9 @@ export function createProviderIndexPlan(
     const markerMissing = marker !== undefined && !db.prepare(
       'SELECT jsonl_path FROM index_state WHERE jsonl_path = ?',
     ).get(marker);
-    const fullReindex = force || (markerMissing && indexedSessions.length > 0);
+    const hasProviderData = indexedSessions.length > 0
+      || (provider.name === 'codex' && markerMissing && hasAnyStoredCodexState(db));
+    const fullReindex = force || (markerMissing && hasProviderData);
     if (markerMissing && indexedSessions.length > 0) {
       replayKeys.set(provider.name, [
         ...new Set(indexedSessions.map((session) => providerSessionUnitKey(provider, session))),
@@ -573,9 +632,22 @@ export function createProviderIndexPlan(
       !provider.retired
       && marker !== undefined
       && (force || markerMissing)
-      && (inventoryComplete || indexedSessions.length > 0)
+      && (inventoryComplete || hasProviderData)
     ) {
       pendingMarkers.set(provider.name, marker);
+    }
+    if (provider.name === 'codex' && !provider.retired && (force || markerMissing)) {
+      const configuredRoots = [
+        ...new Set(
+          provider
+            .watchTargets(provider.descriptor.defaultRoot)
+            .map((t) => dirname(t.path)),
+        ),
+      ];
+      codexMigrationInfo = {
+        inventoryComplete,
+        configuredRoots,
+      };
     }
     for (const unit of units) {
       // A retain decision or USF ownership fence protects the complete canonical
@@ -614,6 +686,24 @@ export function createProviderIndexPlan(
       }
     }
   }
+  const codexMigrationCleanup = codexMigrationInfo === null
+    ? undefined
+    : {
+        inventoryComplete: codexMigrationInfo.inventoryComplete,
+        configuredRoots: codexMigrationInfo.configuredRoots,
+        liveSessionIds: new Set(
+          items
+            .filter(({ provider, unit }) => provider.name === 'codex' && unit.sessionId !== '' && !isProviderTombstoneUnit(unit))
+            .map(({ unit }) => unit.sessionId),
+        ),
+        liveUnitKeys: new Set(
+          items
+            .filter(({ provider }) => provider.name === 'codex')
+            .map(({ unit }) => unit.key),
+        ),
+        retainedSessionIds: new Set(retainedSessions.map((s) => s.sessionId)),
+        retainedUnitKeys: new Set(retainedSessions.map((s) => s.unitKey)),
+      };
   return {
     items,
     retainedSessions,
@@ -624,7 +714,148 @@ export function createProviderIndexPlan(
     skippedArtifacts,
     sessionStorageMode,
     preExistingSelfContainedIds,
+    ...(codexMigrationCleanup ? { codexMigrationCleanup } : {}),
   };
+}
+
+function isWithinAnyConfiguredCodexRoot(filePath: string, configuredRoots: readonly string[]): boolean {
+  if (configuredRoots.length === 0) return false;
+  const realFile = tryRealpath(filePath);
+  for (const root of configuredRoots) {
+    if (isPathWithin(filePath, root)) return true;
+    const realRoot = tryRealpath(root);
+    if (realRoot && (isPathWithin(filePath, realRoot) || (realFile !== null && isPathWithin(realFile, realRoot)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function deleteMisparentedCodexHeadlessSession(db: SqliteDb, sessionId: string): void {
+  db.prepare('DELETE FROM tool_results WHERE session_id=?').run(sessionId);
+  db.prepare('DELETE FROM tool_calls WHERE session_id=?').run(sessionId);
+  db.prepare('DELETE FROM messages WHERE session_id=?').run(sessionId);
+  db.prepare('DELETE FROM subagents WHERE session_id=?').run(sessionId);
+  db.prepare('DELETE FROM workflow_agents WHERE session_id=?').run(sessionId);
+  db.prepare('DELETE FROM workflows WHERE session_id=?').run(sessionId);
+  db.prepare('DELETE FROM summaries WHERE session_id=?').run(sessionId);
+  if (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usf_turns'").get()) {
+    db.prepare('DELETE FROM usf_turns WHERE session_id=?').run(sessionId);
+  }
+  if (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='usf_sessions'").get()) {
+    db.prepare('DELETE FROM usf_sessions WHERE session_id=?').run(sessionId);
+  }
+  db.prepare('DELETE FROM sessions WHERE id=?').run(sessionId);
+}
+
+function purgePreExistingCodexTreeDescendantRows(
+  db: SqliteDb,
+  unit: IndexUnit,
+  retainedSessionIds: ReadonlySet<string>,
+): void {
+  const meta = unit.meta as {
+    kind?: unknown;
+    rootScope?: string | null;
+    members?: readonly { path: string; threadRawId: string }[];
+  } | undefined;
+  if (meta?.kind !== 'codex-root-tree' || !Array.isArray(meta.members)) return;
+  const rootScope = typeof meta.rootScope === 'string' && meta.rootScope.length > 0 ? meta.rootScope : null;
+  const delIdx = db.prepare('DELETE FROM index_state WHERE jsonl_path = ?');
+  for (let i = 1; i < meta.members.length; i++) {
+    const m = meta.members[i]!;
+    const childSid = codexDbId(m.threadRawId, rootScope);
+    if (childSid && childSid !== unit.sessionId && !retainedSessionIds.has(childSid)) {
+      const existingOwner = db.prepare('SELECT jsonl_path, machine_id FROM sessions WHERE id = ?').get(childSid);
+      const ownerPath = typeof existingOwner?.jsonl_path === 'string' ? existingOwner.jsonl_path : '';
+      const ownerMachine = typeof existingOwner?.machine_id === 'string' ? existingOwner.machine_id : '';
+      if (!ownerPath.startsWith('usf://') && ownerMachine.length === 0) {
+        deleteMisparentedCodexHeadlessSession(db, childSid);
+      }
+    }
+    delIdx.run(m.path);
+    delIdx.run(`__usf_tail__:${m.path}`);
+  }
+}
+
+function runCodexLegacyMigrationCleanup(
+  db: SqliteDb,
+  cleanup: NonNullable<ProviderIndexPlan['codexMigrationCleanup']>,
+): void {
+  if (!cleanup.inventoryComplete) return;
+
+  const hasSessions = Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'").get());
+  const protectedOtherRootSessionIds = new Set<string>();
+  const obsoleteSessionIds = new Set<string>();
+
+  if (hasSessions) {
+    const cols = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => String(c.name)));
+    const hasSource = cols.has('source');
+    const hasMachine = cols.has('machine_id');
+    const rows = db.prepare(`
+      SELECT id,
+             jsonl_path,
+             ${hasSource ? "COALESCE(source, 'claude')" : "'claude'"} AS source,
+             ${hasMachine ? 'machine_id' : 'NULL'} AS machine_id
+      FROM sessions
+      WHERE id LIKE 'codex:%'
+    `).all();
+    for (const row of rows) {
+      const sid = String(row.id);
+      const src = String(row.source);
+      const jpath = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';
+      const mid = typeof row.machine_id === 'string' ? row.machine_id : '';
+      if (cleanup.liveSessionIds.has(sid) || cleanup.retainedSessionIds.has(sid)) continue;
+      if (jpath.startsWith('usf://') || mid.length > 0) {
+        protectedOtherRootSessionIds.add(sid);
+        continue;
+      }
+      const inConfiguredRoot = jpath.length === 0 || isWithinAnyConfiguredCodexRoot(jpath, cleanup.configuredRoots);
+      if (!inConfiguredRoot) {
+        protectedOtherRootSessionIds.add(sid);
+        continue;
+      }
+      if (src === 'codex' || isLegacyCodexPhantomSession(sid, src, mid, jpath)) {
+        obsoleteSessionIds.add(sid);
+      }
+    }
+  }
+
+  for (const [table, col] of [
+    ['usf_sessions', 'session_id'],
+    ['subagents', 'session_id'],
+    ['messages', 'session_id'],
+  ] as const) {
+    if (!db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`).get(table)) continue;
+    for (const row of db.prepare(`SELECT DISTINCT ${col} AS sid FROM ${table} WHERE ${col} LIKE 'codex:%'`).all()) {
+      const sid = String(row.sid);
+      if (
+        !cleanup.liveSessionIds.has(sid)
+        && !cleanup.retainedSessionIds.has(sid)
+        && !protectedOtherRootSessionIds.has(sid)
+      ) {
+        obsoleteSessionIds.add(sid);
+      }
+    }
+  }
+
+  for (const sid of obsoleteSessionIds) {
+    deleteSession(db, sid);
+  }
+
+  if (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='index_state'").get()) {
+    const delIdx = db.prepare('DELETE FROM index_state WHERE jsonl_path = ?');
+    const idxRows = db.prepare(
+      "SELECT jsonl_path FROM index_state WHERE jsonl_path NOT LIKE '\\_\\_%' ESCAPE '\\'",
+    ).all();
+    for (const row of idxRows) {
+      const key = String(row.jsonl_path);
+      if (cleanup.liveUnitKeys.has(key) || cleanup.retainedUnitKeys.has(key)) continue;
+      if (isCodexTranscriptDirFile(key) && isWithinAnyConfiguredCodexRoot(key, cleanup.configuredRoots)) {
+        delIdx.run(key);
+        delIdx.run(`__usf_tail__:${key}`);
+      }
+    }
+  }
 }
 
 export function indexProviderPlan({
@@ -647,6 +878,8 @@ export function indexProviderPlan({
   const failedProviders = new Set<string>();
   const failedItems: ProviderIndexItem[] = [];
   let replayScheduleCommitted = plan.pendingMarkers.size === 0 && plan.replayKeys.size === 0;
+  let codexCleanupCommitted = plan.codexMigrationCleanup === undefined;
+  const retainedSessionIdSet = new Set(plan.retainedSessions.map((s) => s.sessionId));
   const batches: ProviderIndexItem[][] = [];
   const grouped = new Map<string, ProviderIndexItem[]>();
   for (const item of plan.items) {
@@ -677,12 +910,18 @@ export function indexProviderPlan({
           for (const key of keysToReplay) scheduleReplay.run(key);
           writePendingMarkers(db, plan);
         }
+        if (!codexCleanupCommitted && batch.some((item) => item.provider.name === 'codex') && plan.codexMigrationCleanup) {
+          runCodexLegacyMigrationCleanup(db, plan.codexMigrationCleanup);
+        }
         return batch.map(item => {
           active = item;
           for (const required of item.unit.requiresCursors ?? []) {
             if (storedProviderCursor(db, required.key) !== required.cursor) {
               throw new RetryableSourceReadError(item.unit.key, `Source observation prerequisite was not committed: ${required.key}`);
             }
+          }
+          if (item.provider.name === 'codex' && item.cursor === null && item.unit.sessionId !== '') {
+            purgePreExistingCodexTreeDescendantRows(db, item.unit, retainedSessionIdSet);
           }
           const preExistingSc = plan.preExistingSelfContainedIds;
           const useSelfContained =
@@ -713,10 +952,18 @@ export function indexProviderPlan({
       continue;
     }
     if (hasTranscript) replayScheduleCommitted = true;
+    if (batch.some((item) => item.provider.name === 'codex')) codexCleanupCommitted = true;
     for (const [index, item] of batch.entries()) {
       committed.push(item);
       onCommitted(item, cursors[index]!);
     }
+  }
+  if (!codexCleanupCommitted && plan.codexMigrationCleanup) {
+    runTransaction('provider:codex:v8-cleanup', () => {
+      runCodexLegacyMigrationCleanup(db, plan.codexMigrationCleanup!);
+      writePendingMarkers(db, plan);
+    });
+    codexCleanupCommitted = true;
   }
   return {
     committed,

@@ -416,11 +416,19 @@ test('real sanitized Codex split straddling a duplicate pair falls back to snaps
 
 test('Codex child rewritten as guardian retracts only its persisted contribution', () => {
   const root = makeTempDir('obelisk-codex-guardian-retract-');
-  const path = join(root, 'sessions', '2026', '06', '15', 'child.jsonl');
-  mkdirSync(join(root, 'sessions', '2026', '06', '15'), { recursive: true });
+  const dir = join(root, 'sessions', '2026', '06', '15');
+  const parentPath = join(dir, 'parent.jsonl');
+  const path = join(dir, 'child.jsonl');
+  mkdirSync(dir, { recursive: true });
   const parentId = '019ed000-0000-7000-8000-000000000202';
   const childId = '019ed000-0000-7000-8000-000000000203';
   const parentSessionId = `codex:${parentId}`;
+  writeJsonl(parentPath, [
+    { type: 'session_meta', timestamp: '2026-06-15T09:00:00Z', payload: { id: parentId, cwd: '/tmp/codex-guardian-retract', timestamp: '2026-06-15T09:00:00Z' } },
+    { type: 'event_msg', timestamp: '2026-06-15T09:00:00Z', payload: { type: 'user_message', message: 'parent contribution' } },
+    { type: 'response_item', timestamp: '2026-06-15T09:00:01Z', payload: { type: 'function_call', call_id: 'parent-call', name: 'shell', arguments: '{}' } },
+    { type: 'response_item', timestamp: '2026-06-15T09:00:02Z', payload: { type: 'function_call_output', call_id: 'parent-call', output: 'parent output' } },
+  ]);
   const childMeta = {
     id: childId, cwd: '/tmp/codex-guardian-retract', timestamp: '2026-06-15T10:00:00Z',
     source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_role: 'worker' } } },
@@ -435,18 +443,11 @@ test('Codex child rewritten as guardian retracts only its persisted contribution
   const cursorByPath = new Map();
   const discover = () => provider.discover({ lastCursor: (key) => cursorByPath.get(key) ?? null });
   const db = freshDb();
-  const parentUnit = { key: 'parent.jsonl', sessionId: parentSessionId, meta: { source: 'codex', guardian: false } };
-  persist(db, parentUnit, (function* () {
-    yield { kind: 'session', id: parentSessionId, title: 'parent', project: 'codex-guardian-retract', started_at: '2026-06-15T09:00:00Z', ended_at: '2026-06-15T09:00:00Z', git_branch: null, version: null, message_count: 1, countMode: 'total', jsonl_path: 'parent.jsonl', source: 'codex' };
-    yield { kind: 'message', uuid: `codex:${parentId}:000001`, session_id: parentSessionId, type: 'user', parent_uuid: null, timestamp: '2026-06-15T09:00:00Z', role: 'user', text: 'parent contribution', content_type: 'text', is_meta: 0, visibility: 'visible', model: null, is_sidechain: 0, agent_id: null, input_tokens: null, output_tokens: null, cwd: '/tmp/codex-guardian-retract', skill: null, source: 'codex' };
-    yield { kind: 'message', uuid: `codex:${parentId}:000002`, session_id: parentSessionId, type: 'assistant', parent_uuid: `codex:${parentId}:000001`, timestamp: '2026-06-15T09:00:01Z', role: 'assistant', text: null, content_type: 'tool_use', is_meta: 0, visibility: 'visible', model: null, is_sidechain: 0, agent_id: null, input_tokens: null, output_tokens: null, cwd: '/tmp/codex-guardian-retract', skill: null, source: 'codex' };
-    yield { kind: 'tool_call', id: `codex:${parentId}:parent-call`, message_uuid: `codex:${parentId}:000002`, session_id: parentSessionId, name: 'shell', presentation: 'default', input_json: '{}', file_path: null };
-    yield { kind: 'tool_result', tool_use_id: `codex:${parentId}:parent-call`, message_uuid: `codex:${parentId}:000002`, session_id: parentSessionId, content: 'parent output', file_path: null, is_error: 0 };
-  })());
 
-  const [childUnit] = discover();
-  assert.equal(childUnit.meta.guardian, false);
-  cursorByPath.set(path, persist(db, childUnit, provider.parse(childUnit, null)));
+  const [treeUnit] = discover();
+  assert.equal(treeUnit.key, parentPath);
+  assert.equal(treeUnit.meta.guardian, false);
+  cursorByPath.set(parentPath, persist(db, treeUnit, provider.parse(treeUnit, null)));
   const childStat = statSync(path);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM messages WHERE agent_id=?').get(`codex:${childId}`).count, 2);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM subagents WHERE agent_id=?').get(`codex:${childId}`).count, 1);
@@ -462,11 +463,13 @@ test('Codex child rewritten as guardian retracts only its persisted contribution
   const guardianStat = statSync(path);
   assert.equal(guardianStat.ino, childStat.ino, 'rewrite retains source identity and would have qualified for the offset path');
   assert.ok(guardianStat.size > childStat.size, 'rewrite grows the source and would have looked like an append');
-  const [guardianUnit] = discover();
-  assert.equal(guardianUnit.meta.guardian, true);
+  const [guardianTreeUnit] = discover();
+  assert.equal(guardianTreeUnit.key, parentPath);
+  assert.equal(guardianTreeUnit.meta.guardianRetractions?.length, 1);
   const metrics = createCodexParseMetrics();
-  cursorByPath.set(path, persist(db, guardianUnit, provider.parse(guardianUnit, cursorByPath.get(path), metrics)));
+  cursorByPath.set(parentPath, persist(db, guardianTreeUnit, provider.parse(guardianTreeUnit, cursorByPath.get(parentPath), metrics)));
   assert.equal(metrics.plan, 'snapshot', 'guardian invalidation must bypass cooperative and verified append');
+  assert.deepEqual(discover(), [], 'retracted guardian member converges on the next discovery pass');
 
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM messages WHERE agent_id=?').get(`codex:${childId}`).count, 0);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM subagents WHERE agent_id=?').get(`codex:${childId}`).count, 0);
