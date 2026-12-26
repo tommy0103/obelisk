@@ -34,6 +34,7 @@ import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 import { createConfiguredBuiltinProviderRuntime } from '../packages/core/src/provider-settings.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
+import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
 import { upstreamStore, upstreamSession, upstreamMessage } from './opencode-test-helpers.mjs';
 
 const SCHEMA = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
@@ -1918,14 +1919,14 @@ test('review regression: marker upgrade repairs existing canonical rows atomical
     assert.throws(() => idx.run(), /invalid JSON payload/);
     assert.deepEqual(idx.db.prepare('SELECT * FROM messages').all(), before);
     assert.equal(idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(key).cursor, '1000:0:v1:old-empty-fingerprint');
-    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'), undefined);
+    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v7__'), undefined);
     db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'native modern prompt' }));
     const replay = idx.run();
     assert.equal(replay.result.complete, true);
     assert.ok(replay.plan.replayKeys.has('opencode'));
     assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'native modern prompt');
     assert.equal(idx.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 1);
-    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'));
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v7__'));
     assert.equal(idx.run().plan.items.length, 0, 'the upgrade converges rather than replaying forever');
   } finally { db.close(); idx.close(); }
 });
@@ -2469,6 +2470,78 @@ test('a session restored while its tombstone is being verified keeps its last-go
   } finally { source.db.close(); idx.close(); }
 });
 
+for (const sessionStorageMode of ['external', 'self-contained']) {
+  test(`V2 subagent exports name the launch, never a follow-up that echoes sessionID (${sessionStorageMode})`, () => {
+    const { db, path, provider } = upstreamStore('v2.0.32');
+    const idx = indexFixture(provider);
+    try {
+      upstreamSession(db, 'parent', 'session_v2');
+      for (const id of ['launched', 'resumed', 'empty']) {
+        upstreamSession(db, id, 'session_v2', 'parent');
+        upstreamMessage(db, id, `u_${id}`, 'user', 1, { text: 'child task' });
+      }
+      // OpenCode v2.0.32 packages/core/src/tool/plugin/subagent.ts: background
+      // launches report running in metadata even though the tool call completed.
+      const call = (id, sessionID, input) => ({ type: 'tool', name: 'subagent', id, state: {
+        status: 'completed', input, output: 'started', metadata: { sessionID, status: 'running' },
+      } });
+      upstreamMessage(db, 'parent', 'm', 'assistant', 1, { content: [
+        call('launch', 'launched', { agent: 'explore', prompt: 'Inspect' }),
+        call('follow', 'resumed', { sessionID: 'resumed', prompt: 'Continue' }),
+        { ...call('decoy', 'resumed', {}), name: 'read' },
+        call('blank', 'empty', { sessionID: '', prompt: 'Inspect' }),
+      ] });
+      const providerRegistry = createProviderRegistry([provider]);
+      const parent = opencodeSessionId('parent', path);
+      const child = opencodeSessionId('launched', path);
+      const resumed = opencodeSessionId('resumed', path);
+      const { plan } = idx.run({ sessionStorageMode });
+      assert.ok(plan.items.some(i => i.unit.sessionId === child));
+      const getParent = id => exportIndexedSessionsAsUsf(idx.db,
+        selectIndexedSessions(idx.db, { sessionIds: [id] }), { providerRegistry })[0].origin.parent;
+      const expected = { session_id: parent, tool_call_id: `${parent}:m:000001:m:c:0000:tool:call:launch` };
+      assert.deepEqual(getParent(child), expected);
+      assert.deepEqual(getParent(resumed), { session_id: parent });
+      assert.equal(getParent(opencodeSessionId('empty', path)).tool_call_id, `${parent}:m:000001:m:c:0003:tool:call:blank`);
+      const { uuid } = idx.db.prepare('SELECT uuid FROM messages WHERE session_id=?').get(child);
+      assert.ok(createQueryApi(idx.db, { providerRegistry }).raw(uuid));
+
+      // Recreate the missing launch on an otherwise current, idle index.
+      idx.db.exec("UPDATE subagents SET parent_tool_use_id=NULL; UPDATE index_state SET jsonl_path='__opencode_canonical_transcript_v4__' WHERE jsonl_path='__opencode_canonical_transcript_v7__'");
+      assert.ok(idx.run({ sessionStorageMode }).plan.replayKeys.has('opencode'));
+      assert.equal(idx.db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id=?').get(child).parent_tool_use_id, expected.tool_call_id);
+      assert.equal(idx.run({ sessionStorageMode }).plan.items.length, 0);
+    } finally { db.close(); idx.close(); }
+  });
+}
+
+test('V1 task_id is a resume request, but a missing target can cause creation of a different child', () => {
+  const { db, path, provider } = upstreamStore('v1.19.3');
+  const idx = indexFixture(provider);
+  try {
+    upstreamSession(db, 'parent');
+    db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run('m', 'parent', 1000, 1000, JSON.stringify({ role: 'assistant' }));
+    for (const [id, input, metadata] of [
+      ['only', { task_id: 'only' }, {}],
+      ['echo', { task_id: 'echo' }, { sessionId: 'echo' }],
+      ['new', { task_id: 'gone' }, { sessionId: 'new' }],
+    ]) {
+      upstreamSession(db, id, 'session', 'parent');
+      db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run(`u_${id}`, id, 1000, 1000, JSON.stringify({ role: 'user' }));
+      db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run(id, 'm', 'parent', 1000, 1000, JSON.stringify({
+        type: 'tool', tool: 'task', callID: id, state: { status: 'completed', input, metadata, output: 'done' },
+      }));
+    }
+    idx.run();
+    const parent = opencodeSessionId('parent', path);
+    for (const id of ['only', 'echo', 'new']) {
+      const row = idx.db.prepare('SELECT * FROM subagents WHERE agent_id=?').get(opencodeSessionId(id, path));
+      assert.equal(row.session_id, parent);
+      assert.equal(row.parent_tool_use_id, id === 'new' ? `${parent}:m:000000:m:p:new:tool:call:new` : null);
+    }
+  } finally { db.close(); idx.close(); }
+});
+
 test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id, survive child-only updates, respect revert visibility, and backfill from v3 marker', () => {
   // 1. V2: metadata.sessionId + revert priority + child-only update retention + query API
   const v2 = upstreamStore('v2.0.32');
@@ -2578,7 +2651,7 @@ test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id,
 
     const run1 = idxV2.run();
     assert.equal(run1.result.complete, true);
-    assert.ok(run1.plan.replayKeys.has('opencode'), 'v3 marker triggers replay to v4');
+    assert.ok(run1.plan.replayKeys.has('opencode'), 'v3 marker triggers replay');
 
     const subRow1 = idxV2.db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(childId);
     assert.equal(subRow1.parent_tool_use_id, expectedV2ToolCallId, 'non-task read tool must not hijack parent_tool_use_id');
