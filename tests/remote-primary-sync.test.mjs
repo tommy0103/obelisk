@@ -4,8 +4,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
 import {
@@ -15,6 +17,7 @@ import {
 } from '../packages/core/src/remote-config.ts';
 import { registerRemoteMachine } from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
+import { decodeSyncPushBody } from '../packages/core/src/sync-protocol.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
 import { cliEntry, cliEnv, repoRoot } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -426,3 +429,141 @@ test('multi-machine remote-primary sync, tombstone preservation, CAS spill, Bulk
   assert.match(offlineErr.error, /remote|connect|fetch|unreachable|ECONNREFUSED/i);
   assert.equal(typeof offlineErr.stack, 'string');
 });
+
+function claudeTranscript(sessionId, turnCount, replyBytes) {
+  const lines = [];
+  for (let i = 0; i < turnCount; i++) {
+    const base = {
+      sessionId,
+      cwd: '/workspace/demo',
+      timestamp: `2026-12-25T09:${String(i).padStart(2, '0')}:00.000Z`,
+    };
+    lines.push(
+      JSON.stringify({
+        ...base,
+        type: 'user',
+        uuid: `${sessionId}-u${i}`,
+        parentUuid: i === 0 ? null : `${sessionId}-a${i - 1}`,
+        message: { role: 'user', content: `Prompt ${i}` },
+      }),
+      JSON.stringify({
+        ...base,
+        type: 'assistant',
+        uuid: `${sessionId}-a${i}`,
+        parentUuid: `${sessionId}-u${i}`,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: `Reply ${i} ${'x'.repeat(replyBytes)}` }],
+        },
+      }),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+for (const { name, committed } of [
+  { name: 'the connection drops before the server receives a chunk', committed: false },
+  { name: 'the server commits a chunk but its response is lost', committed: true },
+]) {
+  test(`interrupted Bulk Lane backfills resume cleanly when ${name}`, async () => {
+    const serverDataDir = join(makeTempDir('obelisk-resume-srv-'), '.obelisk');
+    const srv = await startObeliskServer({
+      dataDir: serverDataDir,
+      host: '127.0.0.1',
+      port: 0,
+      localWatch: false,
+    });
+    const interruptedPush = 3;
+    const pushes = [];
+    const proxy = createServer(async (req, res) => {
+      const parts = [];
+      for await (const part of req) parts.push(part);
+      const body = Buffer.concat(parts);
+      const isPush = req.url === '/v1/sync/push';
+      if (isPush) {
+        pushes.push(decodeSyncPushBody(new Uint8Array(body).buffer, req.headers['content-encoding']));
+      }
+      const interrupt = isPush && pushes.length === interruptedPush;
+      if (interrupt && !committed) {
+        res.destroy();
+        return;
+      }
+      const headers = Object.fromEntries(
+        Object.entries(req.headers).filter(
+          ([key]) => /^(authorization|x-obelisk-.*|content-type|content-encoding)$/.test(key),
+        ),
+      );
+      const upstream = await fetch(`${srv.baseUrl}${req.url}`, {
+        method: req.method,
+        headers,
+        ...(body.length > 0 ? { body } : {}),
+      });
+      const reply = Buffer.from(await upstream.arrayBuffer());
+      if (interrupt) {
+        res.destroy();
+        return;
+      }
+      res.writeHead(upstream.status, { 'content-type': 'application/json' });
+      res.end(reply);
+    });
+    await new Promise((resolveListen) => proxy.listen(0, '127.0.0.1', resolveListen));
+
+    try {
+      const home = makeTempDir('obelisk-resume-client-');
+      const dataDir = join(home, '.obelisk');
+      const projectDir = join(home, '.claude', 'projects', '-workspace-demo');
+      mkdirSync(projectDir, { recursive: true });
+      const older = join(projectDir, 'ses-small.jsonl');
+      writeFileSync(older, claudeTranscript('ses-small', 2, 10));
+      utimesSync(older, new Date('2026-12-01T00:00:00.000Z'), new Date('2026-12-01T00:00:00.000Z'));
+      writeFileSync(join(projectDir, 'ses-large.jsonl'), claudeTranscript('ses-large', 12, 4000));
+
+      const target = {
+        source: 'file',
+        url: `http://127.0.0.1:${proxy.address().port}`,
+        authMode: 'private',
+        token: srv.issuedToken,
+        autostart: false,
+      };
+      const { identity } = await registerRemoteMachine({ target, dataDir });
+      const chunkTargetBytes = 10 * 1024;
+      const sync = () => runRemoteSyncOnce({
+        target,
+        dataDir,
+        homeDir: home,
+        providerRegistry: createIsolatedRegistryForHome(home),
+        fastLaneMaxBytes: chunkTargetBytes,
+        bulkChunkTargetBytes: chunkTargetBytes,
+      });
+
+      await assert.rejects(sync(), /unreachable/);
+      await sync();
+
+      const db = new DatabaseSync(join(serverDataDir, 'obelisk.sqlite'), { readOnly: true });
+      try {
+        const stored = db
+          .prepare('SELECT session_id AS id, json_array_length(turn_ids_json) AS turns FROM usf_sessions ORDER BY session_id')
+          .all()
+          .map((row) => ({ ...row }));
+        assert.deepEqual(stored, [
+          { id: `${identity.machine_id}@ses-large`, turns: 12 },
+          { id: `${identity.machine_id}@ses-small`, turns: 2 },
+        ]);
+      } finally {
+        db.close();
+      }
+
+      // Recovery stays chunked, so a session larger than the 32 MiB push limit can also resume.
+      for (const { patches } of pushes) {
+        assert.ok(Buffer.byteLength(JSON.stringify(patches[0].turns)) < chunkTargetBytes * 1.5);
+      }
+
+      const pushesBeforeIdleSync = pushes.length;
+      await sync();
+      assert.equal(pushes.length, pushesBeforeIdleSync, 'a completed backfill is not pushed again');
+    } finally {
+      await new Promise((resolveClose) => proxy.close(resolveClose));
+      await srv.close();
+    }
+  });
+}
