@@ -26,10 +26,192 @@ const COLUMN_MIGRATIONS = [
   ['sessions', 'repo', 'TEXT'],
 ] as const;
 
+type IndexMigrationStep =
+  | {
+      readonly kind: 'drop';
+      readonly name: string;
+      readonly table: string;
+    }
+  | {
+      readonly kind: 'ensure';
+      readonly name: string;
+      readonly table: string;
+      readonly createSql: string;
+      readonly normalizedTargetSql: string;
+    };
+
+/**
+ * Normalize an index CREATE statement so `schema.sql` (`CREATE INDEX IF NOT EXISTS ...;`)
+ * compares equal to `sqlite_master.sql` (`CREATE INDEX ...`) while preserving exact case
+ * inside single-quoted string literals (such as `'Exit code %'`).
+ */
+function normalizeIndexDdl(rawSql: string): string {
+  const withoutComments = rawSql.replace(/--[^\r\n]*/g, ' ');
+  const literals: string[] = [];
+  const tokenized = withoutComments.replace(/'(?:''|[^'])*'/g, (lit) => {
+    const idx = literals.length;
+    literals.push(lit);
+    return `__LIT_${idx}__`;
+  });
+  const collapsed = tokenized
+    .trim()
+    .replace(/;+\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+    .replace(/^create\s+(unique\s+)?index\s+if\s+not\s+exists\s+/, 'create $1index ')
+    .replace(/\s*([(),])\s*/g, '$1');
+  return collapsed.replace(/__lit_(\d+)__/g, (_, idxStr: string) => literals[Number(idxStr)] ?? '');
+}
+
+function defineEnsureStep(name: string, table: string, createSql: string): IndexMigrationStep {
+  return {
+    kind: 'ensure',
+    name,
+    table,
+    createSql,
+    normalizedTargetSql: normalizeIndexDdl(createSql),
+  };
+}
+
+// Ordered by highest storage/latency payoff first:
+//   1. Drop redundant 50+ MB `idx_messages_session` first so subsequent index builds
+//      reuse its freed in-file B-tree pages without growing the `.sqlite` file.
+//   2. Upgrade small `idx_sessions_project_start` (< 20 ms).
+//   3-4. Upgrade `idx_messages_time` and `idx_messages_ts` to eliminate 30s+ scan stalls.
+//   5-6. Build partial covering `idx_messages_cwd` and `idx_tr_failure_session`.
+const CORE_INDEX_MIGRATION_STEPS: readonly IndexMigrationStep[] = [
+  {
+    kind: 'drop',
+    name: 'idx_messages_session',
+    table: 'messages',
+  },
+  defineEnsureStep(
+    'idx_sessions_project_start',
+    'sessions',
+    'CREATE INDEX idx_sessions_project_start ON sessions(project, started_at DESC, id)',
+  ),
+  defineEnsureStep(
+    'idx_messages_time',
+    'messages',
+    'CREATE INDEX idx_messages_time ON messages(timestamp DESC, session_id, role, is_meta, visibility, uuid)',
+  ),
+  defineEnsureStep(
+    'idx_messages_ts',
+    'messages',
+    'CREATE INDEX idx_messages_ts ON messages(session_id, timestamp DESC, role, is_meta, visibility, agent_id, uuid)',
+  ),
+  defineEnsureStep(
+    'idx_messages_cwd',
+    'messages',
+    "CREATE INDEX idx_messages_cwd ON messages(cwd, session_id, timestamp DESC) WHERE cwd IS NOT NULL AND cwd != ''",
+  ),
+  defineEnsureStep(
+    'idx_tr_failure_session',
+    'tool_results',
+    "CREATE INDEX idx_tr_failure_session ON tool_results(session_id, message_uuid, tool_use_id) WHERE is_error = 1 OR content LIKE 'Exit code %'",
+  ),
+];
+
 function tableExists(db: SqliteDb, table: string): boolean {
   return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
 }
 
+function readExistingIndexes(db: SqliteDb): Map<string, string> {
+  const rows = db
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")
+    .all();
+  const byName = new Map<string, string>();
+  for (const row of rows) {
+    if (typeof row.name === 'string') {
+      byName.set(row.name, typeof row.sql === 'string' ? normalizeIndexDdl(row.sql) : '');
+    }
+  }
+  return byName;
+}
+
+function collectPendingIndexSteps(db: SqliteDb): IndexMigrationStep[] {
+  const existingTables = new Set(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all()
+      .map((r) => String(r.name)),
+  );
+  const existingIndexes = readExistingIndexes(db);
+  const pending: IndexMigrationStep[] = [];
+  for (const step of CORE_INDEX_MIGRATION_STEPS) {
+    if (!existingTables.has(step.table)) continue;
+    if (step.kind === 'drop') {
+      if (existingIndexes.has(step.name)) pending.push(step);
+      continue;
+    }
+    const currentSql = existingIndexes.get(step.name);
+    if (currentSql !== step.normalizedTargetSql) {
+      pending.push(step);
+    }
+  }
+  return pending;
+}
+
+function isDbInTransaction(db: SqliteDb): boolean {
+  const candidate = db as unknown as {
+    readonly isTransaction?: boolean;
+    readonly inTransaction?: boolean;
+  };
+  if (typeof candidate.isTransaction === 'boolean') return candidate.isTransaction;
+  if (typeof candidate.inTransaction === 'boolean') return candidate.inTransaction;
+  return false;
+}
+
+function runIsolatedDdlStep(db: SqliteDb, work: () => void): void {
+  if (isDbInTransaction(db)) {
+    db.exec('SAVEPOINT obelisk_idx_mig');
+    try {
+      work();
+      db.exec('RELEASE obelisk_idx_mig');
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK TO obelisk_idx_mig');
+        db.exec('RELEASE obelisk_idx_mig');
+      } catch {
+        // Outer transaction rollback will clean up if savepoint recovery fails.
+      }
+      throw error;
+    }
+    return;
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    work();
+    db.exec('COMMIT');
+  } catch (error) {
+    if (isDbInTransaction(db)) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Preserve primary DDL failure.
+      }
+    }
+    throw error;
+  }
+}
+
+export interface CoreIndexMigrationOptions {
+  readonly maxSteps?: number;
+  readonly budgetMs?: number;
+}
+
+export interface CoreIndexMigrationResult {
+  readonly stepsRun: number;
+  readonly remaining: number;
+  readonly applied: readonly string[];
+}
+
+/**
+ * Checks only required tables and additive columns so passive readers and
+ * `daemon_active` arbitration continue operating seamlessly while background
+ * writers progressively upgrade large physical indexes.
+ */
 export function coreSchemaNeedsMigration(db: SqliteDb): boolean {
   if (!tableExists(db, 'usf_sessions') || !tableExists(db, 'usf_turns')) return true;
   const columnsByTable = new Map<string, Set<string>>();
@@ -43,6 +225,62 @@ export function coreSchemaNeedsMigration(db: SqliteDb): boolean {
     if (!columns.has(column)) return true;
   }
   return false;
+}
+
+export function hasPendingCoreSchemaIndexes(db: SqliteDb): boolean {
+  return collectPendingIndexSteps(db).length > 0;
+}
+
+/**
+ * Progressively upgrades or drops outdated secondary indexes one index per
+ * independent short write transaction (`DROP INDEX IF EXISTS` + `CREATE INDEX`).
+ * Safe to interrupt and resume at any boundary on multi-ten-GB databases.
+ */
+export function migrateCoreSchemaIndexes(
+  db: SqliteDb,
+  options: CoreIndexMigrationOptions = {},
+): CoreIndexMigrationResult {
+  const pending = collectPendingIndexSteps(db);
+  if (pending.length === 0) {
+    return { stepsRun: 0, remaining: 0, applied: [] };
+  }
+
+  const maxSteps =
+    options.maxSteps !== undefined ? Math.max(0, Math.trunc(options.maxSteps)) : pending.length;
+  const budgetMs = options.budgetMs;
+  const startedAt = performance.now();
+  const applied: string[] = [];
+
+  for (const step of pending) {
+    if (applied.length >= maxSteps) break;
+    if (
+      budgetMs !== undefined
+      && applied.length >= 1
+      && performance.now() - startedAt >= budgetMs
+    ) {
+      break;
+    }
+
+    if (step.kind === 'drop') {
+      runIsolatedDdlStep(db, () => {
+        db.exec(`DROP INDEX IF EXISTS ${step.name}`);
+      });
+      applied.push(`drop:${step.name}`);
+    } else {
+      runIsolatedDdlStep(db, () => {
+        db.exec(`DROP INDEX IF EXISTS ${step.name}`);
+        db.exec(step.createSql);
+      });
+      applied.push(`index:${step.name}`);
+    }
+  }
+
+  const remaining = collectPendingIndexSteps(db).length;
+  return {
+    stepsRun: applied.length,
+    remaining,
+    applied,
+  };
 }
 
 /** Binding-agnostic additive migrations shared by the CLI and desktop app. */

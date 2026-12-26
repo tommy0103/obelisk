@@ -974,21 +974,26 @@ function createQueryApi(
     ].join(' AND ');
     const allParams = [...filterParams, limit];
     const rows = db.prepare(`
-      SELECT tr.*,
-        CASE
-          WHEN COALESCE(rm.visibility,'visible') = 'inactive'
-            OR COALESCE(cm.visibility,'visible') = 'inactive'
-          THEN 'inactive'
-          ELSE 'visible'
-        END AS visibility
-      FROM tool_results tr
-      LEFT JOIN messages rm ON rm.uuid=tr.message_uuid
-      LEFT JOIN tool_calls tc ON tc.id=tr.tool_use_id
-      LEFT JOIN messages cm ON cm.uuid=tc.message_uuid
-      ${join}
-      WHERE ${errorCond} AND ${where}
-      ORDER BY rm.timestamp DESC
-      LIMIT ?
+      WITH matched_failures AS (
+        SELECT tr.tool_use_id,
+          CASE
+            WHEN COALESCE(rm.visibility,'visible') = 'inactive'
+              OR COALESCE(cm.visibility,'visible') = 'inactive'
+            THEN 'inactive'
+            ELSE 'visible'
+          END AS visibility
+        FROM tool_results tr
+        LEFT JOIN messages rm ON rm.uuid=tr.message_uuid
+        LEFT JOIN tool_calls tc ON tc.id=tr.tool_use_id
+        LEFT JOIN messages cm ON cm.uuid=tc.message_uuid
+        ${join}
+        WHERE ${errorCond} AND ${where}
+        ORDER BY rm.timestamp DESC
+        LIMIT ?
+      )
+      SELECT tr.*, mf.visibility
+      FROM matched_failures mf
+      CROSS JOIN tool_results tr ON tr.tool_use_id = mf.tool_use_id
     `).all(...allParams);
     return rows.map((r: DbRow) => {
       const tc = db.prepare('SELECT * FROM tool_calls WHERE id=?').get(r.tool_use_id);
@@ -1110,15 +1115,15 @@ function createQueryApi(
         .sort((a: DbRow, b: DbRow) => b.project_path.length - a.project_path.length || String(b.last_seen || '').localeCompare(String(a.last_seen || '')))[0];
       if (byProjectPath) return projectDescriptor(byProjectPath, 'cwd_project_path', 'exact');
 
-      const byMessageCwd = db.prepare(`
+      const byMessageCwd = cwd !== '' ? db.prepare(`
         SELECT s.project, s.project_path, MAX(m.timestamp) AS last_seen
         FROM messages m
         LEFT JOIN sessions s ON s.id=m.session_id
-        WHERE m.cwd = ? AND s.project IS NOT NULL
+        WHERE m.cwd = ? AND m.cwd != '' AND s.project IS NOT NULL
         GROUP BY s.project, s.project_path
         ORDER BY last_seen DESC
         LIMIT 1
-      `).get(cwd);
+      `).get(cwd) : undefined;
       if (byMessageCwd) return projectDescriptor(byMessageCwd, 'cwd_messages', 'inferred');
 
       return null;

@@ -1,0 +1,355 @@
+// Copyright (C) 2026 tommy0103 and contributors.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { createQueryApi } from '../packages/core/src/query.ts';
+import {
+  coreSchemaNeedsMigration,
+  hasPendingCoreSchemaIndexes,
+  migrateCoreSchemaColumns,
+  migrateCoreSchemaIndexes,
+} from '../packages/core/src/schema-migrations.ts';
+import { makeTempDir } from './temp-dirs.mjs';
+
+const SCHEMA_SQL = readFileSync(
+  new URL('../packages/core/src/schema.sql', import.meta.url),
+  'utf8',
+);
+
+function buildLegacy0xSchemaSql() {
+  // Reconstruct the pre-1.0 index layout: includes redundant idx_messages_session,
+  // ascending non-covering idx_messages_ts / idx_messages_time / idx_sessions_project_start,
+  // 1-column idx_tr_failure_session, and omits idx_messages_cwd.
+  return SCHEMA_SQL
+    .replace(
+      /CREATE INDEX IF NOT EXISTS idx_messages_ts[\s\S]*?;/,
+      'CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);\nCREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(session_id, timestamp);',
+    )
+    .replace(
+      /CREATE INDEX IF NOT EXISTS idx_messages_time[\s\S]*?;/,
+      'CREATE INDEX IF NOT EXISTS idx_messages_time ON messages(timestamp);',
+    )
+    .replace(
+      /CREATE INDEX IF NOT EXISTS idx_sessions_project_start[\s\S]*?;/,
+      'CREATE INDEX IF NOT EXISTS idx_sessions_project_start ON sessions(project, started_at);',
+    )
+    .replace(/CREATE INDEX IF NOT EXISTS idx_messages_cwd[\s\S]*?;\s*/, '')
+    .replace(
+      /CREATE INDEX IF NOT EXISTS idx_tr_failure_session[\s\S]*?;/,
+      "CREATE INDEX IF NOT EXISTS idx_tr_failure_session ON tool_results(session_id)\n  WHERE is_error = 1 OR content LIKE 'Exit code %';",
+    );
+}
+
+test('schema.sql installs 1.0 descending covering indexes, drops redundant idx_messages_session, and triggers VDBE OP_DeferredSeek + Top-N IdxLE', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA_SQL);
+
+  const indexNames = new Set(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")
+      .all()
+      .map((r) => String(r.name)),
+  );
+  assert.equal(
+    indexNames.has('idx_messages_session'),
+    false,
+    'redundant idx_messages_session must not exist',
+  );
+  assert.equal(indexNames.has('idx_messages_cwd'), true, 'idx_messages_cwd must exist');
+
+  // Seed multi-session project data
+  const insSession = db.prepare(
+    'INSERT INTO sessions (id, project, project_path, started_at, ended_at, message_count) VALUES (?, ?, ?, ?, ?, ?)',
+  );
+  const insMsg = db.prepare(
+    'INSERT INTO messages (uuid, session_id, timestamp, role, text, is_meta, visibility, cwd) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
+  );
+  insSession.run('s-old', '-proj-alpha', '/work/alpha', '2026-12-20T01:00:00.000Z', '2026-12-20T02:00:00.000Z', 5);
+  insSession.run('s-new', '-proj-alpha', '/work/alpha', '2026-12-25T01:00:00.000Z', '2026-12-25T02:00:00.000Z', 5);
+  insSession.run('s-other', '-proj-beta', '/work/beta', '2026-12-26T01:00:00.000Z', '2026-12-26T02:00:00.000Z', 5);
+
+  for (let i = 1; i <= 5; i++) {
+    insMsg.run(`old-${i}`, 's-old', `2026-12-20T01:0${i}:00.000Z`, 'user', `old body ${i}`, 'visible', '/work/alpha');
+    insMsg.run(`new-${i}`, 's-new', `2026-12-25T01:0${i}:00.000Z`, 'assistant', `new body ${i}`, 'visible', '/work/alpha');
+    insMsg.run(`oth-${i}`, 's-other', `2026-12-26T01:0${i}:00.000Z`, 'user', `other body ${i}`, 'visible', '/work/beta');
+  }
+
+  // #8a: LIKE project + timestamp range + ORDER BY timestamp DESC LIMIT N
+  const sqlLike = `
+    SELECT m.uuid, m.session_id, m.role, m.timestamp, substr(m.text, 1, 80) AS preview
+    FROM messages m
+    JOIN sessions s ON s.id = m.session_id
+    WHERE s.project LIKE '%alpha%'
+      AND m.timestamp >= '2026-12-20T00:00:00.000Z'
+    ORDER BY m.timestamp DESC
+    LIMIT 3
+  `;
+  const eqpLike = db.prepare(`EXPLAIN QUERY PLAN ${sqlLike}`).all().map((r) => String(r.detail));
+  assert.ok(
+    eqpLike.some((d) => d.includes('idx_messages_time')),
+    `expected idx_messages_time in EQP: ${eqpLike.join(' | ')}`,
+  );
+  const vdbeLike = db.prepare(`EXPLAIN ${sqlLike}`).all().map((r) => String(r.opcode));
+  assert.ok(vdbeLike.includes('DeferredSeek'), 'expected OP_DeferredSeek on LIKE project join');
+  const rowsLike = db.prepare(sqlLike).all();
+  assert.deepEqual(
+    rowsLike.map((r) => r.uuid),
+    ['new-5', 'new-4', 'new-3'],
+  );
+
+  // #8b: exact project = ? + timestamp range + ORDER BY timestamp DESC LIMIT N
+  const sqlEq = `
+    SELECT m.uuid, m.session_id, m.role, m.timestamp, substr(m.text, 1, 80) AS preview
+    FROM messages m
+    JOIN sessions s ON s.id = m.session_id
+    WHERE s.project = '-proj-alpha'
+      AND m.timestamp >= '2026-12-20T00:00:00.000Z'
+    ORDER BY m.timestamp DESC
+    LIMIT 3
+  `;
+  const eqpEq = db.prepare(`EXPLAIN QUERY PLAN ${sqlEq}`).all().map((r) => String(r.detail));
+  assert.ok(
+    eqpEq.some((d) => d.includes('idx_sessions_project_start')),
+    `expected idx_sessions_project_start in EQP: ${eqpEq.join(' | ')}`,
+  );
+  assert.ok(
+    eqpEq.some((d) => d.includes('idx_messages_ts')),
+    `expected idx_messages_ts in EQP: ${eqpEq.join(' | ')}`,
+  );
+  const vdbeEq = db.prepare(`EXPLAIN ${sqlEq}`).all();
+  const deferredIdx = vdbeEq.findIndex((r) => r.opcode === 'DeferredSeek');
+  const idxLeIdx = vdbeEq.findIndex((r) => r.opcode === 'IdxLE');
+  const substrIdx = vdbeEq.findIndex((r) => r.opcode === 'Function' && String(r.p4).includes('substr'));
+  assert.ok(deferredIdx >= 0, 'expected OP_DeferredSeek in project equality Top-N plan');
+  assert.ok(
+    idxLeIdx > 0 && idxLeIdx < substrIdx,
+    `expected Top-N IdxLE short-circuit (${idxLeIdx}) before heap text substr (${substrIdx})`,
+  );
+  const rowsEq = db.prepare(sqlEq).all();
+  assert.deepEqual(
+    rowsEq.map((r) => r.uuid),
+    ['new-5', 'new-4', 'new-3'],
+  );
+
+  // Ascending per-session scan still uses idx_messages_ts without a temp sort B-tree
+  const eqpAsc = db
+    .prepare(
+      "EXPLAIN QUERY PLAN SELECT uuid FROM messages WHERE session_id = 's-new' ORDER BY timestamp ASC",
+    )
+    .all()
+    .map((r) => String(r.detail));
+  assert.ok(
+    eqpAsc.some((d) => d.includes('idx_messages_ts')),
+    `expected idx_messages_ts for ASC session timeline: ${eqpAsc.join(' | ')}`,
+  );
+  assert.equal(
+    eqpAsc.some((d) => d.includes('USE TEMP B-TREE')),
+    false,
+    `unexpected temp sort on session timeline: ${eqpAsc.join(' | ')}`,
+  );
+
+  db.close();
+});
+
+test('overview() cwd fallback and failures() use covering indexes without historical heap scans', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA_SQL);
+
+  db.prepare(
+    'INSERT INTO sessions (id, title, project, project_path, started_at, ended_at, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  ).run(
+    's-remote',
+    'Remote session',
+    '-remote-proj',
+    '/remote-host/workspace/repo',
+    '2026-12-20T00:00:00.000Z',
+    '2026-12-26T00:00:00.000Z',
+    'claude',
+  );
+
+  const insMsg = db.prepare(
+    'INSERT INTO messages (uuid, session_id, timestamp, role, text, is_meta, visibility, cwd) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
+  );
+  const insTc = db.prepare(
+    'INSERT INTO tool_calls (id, message_uuid, session_id, name, input_json) VALUES (?, ?, ?, ?, ?)',
+  );
+  const insTr = db.prepare(
+    'INSERT INTO tool_results (tool_use_id, message_uuid, session_id, content, is_error) VALUES (?, ?, ?, ?, ?)',
+  );
+
+  for (let i = 1; i <= 40; i++) {
+    const pad = String(i).padStart(2, '0');
+    const callUuid = `cm-${pad}`;
+    const resUuid = `rm-${pad}`;
+    const tuId = `tu-${pad}`;
+    insMsg.run(
+      callUuid,
+      's-remote',
+      `2026-12-25T10:${pad}:00.000Z`,
+      'assistant',
+      `run cmd ${i}`,
+      'visible',
+      '/local/peer/repo-subdir',
+    );
+    insTc.run(tuId, callUuid, 's-remote', 'Bash', JSON.stringify({ cmd: `test-${i}` }));
+    insMsg.run(
+      resUuid,
+      's-remote',
+      `2026-12-25T10:${pad}:05.000Z`,
+      'user',
+      `result ${i}`,
+      'visible',
+      '/local/peer/repo-subdir',
+    );
+    const bigErrorOutput = `Exit code 1\n${'stacktrace-line-'.repeat(400)}${i}`;
+    insTr.run(tuId, resUuid, 's-remote', bigErrorOutput, i % 2);
+  }
+
+  // Intercept SQL executed by overview() and failures() to verify their EXPLAIN QUERY PLANs
+  const executedSqls = [];
+  const origPrepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    executedSqls.push(sql);
+    return origPrepare(sql);
+  };
+
+  const api = createQueryApi(db, { cwd: '/local/peer/repo-subdir' });
+  const ov = api.overview();
+  assert.equal(ov.current_project?.project, '-remote-proj');
+  assert.equal(ov.current?.project?.source, 'cwd_messages');
+
+  const cwdSql = executedSqls.find((s) => s.includes('FROM messages m') && s.includes('m.cwd'));
+  assert.ok(cwdSql, 'expected overview() to run messages.cwd fallback query');
+  const cwdEqp = origPrepare(`EXPLAIN QUERY PLAN ${cwdSql}`)
+    .all()
+    .map((r) => String(r.detail));
+  assert.ok(
+    cwdEqp.some((d) => d.includes('COVERING INDEX idx_messages_cwd')),
+    `expected COVERING INDEX idx_messages_cwd in overview(), got: ${cwdEqp.join(' | ')}`,
+  );
+
+  executedSqls.length = 0;
+  const topFailures = api.failures({ limit: 3 });
+  assert.deepEqual(
+    topFailures.map((f) => f.result.tool_use_id),
+    ['tu-40', 'tu-39', 'tu-38'],
+  );
+  assert.ok(topFailures[0].result.content.endsWith('40'));
+
+  const failureCandidateSql = executedSqls.find((s) => s.includes('FROM tool_results tr'));
+  assert.ok(failureCandidateSql, 'expected failures() query over tool_results');
+  const failEqp = origPrepare(`EXPLAIN QUERY PLAN ${failureCandidateSql}`)
+    .all()
+    .map((r) => String(r.detail));
+  assert.ok(
+    failEqp.some((d) => d.includes('idx_tr_failure_session')),
+    `expected idx_tr_failure_session in failures(), got: ${failEqp.join(' | ')}`,
+  );
+  // Verify the inner matched_failures scan performs zero Column reads on the inner
+  // tool_results table heap cursor (cursor opened right before idx_tr_failure_session),
+  // probing tool_results PK only in the outer loop for the top-3 winners!
+  const failVdbe = origPrepare(`EXPLAIN ${failureCandidateSql}`).all();
+  const deferredOnIdx = failVdbe.find(
+    (r) => r.opcode === 'DeferredSeek' && failVdbe.some((o) => o.opcode === 'OpenRead' && o.p1 === r.p1),
+  );
+  assert.ok(deferredOnIdx, 'expected OP_DeferredSeek on inner tool_results candidate scan');
+  const innerHeapCursor = deferredOnIdx.p3;
+  const innerHeapReads = failVdbe.filter(
+    (r) => r.opcode === 'Column' && r.p1 === innerHeapCursor,
+  );
+  assert.equal(
+    innerHeapReads.length,
+    0,
+    `expected 0 heap Column reads on inner tool_results scan cursor ${innerHeapCursor}, got ${innerHeapReads.length}`,
+  );
+
+  db.close();
+});
+
+test('migrateCoreSchemaIndexes upgrades a legacy 0.x DB one index per transaction without blocking coreSchemaNeedsMigration or breaking rowid/FTS', () => {
+  const dir = makeTempDir('obelisk-1-0-idx-mig-');
+  const dbPath = join(dir, 'obelisk.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec(buildLegacy0xSchemaSql());
+  migrateCoreSchemaColumns(db);
+
+  // Seed rows and verify tc.rowid + FTS before migration
+  db.prepare('INSERT INTO sessions (id, project, started_at) VALUES (?, ?, ?)').run(
+    's1',
+    '-proj',
+    '2026-12-20T00:00:00.000Z',
+  );
+  db.prepare(
+    'INSERT INTO messages (uuid, session_id, timestamp, role, text, cwd) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('m1', 's1', '2026-12-20T00:01:00.000Z', 'user', 'unique_fts_needle_alpha', '/work/proj');
+  db.prepare('INSERT INTO tool_calls (id, message_uuid, session_id, name) VALUES (?, ?, ?, ?)').run(
+    'tc-z-first',
+    'm1',
+    's1',
+    'ZetaTool',
+  );
+  db.prepare('INSERT INTO tool_calls (id, message_uuid, session_id, name) VALUES (?, ?, ?, ?)').run(
+    'tc-a-second',
+    'm1',
+    's1',
+    'AlphaTool',
+  );
+  db.prepare(
+    'INSERT INTO tool_results (tool_use_id, message_uuid, session_id, content, is_error) VALUES (?, ?, ?, ?, 1)',
+  ).run('tc-z-first', 'm1', 's1', 'boom');
+
+  // Legacy index layout must NOT mark coreSchemaNeedsMigration true (readers/daemon_active safe)
+  assert.equal(coreSchemaNeedsMigration(db), false);
+  assert.equal(hasPendingCoreSchemaIndexes(db), true);
+
+  // Step-by-step single-index transactions in strict priority order:
+  const stepOrder = [];
+  for (let i = 0; i < 10; i++) {
+    if (!hasPendingCoreSchemaIndexes(db)) break;
+    const res = migrateCoreSchemaIndexes(db, { maxSteps: 1 });
+    assert.equal(res.stepsRun, 1);
+    stepOrder.push(...res.applied);
+  }
+
+  assert.deepEqual(stepOrder, [
+    'drop:idx_messages_session',
+    'index:idx_sessions_project_start',
+    'index:idx_messages_time',
+    'index:idx_messages_ts',
+    'index:idx_messages_cwd',
+    'index:idx_tr_failure_session',
+  ]);
+  assert.equal(hasPendingCoreSchemaIndexes(db), false);
+
+  // Idempotency: re-running when converged performs 0 DDL steps
+  const second = migrateCoreSchemaIndexes(db);
+  assert.equal(second.stepsRun, 0);
+  assert.equal(second.remaining, 0);
+
+  // Zero-breaking invariants: tc.rowid order, FTS5 recall, and PK metadata
+  const tcOrder = db
+    .prepare('SELECT tc.id FROM tool_calls tc ORDER BY tc.rowid')
+    .all()
+    .map((r) => String(r.id));
+  assert.deepEqual(tcOrder, ['tc-z-first', 'tc-a-second']);
+
+  const ftsHits = db
+    .prepare("SELECT uuid FROM messages_fts WHERE messages_fts MATCH 'unique_fts_needle_alpha'")
+    .all();
+  assert.equal(ftsHits.length, 1);
+
+  const msgPk = db
+    .prepare('PRAGMA table_info(messages)')
+    .all()
+    .filter((r) => Number(r.pk ?? 0) > 0)
+    .map((r) => String(r.name));
+  assert.deepEqual(msgPk, ['uuid']);
+
+  db.close();
+});
