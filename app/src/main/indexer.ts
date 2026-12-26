@@ -389,6 +389,7 @@ function buildIndex({
       const openKiroDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const openMinimaxDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const openOpencodeDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
+      const openTraexDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const openDevinDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const openAntigravityDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const registry = providerRegistry
@@ -397,7 +398,7 @@ function buildIndex({
             homeDir: compatibilityHome,
             claudeDefaultRoot: effectiveDefaultClaudeDir,
             openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase,
-            openDevinDatabase, openAntigravityDatabase,
+            openTraexDatabase, openDevinDatabase, openAntigravityDatabase,
           })
           : createConfiguredBuiltinProviderRuntime(providerSettings, {
             homeDir: compatibilityHome,
@@ -415,6 +416,7 @@ function buildIndex({
             openKiroDatabase,
             openMinimaxDatabase,
             openOpencodeDatabase,
+            openTraexDatabase,
             openDevinDatabase,
             openAntigravityDatabase,
           }).registry);

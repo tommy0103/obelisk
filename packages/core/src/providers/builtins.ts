@@ -19,6 +19,7 @@ import { createMinimaxProvider, type MinimaxDatabaseOpener } from './minimax.ts'
 import { createOmpProvider } from './omp.ts';
 import { createOpencodeProvider, type OpencodeDatabaseOpener } from './opencode.ts';
 import { createPiProvider } from './pi.ts';
+import { createTraexProvider, type TraexDatabaseOpener } from './traex.ts';
 import { createZcodeProvider, type ZcodeDatabaseOpener } from './zcode.ts';
 import { createProviderRegistry, type ProviderRegistry } from './registry.ts';
 
@@ -52,6 +53,7 @@ export function createBuiltinProviderRegistry(
     openKiroDatabase,
     openMinimaxDatabase,
     openOpencodeDatabase,
+    openTraexDatabase,
     openDevinDatabase,
     openAntigravityDatabase,
     dedupeDsbotRoot = true,
@@ -70,6 +72,7 @@ export function createBuiltinProviderRegistry(
     openKiroDatabase?: KiroDatabaseOpener;
     openMinimaxDatabase?: MinimaxDatabaseOpener;
     openOpencodeDatabase?: OpencodeDatabaseOpener;
+    openTraexDatabase?: TraexDatabaseOpener;
     openDevinDatabase?: DevinDatabaseOpener;
     openAntigravityDatabase?: AntigravityDatabaseOpener;
     dedupeDsbotRoot?: boolean;
@@ -118,6 +121,7 @@ export function createBuiltinProviderRegistry(
     createOmpProvider({ rootDir: roots['omp'] }),
     createOpencodeProvider({ rootDir: roots['opencode'], homeDir, openDatabase: openOpencodeDatabase }),
     createPiProvider({ rootDir: roots['pi'], cwd }),
+    createTraexProvider({ rootDir: roots['traex'], homeDir, openDatabase: openTraexDatabase }),
     createZcodeProvider({ rootDir: roots['zcode'], openDatabase: openZcodeDatabase }),
   ]);
 }

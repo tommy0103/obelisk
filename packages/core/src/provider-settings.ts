@@ -25,6 +25,7 @@ import type { HermesStoreOpener } from './providers/hermes.ts';
 import type { ZcodeDatabaseOpener } from './providers/zcode.ts';
 import type { KiroDatabaseOpener } from './providers/kiro.ts';
 import type { MinimaxDatabaseOpener } from './providers/minimax.ts';
+import type { TraexDatabaseOpener } from './providers/traex.ts';
 import type { OpencodeDatabaseOpener } from './providers/opencode.ts';
 import type { DevinDatabaseOpener } from './providers/devin.ts';
 import type { AntigravityDatabaseOpener } from './providers/antigravity.ts';
@@ -353,6 +354,7 @@ export function createConfiguredBuiltinProviderRuntime(
     openKiroDatabase,
     openMinimaxDatabase,
     openOpencodeDatabase,
+    openTraexDatabase,
     openDevinDatabase,
     openAntigravityDatabase,
     resolveCanonicalRoot = canonicalProviderRoot,
@@ -367,12 +369,13 @@ export function createConfiguredBuiltinProviderRuntime(
     openKiroDatabase?: KiroDatabaseOpener;
     openMinimaxDatabase?: MinimaxDatabaseOpener;
     openOpencodeDatabase?: OpencodeDatabaseOpener;
+    openTraexDatabase?: TraexDatabaseOpener;
     openDevinDatabase?: DevinDatabaseOpener;
     openAntigravityDatabase?: AntigravityDatabaseOpener;
     resolveCanonicalRoot?: CanonicalRootResolver;
   } = {},
 ): { roots: Record<string, string>; registry: ProviderRegistry } {
-  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase, resolveCanonicalRoot });
+  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openTraexDatabase, openDevinDatabase, openAntigravityDatabase, resolveCanonicalRoot });
   const roots = resolveProviderRoots(defaults, persisted, { homeDir, codexHomeDir });
   const codexConfiguredRoots = resolveCodexConfiguredRoots(persisted, { homeDir: codexHomeDir });
   const codexInvalidArray = (
@@ -402,7 +405,7 @@ export function createConfiguredBuiltinProviderRuntime(
       ...(opencodeUsesAutomaticRoots ? { opencode: undefined } : {}),
     },
     {
-      cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase,
+      cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openTraexDatabase, openDevinDatabase, openAntigravityDatabase,
       copilotUserDataRoots,
       claudeSourceRoots,
       claudeDefaultRoot,

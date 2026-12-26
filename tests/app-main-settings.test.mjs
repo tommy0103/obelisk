@@ -395,6 +395,9 @@ test('main process watches every root declared by the built-in provider registry
         filter: /^opencode(?:-[a-zA-Z0-9._-]+)?\.db(?:-wal)?$/,
       },
       { kind: 'tree', path: join(home, '.pi', 'agent', 'sessions'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
+      { kind: 'tree', path: join(home, '.trae', 'cli', 'sessions'), filter: /\.jsonl$/ },
+      { kind: 'file', path: join(home, '.trae', 'cli', 'session_index.jsonl') },
+      { kind: 'tree', path: join(home, '.trae', 'cli'), filter: /^state_\d+\.sqlite(?:-wal)?$/ },
       { kind: 'file', path: join(home, '.zcode', 'cli', 'db', 'db.sqlite') },
       { kind: 'file', path: join(home, '.zcode', 'cli', 'db', 'db.sqlite-wal') },
     ]);

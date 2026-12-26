@@ -85,6 +85,7 @@ test('built-in provider registry exposes every source without caller-side branch
     omp: root('omp'),
     opencode: root('opencode'),
     pi: root('pi'),
+    traex: root('traex'),
     zcode: root('zcode'),
   });
 
@@ -105,6 +106,7 @@ test('built-in provider registry exposes every source without caller-side branch
     { id: 'omp', name: 'OMP' },
     { id: 'opencode', name: 'OpenCode' },
     { id: 'pi', name: 'Pi' },
+    { id: 'traex', name: 'TRAE CLI' },
     { id: 'zcode', name: 'ZCode' },
   ]);
   assert.deepEqual(registry.watchTargets(), [
@@ -144,6 +146,9 @@ test('built-in provider registry exposes every source without caller-side branch
     { kind: 'file', path: join(root('opencode'), 'opencode.db-wal') },
     { kind: 'tree', path: root('opencode'), filter: /^opencode(?:-[a-zA-Z0-9._-]+)?\.db(?:-wal)?$/ },
     { kind: 'tree', path: root('pi'), filter: /\.(?:jsonl(?:\.zstd?)?|json)$/ },
+    { kind: 'tree', path: join(root('traex'), 'sessions'), filter: /\.jsonl$/ },
+    { kind: 'file', path: join(root('traex'), 'session_index.jsonl') },
+    { kind: 'tree', path: root('traex'), filter: /^state_\d+\.sqlite(?:-wal)?$/ },
     { kind: 'file', path: join(root('zcode'), 'db', 'db.sqlite') },
     { kind: 'file', path: join(root('zcode'), 'db', 'db.sqlite-wal') },
   ]);

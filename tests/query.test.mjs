@@ -17,6 +17,7 @@ import { codexDbId } from '../packages/core/src/parsing.ts';
 import { namespacedSessionId as kimiSessionId } from '../packages/core/src/providers/kimi.ts';
 import { kiroSessionId } from '../packages/core/src/providers/kiro.ts';
 import { copilotSessionId } from '../packages/core/src/providers/copilot.ts';
+import { traexSessionId } from '../packages/core/src/providers/traex.ts';
 import { canonicalSessionId as zcodeSessionId } from '../packages/core/src/providers/zcode.ts';
 import { opencodeSessionId } from '../packages/core/src/providers/opencode-identity.ts';
 import { devinSessionId } from '../packages/core/src/providers/devin.ts';
@@ -793,6 +794,8 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   const canonicalDeepseek = canonicalDeepseekTreeSessionId(rawDeepseek, deepseekProjectScope('/Users/me/ds'));
   const canonicalDsbot = canonicalDeepseekTreeSessionId(rawDsbot, deepseekProjectScope('/Users/me/dsbot'), 'dsbot');
   const canonicalCopilot = copilotSessionId(rawCopilot, '/Users/me/copilot');
+  const rawTraex = 'a3311e74-857c-4072-b845-6a897df5f215';
+  const canonicalTraex = traexSessionId('/Users/me/.trae/cli', rawTraex);
   const canonicalZcode = zcodeSessionId('/Users/me/zcode/db/db.sqlite', rawZcode);
   const canonicalHermes = hermesSessionId(rawHermes, 'default', '/Users/me/.hermes/state.db');
   const canonicalKiro = kiroSessionId(rawKiro, kiroHeader.workspacePaths[0]);
@@ -815,6 +818,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   insertSession.run(canonicalDeepseek, 'Deepseek session', '-Users-me-ds', '/Users/me/ds', '2026-09-18T05:00:00Z', '2026-09-18T06:00:00Z', null, 6, 'deepseek');
   insertSession.run(rawClaude, 'Claude session', '-Users-me-claude', '/Users/me/claude', '2026-09-18T04:00:00Z', '2026-09-18T05:00:00Z', null, 1, 'claude');
   insertSession.run(canonicalCopilot, 'Copilot session', '-Users-me-copilot', '/Users/me/copilot', '2026-09-18T03:00:00Z', '2026-09-18T04:00:00Z', null, 1, 'copilot');
+  insertSession.run(canonicalTraex, 'TRAE session', '-Users-me-traex', '/Users/me/traex', '2026-09-18T02:00:00Z', '2026-09-18T03:00:00Z', null, 1, 'traex');
   insertSession.run(canonicalZcode, 'Zcode session', '-Users-me-zcode', '/Users/me/zcode', '2026-09-18T02:00:00Z', '2026-09-18T03:00:00Z', null, 1, 'zcode');
   insertSession.run(canonicalHermes, 'Hermes session', '-Users-me-hermes', '/Users/me/hermes', '2026-09-18T01:00:00Z', '2026-09-18T02:00:00Z', null, 1, 'hermes');
   insertSession.run(canonicalKiro, kiroHeader.title, '-workspace-demo', kiroHeader.workspacePaths[0], kiroHeader.createdAt, kiroHeader.lastModifiedAt, null, 1, 'kiro');
@@ -855,6 +859,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
     omp: [rawOmp, [canonicalOmp]],
     opencode: [rawOpencode, [canonicalOpencode]],
     pi: [rawPi, [canonicalPiB, canonicalPiA]],
+    traex: [rawTraex, [canonicalTraex]],
     zcode: [rawZcode, [canonicalZcode]],
   };
   assert.deepEqual(Object.keys(lookups).sort(), createBuiltinProviderRegistry().catalog().map(provider => provider.id).sort());
@@ -928,6 +933,7 @@ test('every provider embeds the native session id verbatim in its canonical id',
     dsbot: canonicalDeepseekTreeSessionId(native, deepseekProjectScope('/Users/me/obelisk'), 'dsbot'),
     copilot: copilotSessionId(native, '/Users/me/obelisk'),
     devin: devinSessionId('/Users/me/.local/share/devin/cli/sessions.db', native),
+    traex: traexSessionId('/Users/me/.trae/cli', native),
     zcode: zcodeSessionId('/Users/me/obelisk/db/db.sqlite', native),
   };
   assert.deepEqual(Object.keys(canonical).sort(), createBuiltinProviderRegistry().catalog().map(provider => provider.id).sort());

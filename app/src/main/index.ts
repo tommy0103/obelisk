@@ -133,6 +133,11 @@ function getRuntimePaths(persisted = loadPersistedSettings()) {
       fileMustExist: true,
       timeout: 500,
     }),
+    openTraexDatabase: sourcePath => new Database(sourcePath, {
+      readonly: true,
+      fileMustExist: true,
+      timeout: 500,
+    }),
     openMinimaxDatabase: sourcePath => new Database(sourcePath, {
       readonly: true,
       fileMustExist: true,
