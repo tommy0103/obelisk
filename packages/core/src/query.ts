@@ -202,9 +202,21 @@ function withVisibility(row: DbRow): DbRow {
 // Subagent total tokens (ADR-0010): a provider-stored value wins; when the
 // provider did not store one (deepseek's incremental adapter cannot), derive
 // it from the sidechain messages' usage as a presentation-layer null-fill.
-function deriveSubagentTokens(db: SqliteDb, agentId: unknown): number | null {
+function deriveSubagentTokens(db: SqliteDb, agentId: unknown, parentSessionId?: unknown): number | null {
   // Null only means "no usage-bearing messages"; a legitimate 0 stays 0.
-  const row = db.prepare('SELECT SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) AS t, COUNT(*) AS n FROM messages WHERE agent_id=? AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)').get(agentId);
+  const crossSession =
+    typeof parentSessionId === 'string' && parentSessionId.length > 0 && agentId !== parentSessionId;
+  const row = crossSession
+    ? db
+        .prepare(
+          'SELECT SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) AS t, COUNT(*) AS n FROM messages WHERE (agent_id = ? OR (session_id = ? AND agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ?))) AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)',
+        )
+        .get(agentId, agentId, agentId)
+    : db
+        .prepare(
+          'SELECT SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) AS t, COUNT(*) AS n FROM messages WHERE agent_id = ? AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)',
+        )
+        .get(agentId);
   return row && typeof row.n === 'number' && row.n > 0 && typeof row.t === 'number' ? row.t : null;
 }
 
@@ -659,9 +671,38 @@ function createQueryApi(
     const sessionFor = (id: unknown) => opts.includeSession === true
       ? db.prepare('SELECT * FROM sessions WHERE id=?').get(id) ?? null : null;
     if (mode === 'sessionId') {
-      const clauses = ['m.session_id=?', predicate];
-      const params: any[] = [locator, ...filterParams];
-      if (opts.agentId !== undefined) { clauses.push('m.agent_id IS ?'); params.push(opts.agentId); }
+      const clauses: string[] = [];
+      const params: any[] = [];
+      if (opts.agentId === undefined) {
+        clauses.push('m.session_id=?', predicate);
+        params.push(locator, ...filterParams);
+      } else if (opts.agentId === null) {
+        clauses.push('m.session_id=?', '(m.agent_id IS NULL OR m.agent_id = m.session_id)', predicate);
+        params.push(locator, ...filterParams);
+      } else {
+        const isCrossChild =
+          opts.agentId !== locator
+            ? Boolean(
+                db
+                  .prepare('SELECT 1 FROM subagents WHERE agent_id = ? AND session_id = ? AND agent_id != session_id')
+                  .get(opts.agentId, locator),
+              )
+            : Boolean(
+                db
+                  .prepare('SELECT 1 FROM subagents WHERE agent_id = ? AND session_id != agent_id')
+                  .get(opts.agentId),
+              );
+        if (isCrossChild) {
+          clauses.push(
+            '((m.session_id = ? AND m.agent_id = ?) OR (m.session_id = ? AND (m.agent_id = ? OR (m.agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ? AND m2.session_id = ?)))))',
+            predicate,
+          );
+          params.push(locator, opts.agentId, opts.agentId, opts.agentId, opts.agentId, locator, ...filterParams);
+        } else {
+          clauses.push('m.session_id=?', 'm.agent_id IS ?', predicate);
+          params.push(locator, opts.agentId, ...filterParams);
+        }
+      }
       if (opts.after !== undefined) { clauses.push('m.timestamp > ?'); params.push(opts.after); }
       if (opts.before !== undefined) { clauses.push('m.timestamp < ?'); params.push(opts.before); }
       if (cursor) {
@@ -748,8 +789,12 @@ function createQueryApi(
     const message = withVisibility(msg);
     const session = db.prepare('SELECT * FROM sessions WHERE id=?').get(msg.session_id);
     const chain = walkParentChain(db, msg, { includeInactive });
-    const subagent = msg.agent_id ? db.prepare('SELECT * FROM subagents WHERE agent_id=?').get(msg.agent_id) : null;
-    if (subagent) subagent.total_tokens = subagent.total_tokens ?? deriveSubagentTokens(db, msg.agent_id);
+    const subagent = msg.agent_id
+      ? db.prepare('SELECT * FROM subagents WHERE agent_id=?').get(msg.agent_id)
+      : (db.prepare('SELECT * FROM subagents WHERE agent_id=? AND session_id!=?').get(msg.session_id, msg.session_id) ?? null);
+    if (subagent) {
+      subagent.total_tokens = subagent.total_tokens ?? deriveSubagentTokens(db, subagent.agent_id, subagent.session_id);
+    }
     let workflow = null;
     if (msg.agent_id) {
       const wa = db.prepare('SELECT * FROM workflow_agents WHERE agent_id=?').get(msg.agent_id);
@@ -809,14 +854,25 @@ function createQueryApi(
     // matches agents still active past the bound (latest message), `before`
     // matches agents already started by the bound (earliest message), so
     // combined bounds select every agent active during the window.
-    const firstMessageAt = '(SELECT MIN(m.timestamp) FROM messages m WHERE m.agent_id = sa.agent_id)';
-    const lastMessageAt = '(SELECT MAX(m.timestamp) FROM messages m WHERE m.agent_id = sa.agent_id)';
+    const subagentMsgWhere =
+      'm.agent_id = sa.agent_id OR (sa.agent_id != sa.session_id AND m.session_id = sa.agent_id AND m.agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = sa.agent_id))';
+    const firstMessageAt = `(SELECT MIN(m.timestamp) FROM messages m WHERE ${subagentMsgWhere})`;
+    const lastMessageAt = `(SELECT MAX(m.timestamp) FROM messages m WHERE ${subagentMsgWhere})`;
     const { where, params } = buildWhere(opts, { sessionId: 'sa.session_id', project: 's.project', timestamp: firstMessageAt, timestampAfter: lastMessageAt, timestampBefore: firstMessageAt, branch: 's.git_branch', source: 's.source' });
     params.push(limit);
     const join = needsJoin ? 'LEFT JOIN sessions s ON s.id=sa.session_id' : '';
+    const countCrossStmt = db.prepare(
+      'SELECT COUNT(*) as c FROM messages WHERE agent_id = ? OR (session_id = ? AND agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ?))',
+    );
+    const countInlineStmt = db.prepare('SELECT COUNT(*) as c FROM messages WHERE agent_id = ?');
     return db.prepare(`SELECT sa.* FROM subagents sa ${join} WHERE ${where} LIMIT ?`).all(...params).map((r: DbRow) => {
-      const c = db.prepare('SELECT COUNT(*) as c FROM messages WHERE agent_id=?').get(r.agent_id);
-      return { ...r, messageCount: c?.c || 0, total_tokens: r.total_tokens ?? deriveSubagentTokens(db, r.agent_id) };
+      const cross = typeof r.session_id === 'string' && r.session_id.length > 0 && r.agent_id !== r.session_id;
+      const c = cross ? countCrossStmt.get(r.agent_id, r.agent_id, r.agent_id) : countInlineStmt.get(r.agent_id);
+      return {
+        ...r,
+        messageCount: c?.c || 0,
+        total_tokens: r.total_tokens ?? deriveSubagentTokens(db, r.agent_id, r.session_id),
+      };
     });
   };
 

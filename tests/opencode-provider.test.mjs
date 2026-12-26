@@ -1918,14 +1918,14 @@ test('review regression: marker upgrade repairs existing canonical rows atomical
     assert.throws(() => idx.run(), /invalid JSON payload/);
     assert.deepEqual(idx.db.prepare('SELECT * FROM messages').all(), before);
     assert.equal(idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(key).cursor, '1000:0:v1:old-empty-fingerprint');
-    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v3__'), undefined);
+    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'), undefined);
     db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'native modern prompt' }));
     const replay = idx.run();
     assert.equal(replay.result.complete, true);
     assert.ok(replay.plan.replayKeys.has('opencode'));
     assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'native modern prompt');
     assert.equal(idx.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 1);
-    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v3__'));
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'));
     assert.equal(idx.run().plan.items.length, 0, 'the upgrade converges rather than replaying forever');
   } finally { db.close(); idx.close(); }
 });
@@ -2467,4 +2467,219 @@ test('a session restored while its tombstone is being verified keeps its last-go
     assert.equal(result.complete, false);
     assert.equal(idx.db.prepare('SELECT text FROM messages').get()?.text, 'last-good');
   } finally { source.db.close(); idx.close(); }
+});
+
+test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id, survive child-only updates, respect revert visibility, and backfill from v3 marker', () => {
+  // 1. V2: metadata.sessionId + revert priority + child-only update retention + query API
+  const v2 = upstreamStore('v2.0.32');
+  const idxV2 = indexFixture(v2.provider);
+  try {
+    upstreamSession(v2.db, 'ses_v2_parent', 'session_v2');
+    v2.db.prepare(`
+      UPDATE session_v2 SET title = ?, revert = ?, time_created = ?, time_updated = ?, agent = ?
+      WHERE id = ?
+    `).run(
+      'Parent Task Session',
+      // msg_p_reverted (seq 3) is reverted; msg_p_active (seq 2) must win!
+      JSON.stringify({ messageID: 'msg_p_reverted' }),
+      1000,
+      5000,
+      'build',
+      'ses_v2_parent',
+    );
+    upstreamSession(v2.db, 'ses_v2_child', 'session_v2', 'ses_v2_parent');
+    v2.db.prepare(`
+      UPDATE session_v2 SET title = ?, time_created = ?, time_updated = ?, agent = ?
+      WHERE id = ?
+    `).run('Explore Auth', 2000, 4500, 'explore', 'ses_v2_child');
+
+    upstreamMessage(v2.db, 'ses_v2_parent', 'msg_p_u1', 'user', 1, { text: 'Inspect auth' });
+    upstreamMessage(v2.db, 'ses_v2_parent', 'msg_p_decoy_read', 'assistant', 2, {
+      content: [
+        {
+          type: 'tool',
+          id: 'call_v2_decoy_read',
+          name: 'read',
+          state: {
+            status: 'completed',
+            input: { filePath: 'notes.md', session_id: 'ses_v2_child' },
+            output: '<task_metadata>\nsession_id: ses_v2_child\n</task_metadata>',
+            metadata: { sessionId: 'ses_v2_child' },
+          },
+        },
+      ],
+    });
+    upstreamMessage(v2.db, 'ses_v2_parent', 'msg_p_active', 'assistant', 3, {
+      content: [
+        { type: 'text', text: 'Spawning explore subagent' },
+        {
+          type: 'tool',
+          id: 'call_v2_spawn',
+          name: 'task',
+          state: {
+            status: 'completed',
+            input: { description: 'Explore Auth', subagent_type: 'explore' },
+            output: 'Done exploring',
+            metadata: { sessionId: 'ses_v2_child' },
+            time: { start: 2000, end: 4500 },
+          },
+        },
+      ],
+    });
+    // Reverted branch also mentions ses_v2_child; active call_v2_spawn must still be chosen
+    upstreamMessage(v2.db, 'ses_v2_parent', 'msg_p_reverted', 'assistant', 4, {
+      content: [
+        {
+          type: 'tool',
+          id: 'call_v2_reverted',
+          name: 'task',
+          state: {
+            status: 'completed',
+            input: { description: 'Reverted attempt' },
+            output: 'Aborted',
+            metadata: { sessionId: 'ses_v2_child' },
+          },
+        },
+      ],
+    });
+
+    v2.db.prepare('UPDATE session_v2 SET revert = ? WHERE id = ?')
+      .run(JSON.stringify({ messageID: 'msg_c_reverted' }), 'ses_v2_child');
+    upstreamMessage(v2.db, 'ses_v2_child', 'msg_c_u1', 'user', 1, { text: 'Check src/auth.ts' });
+    v2.db.prepare(`
+      INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run('msg_c_a1', 'ses_v2_child', 'assistant', 2, 2100, 4500, JSON.stringify({
+      tokens: { input: 120, output: 30, reasoning: 0, cache: { read: 0, write: 0 } },
+      content: [{ type: 'text', text: 'Auth uses OAuth2.' }],
+    }));
+    // Inactive reverted call in child still counts toward aggregate subagent token accounting (ADR-0007)
+    v2.db.prepare(`
+      INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run('msg_c_reverted', 'ses_v2_child', 'assistant', 3, 2200, 2300, JSON.stringify({
+      tokens: { input: 20, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+      content: [{ type: 'text', text: 'Abandoned child draft.' }],
+    }));
+
+    const parentId = opencodeSessionId('ses_v2_parent', v2.path);
+    const childId = opencodeSessionId('ses_v2_child', v2.path);
+    const expectedV2ToolCallId = `${parentId}:m:000003:msg_p_active:c:0001:tool:call:call_v2_spawn`;
+
+    // Simulate pre-v4 installation carrying __opencode_canonical_transcript_v3__ and parent_tool_use_id = NULL
+    idxV2.db.prepare('INSERT INTO sessions (id, source, jsonl_path, message_count, started_by) VALUES (?, ?, ?, ?, ?)')
+      .run(parentId, 'opencode', opencodeUnitKey(v2.path, 'ses_v2_parent'), 1, null);
+    idxV2.db.prepare('INSERT INTO sessions (id, source, jsonl_path, message_count, started_by) VALUES (?, ?, ?, ?, ?)')
+      .run(childId, 'opencode', opencodeUnitKey(v2.path, 'ses_v2_child'), 1, 'agent');
+    idxV2.db.prepare('INSERT INTO subagents (agent_id, session_id, parent_tool_use_id, agent_type) VALUES (?, ?, ?, ?)')
+      .run(childId, parentId, null, 'explore');
+    idxV2.db.prepare('INSERT INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, ?, ?, ?)')
+      .run('__opencode_canonical_transcript_v3__', 1000, 0, null);
+
+    const run1 = idxV2.run();
+    assert.equal(run1.result.complete, true);
+    assert.ok(run1.plan.replayKeys.has('opencode'), 'v3 marker triggers replay to v4');
+
+    const subRow1 = idxV2.db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(childId);
+    assert.equal(subRow1.parent_tool_use_id, expectedV2ToolCallId, 'non-task read tool must not hijack parent_tool_use_id');
+    assert.equal(subRow1.duration_ms, 2500);
+    assert.equal(subRow1.total_tokens, 175, 'ADR-0007: total_tokens includes abandoned/inactive child model calls (150 + 25)');
+
+    // Mutate ONLY the child session (clear revert & append message in ses_v2_child without touching ses_v2_parent)
+    v2.db.prepare('UPDATE session_v2 SET revert = NULL WHERE id = ?').run('ses_v2_child');
+    v2.db.prepare(`
+      INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run('msg_c_a2', 'ses_v2_child', 'assistant', 4, 4600, 4800, JSON.stringify({
+      tokens: { input: 40, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+      content: [{ type: 'text', text: 'Follow-up detail.' }],
+    }));
+    v2.db.prepare('UPDATE session_v2 SET time_updated = 4800 WHERE id = ?').run('ses_v2_child');
+    v2.db.prepare('UPDATE event_sequence SET seq = seq + 1 WHERE aggregate_id = ?').run('ses_v2_child');
+
+    const run2 = idxV2.run();
+    assert.equal(run2.result.complete, true);
+    const subRow2 = idxV2.db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(childId);
+    assert.equal(subRow2.parent_tool_use_id, expectedV2ToolCallId, 'child-only retraction and replay must retain parent_tool_use_id');
+    assert.equal(subRow2.total_tokens, 225);
+
+    // Query API + raw() fingerprint symmetry on external OpenCode parent + linked child
+    const childMsgRow = idxV2.db.prepare('SELECT uuid FROM messages WHERE session_id = ? AND text = ?').get(childId, 'Auth uses OAuth2.');
+    const q = createQueryApi(idxV2.db, { providerRegistry: createProviderRegistry([v2.provider]) });
+    assert.equal(q.subagents(parentId)[0].messageCount, 4);
+    assert.equal(q.messages({ sessionId: parentId, agentId: childId }).messages.length, 4);
+    assert.equal(q.messages({ sessionId: childId, agentId: null }).messages.length, 4);
+    assert.equal(q.messages({ sessionId: childId, agentId: childId }).messages.length, 4);
+    const rawHit = q.raw(childMsgRow.uuid);
+    assert.ok(rawHit, 'query.raw() on linked external OpenCode subagent message must authenticate cursor fingerprint');
+    assert.match(rawHit.text, /Auth uses OAuth2\./);
+  } finally {
+    v2.db.close();
+    idxV2.close();
+  }
+
+  // 2. V1: legacy session/message/part with <task_metadata> session_id tag in state.output
+  const home = makeTempDir('opencode-v1-task-link-');
+  const dir = join(home, 'data');
+  mkdirSync(dir, { recursive: true });
+  const dbPath = join(dir, 'opencode.db');
+  const v1Db = new DatabaseSync(dbPath);
+  v1Db.exec(`
+    CREATE TABLE session (
+      id text PRIMARY KEY, project_id text NOT NULL, parent_id text, directory text NOT NULL,
+      title text NOT NULL, version text NOT NULL, revert text, cost real DEFAULT 0 NOT NULL,
+      tokens_input integer DEFAULT 0 NOT NULL, tokens_output integer DEFAULT 0 NOT NULL,
+      tokens_reasoning integer DEFAULT 0 NOT NULL, tokens_cache_read integer DEFAULT 0 NOT NULL,
+      tokens_cache_write integer DEFAULT 0 NOT NULL, agent text, model text,
+      time_created integer NOT NULL, time_updated integer NOT NULL, time_archived integer
+    );
+    CREATE TABLE message (
+      id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL
+    );
+    CREATE TABLE part (
+      id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL
+    );
+  `);
+  v1Db.prepare('INSERT INTO session (id, project_id, parent_id, directory, title, version, time_created, time_updated, agent) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('ses_v1_p', 'proj1', null, '/work/p1', 'V1 Parent', '1.2.0', 1000, 3000, 'build');
+  v1Db.prepare('INSERT INTO session (id, project_id, parent_id, directory, title, version, time_created, time_updated, agent) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('ses_v1_c', 'proj1', 'ses_v1_p', '/work/p1', 'V1 Child', '1.2.0', 1500, 2700, 'general');
+
+  v1Db.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)')
+    .run('m_v1_u1', 'ses_v1_p', 1000, 1000, JSON.stringify({ role: 'user', text: 'Run legacy task' }));
+  v1Db.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)')
+    .run('m_v1_a1', 'ses_v1_p', 1200, 2800, JSON.stringify({ role: 'assistant' }));
+  v1Db.prepare('INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?,?)')
+    .run('prt_01', 'm_v1_a1', 'ses_v1_p', 1200, 2800, JSON.stringify({
+      type: 'tool',
+      callID: 'call_v1_task_1',
+      tool: 'task',
+      state: {
+        status: 'completed',
+        input: { description: 'V1 Child' },
+        output: 'Subagent summary\n\n<task_metadata>\nsession_id: ses_v1_c\n</task_metadata>',
+      },
+    }));
+  v1Db.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)')
+    .run('m_v1_cu1', 'ses_v1_c', 1500, 1500, JSON.stringify({ role: 'user', text: 'Legacy task prompt' }));
+  v1Db.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)')
+    .run('m_v1_ca1', 'ses_v1_c', 1600, 2700, JSON.stringify({
+      role: 'assistant',
+      tokens: { input: 80, output: 20, reasoning: 0, cache: { read: 0, write: 0 } },
+    }));
+  v1Db.prepare('INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?,?)')
+    .run('prt_c1', 'm_v1_ca1', 'ses_v1_c', 1600, 2700, JSON.stringify({ type: 'text', text: 'Legacy task output' }));
+  v1Db.close();
+
+  const v1Provider = createOpencodeProvider({ rootDir: dir, homeDir: home, openDatabase: openDb });
+  const v1Records = discover(v1Provider).flatMap(u => drain(v1Provider.parse(u, null)).values);
+  const v1ParentSid = opencodeSessionId('ses_v1_p', dbPath);
+  const v1ChildSid = opencodeSessionId('ses_v1_c', dbPath);
+  const expectedV1ToolCallId = `${v1ParentSid}:m:000001:m_v1_a1:p:prt_01:tool:call:call_v1_task_1`;
+  const v1Sub = v1Records.find(r => r.kind === 'subagent' && r.agent_id === v1ChildSid);
+  assert.ok(v1Sub);
+  assert.equal(v1Sub.parent_tool_use_id, expectedV1ToolCallId);
+  assert.equal(v1Sub.duration_ms, 1200);
+  assert.equal(v1Sub.total_tokens, 100);
+  assertHarnessConformance(v1Records);
 });

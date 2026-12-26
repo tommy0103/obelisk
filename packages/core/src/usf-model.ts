@@ -45,10 +45,16 @@ export interface UsfUsage {
 
 // ── Layer 1: Outer Envelope (provenance, workspace, turn delta refs) ──
 
+export interface UsfOriginParent {
+  readonly session_id: string;
+  readonly tool_call_id?: string;
+}
+
 export interface UsfOrigin {
   readonly machine_id: string;
   readonly machine_name?: string;
   readonly source_ref?: string;
+  readonly parent?: UsfOriginParent;
 }
 
 export interface UsfWorkspace {
