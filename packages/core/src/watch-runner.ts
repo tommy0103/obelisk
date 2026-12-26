@@ -47,8 +47,6 @@ export interface WatchRunnerOptions {
    */
   defaultTreeFilter?: RegExp | null;
   runBatch: (args: WatchBatchRunArgs) => WatchBatchResult | void | Promise<WatchBatchResult | void>;
-  /** Optional admission hook; returning `false` defers the batch like a busy writer lease. */
-  canRun?: () => boolean | Promise<boolean>;
   writeHeartbeat?: () => unknown;
   debounceMs?: number;
   stabilityMs?: number;
@@ -92,7 +90,6 @@ export function createWatchRunner({
   watchTargets = [],
   defaultTreeFilter,
   runBatch,
-  canRun,
   writeHeartbeat = () => {},
   debounceMs = DEFAULT_DEBOUNCE_MS,
   stabilityMs = DEFAULT_STABILITY_MS,
@@ -231,14 +228,6 @@ export function createWatchRunner({
 
   const executeOneBatch = async (reason: string, batch: WatchBatch): Promise<void> => {
     if (stopped) return;
-    if (canRun) {
-      const permitted = await canRun();
-      if (stopped) return;
-      if (!permitted) {
-        requeueDeferredOrIncomplete(batch, { isDeferred: true, incompleteInventory: false });
-        return;
-      }
-    }
 
     const retrySessionIds = [...deferredSessionIds];
     const buildChangedPaths = batch.kind === 'full' ? undefined : batch.paths;
