@@ -224,14 +224,15 @@ function decodeStoredTurn(db: SqliteDb, sessionId: string, turnId: string): UsfT
   );
 }
 
-function upsertCrossSessionSubagents(db: SqliteDb, subagents: readonly SubagentRecord[]): void {
+function upsertCrossSessionSubagents(db: SqliteDb, subagents: readonly SubagentRecord[], snapshotId?: string): void {
   if (subagents.length === 0) return;
   const stmt = db.prepare(`
     INSERT INTO subagents (agent_id, session_id, parent_tool_use_id, agent_type, description, duration_ms, total_tokens)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(agent_id) DO UPDATE SET
       session_id = excluded.session_id,
-      parent_tool_use_id = COALESCE(excluded.parent_tool_use_id, subagents.parent_tool_use_id),
+      parent_tool_use_id = CASE WHEN excluded.agent_id = ? THEN excluded.parent_tool_use_id
+        ELSE COALESCE(excluded.parent_tool_use_id, subagents.parent_tool_use_id) END,
       agent_type = COALESCE(excluded.agent_type, subagents.agent_type),
       description = COALESCE(excluded.description, subagents.description),
       duration_ms = COALESCE(excluded.duration_ms, subagents.duration_ms),
@@ -246,6 +247,9 @@ function upsertCrossSessionSubagents(db: SqliteDb, subagents: readonly SubagentR
       r.description ?? null,
       r.duration_ms ?? null,
       r.total_tokens ?? null,
+      // Only the child's own complete snapshot can withdraw its dispatch.
+      // Retained children and partial records still contribute fields additively.
+      r.parent_tool_use_id === null ? snapshotId ?? null : null,
     );
   }
 }
@@ -822,7 +826,7 @@ function upgradeExternalSessionToSelfContained(
     });
   }
 
-  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents]);
+  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents], targetSessionId);
 
   const retracted = new Set<string>(triggerUnit.retractSessionIds ?? []);
   for (const r of allRecords) {
@@ -907,6 +911,9 @@ function classifyUnitRecords(
   }
 
   if (hasSessionRec && !hasMainContent && !hasChildContent && !hasSelfDelete) {
+    // An empty child transcript can still replace its cross-session dispatch.
+    if (hasTotalCountMode && nonDelete.some(r => r.kind === 'subagent' && r.agent_id === targetSessionId
+      && r.session_id !== targetSessionId)) return { kind: 'full-snapshot' };
     return { kind: 'metadata-only', sessionRecord: hasSessionRec };
   }
   if (hasChildContent && !hasMainContent) {
@@ -2344,7 +2351,7 @@ export function persistSelfContainedUnit(
     });
   }
 
-  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents]);
+  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents], targetSessionId);
 
   const checkpoint = computeCheckpointFromMainRecords(targetSessionId, ownRecords);
   writeUnitTailCheckpoint(

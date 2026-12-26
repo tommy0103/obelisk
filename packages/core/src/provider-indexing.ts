@@ -695,9 +695,38 @@ export function indexProviderPlan({
                 (id) => (preExistingSc?.has(id) ?? false) || getSessionStorageMode(db, id) === 'self-contained',
               ) ?? false)
             );
+          // Standalone child sessions can carry a dispatch read from a different
+          // source snapshot. Do not advance their cursor past a failed parent.
+          const child = item.unit.isSubagent && item.unit.agentId === item.unit.sessionId;
+          const previous = child && failedItems.length > 0
+            ? db.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(item.unit.sessionId)
+            : undefined;
           const nextCursor = useSelfContained
             ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor)
             : persist(db, item.unit, item.provider.parse(item.unit, item.cursor));
+          if (child) {
+            const link = db.prepare(`
+              SELECT sa.session_id, sa.parent_tool_use_id, tc.id AS committed_call
+              FROM subagents sa LEFT JOIN tool_calls tc
+                ON tc.session_id = sa.session_id AND tc.id = sa.parent_tool_use_id
+              WHERE sa.agent_id = ? AND sa.session_id != sa.agent_id
+            `).get(item.unit.sessionId);
+            // An existing call ID alone doesn't prove ownership: the same call
+            // may have been retargeted in the parent transaction that rolled back.
+            if (link && failedItems.some(f => f.unit.sessionId === link.session_id)
+              && (previous?.parent_tool_use_id != null || link.parent_tool_use_id != null)
+              && (previous?.session_id !== link.session_id || previous?.parent_tool_use_id !== link.parent_tool_use_id)) {
+              throw new RetryableSourceReadError(item.unit.key, 'Parent dispatch change was not committed');
+            }
+            if (link?.parent_tool_use_id != null && link.committed_call == null) {
+              if (plan.items.some(p => p.unit.sessionId === link.session_id)) {
+                throw new RetryableSourceReadError(item.unit.key, 'Parent dispatch moved during indexing');
+              }
+              // A retained parent may never be scheduled again. Its absent call
+              // cannot be recovered by retrying the child; keep only the parent.
+              db.prepare('UPDATE subagents SET parent_tool_use_id = NULL WHERE agent_id = ?').run(item.unit.sessionId);
+            }
+          }
           onPersisted(item, nextCursor);
           return nextCursor;
         });
