@@ -43,6 +43,12 @@ export const HARNESS_CALLS = {
       ['Skill', { skill: 'obelisk', args: 'recap' }, { kind: 'note', about: 'obelisk', text: 'recap' }],
     ],
   },
+  traex: {
+    seen: 'fixture',
+    calls: [
+      ['collaboration__spawn_agent', { message: 'Audit the parser', task_name: 'branch' }, { ...delegated, about: 'branch' }],
+    ],
+  },
   codex: {
     seen: 'index',
     calls: [

@@ -13,6 +13,7 @@ import type { ProviderRegistry } from './providers/registry.ts';
 import type { SqliteDb, SqliteRow, SqliteStatement } from './sqlite-types.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import { openTraexDatabaseWithNodeSqlite } from './providers/traex-node.ts';
 import { PUBLIC_TABLES, QUERY_CONTRACT } from './query-contract.ts';
 import {
   getSessionStorageMode,
@@ -399,6 +400,7 @@ function createQueryApi(
       openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
       openHermesStore: openHermesStoreWithNodeSqlite,
       openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+      openTraexDatabase: openTraexDatabaseWithNodeSqlite,
     }),
     invokingSessionId = null,
   }: { providerRegistry?: ProviderRegistry; invokingSessionId?: string | null } = {},

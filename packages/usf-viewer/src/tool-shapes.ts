@@ -475,7 +475,7 @@ const TOOLS = new Map<string, Reader>(Object.entries({
   fetch: [fetchUrl, 'web_fetch webfetch FetchURL fetch_webpage fetchWebPage web_extract'],
   todo: [todo, 'todo TodoWrite TodoList todo_list update_plan update_steps manage_todo_list'],
   ask: [ask, 'ask AskUserQuestion ask_question ask_user question request_user_input request_user_input_async clarify vscode_askQuestions questionnaire'],
-  task: [task, 'task Agent subagent spawn_agent invoke_subagent invoke_sub_agent delegate delegate_task run_subagent runSubagent AgentSwarm orchestrate_subagent search_subagent execution_subagent'],
+  task: [task, 'task Agent subagent spawn_agent collaboration__spawn_agent invoke_subagent invoke_sub_agent delegate delegate_task run_subagent runSubagent AgentSwarm orchestrate_subagent search_subagent execution_subagent'],
   message: [message, 'send_message followup_task task_append send_input send_message_to_user_async SubagentHandback finish'],
   skill: [skill, 'skill skill_view'],
   note: [note, 'wait sleep wait_agent WaitFor write_stdin write_to_process manage_task manage_subagents update_focus schedule TaskOutput TaskStop task_output task_stop task_query BashOutput KillShell kill_shell get_output get_process_output job_output job_kill job_cancel process_manage read_subagent interrupt_agent close_agent ToolSearch tool_search think thinking'],

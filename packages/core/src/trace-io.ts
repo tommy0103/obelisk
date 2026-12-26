@@ -36,6 +36,7 @@ import {
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import { openTraexDatabaseWithNodeSqlite } from './providers/traex-node.ts';
 import { createBuiltinProviderRegistry } from './providers/builtins.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import type { IndexUnit, ProviderAdapter, TranscriptRecord } from './providers/types.ts';
@@ -578,6 +579,7 @@ function createDefaultProviderRegistry(): ProviderRegistry {
     openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
     openHermesStore: openHermesStoreWithNodeSqlite,
     openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+    openTraexDatabase: openTraexDatabaseWithNodeSqlite,
   }).registry;
 }
 
@@ -1171,6 +1173,7 @@ export function runTraceExportFromDefaultDb(
       openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
       openHermesStore: openHermesStoreWithNodeSqlite,
       openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+      openTraexDatabase: openTraexDatabaseWithNodeSqlite,
     },
   ).registry;
 

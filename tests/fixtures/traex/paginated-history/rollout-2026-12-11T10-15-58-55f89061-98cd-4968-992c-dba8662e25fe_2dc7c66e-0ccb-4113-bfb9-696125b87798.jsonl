@@ -1,0 +1,3 @@
+{"timestamp":"2026-12-11T02:15:58.428Z","ordinal":0,"type":"session_meta","payload":{"id":"55f89061-98cd-4968-992c-dba8662e25fe","session_id":"55f89061-98cd-4968-992c-dba8662e25fe","source":"cli","thread_source":"user","timestamp":"2026-12-11T02:15:14.735Z","history_mode":"paginated","history_format":"canonical_v1","cli_version":"0.219.0","originator":"traex-tui","cwd":"/work/tree"}}
+{"_trae_batch":{"start":88110,"index":1,"len":5},"timestamp":"2026-12-11T02:16:07.887119342Z","ordinal":14,"type":"response_item","payload":{"type":"message","id":"1db7b9eda9a8c05bed8d811df30dab8d_message","role":"assistant","content":[{"type":"output_text","text":"sample 14"}]}}
+{"timestamp":"2026-12-11T02:54:11.380Z","ordinal":919,"type":"event_msg","payload":{"type":"task_complete"}}

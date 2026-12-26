@@ -15,6 +15,7 @@ import kiro from '@lobehub/icons-static-svg/icons/kiro.svg?inline';
 import minimax from '@lobehub/icons-static-svg/icons/minimax.svg?inline';
 import opencode from '@lobehub/icons-static-svg/icons/opencode.svg?inline';
 import pi from '@lobehub/icons-static-svg/icons/pi.svg?inline';
+import trae from '@lobehub/icons-static-svg/icons/trae.svg?inline';
 import zai from '@lobehub/icons-static-svg/icons/zai.svg?inline';
 import type { CSSProperties } from 'react';
 import { SparkIcon } from '../icons.tsx';
@@ -36,6 +37,7 @@ const MARKS: ReadonlyMap<string, string> = new Map([
   ['minimax', minimax],
   ['opencode', opencode],
   ['pi', pi],
+  ['traex', trae],
   ['zcode', zai],
 ]);
 

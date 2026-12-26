@@ -41,6 +41,7 @@ import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts'
 import type { NodeSqliteDb, SqliteDb } from './sqlite-types.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import { openTraexDatabaseWithNodeSqlite } from './providers/traex-node.ts';
 
 interface SkippedFile {
   provider: string;
@@ -282,6 +283,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
           openHermesStore: openHermesStoreWithNodeSqlite,
           openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+          openTraexDatabase: openTraexDatabaseWithNodeSqlite,
         }).registry;
       }
     }

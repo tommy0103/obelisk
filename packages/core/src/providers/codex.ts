@@ -1064,6 +1064,24 @@ function assertCodexContinuityToken(
   }
 }
 
+export function readCodexSessionIndex(sessionIndexPath: string) {
+  const sessionIndex = new Map<string, { title: string; updatedAt: string | null }>();
+  if (existsSync(sessionIndexPath)) {
+    readLines(sessionIndexPath, (line: string) => {
+      try {
+        const item = JSON.parse(line);
+        if (item?.id && item?.thread_name) {
+          sessionIndex.set(codexRawId(item.id) as string, {
+            title: item.thread_name,
+            updatedAt: normalizeTranscriptTimestamp(item.updated_at),
+          });
+        }
+      } catch { /* malformed session-index entry */ }
+    });
+  }
+  return sessionIndex;
+}
+
 function discoverAtRoot(
   rootDir: string,
   rootScope: string | null,
@@ -1146,20 +1164,7 @@ function discoverAtRoot(
   if (realRootDir !== null) {
     sessionIndexAliases.add(normalize(join(realRootDir, 'session_index.jsonl')));
   }
-  const sessionIndex = new Map<string, { title: string; updatedAt: string | null }>();
-  if (existsSync(sessionIndexPath)) {
-    readLines(sessionIndexPath, (line: string) => {
-      try {
-        const item = JSON.parse(line);
-        if (item?.id && item?.thread_name) {
-          sessionIndex.set(codexRawId(item.id) as string, {
-            title: item.thread_name,
-            updatedAt: normalizeTranscriptTimestamp(item.updated_at),
-          });
-        }
-      } catch { /* malformed session-index entry */ }
-    });
-  }
+  const sessionIndex = readCodexSessionIndex(sessionIndexPath);
   const changedFiles = new Set<string>();
   let sessionIndexChanged = false;
   const transcriptAliases = [sessionsDir, archivedSessionsDir].map((transcriptDir) => {
@@ -2661,11 +2666,36 @@ function fingerprintCodexFile(
   return fingerprint.finish();
 }
 
-export function* parse(
+// File-backed Codex keeps its append checkpoints. A compatible provider can
+// supply repeatable, normalized events and own its snapshot cursor instead.
+interface FamilySnapshot {
+  source: string;
+  agentId: string | null;
+  messageId(line: number): string;
+  callId(rawId: string): string;
+  childId(rawId: string): string;
+  events(): Iterable<unknown>;
+}
+
+export function parseCodexFamilySnapshot(unit: IndexUnit, snapshot: FamilySnapshot) {
+  return parseRollout(unit, null, undefined, undefined, snapshot);
+}
+
+export function parse(
+  unit: IndexUnit,
+  cursor: Cursor,
+  metrics?: CodexParseMetrics,
+  testHooks?: CodexParseTestHooks,
+) {
+  return parseRollout(unit, cursor, metrics, testHooks);
+}
+
+function* parseRollout(
   unit: IndexUnit,
   _cursor: Cursor,
   metrics?: CodexParseMetrics,
   testHooks?: CodexParseTestHooks,
+  snapshot?: FamilySnapshot,
 ): Generator<TranscriptRecord, Cursor> {
   if (parseCodexStore(_cursor).status === 'invalid') {
     throw new RetryableSourceReadError(unit.key, 'Codex store checkpoint is invalid');
@@ -2993,10 +3023,10 @@ export function* parse(
     && prior.completeLineOffset === prior.size;
   // If the snapshot has already been selected, hash the bytes as the scan reads
   // them. An append candidate still needs verification before seeking past the prefix.
-  let scanFingerprint = !compressed && !cooperativeAppend && !verifiedCandidate
+  let scanFingerprint = !snapshot && !compressed && !cooperativeAppend && !verifiedCandidate
     ? createCodexFingerprint(stat.size, prior)
     : null;
-  const fingerprint = compressed
+  const fingerprint = snapshot || compressed
     ? { chunkHashes: [], prefixMatches: false, bytesRead: stat.size, complete: false }
     : cooperativeAppend
       ? {
@@ -3018,7 +3048,7 @@ export function* parse(
     }
   }
   const appendCandidate = cooperativeAppend || (verifiedCandidate && fingerprint?.prefixMatches === true);
-  if (!appendCandidate && scanFingerprint === null && !compressed) {
+  if (!appendCandidate && scanFingerprint === null && !compressed && !snapshot) {
     // Prefix verification failed and exited early; hash the full snapshot in the single scan pass.
     scanFingerprint = createCodexFingerprint(stat.size, null);
   }
@@ -3095,24 +3125,7 @@ export function* parse(
         scanTokenTimeline = null;
       }
     };
-    readSourceLines((line: string, lineTerminated: boolean, endOffset?: number) => {
-      scannedTerminated = lineTerminated;
-      if (!lineTerminated) return;
-      scannedLineNum++;
-      scannedCompleteLineCount++;
-      if (endOffset !== undefined) scannedCompleteLineOffset = endOffset;
-      // Count every newline-terminated line before parsing so skipping a torn
-      // line preserves non-empty line numbers for UUIDs and raw(). An
-      // append-only Codex rollout never rewrites bytes before '\n' (and Codex
-      // itself skips unparseable lines on load); unterminated tails stay
-      // uncommitted above.
-      let obj: unknown;
-      try {
-        obj = JSON.parse(line);
-        if (metrics) metrics.jsonLinesParsed++;
-      } catch {
-        return;
-      }
+    const scanEvent = (obj: unknown, lineLength?: number) => {
       if (!isRecord(obj)) return;
       if (metaRecord === null && obj.type === 'session_meta' && obj.payload?.id) {
         metaRecord = { lineNum: scannedLineNum, obj };
@@ -3201,7 +3214,7 @@ export function* parse(
       } else if (timeline !== null && !inheritedChildLine && obj.type === 'response_item' && CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
         pushTimeline({ kind: 'tool-call', line: scannedLineNum });
       }
-      if (stagedSnapshot === null || !isRecord(obj)) return;
+      if (stagedSnapshot === null || lineLength === undefined) return;
       const resultType = obj.type === 'response_item' ? CODEX_TOOL_RESULT_TYPES.find(type => type === payload.type) : undefined;
       const isReasoningItem = obj.type === 'response_item' && payload.type === 'reasoning';
       const isAgentMessageItem = obj.type === 'response_item' && payload.type === 'agent_message';
@@ -3212,7 +3225,7 @@ export function* parse(
 
       let stagedRecord = obj;
       let stagedReasoning: StagedReasoning | undefined;
-      let estimatedBytes = 256 + line.length * 2;
+      let estimatedBytes = 256 + lineLength * 2;
       const inheritedMeta = obj.metadata?.inherited_user_message === true
         ? { metadata: { inherited_user_message: true } }
         : {};
@@ -3276,6 +3289,29 @@ export function* parse(
       else stagedSnapshot.push(stagedReasoning !== undefined
         ? { line: scannedLineNum, obj: stagedRecord, reasoning: stagedReasoning }
         : { line: scannedLineNum, obj: stagedRecord });
+    };
+    if (snapshot) {
+      for (const event of snapshot.events()) {
+        scannedLineNum++;
+        scanEvent(event);
+      }
+      scannedCompleteLineCount = scannedLineNum;
+    } else readSourceLines((line, lineTerminated, endOffset) => {
+      scannedTerminated = lineTerminated;
+      if (!lineTerminated) return;
+      // Count complete lines before parsing so a malformed row cannot
+      // shift the physical line numbers used by message IDs and raw().
+      scannedLineNum++;
+      scannedCompleteLineCount++;
+      if (endOffset !== undefined) scannedCompleteLineOffset = endOffset;
+      let obj: unknown;
+      try {
+        obj = JSON.parse(line);
+        if (metrics) metrics.jsonLinesParsed++;
+      } catch {
+        return;
+      }
+      scanEvent(obj, line.length);
     }, {
       start,
       onChunk,
@@ -3414,6 +3450,7 @@ export function* parse(
     || (sourceMeta.guardian !== undefined && sourceMeta.guardian !== guardian))) {
     throw new RetryableSourceReadError(unit.key, 'Codex rollout target changed after discovery');
   }
+  if (snapshot && guardian) return null;
   if (guardian) {
     // Guardian children previously contributed rows to their parent projection.
     // `delete-session` is intentionally keyed by the child db id: persist()
@@ -3514,11 +3551,14 @@ export function* parse(
     scanTokenTimeline.length = 0;
   }
 
-  const sessionId = codexDbId(parentRawId || threadRawId, rootScope) as string;
-  const agentId = (parentRawId ? codexDbId(threadRawId, rootScope) : null) as string | null;
+  const sessionId = snapshot ? unit.sessionId : codexDbId(parentRawId || threadRawId, rootScope) as string;
+  const agentId = snapshot
+    ? snapshot.agentId
+    : parentRawId ? codexDbId(threadRawId, rootScope) : null;
   const isSidechain: 0 | 1 = agentId ? 1 : 0;
   const project = projectSlugFromPath(normalizeObservedCwd(meta.cwd));
-  const lineUuid = (n: number): string => codexLineUuid(threadRawId, n, rootScope) as string;
+  const lineUuid = snapshot?.messageId ?? ((n: number) => codexLineUuid(threadRawId, n, rootScope));
+  const callId = snapshot?.callId ?? ((id: string) => codexCallId(threadRawId, id, rootScope) as string);
   const callMessageUuids = new Map(Object.entries(previous?.openCallMessageUuids ?? {}));
   const openCallMessageUuids = new Map(callMessageUuids);
   // A full snapshot can reconstruct open calls from the whole source even if
@@ -3656,7 +3696,7 @@ export function* parse(
       ...(preTokens?.cachedTokens != null ? { cached_tokens: preTokens.cachedTokens } : {}),
       output_tokens: preTokens?.outputTokens ?? null,
       ...(preTokens?.reasoningTokens != null ? { reasoning_tokens: preTokens.reasoningTokens } : {}),
-      cwd: currentCwd, skill: null, source: 'codex',
+      cwd: currentCwd, skill: null, source: snapshot?.source ?? 'codex',
     };
     sm.lastMessageUuid = uuid;
     if (!agentId && visibility === 'visible') sm.n++;
@@ -3736,7 +3776,7 @@ export function* parse(
       if (payload.type === 'collab_agent_spawn_end' && payload.call_id && payload.new_thread_id) {
         const rec = yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
         const uuid = rec.uuid;
-        const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
+        const toolId = callId(payload.call_id);
         const description = payload.new_agent_nickname || payload.new_agent_role || 'Agent';
         const input = {
           description, subagent_type: payload.new_agent_role || 'Agent', prompt: payload.prompt || '',
@@ -3748,7 +3788,7 @@ export function* parse(
         rememberOpenCall(toolId, uuid);
         // The tool call belongs to this transcript, but its derived link
         // must not transfer a retained child's ownership to another parent.
-        const childId = codexDbId(payload.new_thread_id, rootScope) as string;
+        const childId = snapshot?.childId(payload.new_thread_id) ?? codexDbId(payload.new_thread_id, rootScope) as string;
         if (sourceMeta?.protectedThreadIds?.has(childId)) return;
         if (metrics && countDuringProcess) metrics.emittedRecords++;
         yield { kind: 'subagent', agent_id: childId, session_id: sessionId, parent_tool_use_id: toolId, agent_type: payload.new_agent_role || null, description };
@@ -3924,6 +3964,9 @@ export function* parse(
       const text = codexMessagePayloadText(payload);
       const role = payload.role || 'assistant';
       const key = text === null ? null : visibleMessageDigest(role, text);
+      if (snapshot && text === null && Array.isArray(payload.content) && payload.content.some((block: any) => block?.type === 'input_image')) {
+        yield* insertMessage({ uuid: lineUuid(currentLine), type: 'user', role, contentType: 'unknown', timestamp: ts, inherited });
+      }
       if (text !== null && key !== null && (inherited || !eventMessageKeys.has(key))) {
         // Codex records each prompt the person typed as a `user_message` event
         // with a user-role response item beside it. In a thread that has such
@@ -3952,7 +3995,7 @@ export function* parse(
       const rec = yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts, inherited });
       const uuid = rec.uuid;
       const name = payload.name || payload.tool || payload.type.replace(/_call$/, '');
-      const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
+      const toolId = callId(payload.call_id);
       if (metrics && countDuringProcess) metrics.emittedRecords++;
       yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name, presentation: name === 'Skill' ? 'skill' : 'default', input_json: truncJson(codexToolInput(payload)) as string, file_path: null };
       callMessageUuids.set(toolId, uuid);
@@ -3960,7 +4003,7 @@ export function* parse(
       return;
     }
     if (CODEX_TOOL_RESULT_TYPES.includes(payload.type) && payload.call_id) {
-      const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
+      const toolId = callId(payload.call_id);
       const messageUuid = callMessageUuids.get(toolId) || '';
       // Preserve the source result even when malformed input has no matching
       // call. An empty anchor is explicit evidence of the missing association;
@@ -3978,6 +4021,8 @@ export function* parse(
     }
     currentLine = lineNum;
     stagedSnapshot = null;
+  } else if (snapshot) {
+    for (const event of snapshot.events()) yield* processRecord(++currentLine, event);
   } else if (!compressed) {
     const emitStart = fast ? prior!.size : 0;
     try {
@@ -4085,10 +4130,11 @@ export function* parse(
     yield {
       kind: 'session', id: sessionId, title: sm.threadTitle ?? indexedMeta?.indexedTitle ?? null, project,
       started_at: sm.started_at, ended_at: sm.ended_at, git_branch: sm.git_branch, version: sm.version,
-      message_count: sm.n, countMode: 'total', jsonl_path: unit.key, source: 'codex',
+      message_count: sm.n, countMode: 'total', jsonl_path: unit.key, source: snapshot?.source ?? 'codex',
     };
   }
 
+  if (snapshot) return null;
   const checkpointSize = completeLineOffset;
   const isVerifiedCursor = checkpointFingerprint.complete
     && !cooperativeAppend
@@ -4414,23 +4460,22 @@ function rawCodex(
     } catch { return null; }
   }
   const raw = found as string | null;
+  if (raw === null) return null;
   let messageText: string | null = null;
-  if (raw !== null) {
-    try {
-      const obj = JSON.parse(raw);
-      const payload = obj?.payload ?? {};
-      if (obj?.type === 'event_msg') {
-        messageText = codexEventText(payload);
-      } else if (obj?.type === 'response_item' && (payload.type === 'message' || payload.type === 'agent_message') && Array.isArray(payload.content)) {
-        messageText = codexMessagePayloadText(payload);
-      } else if (obj?.type === 'response_item' && payload.type === 'reasoning') {
-        messageText = codexReasoningText(payload);
-      }
-    } catch { /* malformed source line */ }
-  }
-  return raw === null
-    ? null
-    : { text: raw, totalLength: raw.length, offset: 0, limit: raw.length, hasMore: false, messageText };
+  try {
+    messageText = codexRecordText(JSON.parse(raw));
+  } catch { /* malformed source line */ }
+  return { text: raw, totalLength: raw.length, offset: 0, limit: raw.length, hasMore: false, messageText };
+}
+
+export function codexRecordText(event: unknown): string | null {
+  if (!isRecord(event) || !isRecord(event.payload)) return null;
+  const payload = event.payload;
+  if (event.type === 'event_msg') return codexEventText(payload);
+  if (event.type !== 'response_item') return null;
+  if (payload.type === 'message' || payload.type === 'agent_message') return codexMessagePayloadText(payload);
+  if (payload.type === 'reasoning') return codexReasoningText(payload);
+  return null;
 }
 
 function buildStandaloneCodexUnit(filePath: string): IndexUnit | null {
