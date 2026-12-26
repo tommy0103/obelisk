@@ -1,0 +1,170 @@
+{
+  "provenance": "Structural capture from one real OpenCode 2.1.4 store: session row, one user message with skills + text/plain attachment, and one assistant message with two tool calls. All free text, paths, ids, and attachment bytes are replaced with placeholders; field names, nesting, types, and enums are preserved.",
+  "session": {
+    "id": "ses_fixture_real_v2_prompt",
+    "project_id": "project_fixture",
+    "slug": "ses_fixture_real_v2_prompt",
+    "directory": "/workspace/synthetic",
+    "title": "Fixture real v2 prompt",
+    "version": "2.1.4",
+    "time_created": 1000,
+    "time_updated": 1000,
+    "parent_id": null
+  },
+  "messages": [
+    {
+      "id": "msg_fixture_user",
+      "session_id": "ses_fixture_real_v2_prompt",
+      "type": "user",
+      "seq": 4,
+      "time_created": 1000,
+      "time_updated": 1000,
+      "data": {
+        "time": {
+          "created": 1000
+        },
+        "text": "QUESTION_MARKER",
+        "files": [
+          {
+            "data": "RklMRV9NQVJLRVI=",
+            "mime": "text/plain",
+            "source": {
+              "type": "uri",
+              "uri": "file:///workspace/synthetic/note.txt"
+            },
+            "name": "note.txt",
+            "mention": {
+              "start": 0,
+              "end": 10,
+              "text": "@note.txt"
+            }
+          }
+        ],
+        "agents": [],
+        "skills": [
+          {
+            "id": "rules",
+            "name": "rules",
+            "text": "SKILL_MARKER",
+            "mention": {
+              "start": 0,
+              "end": 10,
+              "text": "SKILL_MARKER"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "msg_fixture_assistant",
+      "session_id": "ses_fixture_real_v2_prompt",
+      "type": "assistant",
+      "seq": 7,
+      "time_created": 1000,
+      "time_updated": 1000,
+      "data": {
+        "time": {
+          "created": 1000,
+          "streamed": 1500,
+          "completed": 2000
+        },
+        "agent": "placeholder",
+        "model": {
+          "id": "fixture-id-1",
+          "providerID": "fixture-provider",
+          "variant": "placeholder"
+        },
+        "content": [
+          {
+            "type": "reasoning",
+            "text": "REASONING_MARKER",
+            "native": {
+              "itemId": "placeholder",
+              "reasoningEncryptedContent": "placeholder"
+            },
+            "time": {
+              "created": 1000,
+              "completed": 2000
+            }
+          },
+          {
+            "type": "tool",
+            "id": "fixture-id-2",
+            "name": "lookup",
+            "executed": false,
+            "native": {
+              "itemId": "placeholder"
+            },
+            "state": {
+              "status": "completed",
+              "input": {
+                "command": "placeholder"
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ASSISTANT_TEXT_MARKER"
+                }
+              ],
+              "metadata": {
+                "status": "completed",
+                "truncated": false,
+                "exit": 0
+              }
+            },
+            "time": {
+              "created": 1000,
+              "ran": 1500,
+              "completed": 2000
+            }
+          },
+          {
+            "type": "tool",
+            "id": "fixture-id-3",
+            "name": "lookup",
+            "executed": false,
+            "native": {
+              "itemId": "placeholder"
+            },
+            "state": {
+              "status": "completed",
+              "input": {
+                "command": "placeholder"
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ASSISTANT_TEXT_MARKER"
+                }
+              ],
+              "metadata": {
+                "status": "completed",
+                "truncated": false,
+                "exit": 0
+              }
+            },
+            "time": {
+              "created": 1000,
+              "ran": 1500,
+              "completed": 2000
+            }
+          }
+        ],
+        "finish": "placeholder",
+        "native": {
+          "responseId": "placeholder"
+        },
+        "cost": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        }
+      }
+    }
+  ]
+}

@@ -12,6 +12,7 @@ import {
 import { join, normalize } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { withTextLimit } from '../packages/core/src/parsing.ts';
 import { persist } from '../packages/core/src/persist.ts';
 import {
   createProviderIndexPlan,
@@ -37,6 +38,22 @@ import { createQueryApi } from '../packages/core/src/query.ts';
 import { upstreamStore, upstreamSession, upstreamMessage } from './opencode-test-helpers.mjs';
 
 const SCHEMA = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
+const REAL_V2_PROMPT = JSON.parse(readFileSync(new URL('./fixtures/opencode/real-v2-prompt.json', import.meta.url), 'utf8'));
+
+function insertRealV2Prompt(db) {
+  const session = REAL_V2_PROMPT.session;
+  db.prepare(`
+    INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated, parent_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(session.id, 'p', session.slug, session.directory, session.title, session.version, session.time_created, session.time_updated, session.parent_id ?? null);
+  const insert = db.prepare(`
+    INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const message of REAL_V2_PROMPT.messages) {
+    insert.run(message.id, message.session_id, message.type, message.seq, message.time_created, message.time_updated, JSON.stringify(message.data));
+  }
+}
 
 const OPENCODE_DDL = `
 CREATE TABLE IF NOT EXISTS session (
@@ -1910,7 +1927,7 @@ test('review regression: marker upgrade repairs existing canonical rows atomical
     idx.db.prepare('INSERT INTO messages (uuid,session_id,type,role,text,content_type,source) VALUES (?,?,?,?,?,?,?)')
       .run('stale-projection', id, 'user', 'user', 'old projection', 'text', 'opencode');
     idx.db.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,?,?)')
-      .run('__opencode_canonical_transcript_v1__', 1000, 0, null);
+      .run('__opencode_canonical_transcript_v3__', 1000, 0, null);
     idx.db.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,?,?)')
       .run(key, 1000, 0, '1000:0:v1:old-empty-fingerprint');
     const before = idx.db.prepare('SELECT * FROM messages').all();
@@ -1918,14 +1935,14 @@ test('review regression: marker upgrade repairs existing canonical rows atomical
     assert.throws(() => idx.run(), /invalid JSON payload/);
     assert.deepEqual(idx.db.prepare('SELECT * FROM messages').all(), before);
     assert.equal(idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(key).cursor, '1000:0:v1:old-empty-fingerprint');
-    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'), undefined);
+    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v5__'), undefined);
     db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'native modern prompt' }));
     const replay = idx.run();
     assert.equal(replay.result.complete, true);
     assert.ok(replay.plan.replayKeys.has('opencode'));
     assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'native modern prompt');
     assert.equal(idx.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 1);
-    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'));
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v5__'));
     assert.equal(idx.run().plan.items.length, 0, 'the upgrade converges rather than replaying forever');
   } finally { db.close(); idx.close(); }
 });
@@ -2578,7 +2595,7 @@ test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id,
 
     const run1 = idxV2.run();
     assert.equal(run1.result.complete, true);
-    assert.ok(run1.plan.replayKeys.has('opencode'), 'v3 marker triggers replay to v4');
+    assert.ok(run1.plan.replayKeys.has('opencode'), 'v3 marker triggers replay to v5');
 
     const subRow1 = idxV2.db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(childId);
     assert.equal(subRow1.parent_tool_use_id, expectedV2ToolCallId, 'non-task read tool must not hijack parent_tool_use_id');
@@ -2682,4 +2699,170 @@ test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id,
   assert.equal(v1Sub.duration_ms, 1200);
   assert.equal(v1Sub.total_tokens, 100);
   assertHarnessConformance(v1Records);
+});
+
+test('v2 synthetic adversarial prompt retains skill, inline file, and empty directory content, and one assistant row stays one USF generation', () => {
+  const source = upstreamStore('v2.0.32');
+  const data = Buffer.from('FILE_MARKER').toString('base64');
+  try {
+    upstreamSession(source.db, 'ses_prompt', 'session_v2');
+    upstreamMessage(source.db, 'ses_prompt', 'u1', 'user', 1, {
+      text: 'QUESTION_MARKER',
+      skills: [{ id: 'rules', name: 'rules', text: 'SKILL_MARKER' }],
+      files: [
+        { name: 'note.txt', mime: 'text/plain', source: { type: 'inline' }, data },
+        { name: 'empty-dir', mime: 'application/x-directory', source: { type: 'inline' }, data: '' },
+      ],
+    });
+    upstreamMessage(source.db, 'ses_prompt', 'a1', 'assistant', 2, {
+      content: ['A', 'B'].map(id => ({
+        type: 'tool', id, name: 'lookup',
+        state: { status: 'completed', input: { id }, content: [{ type: 'text', text: `OUT_${id}` }] },
+      })),
+    });
+    const units = discover(source.provider);
+    assert.equal(units.length, 1);
+    const { values } = drain(source.provider.parse(units[0], null));
+    const user = values.find(record => record.kind === 'message' && record.role === 'user');
+    assert.ok(user?.text?.includes('SKILL_MARKER'));
+    assert.ok(user?.text?.includes('QUESTION_MARKER'));
+    assert.ok(user?.text?.includes('FILE_MARKER'));
+    assert.ok(user?.text?.includes('Attached directory: empty-dir'));
+    assert.ok(!user.text.includes(data), 'the decoded attachment text replaces the encoded payload');
+
+    const raw = source.provider.raw({
+      source: 'opencode',
+      messageUuid: user.uuid,
+      session: { id: units[0].sessionId, jsonl_path: units[0].key },
+    });
+    assert.equal(raw?.messageText, user.text, 'raw message text uses the same full projection as parse');
+
+    const [{ session: usf }] = assembleUsf(values).sessions;
+    const assistantItems = usf.turns.flatMap(turn => turn.items)
+      .filter(item => item.type === 'assistant' && Array.isArray(item.content));
+    assert.equal(assistantItems.length, 1, 'one v2 assistant row is one model generation');
+    const calls = assistantItems[0].content.filter(part => part.type === 'tool_call');
+    assert.deepEqual(calls.map(call => call.result?.content), ['OUT_A', 'OUT_B']);
+    const usfText = JSON.stringify(usf);
+    assert.ok(usfText.includes('SKILL_MARKER'));
+    assert.ok(usfText.includes('FILE_MARKER'));
+  } finally { source.db.close(); }
+});
+
+test('v2 real captured prompt retains skill and attachment content and groups its multiple tool calls', () => {
+  const source = upstreamStore('v2.0.32');
+  try {
+    insertRealV2Prompt(source.db);
+    const units = discover(source.provider);
+    assert.equal(units.length, 1);
+    const { values } = drain(source.provider.parse(units[0], null));
+    const user = values.find(record => record.kind === 'message' && record.role === 'user');
+    assert.ok(user?.text?.includes('QUESTION_MARKER'));
+    assert.ok(user?.text?.includes('SKILL_MARKER'));
+    assert.ok(user?.text?.includes('FILE_MARKER'));
+    assert.ok(user?.text?.includes('Attached file: note.txt'));
+    assert.ok(!user.text.includes('RklMRV9NQVJLRVI='), 'the decoded attachment text replaces the encoded payload');
+
+    const raw = source.provider.raw({
+      source: 'opencode',
+      messageUuid: user.uuid,
+      session: { id: units[0].sessionId, jsonl_path: units[0].key },
+    });
+    assert.equal(raw?.messageText, user.text, 'raw message text uses the same full projection as parse');
+
+    const [{ session: usf }] = assembleUsf(values).sessions;
+    const assistantItems = usf.turns.flatMap(turn => turn.items)
+      .filter(item => item.type === 'assistant' && Array.isArray(item.content));
+    assert.equal(assistantItems.length, 1, 'one v2 assistant row is one model generation');
+    const calls = assistantItems[0].content.filter(part => part.type === 'tool_call');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map(call => call.result?.content), ['ASSISTANT_TEXT_MARKER', 'ASSISTANT_TEXT_MARKER']);
+  } finally { source.db.close(); }
+});
+
+test('v2 raw messageText returns the complete prompt projection when the hot row is truncated', () => {
+  const source = upstreamStore('v2.0.32');
+  const data = Buffer.from('FILE_MARKER').toString('base64');
+  try {
+    upstreamSession(source.db, 'ses_long_prompt', 'session_v2');
+    upstreamMessage(source.db, 'ses_long_prompt', 'u1', 'user', 1, {
+      text: 'QUESTION_MARKER',
+      skills: [{ id: 'long', name: 'long', text: 'S'.repeat(200) }],
+      files: [{ name: 'note.txt', mime: 'text/plain', source: { type: 'inline' }, data }],
+    });
+    const units = discover(source.provider);
+    assert.equal(units.length, 1);
+    withTextLimit(64, () => {
+      const { values } = drain(source.provider.parse(units[0], null));
+      const user = values.find(record => record.kind === 'message' && record.role === 'user');
+      assert.ok(user.text.length <= 64);
+      assert.ok(user.text.includes('QUESTION_MARKER'), 'the question stays searchable ahead of a long skill');
+      assert.ok(!user.text.includes('FILE_MARKER'), 'the tail of the projection is truncated in the hot row');
+      const raw = source.provider.raw({
+        source: 'opencode',
+        messageUuid: user.uuid,
+        session: { id: units[0].sessionId, jsonl_path: units[0].key },
+      });
+      assert.ok(raw?.messageText?.includes('QUESTION_MARKER'));
+      assert.ok(raw.messageText.includes('FILE_MARKER'));
+      assert.ok(raw.messageText.length > 200);
+    });
+  } finally { source.db.close(); }
+});
+
+test('review regression: v5 upgrade keeps a real question searchable after a long skill', () => {
+  const source = upstreamStore('v2.0.32');
+  upstreamSession(source.db, 'ses_search', 'session_v2');
+  upstreamMessage(source.db, 'ses_search', 'u1', 'user', 1, {
+    text: 'QUESTION_MARKER',
+    skills: [{ id: 'long', name: 'long', text: 'S'.repeat(10001) }],
+  });
+  const idx = indexFixture(source.provider);
+  try {
+    const id = opencodeSessionId('ses_search', source.path);
+    const key = opencodeUnitKey(source.path, 'ses_search');
+    idx.db.prepare('INSERT INTO sessions (id,source,jsonl_path,message_count) VALUES (?,?,?,?)')
+      .run(id, 'opencode', key, 0);
+    idx.db.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,?,?)')
+      .run('__opencode_canonical_transcript_v4__', 1000, 0, null);
+    const replay = idx.run();
+    assert.ok(replay.plan.replayKeys.has('opencode'));
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v5__'));
+    const hot = idx.db.prepare("SELECT text, length(text) len FROM messages WHERE role = 'user'").get();
+    assert.ok(hot.text.includes('QUESTION_MARKER'));
+    assert.ok(hot.len <= 10000);
+    const hits = idx.db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'QUESTION'").get();
+    assert.ok(hits.n >= 1, 'the question stays searchable after the marker upgrade replay');
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('review regression: v4 marker upgrade replays v2 prompt projection to v5 and converges', () => {
+  const source = upstreamStore('v2.0.32');
+  const data = Buffer.from('FILE_MARKER').toString('base64');
+  upstreamSession(source.db, 'ses_upgrade', 'session_v2');
+  upstreamMessage(source.db, 'ses_upgrade', 'u1', 'user', 1, {
+    text: 'QUESTION_MARKER',
+    skills: [{ id: 'rules', name: 'rules', text: 'SKILL_MARKER' }],
+    files: [{ name: 'note.txt', mime: 'text/plain', source: { type: 'inline' }, data }],
+  });
+  const idx = indexFixture(source.provider);
+  try {
+    const id = opencodeSessionId('ses_upgrade', source.path);
+    const key = opencodeUnitKey(source.path, 'ses_upgrade');
+    idx.db.prepare('INSERT INTO sessions (id,source,jsonl_path,message_count) VALUES (?,?,?,?)')
+      .run(id, 'opencode', key, 0);
+    idx.db.prepare('INSERT INTO messages (uuid,session_id,type,role,text,content_type,source) VALUES (?,?,?,?,?,?,?)')
+      .run('stale-projection', id, 'user', 'user', 'old projection', 'text', 'opencode');
+    idx.db.prepare('INSERT INTO index_state (jsonl_path,mtime,lines_processed,cursor) VALUES (?,?,?,?)')
+      .run('__opencode_canonical_transcript_v4__', 1000, 0, null);
+    const replay = idx.run();
+    assert.equal(replay.result.complete, true);
+    assert.ok(replay.plan.replayKeys.has('opencode'));
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v5__'));
+    const user = idx.db.prepare("SELECT text FROM messages WHERE role = 'user'").get();
+    assert.ok(user.text.includes('SKILL_MARKER'));
+    assert.ok(user.text.includes('QUESTION_MARKER'));
+    assert.ok(user.text.includes('FILE_MARKER'));
+    assert.equal(idx.run().plan.items.length, 0, 'the upgrade converges rather than replaying forever');
+  } finally { source.db.close(); idx.close(); }
 });

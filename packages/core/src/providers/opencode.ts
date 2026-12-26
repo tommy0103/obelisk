@@ -27,7 +27,7 @@ import { dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { encodeCursor, decodeCursor, encodeStoreCursor, decodeStoreCursor, storePhysicalState, digest } from './opencode-manifest.ts';
 import type { StoreObservation, StoreCursorState, PendingSession } from './opencode-manifest.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
-import { parseV1, parseV2, fingerprintSession, resolveParentTaskLink } from './opencode-project.ts';
+import { parseV1, parseV2, fingerprintSession, resolveParentTaskLink, userPromptText } from './opencode-project.ts';
 import { checkIsSubagent, sourceTables, readSessionEntry, observeSessions, observeSession, transcriptSchema } from './opencode-source.ts';
 import type { SessionMessageRow, MessageRow, PartRow } from './opencode-source.ts';
 import { isRecord, modernMessageData, legacyMessageData, legacyPartData, str, parseModelRef, completedCompaction } from './opencode-decode.ts';
@@ -48,7 +48,7 @@ import type {
 } from './types.ts';
 
 const name = 'opencode';
-const OPENCODE_CANONICAL_TRANSCRIPT_MARKER = '__opencode_canonical_transcript_v4__';
+const OPENCODE_CANONICAL_TRANSCRIPT_MARKER = '__opencode_canonical_transcript_v5__';
 
 const TOMBSTONE_CURSOR = '0:0:v1:tombstone';
 
@@ -703,7 +703,7 @@ function raw(input: RawLookup, opener: OpencodeDatabaseOpener): RawRecord | null
 
           if (rest === ':msg') {
             if (row.type === 'user') {
-              messageText = str(parsedData.text);
+              messageText = userPromptText(parsedData);
             } else if (row.type === 'system' || row.type === 'synthetic') {
               messageText = str(parsedData.text);
             } else if (row.type === 'model-switched') {
