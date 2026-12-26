@@ -8,7 +8,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, trunc, truncJson, extractText, extractContentType, extractMessageIsMeta, filePath, isDir, readLines } from './parsing.ts';
 import { resolveObeliskPaths, warnLegacyStorageIgnored } from './paths.ts';
-import { configureConnection } from './tx.ts';
+import { configureConnection, configureReadConnection } from './tx.ts';
 import { migrateCoreSchemaColumns } from './schema-migrations.ts';
 import type { NodeSqliteDb, SqliteDb } from './sqlite-types.ts';
 
@@ -68,7 +68,7 @@ function installSchema(db: SqliteDb): void {
 // The caller is responsible for ensuring the database exists first.
 function openReadDb(): NodeSqliteDb {
   const db = new DatabaseSync(DB_PATH, { readOnly: true });
-  db.exec('PRAGMA busy_timeout=250');
+  configureReadConnection(db, { busyTimeoutMs: 250 });
   return db;
 }
 

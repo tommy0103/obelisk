@@ -4,18 +4,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { createQueryPool } from '../packages/core/src/query-pool.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
+import { createResidentReadDbPool } from '../packages/core/src/query-worker.ts';
 import {
   coreSchemaNeedsMigration,
   hasPendingCoreSchemaIndexes,
   migrateCoreSchemaColumns,
   migrateCoreSchemaIndexes,
 } from '../packages/core/src/schema-migrations.ts';
-import { configureConnection } from '../packages/core/src/tx.ts';
+import { configureConnection, configureReadConnection } from '../packages/core/src/tx.ts';
 import { runIdleMaintenanceSlice } from '../packages/core/src/index-maintenance.ts';
 import { runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -543,4 +545,157 @@ test('passive CLI refresh converges pending 1.0 indexes past recent_build deboun
   );
   check3.close();
 });
+
+test('configureReadConnection applies bounded adaptive cache_size, temp_store=DEFAULT, POSIX 256 MiB mmap, and disables mmap on win32 without mutating DB', () => {
+  const dir = makeTempDir('obelisk-1-0-read-pragma-');
+  const dbPath = join(dir, 'read.sqlite');
+  const writer = new DatabaseSync(dbPath);
+  configureConnection(writer, { busyTimeoutMs: 250 });
+  writer.exec(SCHEMA_SQL);
+  writer.close();
+
+  const posixRead = new DatabaseSync(dbPath, { readOnly: true });
+  configureReadConnection(posixRead, {
+    busyTimeoutMs: 250,
+    totalMemBytes: 8 * 1024 * 1024 * 1024,
+    platform: 'darwin',
+  });
+  assert.equal(posixRead.prepare('PRAGMA cache_size').get()?.cache_size, -32768);
+  assert.equal(posixRead.prepare('PRAGMA temp_store').get()?.temp_store, 0);
+  assert.ok(
+    Number(posixRead.prepare('PRAGMA mmap_size').get()?.mmap_size ?? 0) > 0,
+    'expected non-zero mmap_size on POSIX read connection',
+  );
+  posixRead.close();
+
+  const winLowMemRead = new DatabaseSync(dbPath, { readOnly: true });
+  configureReadConnection(winLowMemRead, {
+    busyTimeoutMs: 250,
+    totalMemBytes: 3 * 1024 * 1024 * 1024,
+    platform: 'win32',
+  });
+  assert.equal(winLowMemRead.prepare('PRAGMA cache_size').get()?.cache_size, -16384);
+  assert.equal(winLowMemRead.prepare('PRAGMA temp_store').get()?.temp_store, 0);
+  assert.equal(winLowMemRead.prepare('PRAGMA mmap_size').get()?.mmap_size, 0);
+  winLowMemRead.close();
+});
+
+test('createResidentReadDbPool reuses POSIX handles, rotates on (dev, ino) atomic swap, and releases handles on win32 idle / Desktop heartbeat', async () => {
+  const dir = makeTempDir('obelisk-1-0-res-pool-');
+  const dbPath = join(dir, 'obelisk.sqlite');
+  const w1 = new DatabaseSync(dbPath);
+  configureConnection(w1, { busyTimeoutMs: 250 });
+  w1.exec(SCHEMA_SQL);
+  w1.prepare('INSERT INTO sessions (id, title) VALUES (?, ?)').run('s-v1', 'Version 1');
+  w1.close();
+
+  // 1. POSIX pool keeps the exact same DatabaseSync instance across queries and rotates on atomic rename
+  const posixPool = createResidentReadDbPool({ platform: 'linux' });
+  let handle1;
+  posixPool.withReadDb(dbPath, (db) => {
+    handle1 = db;
+    assert.equal(db.prepare('SELECT title FROM sessions WHERE id = ?').get('s-v1')?.title, 'Version 1');
+  });
+  posixPool.withReadDb(dbPath, (db) => {
+    assert.equal(db, handle1, 'expected POSIX resident pool to reuse identical DatabaseSync handle');
+  });
+
+  // Atomically replace obelisk.sqlite with a new inode
+  const replacementPath = join(dir, 'obelisk.sqlite.next');
+  const w2 = new DatabaseSync(replacementPath);
+  configureConnection(w2, { busyTimeoutMs: 250 });
+  w2.exec(SCHEMA_SQL);
+  w2.prepare('INSERT INTO sessions (id, title) VALUES (?, ?)').run('s-v2', 'Version 2');
+  w2.close();
+  renameSync(replacementPath, dbPath);
+
+  posixPool.withReadDb(dbPath, (db) => {
+    assert.notEqual(db, handle1, 'expected resident pool to rotate DatabaseSync on (dev, ino) change');
+    assert.equal(db.prepare('SELECT title FROM sessions WHERE id = ?').get('s-v2')?.title, 'Version 2');
+  });
+  posixPool.close();
+
+  // 2. Win32 pool reuses handle inside burst window, auto-closes after idle timeout,
+  //    and skips caching completely when __app_heartbeat__ is fresh (ADR-0022 §4)
+  const winPool = createResidentReadDbPool({ platform: 'win32', winIdleCloseMs: 40 });
+  let winHandle1;
+  winPool.withReadDb(dbPath, (db) => {
+    winHandle1 = db;
+  });
+  winPool.withReadDb(dbPath, (db) => {
+    assert.equal(db, winHandle1, 'expected win32 pool to reuse handle during active burst');
+  });
+  assert.equal(winPool.hasOpenHandle(), true);
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(winPool.hasOpenHandle(), false, 'expected win32 idle timer to release handle');
+
+  // Fresh Desktop __app_heartbeat__ -> win32 closes immediately on return
+  const w3 = new DatabaseSync(dbPath);
+  w3.prepare(
+    "INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__app_heartbeat__', ?, 0)",
+  ).run(Date.now());
+  w3.close();
+
+  winPool.withReadDb(dbPath, (db) => {
+    assert.equal(db.prepare('SELECT title FROM sessions WHERE id = ?').get('s-v2')?.title, 'Version 2');
+  });
+  assert.equal(
+    winPool.hasOpenHandle(),
+    false,
+    'expected win32 pool not to retain handle when __app_heartbeat__ is fresh',
+  );
+  winPool.close();
+});
+
+test('QueryPool child query-worker reuses resident read-only DB across queries and sees atomic file replacement on the same worker PID', async () => {
+  const dir = makeTempDir('obelisk-1-0-qpool-swap-');
+  const dbPath = join(dir, 'obelisk.sqlite');
+  const w1 = new DatabaseSync(dbPath);
+  configureConnection(w1, { busyTimeoutMs: 250 });
+  w1.exec(SCHEMA_SQL);
+  w1.prepare('INSERT INTO sessions (id, title, project) VALUES (?, ?, ?)').run(
+    's-first',
+    'Before atomic swap',
+    '-proj-swap',
+  );
+  w1.close();
+
+  const pool = createQueryPool({
+    dbPath,
+    concurrency: 1,
+    minIdleWorkers: 1,
+    prewarm: true,
+  });
+  try {
+    const r1 = await pool.runQuery({
+      script: "return sql('SELECT id, title FROM sessions');",
+    });
+    assert.deepEqual(r1, [{ id: 's-first', title: 'Before atomic swap' }]);
+    const pidBefore = pool.workerPids()[0];
+    assert.ok(typeof pidBefore === 'number' && pidBefore > 0);
+
+    // Atomically swap obelisk.sqlite on disk while the resident worker stays alive
+    const nextPath = join(dir, 'obelisk.sqlite.tmp');
+    const w2 = new DatabaseSync(nextPath);
+    configureConnection(w2, { busyTimeoutMs: 250 });
+    w2.exec(SCHEMA_SQL);
+    w2.prepare('INSERT INTO sessions (id, title, project) VALUES (?, ?, ?)').run(
+      's-second',
+      'After atomic swap',
+      '-proj-swap',
+    );
+    w2.close();
+    renameSync(nextPath, dbPath);
+
+    const r2 = await pool.runQuery({
+      script: "return sql('SELECT id, title FROM sessions');",
+    });
+    assert.deepEqual(r2, [{ id: 's-second', title: 'After atomic swap' }]);
+    assert.equal(pool.workerPids()[0], pidBefore, 'expected same warm query-worker PID');
+  } finally {
+    await pool.close();
+  }
+});
+
 

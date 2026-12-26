@@ -19,10 +19,11 @@ export interface SqliteConnection {
 }
 
 const FOUR_GIB_BYTES = 4 * 1024 * 1024 * 1024;
-export const LOW_MEM_CACHE_SIZE_KIB = 16_384; // 16 MiB
-export const STD_MEM_CACHE_SIZE_KIB = 32_768; // 32 MiB
+const LOW_MEM_CACHE_SIZE_KIB = 16_384; // 16 MiB
+const STD_MEM_CACHE_SIZE_KIB = 32_768; // 32 MiB
+const POSIX_READ_MMAP_BYTES = 268_435_456; // 256 MiB
 
-export function resolveAdaptiveCacheSizeKib(totalMemBytes = totalmem()): number {
+function resolveAdaptiveCacheSizeKib(totalMemBytes = totalmem()): number {
   return totalMemBytes <= FOUR_GIB_BYTES ? LOW_MEM_CACHE_SIZE_KIB : STD_MEM_CACHE_SIZE_KIB;
 }
 
@@ -173,4 +174,30 @@ export function configureConnection(
   db.exec('PRAGMA temp_store=DEFAULT');
   const cacheSizeKib = resolveAdaptiveCacheSizeKib(totalMemBytes);
   db.exec(`PRAGMA cache_size=-${cacheSizeKib}`);
+}
+
+export interface ConfigureReadConnectionOptions {
+  readonly busyTimeoutMs?: number;
+  readonly totalMemBytes?: number;
+  readonly platform?: NodeJS.Platform;
+}
+
+// Applies bounded read-only engine settings across CLI, query-worker, and Desktop
+// without mutating database files. Disables mmap on Windows so MapViewOfFile
+// never blocks WAL truncation, and keeps temp_store=DEFAULT so large unindexed
+// sorts spill to anonymous temp descriptors instead of growing C heap unboundedly.
+export function configureReadConnection(
+  db: SqliteConnection,
+  {
+    busyTimeoutMs = 250,
+    totalMemBytes,
+    platform = process.platform,
+  }: ConfigureReadConnectionOptions = {},
+): void {
+  db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+  db.exec('PRAGMA temp_store=DEFAULT');
+  const cacheSizeKib = resolveAdaptiveCacheSizeKib(totalMemBytes);
+  db.exec(`PRAGMA cache_size=-${cacheSizeKib}`);
+  const mmapBytes = platform === 'win32' ? 0 : POSIX_READ_MMAP_BYTES;
+  db.exec(`PRAGMA mmap_size=${mmapBytes}`);
 }

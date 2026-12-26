@@ -21,6 +21,7 @@ import { createDeferredQuit } from './quit-teardown.ts';
 import { createUpdateLifecycle } from './update-lifecycle.ts';
 import { createUpdateService } from './update-service.ts';
 import { acquireWriterLease, writerLockPathFor } from '../../../packages/core/src/writer-lease.ts';
+import { configureReadConnection } from '../../../packages/core/src/tx.ts';
 import { migrateCoreSchemaColumns } from '../../../packages/core/src/schema-migrations.ts';
 import { createBuiltinProviderRegistry } from '../../../packages/core/src/providers/builtins.ts';
 import { defaultCodexHome } from '../../../packages/core/src/providers/codex.ts';
@@ -226,6 +227,9 @@ function openDb(
   if (!fs.existsSync(dbPath)) return null;
   db = new Database(dbPath, { readonly: false });
   db.pragma('busy_timeout = 5000');
+  if (typeof db.exec === 'function') {
+    configureReadConnection(db, { busyTimeoutMs: 5000 });
+  }
   // Match the catalogue's original JavaScript substring semantics, including
   // Unicode case conversion and literal %, _ and backslashes.
   db.function('catalogue_contains', { deterministic: true },
