@@ -665,18 +665,30 @@ function verifyCodexPrefix(
   fileSize: number,
   prior: DecodedCodexCursor | null | undefined,
   { allowPartialVerifiedPrefix = false }: { allowPartialVerifiedPrefix?: boolean } = {},
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
 ): { status: 'match' | 'mismatch' } | { status: 'error'; error: unknown } {
   if (!prior) return { status: 'mismatch' };
   const priorSourceSize = prior.verifiedPrefix
     ? (prior.sourceSize ?? prior.size)
-    : (allowPartialVerifiedPrefix ? (prior.verifiedSourceSize ?? 0) : 0);
+    : (allowPartialVerifiedPrefix ? resolvedPartialVerifiedSourceSize(prior, limits) : 0);
   if (priorSourceSize <= 0 || fileSize < priorSourceSize) return { status: 'mismatch' };
-  if (prior.chunkHashes.length !== Math.ceil(priorSourceSize / CODEX_FINGERPRINT_CHUNK_BYTES)) return { status: 'mismatch' };
+  if (prior.chunkHashes.length !== Math.ceil(priorSourceSize / limits.chunkBytes)) return { status: 'mismatch' };
   try {
     const checkCursor: DecodedCodexCursor = prior.verifiedPrefix
       ? prior
       : { ...prior, verifiedPrefix: true, sourceSize: priorSourceSize };
-    return { status: fingerprintCodexFile(filePath, priorSourceSize, checkCursor, undefined, { stopOnMismatch: true }).prefixMatches ? 'match' : 'mismatch' };
+    return {
+      status: fingerprintCodexFile(
+        filePath,
+        priorSourceSize,
+        checkCursor,
+        undefined,
+        { stopOnMismatch: true },
+        limits,
+      ).prefixMatches
+        ? 'match'
+        : 'mismatch',
+    };
   } catch (error) {
     return { status: 'error', error };
   }
@@ -963,16 +975,62 @@ function verifyCodexMemberContinuity(
 interface CodexArchiveProof {
   stat: CodexStats;
   preservesIndexedLength: boolean;
-  info: ReturnType<typeof readCodexRolloutInfo> & { meta: Record<string, unknown> };
+  info: ReturnType<typeof readCodexRolloutInfo>;
+}
+
+function verifyCodexBasicArchive(
+  plainPath: string,
+  priorBasic: CodexFileIdentity,
+  rootDir: string,
+): CodexArchiveProof | null {
+  if (!priorBasic.basic || !priorBasic.exact || priorBasic.size === undefined || priorBasic.size < 0) {
+    return null;
+  }
+  if (inspectCodexPath(plainPath, { noFollow: true }).status !== 'missing') return null;
+  const path = `${plainPath}.zst`;
+  const inspected = inspectCodexPath(path, { noFollow: true });
+  if (inspected.status !== 'ok') return null;
+  const stat = inspected.stat;
+  if (!stat.isFile() || !usableSourceIdentity(stat) || stat.nlink !== 1) return null;
+  if (!isWithinCodexTranscriptBoundary(rootDir, path)) return null;
+  let decodedBytes = 0;
+  try {
+    const info = readCodexRolloutInfo(path, {
+      verifyFd: (opened) => {
+        if (!sameDescriptor(opened, stat)) throw new Error('Archive identity changed during verification');
+      },
+      onDecodedChunk: (chunk) => {
+        decodedBytes += chunk.length;
+      },
+    });
+    if (!sameStat(stat, codexStatSync(path))) return null;
+    if (info.guardian === null && info.meta !== null) return null;
+    const preservesIndexedLength = decodedBytes >= priorBasic.size;
+    return {
+      stat,
+      preservesIndexedLength,
+      info: {
+        guardian: info.guardian,
+        meta: info.meta ? checkpointMeta(info.meta) : null,
+      },
+    };
+  } catch {
+    return null;
+  }
 }
 
 // Codex compresses a finished rollout in place. A new inode has to prove
 // continuity with the old plain checkpoint, even if a sibling proved the
 // directory. Classify and hash in the same bounded streaming read.
-function verifyCodexArchive(plainPath: string, cursor: string, rootDir: string): CodexArchiveProof | null {
+function verifyCodexArchive(
+  plainPath: string,
+  cursor: string,
+  rootDir: string,
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
+): CodexArchiveProof | null {
   const prior = codexFileIdentity(cursor)?.decodedCursor;
   if (!prior || !trustedCursorIdentity(prior) || prior.threadRawId !== codexRawId(prior.meta.id)) return null;
-  const priorSourceSize = prior.verifiedPrefix ? (prior.sourceSize ?? prior.size) : (prior.verifiedSourceSize ?? 0);
+  const priorSourceSize = resolvedPartialVerifiedSourceSize(prior, limits);
   if (priorSourceSize <= 0 || inspectCodexPath(plainPath, { noFollow: true }).status !== 'missing') return null;
   const path = `${plainPath}.zst`;
   const inspected = inspectCodexPath(path, { noFollow: true });
@@ -980,7 +1038,7 @@ function verifyCodexArchive(plainPath: string, cursor: string, rootDir: string):
   const stat = inspected.stat;
   if (!stat.isFile() || !usableSourceIdentity(stat) || stat.nlink !== 1) return null;
   if (!isWithinCodexTranscriptBoundary(rootDir, path)) return null;
-  const fingerprint = createCodexFingerprint(priorSourceSize, { ...prior, sourceSize: priorSourceSize });
+  const fingerprint = createCodexFingerprint(priorSourceSize, { ...prior, sourceSize: priorSourceSize }, limits);
   if (!fingerprint.matchesSoFar()) return null;
   let remaining = priorSourceSize;
   let decodedBytes = 0;
@@ -1026,6 +1084,7 @@ function assertCodexContinuityToken(
   filePath: string,
   token: CodexVerifiedContinuityToken,
   { revalidateFull }: { revalidateFull: boolean },
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
 ): void {
   const inspected = inspectCodexPath(filePath, { noFollow: true });
   if (inspected.status !== 'ok'
@@ -1047,16 +1106,18 @@ function assertCodexContinuityToken(
     return;
   }
   if (revalidateFull) {
-    const continuity = verifyCodexMemberContinuity(
-      filePath,
-      token.priorCursor,
-      token.expectedSessionId,
-      token.expectedRootScope,
-      {
-        rootDir: token.rootDir,
-        allowDeviceShift: true,
-        requireUnshared: true,
-      },
+    const continuity = withCodexFingerprintLimits(limits, () =>
+      verifyCodexMemberContinuity(
+        filePath,
+        token.priorCursor,
+        token.expectedSessionId,
+        token.expectedRootScope,
+        {
+          rootDir: token.rootDir,
+          allowDeviceShift: true,
+          requireUnshared: true,
+        },
+      ),
     );
     if (continuity.status !== 'device-shifted') {
       throw new RetryableSourceReadError(filePath, 'Codex rollout changed during device-shift recovery');
@@ -1504,23 +1565,39 @@ function discoverAtRoot(
           const parsed = parseCodexStore(previous);
           if (previous !== null && parsed.status === 'valid'
             && codexDirectoryContinuity(parsed.store, liveRootStat) === 'device-shifted') {
-            archiveCursor = previous;
-            const prior = decodeCodexCursor(previous);
-            const owner = indexedByPath.get(plain)
-              ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
-            const proof = checkArchive(plain, previous, rootDir);
-            const priorOwner = prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, prior.rootScope);
-            if (!proof?.preservesIndexedLength || !owner || (indexedByPath.has(plain) && owner !== priorOwner)
-              || !storeMatchesRoot(parsed.store)) {
-              quarantineSession(owner ? [owner] : [], {
-                path: file.path, error: proof && !proof.preservesIndexedLength
-                  ? 'Codex archive is shorter than its previously indexed rollout'
-                  : 'Codex archive no longer matches its historical rollout',
-              });
-              pass1Evaluated.set(file.path, { unit: null, readFailed: true });
-              return [];
+            const previousIdentity = codexFileIdentity(previous);
+            if (previousIdentity?.basic === true) {
+              const basicProof = verifyCodexBasicArchive(plain, previousIdentity, rootDir);
+              if (!basicProof?.preservesIndexedLength || !storeMatchesRoot(parsed.store)) {
+                quarantineSession([], {
+                  path: file.path, error: basicProof && !basicProof.preservesIndexedLength
+                    ? 'Codex archive is shorter than its previously indexed rollout'
+                    : 'Codex archive no longer matches its historical rollout',
+                });
+                pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+                return [];
+              }
+              archiveCursor = previous;
+              archiveProof = basicProof;
+            } else {
+              archiveCursor = previous;
+              const prior = decodeCodexCursor(previous);
+              const owner = indexedByPath.get(plain)
+                ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
+              const proof = checkArchive(plain, previous, rootDir);
+              const priorOwner = prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, prior.rootScope);
+              if (!proof?.preservesIndexedLength || !owner || (indexedByPath.has(plain) && owner !== priorOwner)
+                || !storeMatchesRoot(parsed.store)) {
+                quarantineSession(owner ? [owner] : [], {
+                  path: file.path, error: proof && !proof.preservesIndexedLength
+                    ? 'Codex archive is shorter than its previously indexed rollout'
+                    : 'Codex archive no longer matches its historical rollout',
+                });
+                pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+                return [];
+              }
+              archiveProof = proof;
             }
-            archiveProof = proof;
           }
         }
       }
@@ -2213,6 +2290,55 @@ const CODEX_DEDUP_BLOOM_PROBES = 6;
 // sources deliberately lose the verified fast path and use snapshot replay on
 // the next verification request; cooperative append still remains available.
 const CODEX_MAX_CURSOR_CHUNK_HASHES = 128;
+
+interface CodexFingerprintLimits {
+  readonly chunkBytes: number;
+  readonly maxChunks: number;
+}
+
+const DEFAULT_CODEX_FINGERPRINT_LIMITS: CodexFingerprintLimits = {
+  chunkBytes: CODEX_FINGERPRINT_CHUNK_BYTES,
+  maxChunks: CODEX_MAX_CURSOR_CHUNK_HASHES,
+};
+
+let activeFingerprintLimits: CodexFingerprintLimits = DEFAULT_CODEX_FINGERPRINT_LIMITS;
+
+function withCodexFingerprintLimits<T>(limits: CodexFingerprintLimits, fn: () => T): T {
+  const previous = activeFingerprintLimits;
+  activeFingerprintLimits = limits;
+  try {
+    return fn();
+  } finally {
+    activeFingerprintLimits = previous;
+  }
+}
+
+function resolvedPartialVerifiedSourceSize(
+  prior: DecodedCodexCursor,
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
+): number {
+  if (prior.verifiedPrefix) return prior.sourceSize ?? prior.size;
+  if ((prior.verifiedSourceSize ?? 0) > 0) return prior.verifiedSourceSize!;
+  const maxBytes = limits.maxChunks * limits.chunkBytes;
+  const recordedSourceSize = prior.sourceSize ?? prior.size;
+  if (recordedSourceSize > maxBytes && prior.chunkHashes.length === limits.maxChunks) {
+    return maxBytes;
+  }
+  return 0;
+}
+
+function resolvedPartialVerifiedCompleteLineOffset(
+  prior: DecodedCodexCursor,
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
+): number {
+  if (prior.verifiedPrefix) return prior.completeLineOffset ?? prior.size;
+  if ((prior.verifiedCompleteLineOffset ?? 0) > 0) return prior.verifiedCompleteLineOffset!;
+  const verifiedSize = resolvedPartialVerifiedSourceSize(prior, limits);
+  if (verifiedSize > 0) {
+    return Math.min(prior.completeLineOffset ?? prior.size, verifiedSize);
+  }
+  return 0;
+}
 const CODEX_MAX_OPEN_CALLS = 4096;
 // This limits estimated retained staging data, in addition to the parser's
 // existing record buffer and the transient allocation for a single JSON line.
@@ -2574,14 +2700,18 @@ function visibleMessageDigest(role: unknown, text: unknown): string {
   return sha256(codexVisibleMessageKey(role, text));
 }
 
-function createCodexFingerprint(size: number, prior: DecodedCodexCursor | null) {
+function createCodexFingerprint(
+  size: number,
+  prior: DecodedCodexCursor | null,
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
+) {
   const chunkHashes: string[] = [];
-  const chunkSize = CODEX_FINGERPRINT_CHUNK_BYTES;
+  const chunkSize = limits.chunkBytes;
   // Hash the source bytes, including any unterminated tail beyond the restart offset.
   const priorSourceSize = prior?.sourceSize ?? prior?.size ?? 0;
   const completePriorChunks = Math.floor(priorSourceSize / chunkSize);
   const priorTailBytes = priorSourceSize % chunkSize;
-  const maxBytes = CODEX_MAX_CURSOR_CHUNK_HASHES * chunkSize;
+  const maxBytes = limits.maxChunks * chunkSize;
   let prefixMatches = prior !== null && priorSourceSize <= size
     && prior.chunkHashes.length === Math.ceil(priorSourceSize / chunkSize);
   let position = 0;
@@ -2640,10 +2770,11 @@ function fingerprintCodexFile(
   prior: DecodedCodexCursor | null,
   metrics?: CodexParseMetrics,
   { stopOnMismatch = false }: { stopOnMismatch?: boolean } = {},
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
 ) {
   const fd = openSync(filePath, 'r');
-  const buffer = Buffer.allocUnsafe(CODEX_FINGERPRINT_CHUNK_BYTES);
-  const fingerprint = createCodexFingerprint(size, prior);
+  const buffer = Buffer.allocUnsafe(limits.chunkBytes);
+  const fingerprint = createCodexFingerprint(size, prior, limits);
   try {
     let position = 0;
     while (position < size) {
@@ -2666,6 +2797,7 @@ export function* parse(
   _cursor: Cursor,
   metrics?: CodexParseMetrics,
   testHooks?: CodexParseTestHooks,
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
 ): Generator<TranscriptRecord, Cursor> {
   if (parseCodexStore(_cursor).status === 'invalid') {
     throw new RetryableSourceReadError(unit.key, 'Codex store checkpoint is invalid');
@@ -2692,7 +2824,7 @@ export function* parse(
   if (verifiedContinuity !== undefined) {
     assertCodexContinuityToken(unit.key, verifiedContinuity, {
       revalidateFull: Boolean(sourceMeta?.forceSnapshot || compressed || _cursor === null),
-    });
+    }, limits);
   }
   const rootScope = typeof sourceMeta?.rootScope === 'string' && sourceMeta.rootScope.length > 0
     ? sourceMeta.rootScope
@@ -2720,7 +2852,7 @@ export function* parse(
     if (sourceMeta.identityStat === undefined || !sameStat(sourceMeta.identityStat, stat)) {
       throw new RetryableSourceReadError(unit.key, 'Legacy Codex archive changed during identity verification');
     }
-    const fresh = parse({ ...unit, meta: { ...sourceMeta, identityOnly: false } }, null, metrics, testHooks);
+    const fresh = parse({ ...unit, meta: { ...sourceMeta, identityOnly: false } }, null, metrics, testHooks, limits);
     const records: TranscriptRecord[] = [];
     let step = fresh.next();
     while (!step.done) { records.push(step.value); step = fresh.next(); }
@@ -2760,17 +2892,19 @@ export function* parse(
     if (sourceMeta.historicalAliases?.some(({ sessionId: aliasSessionId, cursor, path, verifiedDeviceShift }) => {
       const aliasRoot = deriveCodexRootFromSessionPath(path);
       if (aliasRoot === null || tryRealpath(path) !== path) return true;
-      const continuity = verifyCodexMemberContinuity(path, cursor, aliasSessionId ?? null, rootScope, {
-        rootDir: aliasRoot,
-        allowDeviceShift: verifiedDeviceShift === true,
-      });
+      const continuity = withCodexFingerprintLimits(limits, () =>
+        verifyCodexMemberContinuity(path, cursor, aliasSessionId ?? null, rootScope, {
+          rootDir: aliasRoot,
+          allowDeviceShift: verifiedDeviceShift === true,
+        }),
+      );
       return continuity.status === 'mismatch';
     })) {
       throw new RetryableSourceReadError(unit.key, 'Codex alias no longer matches its historical source');
     }
     const freshUnit = { ...unit, meta: { ...sourceMeta, forceSnapshot: false, replaceSnapshot: false } };
     const innerMetrics = metrics ? createCodexParseMetrics() : undefined;
-    const fresh = parse(freshUnit, null, innerMetrics, testHooks);
+    const fresh = parse(freshUnit, null, innerMetrics, testHooks, limits);
     const records: TranscriptRecord[] = [];
     let step: IteratorResult<TranscriptRecord, string | null>;
     try {
@@ -2791,7 +2925,7 @@ export function* parse(
         (record.kind === 'subagent' && record.agent_id === childId && record.session_id === unit.sessionId)
         || (record.kind === 'delete-session' && record.sessionId === childId));
     if (verifiedContinuity?.archiveStat) {
-      assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+      assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
     }
     if (step.value === null || !identified) {
       throw new RetryableSourceReadError(unit.key, 'Archive contributor did not produce a complete stable snapshot');
@@ -2852,7 +2986,7 @@ export function* parse(
       // Legacy codex-zst-v2 cursor without embedded metadata: fall back to a
       // fresh snapshot for native-title precedence and bounds, publishing only
       // its root aggregate so unchanged child contributions stay intact.
-      for (const record of parse(unit, null, metrics, testHooks)) {
+      for (const record of parse(unit, null, metrics, testHooks, limits)) {
         if (record.kind === 'session') {
           yield { ...record, message_count: 0, countMode: 'delta' };
         }
@@ -2991,10 +3125,11 @@ export function* parse(
     && prior.forkedSubagentV1 === true
     && prior.completeLineOffset !== undefined
     && prior.completeLineOffset === prior.size;
+  const maxFingerprintBytes = limits.maxChunks * limits.chunkBytes;
   // If the snapshot has already been selected, hash the bytes as the scan reads
   // them. An append candidate still needs verification before seeking past the prefix.
   let scanFingerprint = !compressed && !cooperativeAppend && !verifiedCandidate
-    ? createCodexFingerprint(stat.size, prior)
+    ? createCodexFingerprint(stat.size, prior, limits)
     : null;
   const fingerprint = compressed
     ? { chunkHashes: [], prefixMatches: false, bytesRead: stat.size, complete: false }
@@ -3003,16 +3138,18 @@ export function* parse(
         chunkHashes: prior!.chunkHashes,
         prefixMatches: false,
         bytesRead: 0,
-        complete: stat.size <= CODEX_MAX_CURSOR_CHUNK_HASHES * CODEX_FINGERPRINT_CHUNK_BYTES,
+        complete: stat.size <= maxFingerprintBytes,
       }
-      : scanFingerprint === null ? fingerprintCodexFile(unit.key, stat.size, prior, metrics, { stopOnMismatch: true }) : null;
+      : scanFingerprint === null
+        ? fingerprintCodexFile(unit.key, stat.size, prior, metrics, { stopOnMismatch: true }, limits)
+        : null;
   if (fingerprint !== null) {
     const afterFingerprint = codexStatSync(unit.key);
     const shortRead = !cooperativeAppend && fingerprint.prefixMatches && fingerprint.bytesRead !== stat.size;
     if (shortRead || !sameStat(stat, afterFingerprint)
       || (cooperativeAppend && !sameSource(stat, afterFingerprint))) {
       if (verifiedContinuity !== undefined) {
-        assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+        assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
       }
       return _cursor;
     }
@@ -3020,10 +3157,10 @@ export function* parse(
   const appendCandidate = cooperativeAppend || (verifiedCandidate && fingerprint?.prefixMatches === true);
   if (!appendCandidate && scanFingerprint === null && !compressed) {
     // Prefix verification failed and exited early; hash the full snapshot in the single scan pass.
-    scanFingerprint = createCodexFingerprint(stat.size, null);
+    scanFingerprint = createCodexFingerprint(stat.size, null, limits);
   }
   if (verifiedContinuity !== undefined && !appendCandidate) {
-    assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+    assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
   }
   const eventMessageKeys = new Set<string>();
   const appendedEventMessageKeys = new Set<string>();
@@ -3304,7 +3441,7 @@ export function* parse(
     || (scanFingerprint !== null && checkpointFingerprint.bytesRead !== stat.size)
     || !sameStat(stat, afterScan)) {
     if (verifiedContinuity !== undefined) {
-      assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+      assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
     }
     return _cursor;
   }
@@ -3385,7 +3522,7 @@ export function* parse(
     scanResult = scan(0, false);
     if (!sameStat(stat, codexStatSync(unit.key))) {
       if (verifiedContinuity !== undefined) {
-        assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+        assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
       }
       return _cursor;
     }
@@ -4005,7 +4142,7 @@ export function* parse(
     } catch (error) {
       if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
         if (verifiedContinuity !== undefined) {
-          assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+          assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
         }
         throw new RetryableSourceReadError(unit.key, 'Codex rollout disappeared during streaming emit', { cause: error });
       }
@@ -4051,7 +4188,7 @@ export function* parse(
   } catch (error) {
     if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
       if (verifiedContinuity !== undefined) {
-        assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+        assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
       }
       throw new RetryableSourceReadError(unit.key, 'Codex rollout disappeared during streaming emit');
     }
@@ -4062,7 +4199,7 @@ export function* parse(
   // rolls back instead of committing a partial projection under the old cursor.
   if (currentLine !== lineNum || !sameStat(stat, afterParse)) {
     if (verifiedContinuity !== undefined) {
-      assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
+      assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
     }
     throw new RetryableSourceReadError(unit.key, 'Codex rollout changed during streaming emit');
   }
@@ -4093,6 +4230,15 @@ export function* parse(
   const isVerifiedCursor = checkpointFingerprint.complete
     && !cooperativeAppend
     && (scanFingerprint !== null || checkpointFingerprint.prefixMatches);
+  const partialVerifiedBytes =
+    !isVerifiedCursor
+    && !cooperativeAppend
+    && stat.size > maxFingerprintBytes
+    && checkpointFingerprint.chunkHashes.length === limits.maxChunks
+      ? maxFingerprintBytes
+      : undefined;
+  const priorVerifiedSize = prior ? resolvedPartialVerifiedSourceSize(prior, limits) : 0;
+  const priorVerifiedOffset = prior ? resolvedPartialVerifiedCompleteLineOffset(prior, limits) : 0;
   const outCursor = compressed
     ? encodeCodexZstCursor(
       stat,
@@ -4122,19 +4268,19 @@ export function* parse(
         sourceInode: stat.inoExact,
         sourceIdentityEncoding: 'uint64-decimal-v1',
         // A complete initial or fallback snapshot is verified by definition.
-        // Cooperative append keeps the old hashes only as stale metadata and
-        // must not claim that the enlarged prefix was verified.
+        // Snapshots exceeding maxFingerprintBytes still record the bounded prefix
+        // covered by chunkHashes so archive and device-shift continuity stay proven.
         verifiedPrefix: isVerifiedCursor,
         verifiedSourceSize: isVerifiedCursor
           ? stat.size
           : cooperativeAppend
-            ? prior?.verifiedSourceSize ?? (prior?.verifiedPrefix ? prior.sourceSize : undefined)
-            : undefined,
+            ? (priorVerifiedSize > 0 ? priorVerifiedSize : undefined)
+            : partialVerifiedBytes,
         verifiedCompleteLineOffset: isVerifiedCursor
           ? checkpointSize
           : cooperativeAppend
-            ? prior?.verifiedCompleteLineOffset ?? (prior?.verifiedPrefix ? prior.completeLineOffset : undefined)
-            : undefined,
+            ? (priorVerifiedOffset > 0 ? priorVerifiedOffset : undefined)
+            : (partialVerifiedBytes !== undefined ? Math.min(checkpointSize, partialVerifiedBytes) : undefined),
         stateComplete,
         userMessageEvents,
         indexedTitle: indexedMeta?.indexedTitle,
@@ -4242,10 +4388,11 @@ function readVerifiedCodexRawLines(
   prior: DecodedCodexCursor,
   visit: (line: string) => boolean | void,
   { allowDeviceRenumber = false, identity = null }: { allowDeviceRenumber?: boolean; identity?: CodexFileIdentity | null } = {},
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
 ): void {
-  const sourceSize = prior.verifiedSourceSize ?? (prior.verifiedPrefix ? prior.sourceSize ?? prior.size : 0);
-  const committed = prior.verifiedCompleteLineOffset ?? (prior.verifiedPrefix ? prior.completeLineOffset ?? prior.size : 0);
-  const chunkSize = CODEX_FINGERPRINT_CHUNK_BYTES;
+  const sourceSize = resolvedPartialVerifiedSourceSize(prior, limits);
+  const committed = resolvedPartialVerifiedCompleteLineOffset(prior, limits);
+  const chunkSize = limits.chunkBytes;
   if (committed <= 0 || committed > sourceSize
     || prior.chunkHashes.length !== Math.ceil(sourceSize / chunkSize)) return;
 
@@ -4357,9 +4504,8 @@ function rawCodex(
     if (!metadataMatches) {
       if (isCodexCompressedPath(physicalPath)) return null;
       const checkpoint = decodeCodexCursor(sourceCursor);
-      const verifiedSize = checkpoint?.verifiedSourceSize ?? (checkpoint?.verifiedPrefix ? checkpoint.sourceSize : 0);
-      const verifiedOffset = checkpoint?.verifiedCompleteLineOffset
-        ?? (checkpoint?.verifiedPrefix ? checkpoint.completeLineOffset : 0);
+      const verifiedSize = checkpoint ? resolvedPartialVerifiedSourceSize(checkpoint) : 0;
+      const verifiedOffset = checkpoint ? resolvedPartialVerifiedCompleteLineOffset(checkpoint) : 0;
       if (checkpoint === null || checkpoint.threadRawId !== parsed.threadRawId || !verifiedSize || !verifiedOffset) return null;
       const usableCursorDev = checkpoint.sourceIdentityEncoding === 'uint64-decimal-v1'
         || safeLegacyIdentity(checkpoint.dev ?? '');
@@ -4515,12 +4661,20 @@ export function createCodexProvider({
   roots,
   homeDir = homedir(),
   cwd = process.cwd(),
+  fingerprintChunkBytes = CODEX_FINGERPRINT_CHUNK_BYTES,
+  maxCursorChunkHashes = CODEX_MAX_CURSOR_CHUNK_HASHES,
 }: {
   rootDir?: string;
   roots?: readonly string[];
   homeDir?: string;
   cwd?: string;
+  fingerprintChunkBytes?: number;
+  maxCursorChunkHashes?: number;
 } = {}): ProviderAdapter {
+  const providerFingerprintLimits: CodexFingerprintLimits = {
+    chunkBytes: fingerprintChunkBytes,
+    maxChunks: maxCursorChunkHashes,
+  };
   const usesRootSet = roots !== undefined;
   const rawList = usesRootSet
     ? roots
@@ -4567,7 +4721,7 @@ export function createCodexProvider({
       ...codexTranscriptDirs(root).map((dir) => ({ kind: 'tree' as const, path: dir, filter: TRANSCRIPT_FILE_FILTER })),
       { kind: 'file' as const, path: join(root, 'session_index.jsonl') },
     ]),
-    discover: (input) => {
+    discover: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => {
       const retained = new Set<string>();
       const ctx: DiscoverContext = {
         ...input,
@@ -4678,7 +4832,8 @@ export function createCodexProvider({
             });
             if (continuity.status === 'mismatch' && continuity.reason === 'missing' && !isCodexCompressedPath(candidatePath)) {
               const proof = checkArchive(candidatePath, item.cursor, entry.rootDir);
-              return proof !== null && codexDbId(codexRawId(proof.info.meta?.id), sessionScope) === item.session.sessionId
+              return proof !== null && proof.info.meta !== null
+                && codexDbId(codexRawId(proof.info.meta.id), sessionScope) === item.session.sessionId
                 && !codexParentThreadId(proof.info.meta);
             }
             return continuity.status === 'device-shifted' || continuity.status === 'exact';
@@ -5178,7 +5333,7 @@ export function createCodexProvider({
         const bIsChild = (b.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
         return aIsChild - bIsChild;
       }));
-    },
+    }),
     discoverStandalone: discoverStandaloneCodex,
     *parse(unit, cursor, metrics?: CodexParseMetrics, testHooks?: CodexParseTestHooks) {
       if (parseCodexStore(cursor).status === 'invalid') {
@@ -5188,7 +5343,7 @@ export function createCodexProvider({
         storeSuffix?: string; storeOnly?: boolean; rootScope?: string | null; legacyGuardian?: { sessionId: string; mtime: number };
       } | undefined;
       const storeSuffix = sourceMeta?.storeSuffix;
-      if (storeSuffix === undefined) return yield* parse(unit, cursor, metrics, testHooks);
+      if (storeSuffix === undefined) return yield* parse(unit, cursor, metrics, testHooks, providerFingerprintLimits);
       const storeParsed = parseCodexStore(storeSuffix);
       if (storeParsed.status === 'invalid') {
         throw new RetryableSourceReadError(unit.key, 'Codex store checkpoint is invalid');
@@ -5214,7 +5369,9 @@ export function createCodexProvider({
       if (sourceMeta?.storeOnly && (cursor === null || codexCursorSignatureDiffers(cursor, unit.key, sourceMeta.rootScope))) {
         throw new RetryableSourceReadError(unit.key, 'Codex rollout changed before its store checkpoint could be recorded');
       }
-      const result = sourceMeta?.storeOnly ? cursor : yield* parse(unit, cursor, metrics, testHooks);
+      const result = sourceMeta?.storeOnly
+        ? cursor
+        : yield* parse(unit, cursor, metrics, testHooks, providerFingerprintLimits);
       requireStore();
       if (result === null) return null;
       if (!sourceMeta?.storeOnly && result === cursor) {
@@ -5230,7 +5387,7 @@ export function createCodexProvider({
       }
       return result.split(CODEX_STORE_CURSOR_TAG)[0] + storeSuffix;
     },
-    raw: (input) => rawCodex(resolvedRootEntries(), input),
+    raw: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => rawCodex(resolvedRootEntries(), input)),
   };
 }
 

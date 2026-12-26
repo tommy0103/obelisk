@@ -5,6 +5,7 @@ import { readdirSync, statSync, type Dirent } from 'node:fs';
 import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
 import { RetryableSourceReadError } from './providers/source-read-error.ts';
+import type { LocalMachineStamp } from './machine-identity.ts';
 import { persist } from './persist.ts';
 import { getSessionStorageMode, type SessionStorageMode } from './persist-usf.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
@@ -66,6 +67,7 @@ export interface ProviderIndexPlan {
   readonly skippedArtifacts: readonly ProviderInventoryIssue[];
   readonly sessionStorageMode?: SessionStorageMode;
   readonly preExistingSelfContainedIds?: ReadonlySet<string>;
+  readonly localMachine?: LocalMachineStamp;
 }
 
 export interface ProviderIndexResult {
@@ -330,6 +332,7 @@ export function storedSessionCursor(
 export function classifyUsfSessions(
   db: SqliteDb,
   schema: 'main' | 'previous_obelisk' = 'main',
+  options: { readonly localMachineId?: string | null } = {},
 ): {
   readonly fencedRetained: RetainedSession[];
   readonly liveLocalSelfContained: RetainedSession[];
@@ -382,11 +385,13 @@ export function classifyUsfSessions(
     const turnsStored = Number(row.turns_stored) === 1;
     const machineId = typeof row.machine_id === 'string' ? row.machine_id : '';
     const jsonlPath = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';
+    const isForeignMachine =
+      machineId.length > 0 && machineId !== (options.localMachineId ?? '');
 
     if (
       !hasSession
       || !turnsStored
-      || machineId.length > 0
+      || isForeignMachine
       || jsonlPath.length === 0
       || isLocalBackingPathMissing(jsonlPath)
     ) {
@@ -402,11 +407,16 @@ export function classifyUsfSessions(
 export function readUsfRetainedSessions(
   db: SqliteDb,
   schema: 'main' | 'previous_obelisk' = 'main',
+  options: { readonly localMachineId?: string | null } = {},
 ): RetainedSession[] {
-  return classifyUsfSessions(db, schema).fencedRetained;
+  return classifyUsfSessions(db, schema, options).fencedRetained;
 }
 
-export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'previous_obelisk' = 'main'): ProviderSessionProvenance[] {
+export function readProviderSessionProvenance(
+  db: SqliteDb,
+  schema: 'main' | 'previous_obelisk' = 'main',
+  options: { readonly localMachineId?: string | null } = {},
+): ProviderSessionProvenance[] {
   const members = new Map<string, string[]>();
   const links = new Map<string, Set<string>>();
   const columns = new Set(db.prepare(`PRAGMA ${schema}.table_info(subagents)`).all().map(row => row.name));
@@ -433,7 +443,7 @@ export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'pr
     }
   }
   const hasSource = db.prepare(`PRAGMA ${schema}.table_info(sessions)`).all().some(column => column.name === 'source');
-  const fencedIds = new Set(readUsfRetainedSessions(db, schema).map((session) => session.sessionId));
+  const fencedIds = new Set(readUsfRetainedSessions(db, schema, options).map((session) => session.sessionId));
   return db.prepare(`
     SELECT id, jsonl_path, ${hasSource ? "COALESCE(source, 'claude')" : "'claude'"} AS source
     FROM ${schema}.sessions
@@ -455,6 +465,7 @@ export function createProviderIndexPlan(
   registry: ProviderRegistry,
   {
     force = false,
+    allowMarkerReplay = true,
     changedPaths,
     priorSessions,
     priorUsfSessions,
@@ -462,8 +473,10 @@ export function createProviderIndexPlan(
     priorIndexState,
     readMode = 'normal',
     sessionStorageMode = 'external',
+    localMachine,
   }: {
     force?: boolean;
+    allowMarkerReplay?: boolean;
     changedPaths?: string[];
     priorSessions?: readonly ProviderSessionProvenance[];
     priorUsfSessions?: readonly RetainedSession[];
@@ -471,6 +484,7 @@ export function createProviderIndexPlan(
     priorIndexState?: ReadonlyMap<string, StoredProviderState>;
     readMode?: ProviderReadMode;
     sessionStorageMode?: SessionStorageMode;
+    localMachine?: LocalMachineStamp;
   } = {},
 ): ProviderIndexPlan {
   const items: ProviderIndexItem[] = [];
@@ -485,7 +499,7 @@ export function createProviderIndexPlan(
         fencedRetained: [...priorUsfSessions],
         liveLocalSelfContained: [...(priorLiveLocalSelfContained ?? [])],
       }
-    : classifyUsfSessions(db);
+    : classifyUsfSessions(db, 'main', { localMachineId: localMachine?.machineId });
   const preExistingSelfContainedIds = new Set<string>([
     ...classifiedUsf.fencedRetained.map((s) => s.sessionId),
     ...classifiedUsf.liveLocalSelfContained.map((s) => s.sessionId),
@@ -495,7 +509,9 @@ export function createProviderIndexPlan(
   if (force) {
     retainedSessions.push(...usfSessions);
   }
-  const provenance = (priorSessions ?? readProviderSessionProvenance(db))
+  const provenance = (
+    priorSessions ?? readProviderSessionProvenance(db, 'main', { localMachineId: localMachine?.machineId })
+  )
     .filter((session) => !usfManagedIds.has(session.sessionId));
   for (const provider of registry.list()) {
     const indexedSessions = provenance
@@ -504,9 +520,10 @@ export function createProviderIndexPlan(
         sessionId, jsonlPath, memberSessionIds, linkOnlyMemberSessionIds,
       }));
     const marker = provider.indexVersionMarker;
-    const markerMissing = marker !== undefined && !db.prepare(
-      'SELECT jsonl_path FROM index_state WHERE jsonl_path = ?',
-    ).get(marker);
+    const markerMissing =
+      allowMarkerReplay
+      && marker !== undefined
+      && !db.prepare('SELECT jsonl_path FROM index_state WHERE jsonl_path = ?').get(marker);
     const fullReindex = force || (markerMissing && indexedSessions.length > 0);
     if (markerMissing && indexedSessions.length > 0) {
       replayKeys.set(provider.name, [
@@ -624,6 +641,7 @@ export function createProviderIndexPlan(
     skippedArtifacts,
     sessionStorageMode,
     preExistingSelfContainedIds,
+    ...(localMachine ? { localMachine } : {}),
   };
 }
 
@@ -696,8 +714,13 @@ export function indexProviderPlan({
               ) ?? false)
             );
           const nextCursor = useSelfContained
-            ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor)
-            : persist(db, item.unit, item.provider.parse(item.unit, item.cursor));
+            ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor, plan.localMachine)
+            : persist(
+                db,
+                item.unit,
+                item.provider.parse(item.unit, item.cursor),
+                plan.localMachine ? { localMachine: plan.localMachine } : {},
+              );
           onPersisted(item, nextCursor);
           return nextCursor;
         });

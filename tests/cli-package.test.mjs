@@ -120,6 +120,8 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   const metadata = packed[0];
   const paths = metadata.files.map(file => file.path);
   assert.ok(paths.includes('dist/cli/src/obelisk.js'));
+  assert.ok(paths.includes('dist/core/src/serve-writer-worker.js'));
+  assert.ok(paths.includes('dist/core/src/query-worker.js'));
   assert.ok(paths.includes('dist/core/src/schema.sql'));
   assert.ok(paths.includes('dist/viewer/index.html'));
   assert.ok(paths.includes('dist/viewer/THIRD_PARTY_LICENSES.md'));
@@ -129,7 +131,7 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   const tarball = join(packDir, metadata.filename);
   execFileSync(
     npmCommand,
-    ['install', '--global', '--prefix', prefix, tarball, '--ignore-scripts'],
+    ['install', '--global', '--prefix', prefix, tarball, '--ignore-scripts', '--omit=optional'],
     {
       cwd: repoRoot,
       env: npmEnv,
@@ -150,6 +152,22 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
 
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.equal(result.stdout.trim(), cliPackage.version);
+
+  const serveHelp = spawnSync(installedBin, ['serve', '--help'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+  });
+  assert.equal(serveHelp.status, 0, serveHelp.stderr || serveHelp.stdout);
+  assert.match(serveHelp.stdout, /obelisk serve/);
+
+  const remoteHelp = spawnSync(installedBin, ['remote', '--help'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+  });
+  assert.equal(remoteHelp.status, 0, remoteHelp.stderr || remoteHelp.stdout);
+  assert.match(remoteHelp.stdout, /obelisk remote/);
 
   // The installed package has the viewer it serves, with nothing else installed.
   const site = join(root, 'site');

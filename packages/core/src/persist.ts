@@ -25,6 +25,7 @@ import type {
   ToolResultRecord,
   TranscriptRecord,
 } from './providers/types.ts';
+import type { LocalMachineStamp } from './machine-identity.ts';
 import type { SqliteDb, SqliteRow } from './sqlite-types.ts';
 import { normalizeTranscriptTimestamp } from './parsing.ts';
 
@@ -119,7 +120,13 @@ const priorTimestampForMerge = (prior: string | null | undefined, incoming: stri
 );
 
 function statements(db: SqliteDb) {
+  const sessionCols = new Set(
+    db.prepare('PRAGMA table_info(sessions)').all().map((col) => String(col.name)),
+  );
+  const hasExtendedSessionCols =
+    sessionCols.has('machine_id') && sessionCols.has('machine_name') && sessionCols.has('repo');
   return {
+    hasExtendedSessionCols,
     msg: db.prepare(`
       INSERT INTO messages (uuid,session_id,type,parent_uuid,timestamp,role,text,content_type,is_meta,visibility,model,is_sidechain,agent_id,input_tokens,output_tokens,cwd,skill,source,harness_kind)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -181,7 +188,9 @@ function statements(db: SqliteDb) {
         OR tool_results.file_path IS NOT excluded.file_path
         OR tool_results.is_error IS NOT excluded.is_error`),
     sum: db.prepare('INSERT OR REPLACE INTO summaries (id,session_id,timestamp,source,content,visibility,input_tokens,output_tokens) VALUES (?,?,?,?,?,?,?,?)'),
-    ses: db.prepare('INSERT OR REPLACE INTO sessions (id,title,project,project_path,started_at,ended_at,git_branch,version,message_count,jsonl_path,source,started_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'),
+    ses: hasExtendedSessionCols
+      ? db.prepare('INSERT OR REPLACE INTO sessions (id,title,project,project_path,started_at,ended_at,git_branch,version,message_count,jsonl_path,source,started_by,machine_id,machine_name,repo) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      : db.prepare('INSERT OR REPLACE INTO sessions (id,title,project,project_path,started_at,ended_at,git_branch,version,message_count,jsonl_path,source,started_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'),
     sub: db.prepare(`
       INSERT INTO subagents (agent_id,session_id,parent_tool_use_id,agent_type,description,duration_ms,total_tokens)
       VALUES (?,?,?,?,?,?,?)
@@ -264,9 +273,18 @@ export function redirectSessionMemories(db: SqliteDb, { oldId, newId, oldPrefix,
     oldId);
 }
 
+export interface PersistOptions {
+  readonly localMachine?: LocalMachineStamp;
+}
+
 // Consume one unit's record stream into the database and return the new cursor
 // (also written to index_state). `db` is any SQLite handle sharing prepare/run.
-export function persist(db: SqliteDb, unit: IndexUnit, gen: Generator<TranscriptRecord, Cursor>): Cursor {
+export function persist(
+  db: SqliteDb,
+  unit: IndexUnit,
+  gen: Generator<TranscriptRecord, Cursor>,
+  options: PersistOptions = {},
+): Cursor {
   const st = statements(db);
   const redirect = unit.redirectRetractedSessionMemories;
   if (redirect === undefined) {
@@ -331,7 +349,7 @@ export function persist(db: SqliteDb, unit: IndexUnit, gen: Generator<Transcript
         // 'delta' accumulates onto the existing count (line-incremental adapters);
         // 'total' replaces it (full-reparse adapters).
         const message_count = r.countMode === 'delta' ? (prev?.message_count || 0) + r.message_count : r.message_count;
-        st.ses.run(
+        const baseSessionParams = [
           r.id,
           r.title ?? prev?.title ?? null,
           r.project ?? prev?.project ?? null,
@@ -348,7 +366,17 @@ export function persist(db: SqliteDb, unit: IndexUnit, gen: Generator<Transcript
           r.source,
           // Not merged with the stored row: the latest parse says who started the session.
           r.started_by ?? null,
-        );
+        ];
+        if (st.hasExtendedSessionCols) {
+          st.ses.run(
+            ...baseSessionParams,
+            options.localMachine?.machineId ?? prev?.machine_id ?? null,
+            options.localMachine?.machineName ?? prev?.machine_name ?? null,
+            prev?.repo ?? null,
+          );
+        } else {
+          st.ses.run(...baseSessionParams);
+        }
         break;
       }
       case 'delete-session':

@@ -19,6 +19,9 @@
   "engines": {
     "node": ">=22.13.0"
   },
+  "optionalDependencies": {
+    "@parcel/watcher": "^2.6.0"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "prepack": "npm run build"

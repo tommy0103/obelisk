@@ -20,6 +20,7 @@ import {
   readSelfContainedRawPayload,
   type SessionStorageMode,
 } from './persist-usf.ts';
+import { readMemoryMarkdownContent, resolveDbDataDir } from './cas-blobs.ts';
 
 export { getSessionStorageMode, readSelfContainedMessageText, type SessionStorageMode };
 
@@ -41,6 +42,7 @@ interface QueryOptions extends Record<string, any> {
   source?: string;
   includeMeta?: boolean;
   includeInactive?: boolean;
+  includeContent?: boolean;
   fallback?: 'or';
   query?: string;
   projectLimit?: number;
@@ -392,6 +394,18 @@ function buildSafeFtsQuery(text: unknown, separator = ' '): string {
     .join(separator);
 }
 
+function isSameOrChildPath(candidateCwd: string, projectPath: string): boolean {
+  if (candidateCwd === projectPath) return true;
+  const trimmedProj = projectPath.replace(/[\\/]+$/, '');
+  if (!trimmedProj) return false;
+  if (candidateCwd === trimmedProj) return true;
+  return (
+    candidateCwd.startsWith(`${trimmedProj}/`)
+    || candidateCwd.startsWith(`${trimmedProj}\\`)
+    || candidateCwd.startsWith(`${projectPath}${sep}`)
+  );
+}
+
 function createQueryApi(
   db: SqliteDb,
   {
@@ -401,7 +415,8 @@ function createQueryApi(
       openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
     }),
     invokingSessionId = null,
-  }: { providerRegistry?: ProviderRegistry; invokingSessionId?: string | null } = {},
+    cwd: explicitCwd,
+  }: { providerRegistry?: ProviderRegistry; invokingSessionId?: string | null; cwd?: string } = {},
 ) {
   installWriteDenylist(db);
   const q = (sql: string, ...p: any[]) => {
@@ -988,7 +1003,7 @@ function createQueryApi(
   const overview = (optsOrScalar?: QueryOptions | string | number) => {
     const opts = normalizeOverviewOpts(optsOrScalar);
     assertHelperOptions('overview', opts);
-    const cwd = process.cwd();
+    const cwd = explicitCwd && explicitCwd.trim().length > 0 ? explicitCwd : process.cwd();
     const sessionLimit = opts.limit ?? 8;
     const projectLimit = opts.projectLimit ?? 20;
     const memoryLimit = opts.memoryLimit ?? 100;
@@ -1035,7 +1050,7 @@ function createQueryApi(
         GROUP BY project, project_path
       `).all();
       const byProjectPath = paths
-        .filter((r: DbRow) => cwd === r.project_path || cwd.startsWith(r.project_path + sep))
+        .filter((r: DbRow) => typeof r.project_path === 'string' && isSameOrChildPath(cwd, r.project_path))
         .sort((a: DbRow, b: DbRow) => b.project_path.length - a.project_path.length || String(b.last_seen || '').localeCompare(String(a.last_seen || '')))[0];
       if (byProjectPath) return projectDescriptor(byProjectPath, 'cwd_project_path', 'exact');
 
@@ -1283,6 +1298,19 @@ function createQueryApi(
       return null;
     }
 
+    // Probe memories by memory id (e.g. mem-...) for local or server-hosted Markdown content.
+    const memory = hasTable('memories')
+      ? db.prepare('SELECT * FROM memories WHERE id=?').get(messageUuid)
+      : undefined;
+    if (memory !== undefined) {
+      const isArchived = memory.deleted_at !== null && memory.deleted_at !== undefined;
+      if (isArchived && !includeInactive) return null;
+      const memVis: QueryVisibility = isArchived ? 'inactive' : 'visible';
+      const memPath = typeof memory.path === 'string' ? memory.path : '';
+      const mdText = readMemoryMarkdownContent(memPath, resolveDbDataDir(db));
+      return mdText !== null ? sliceRawResult(mdText, memVis) : null;
+    }
+
     return null;
     } catch (error) {
       return rethrowArgumentError(error, 'raw', opts === null, false);
@@ -1292,7 +1320,10 @@ function createQueryApi(
   const memories = (optsOrSid?: QueryOptions | string) => {
     const opts = normalizeOpts(optsOrSid);
     assertHelperOptions('memories', opts);
-    const { limit = 50, query } = opts;
+    const { limit = 50, query, includeContent = false } = opts;
+    if (typeof includeContent !== 'boolean') {
+      throw new TypeError('memories() includeContent must be boolean');
+    }
     assertNonNegativeLimit(limit, 'memories() limit');
     assertEnglishMemoryText(query, 'memories() query');
     const needsJoin = opts.branch || opts.source;
@@ -1307,22 +1338,34 @@ function createQueryApi(
     const join = needsJoin ? 'LEFT JOIN sessions s ON s.id=mem.session_id' : '';
     const hasQuery = String(query || '').trim().length > 0;
     const ftsQuery = buildSafeFtsQuery(query);
+    const attachContent = (rows: DbRow[]): DbRow[] => {
+      if (!includeContent) return rows;
+      const dataDir = resolveDbDataDir(db);
+      return rows.map((row) => ({
+        ...row,
+        content: readMemoryMarkdownContent(typeof row.path === 'string' ? row.path : '', dataDir),
+      }));
+    };
     if (!hasQuery) {
       params.push(limit);
-      return db.prepare(`SELECT mem.* FROM memories mem ${join} WHERE ${where} ORDER BY mem.created_at DESC LIMIT ?`).all(...params);
+      return attachContent(
+        db.prepare(`SELECT mem.* FROM memories mem ${join} WHERE ${where} ORDER BY mem.created_at DESC LIMIT ?`).all(...params),
+      );
     }
     if (!ftsQuery) return [];
     params.unshift(ftsQuery);
     params.push(limit);
-    return db.prepare(`
-      SELECT mem.*, mf.rank AS rank
-      FROM memories_fts mf
-      JOIN memories mem ON mem.rowid = mf.rowid
-      ${join}
-      WHERE memories_fts MATCH ? AND ${where}
-      ORDER BY mf.rank, mem.created_at DESC
-      LIMIT ?
-    `).all(...params);
+    return attachContent(
+      db.prepare(`
+        SELECT mem.*, mf.rank AS rank
+        FROM memories_fts mf
+        JOIN memories mem ON mem.rowid = mf.rowid
+        ${join}
+        WHERE memories_fts MATCH ? AND ${where}
+        ORDER BY mf.rank, mem.created_at DESC
+        LIMIT ?
+      `).all(...params),
+    );
   };
 
   return { help, sql: q, search, messages, context, trace, thread, subagents, workflows, workflowTree, fileHistory, failures, sessions, recent, summaries, raw, memories, overview };
