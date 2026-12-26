@@ -196,12 +196,12 @@ function runIsolatedDdlStep(db: SqliteDb, work: () => void): void {
   }
 }
 
-export interface CoreIndexMigrationOptions {
+interface CoreIndexMigrationOptions {
   readonly maxSteps?: number;
   readonly budgetMs?: number;
 }
 
-export interface CoreIndexMigrationResult {
+interface CoreIndexMigrationResult {
   readonly stepsRun: number;
   readonly remaining: number;
   readonly applied: readonly string[];

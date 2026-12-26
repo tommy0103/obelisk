@@ -16,6 +16,7 @@ import { types as utilTypes } from 'node:util';
 import { QUERY_CONTRACT } from './query-contract.ts';
 
 import { DB_PATH, openAttuneDb, openReadDb, probeAttuneMemoryLayer } from './db.ts';
+import { compactDatabase, type CompactDatabaseResult } from './compact.ts';
 import { buildIndex, ensureReadableSchema, isDesktopAppHeartbeatFresh } from './indexer.ts';
 import {
   assertLayer1BindHost,
@@ -216,6 +217,7 @@ export {
   classifyBindHost,
   clearPersistedRemoteConfig,
   collectClientAttuneFiles,
+  compactDatabase,
   computeUsfHeadId,
   createQueryPool,
   createRemoteSyncWatchRunner,
@@ -312,6 +314,7 @@ export {
   type AtifTrajectory,
   type BindHostClassification,
   type BindNetworkZone,
+  type CompactDatabaseResult,
   type CasBlobRecord,
   type CasTurnPointer,
   type HfStsLine,

@@ -12,6 +12,7 @@ export const SHORT_USAGE = `Usage:
   obelisk config session-storage-mode [external | self-contained]
   obelisk serve [start | stop | status | revoke] [options]
   obelisk remote <set | status | clear | sync> [options]
+  obelisk compact [--incremental] [--json]
   obelisk trace <export | convert | import | view> [--local] [options]
   obelisk [--local] --build
   obelisk [--local] --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]
@@ -33,6 +34,8 @@ Commands & Options:
                            Run "obelisk serve --help" for server options and autostart commands
   remote <subcommand>      Connect this machine to a remote Obelisk server with automatic background sync
                            Run "obelisk remote --help" for remote primary configuration
+  compact [options]        Defragment local obelisk.sqlite, reclaim freelist pages, and enable incremental auto-vacuum
+                           Run "obelisk compact --help" for options
   trace <subcommand>       Export, convert, import, or view agent traces (USF v1, ATIF 1.8, HF STS,
                            or standalone raw provider transcripts)
                            Run "obelisk trace --help" or "obelisk trace <subcommand> --help"
@@ -267,6 +270,24 @@ Options for "remote set":
   --no-autostart           Do not register/start the background sync watcher daemon
   --allow-insecure-http    Permit plaintext http:// to a non-private hostname (testing/tunnels only)
   --help, -h               Show this help message and exit
+`;
+
+export const COMPACT_HELP = `Usage:
+  obelisk compact [--incremental] [--json]
+
+Defragment the local obelisk.sqlite database, reclaim unused freelist pages,
+refresh planner statistics, and permanently enable SQLite incremental auto-vacuum
+on existing 0.x databases.
+
+Always operates on this machine's local database (even when "obelisk remote" is
+configured). Refuses to run while Desktop Obelisk.app owns writes.
+
+Options:
+  --incremental  Reclaim freelist pages in bounded zero-copy slices without a full
+                 table rewrite (requires auto_vacuum=INCREMENTAL from a fresh 1.0
+                 database or one prior full "obelisk compact")
+  --json         Emit machine-readable JSON summary
+  --help, -h     Show this help message and exit
 `;
 
 

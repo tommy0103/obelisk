@@ -8,6 +8,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { compactDatabase } from '../packages/core/src/compact.ts';
 import { createQueryPool } from '../packages/core/src/query-pool.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { createResidentReadDbPool } from '../packages/core/src/query-worker.ts';
@@ -697,5 +698,138 @@ test('QueryPool child query-worker reuses resident read-only DB across queries a
     await pool.close();
   }
 });
+
+test('compactDatabase and CLI "obelisk compact" upgrade legacy auto_vacuum=NONE DBs, enforce disk-space and Desktop heartbeat guards, stay local under remote.json, and support --incremental', () => {
+  const home = makeTempDir('obelisk-1-0-compact-');
+  const obeliskDir = join(home, '.obelisk');
+  mkdirSync(obeliskDir, { recursive: true });
+  const dbPath = join(obeliskDir, 'obelisk.sqlite');
+
+  // Create a legacy 0.x WAL DB with auto_vacuum = NONE (0), outdated indexes, and heavy freelist bloat
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec('PRAGMA journal_mode = WAL;');
+  legacyDb.exec(buildLegacy0xSchemaSql());
+  migrateCoreSchemaColumns(legacyDb);
+  assert.equal(legacyDb.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum, 0);
+
+  legacyDb.prepare('INSERT INTO sessions (id, project, started_at) VALUES (?, ?, ?)').run(
+    's-keep',
+    '-proj-compact',
+    '2026-12-25T00:00:00.000Z',
+  );
+  legacyDb.prepare(
+    'INSERT INTO messages (uuid, session_id, timestamp, role, text) VALUES (?, ?, ?, ?, ?)',
+  ).run('m-keep', 's-keep', '2026-12-25T00:01:00.000Z', 'user', 'compact_survivor_fts_token');
+
+  legacyDb.exec('BEGIN');
+  const insWaste = legacyDb.prepare(
+    'INSERT INTO tool_results (tool_use_id, session_id, content, is_error) VALUES (?, ?, ?, 0)',
+  );
+  const wastePayload = 'W'.repeat(9500);
+  for (let i = 0; i < 200; i++) {
+    insWaste.run(`waste-${i}`, 's-keep', wastePayload);
+  }
+  legacyDb.exec('COMMIT');
+  legacyDb.exec("DELETE FROM tool_results WHERE tool_use_id LIKE 'waste-%'");
+  legacyDb.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  const freeBefore = Number(legacyDb.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0);
+  assert.ok(freeBefore > 100, `expected > 100 freelist pages in legacy DB, got ${freeBefore}`);
+  legacyDb.close();
+
+  // 1. --incremental on auto_vacuum = NONE fails honestly before mutating
+  assert.throws(
+    () => compactDatabase({ dbPath, incremental: true }),
+    /auto_vacuum=NONE[\s\S]*without --incremental/i,
+  );
+
+  // 2. Insufficient free disk space fails fast before mutating
+  assert.throws(
+    () => compactDatabase({ dbPath, availableDiskBytesOverride: 1024 }),
+    /Insufficient free disk space/i,
+  );
+
+  // 3. Active Desktop Obelisk.app (__app_heartbeat__) refuses cleanly
+  const hbDb = new DatabaseSync(dbPath);
+  hbDb.prepare(
+    "INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__app_heartbeat__', ?, 0)",
+  ).run(Date.now());
+  hbDb.close();
+
+  const blockedCli = runCli(['compact', '--json'], { home });
+  assert.notEqual(blockedCli.status, 0);
+  assert.match(blockedCli.stderr + blockedCli.stdout, /Obelisk\.app/i);
+
+  const clrDb = new DatabaseSync(dbPath);
+  clrDb.exec("DELETE FROM index_state WHERE jsonl_path = '__app_heartbeat__'");
+  clrDb.close();
+
+  // 4. Configure a fake unreachable remote.json to prove `obelisk compact` stays 100% local-only
+  writeFileSync(
+    join(obeliskDir, 'remote.json'),
+    JSON.stringify({
+      version: 1,
+      url: 'http://127.0.0.1:9',
+      token: 'obk_fake_token_not_contacted_000000',
+      machine_id: 'm_0123456789abcdef0123456789abcdef',
+      machine_secret: 'sec_fake',
+      machine_name: 'client',
+      autostart: false,
+    }),
+  );
+
+  // 5. Run full `obelisk compact --json` via CLI
+  const fullCli = runCli(['compact', '--json'], { home });
+  assert.equal(fullCli.status, 0, fullCli.stderr || fullCli.stdout);
+  const fullSummary = JSON.parse(fullCli.stdout);
+  assert.equal(fullSummary.ok, true);
+  assert.equal(fullSummary.mode, 'full');
+  assert.equal(fullSummary.autoVacuum, 'incremental');
+  assert.ok(
+    fullSummary.afterBytes < fullSummary.beforeBytes,
+    `expected file size to shrink (${fullSummary.beforeBytes} -> ${fullSummary.afterBytes})`,
+  );
+  assert.ok(fullSummary.reclaimedBytes > 500_000);
+
+  // Verify upgraded DB state: auto_vacuum = 2, 0 pending 1.0 indexes, stat4 populated, FTS intact
+  const verifyDb = new DatabaseSync(dbPath);
+  assert.equal(verifyDb.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum, 2);
+  assert.equal(hasPendingCoreSchemaIndexes(verifyDb), false);
+  assert.equal(
+    verifyDb
+      .prepare("SELECT uuid FROM messages_fts WHERE messages_fts MATCH 'compact_survivor_fts_token'")
+      .all().length,
+    1,
+  );
+  const stat4Count = Number(verifyDb.prepare('SELECT COUNT(*) AS c FROM sqlite_stat4').get()?.c ?? 0);
+  assert.ok(stat4Count > 0, 'expected sqlite_stat4 populated after full compact');
+
+  // 6. Generate new freelist pages on the now-INCREMENTAL DB and run `obelisk compact --incremental --json`
+  verifyDb.exec('BEGIN');
+  const insMore = verifyDb.prepare(
+    'INSERT INTO tool_results (tool_use_id, session_id, content, is_error) VALUES (?, ?, ?, 0)',
+  );
+  for (let i = 0; i < 120; i++) {
+    insMore.run(`inc-${i}`, 's-keep', wastePayload);
+  }
+  verifyDb.exec('COMMIT');
+  verifyDb.exec("DELETE FROM tool_results WHERE tool_use_id LIKE 'inc-%'");
+  verifyDb.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  verifyDb.close();
+
+  const incCli = runCli(['compact', '--incremental', '--json'], { home });
+  assert.equal(incCli.status, 0, incCli.stderr || incCli.stdout);
+  const incSummary = JSON.parse(incCli.stdout);
+  assert.equal(incSummary.ok, true);
+  assert.equal(incSummary.mode, 'incremental');
+  assert.equal(incSummary.freelistAfter, 0);
+  assert.ok(incSummary.afterBytes < incSummary.beforeBytes);
+
+  // 7. --help documents `compact`
+  const helpCli = runCli(['compact', '--help'], { home });
+  assert.equal(helpCli.status, 0);
+  assert.match(helpCli.stdout, /obelisk compact/);
+  assert.match(helpCli.stdout, /--incremental/);
+});
+
 
 

@@ -141,7 +141,7 @@ export function runWriteTransaction<T>(db: WriteTxDb, work: () => T, options: Wr
   }
 }
 
-export interface ConfigureConnectionOptions {
+interface ConfigureConnectionOptions {
   readonly busyTimeoutMs?: number;
   readonly totalMemBytes?: number;
 }
@@ -176,7 +176,7 @@ export function configureConnection(
   db.exec(`PRAGMA cache_size=-${cacheSizeKib}`);
 }
 
-export interface ConfigureReadConnectionOptions {
+interface ConfigureReadConnectionOptions {
   readonly busyTimeoutMs?: number;
   readonly totalMemBytes?: number;
   readonly platform?: NodeJS.Platform;

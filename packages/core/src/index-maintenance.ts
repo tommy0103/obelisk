@@ -45,7 +45,7 @@ const TIER2_LARGE_INDEXES: readonly TrackedIndexSpec[] = [
   { name: 'idx_tr_session', table: 'tool_results', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
 ];
 
-export type IdleMaintenanceSliceKind =
+type IdleMaintenanceSliceKind =
   | 'index_migration'
   | 'bootstrap_stats'
   | 'analyze_tier1'
@@ -53,7 +53,7 @@ export type IdleMaintenanceSliceKind =
   | 'incremental_vacuum'
   | 'noop';
 
-export interface IdleMaintenanceSliceResult {
+interface IdleMaintenanceSliceResult {
   readonly kind: IdleMaintenanceSliceKind;
   readonly target?: string;
   readonly hasMore: boolean;
