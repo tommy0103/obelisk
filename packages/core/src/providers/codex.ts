@@ -1061,7 +1061,48 @@ function verifyCodexMemberContinuity(
 interface CodexArchiveProof {
   stat: CodexStats;
   preservesIndexedLength: boolean;
-  info: ReturnType<typeof readCodexRolloutInfo> & { meta: Record<string, unknown> };
+  info: ReturnType<typeof readCodexRolloutInfo>;
+}
+
+function verifyCodexBasicArchive(
+  plainPath: string,
+  priorBasic: CodexFileIdentity,
+  rootDir: string,
+): CodexArchiveProof | null {
+  if (!priorBasic.basic || !priorBasic.exact || priorBasic.size === undefined || priorBasic.size < 0) {
+    return null;
+  }
+  if (inspectCodexPath(plainPath, { noFollow: true }).status !== 'missing') return null;
+  const path = `${plainPath}.zst`;
+  const inspected = inspectCodexPath(path, { noFollow: true });
+  if (inspected.status !== 'ok') return null;
+  const stat = inspected.stat;
+  if (!stat.isFile() || !usableSourceIdentity(stat) || stat.nlink !== 1) return null;
+  if (!isWithinCodexTranscriptBoundary(rootDir, path)) return null;
+  let decodedBytes = 0;
+  try {
+    const info = readCodexRolloutInfo(path, {
+      verifyFd: (opened) => {
+        if (!sameDescriptor(opened, stat)) throw new Error('Archive identity changed during verification');
+      },
+      onDecodedChunk: (chunk) => {
+        decodedBytes += chunk.length;
+      },
+    });
+    if (!sameStat(stat, codexStatSync(path))) return null;
+    if (info.guardian === null && info.meta !== null) return null;
+    const preservesIndexedLength = decodedBytes >= priorBasic.size;
+    return {
+      stat,
+      preservesIndexedLength,
+      info: {
+        guardian: info.guardian,
+        meta: info.meta ? checkpointMeta(info.meta) : null,
+      },
+    };
+  } catch {
+    return null;
+  }
 }
 
 // Codex compresses a finished rollout in place. A new inode has to prove
@@ -1973,25 +2014,43 @@ function discoverAtRoot(
         const parsed = parseCodexStore(previous);
         if (previous !== null && parsed.status === 'valid'
           && codexDirectoryContinuity(parsed.store, liveRootStat) === 'device-shifted') {
-          archiveCursor = previous;
-          const prior = decodeCodexCursor(previous);
-          const owner = indexedByPath.get(plain)
-            ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
-          const proof = checkArchive(plain, previous, rootDir);
-          const priorOwner = prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, prior.rootScope);
-          if (!proof?.preservesIndexedLength || !owner || (indexedByPath.has(plain) && owner !== priorOwner)
-            || !storeMatchesRoot(parsed.store)) {
-            const rootOwner = treeOwnerRootByMemberPath.get(normalize(plain));
-            const rootOwnerId = rootOwner ? indexedByPath.get(rootOwner) : undefined;
-            quarantineSession([owner, rootOwnerId].filter((x): x is string => Boolean(x)), {
-              path: file.path, error: proof && !proof.preservesIndexedLength
-                ? 'Codex archive is shorter than its previously indexed rollout'
-                : 'Codex archive no longer matches its historical rollout',
-            });
-            pass1Evaluated.set(file.path, { unit: null, readFailed: true });
-            return [];
+          const previousIdentity = codexFileIdentity(previous);
+          if (previousIdentity?.basic === true) {
+            const basicProof = verifyCodexBasicArchive(plain, previousIdentity, rootDir);
+            if (!basicProof?.preservesIndexedLength || !storeMatchesRoot(parsed.store)) {
+              const rootOwner = treeOwnerRootByMemberPath.get(normalize(plain));
+              const rootOwnerId = rootOwner ? indexedByPath.get(rootOwner) : undefined;
+              quarantineSession(rootOwnerId ? [rootOwnerId] : [], {
+                path: file.path, error: basicProof && !basicProof.preservesIndexedLength
+                  ? 'Codex archive is shorter than its previously indexed rollout'
+                  : 'Codex archive no longer matches its historical rollout',
+              });
+              pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+              return [];
+            }
+            archiveCursor = previous;
+            archiveProof = basicProof;
+          } else {
+            archiveCursor = previous;
+            const prior = decodeCodexCursor(previous);
+            const owner = indexedByPath.get(plain)
+              ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
+            const proof = checkArchive(plain, previous, rootDir);
+            const priorOwner = prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, prior.rootScope);
+            if (!proof?.preservesIndexedLength || !owner || (indexedByPath.has(plain) && owner !== priorOwner)
+              || !storeMatchesRoot(parsed.store)) {
+              const rootOwner = treeOwnerRootByMemberPath.get(normalize(plain));
+              const rootOwnerId = rootOwner ? indexedByPath.get(rootOwner) : undefined;
+              quarantineSession([owner, rootOwnerId].filter((x): x is string => Boolean(x)), {
+                path: file.path, error: proof && !proof.preservesIndexedLength
+                  ? 'Codex archive is shorter than its previously indexed rollout'
+                  : 'Codex archive no longer matches its historical rollout',
+              });
+              pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+              return [];
+            }
+            archiveProof = proof;
           }
-          archiveProof = proof;
         }
       }
     }
@@ -7337,7 +7396,8 @@ export function createCodexProvider({
             });
             if (continuity.status === 'mismatch' && continuity.reason === 'missing' && !isCodexCompressedPath(candidatePath)) {
               const proof = checkArchive(candidatePath, item.cursor, entry.rootDir);
-              return proof !== null && codexDbId(codexRawId(proof.info.meta?.id), sessionScope) === item.session.sessionId
+              return proof !== null && proof.info.meta !== null
+                && codexDbId(codexRawId(proof.info.meta.id), sessionScope) === item.session.sessionId
                 && !codexParentThreadId(proof.info.meta);
             }
             return continuity.status === 'device-shifted' || continuity.status === 'exact';

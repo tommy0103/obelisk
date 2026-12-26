@@ -1996,6 +1996,173 @@ test('Live-Test Fix 1: Codex rollouts exceeding maxFingerprintBytes recover acro
       `[${storageMode}] Tampered prefix byte inside .jsonl.zst must fail closed after device shift`,
     );
   }
+
+  // D. `codex-basic-v2` guardian rollouts compressed in-place to `.jsonl.zst` across an APFS `st_dev` shift
+  //    recover cleanly without poisoning `censusComplete` for sibling parent+child v4 families,
+  //    while swapping a non-guardian rollout into a `codex-basic-v2` `.jsonl.zst` fails closed!
+  const runGuardianFamilyScenario = ({ swapGuardianToNormal }) => {
+    const home = makeTempDir('obelisk-codex-guardian-shift-');
+    const codexHome = join(home, '.codex');
+    const rolloutDir = join(codexHome, 'sessions', '2026', '12', '12');
+    mkdirSync(rolloutDir, { recursive: true });
+
+    const parentId = '01a26af6-5cdc-7c42-8e53-04a505f28b34';
+    const childId = '01a26b04-95fa-7252-930e-7055c4384e73';
+    const guardianId = '01a26af7-b62c-7813-a4e5-1e25569a3706';
+
+    const parentPlain = join(rolloutDir, `rollout-2026-12-12T07-54-20-${parentId}.jsonl`);
+    const childPlain = join(rolloutDir, `rollout-2026-12-12T08-09-52-${childId}.jsonl`);
+    const guardianPlain = join(rolloutDir, `rollout-2026-12-12T07-55-48-${guardianId}.jsonl`);
+
+    const parentText =
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-12-12T07:54:20.000Z',
+          payload: { id: parentId, cwd: '/Users/tomiya/Code/quiet-zero', timestamp: '2026-12-12T07:54:20.000Z' },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-12-12T07:54:21.000Z',
+          payload: { type: 'user_message', message: 'Parent prompt with sibling guardian' },
+        }),
+      ].join('\n') + '\n';
+    const childText =
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-12-12T08:09:52.000Z',
+          payload: {
+            id: childId,
+            cwd: '/Users/tomiya/Code/quiet-zero',
+            timestamp: '2026-12-12T08:09:52.000Z',
+            source: { subagent: { thread_spawn: { parent_thread_id: parentId } } },
+          },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-12-12T08:09:53.000Z',
+          payload: { type: 'agent_message', message: 'Child subagent contribution' },
+        }),
+      ].join('\n') + '\n';
+    const guardianText =
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-12-12T07:55:48.000Z',
+          payload: {
+            id: guardianId,
+            cwd: '/Users/tomiya/Code/quiet-zero',
+            timestamp: '2026-12-12T07:55:48.000Z',
+            thread_source: 'subagent',
+            source: { subagent: { other: 'guardian' } },
+          },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-12-12T07:55:49.000Z',
+          payload: { type: 'user_message', message: 'auto guardian check' },
+        }),
+      ].join('\n') + '\n';
+
+    writeFileSync(parentPlain, parentText, 'utf8');
+    writeFileSync(childPlain, childText, 'utf8');
+    writeFileSync(guardianPlain, guardianText, 'utf8');
+
+    const codex = createCodexProvider({ rootDir: codexHome, homeDir: home });
+    const registry = createProviderRegistry([codex]);
+    const db = new DatabaseSync(join(home, 'obelisk.sqlite'));
+    try {
+      installSchema(db);
+      const txDb = nodeSqliteTransactionAdapter(db);
+      const runPass = () => {
+        const plan = createProviderIndexPlan(db, registry, {
+          readMode: 'normal',
+          sessionStorageMode: 'self-contained',
+        });
+        const res = indexProviderPlan({
+          db,
+          plan,
+          runTransaction: (label, work) =>
+            runRetryableWriteTransaction(txDb, work, { label }, { retryOnBeginBusy: true, budgetMs: 2000 }),
+          onError: () => 'skip',
+        });
+        runRetryableWriteTransaction(
+          txDb,
+          () => writeProviderIndexMarkers(db, plan, res),
+          { label: 'markers' },
+          { retryOnBeginBusy: true, budgetMs: 2000 },
+        );
+        return plan;
+      };
+
+      assert.equal(runPass().incompleteProviders.size, 0);
+      const guardianCur = String(
+        db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(guardianPlain)?.cursor ?? '',
+      );
+      assert.match(guardianCur, /codex-basic-v2/, 'Expected guardian rollout to store a codex-basic-v2 cursor');
+
+      // Shift `dev` to `99999999` on all 3 cursors in `index_state`.
+      for (const p of [parentPlain, childPlain, guardianPlain]) {
+        const row = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(p);
+        const [mainPart, storePart] = String(row.cursor).split(':codex-store-v1:');
+        const segs = mainPart.split(':');
+        if (segs[5] === 'codex-basic-v2') {
+          segs[6] = '99999999';
+        } else {
+          const st = JSON.parse(Buffer.from(segs[5], 'base64url').toString('utf8'));
+          st.dev = '99999999';
+          segs[5] = Buffer.from(JSON.stringify(st), 'utf8').toString('base64url');
+        }
+        const storeObj = JSON.parse(Buffer.from(storePart, 'base64url').toString('utf8'));
+        storeObj.identity = String(storeObj.identity).replace(/^\d+:/, '99999999:');
+        const nextCur = `${segs.join(':')}:codex-store-v1:${Buffer.from(JSON.stringify(storeObj), 'utf8').toString('base64url')}`;
+        db.prepare('UPDATE index_state SET cursor = ? WHERE jsonl_path = ?').run(nextCur, p);
+      }
+
+      // Compress all 3 in-place to `.jsonl.zst` and unlink plain `.jsonl`.
+      for (const [p, txt] of [
+        [parentPlain, parentText],
+        [childPlain, childText],
+        [
+          guardianPlain,
+          swapGuardianToNormal
+            ? guardianText.replace('"guardian"', '"normal-helper"')
+            : guardianText,
+        ],
+      ]) {
+        writeFileSync(`${p}.zst`, zstdCompressSync(Buffer.from(txt, 'utf8')));
+        rmSync(p);
+      }
+
+      const secondPlan = runPass();
+      const parentRow = db
+        .prepare('SELECT jsonl_path FROM sessions WHERE id = ?')
+        .get(`codex:${parentId}`);
+      const guardianZstCur = db
+        .prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?')
+        .get(`${guardianPlain}.zst`);
+      return { secondPlan, parentRow, parentZst: `${parentPlain}.zst`, guardianZstCur };
+    } finally {
+      db.close();
+    }
+  };
+
+  const validGuardian = runGuardianFamilyScenario({ swapGuardianToNormal: false });
+  assert.equal(
+    validGuardian.secondPlan.incompleteProviders.size,
+    0,
+    `Expected guardian codex-basic-v2 + sibling v4 family to migrate cleanly, got: ${JSON.stringify(validGuardian.secondPlan.inventoryIssues)}`,
+  );
+  assert.equal(validGuardian.parentRow?.jsonl_path, validGuardian.parentZst);
+  assert.match(String(validGuardian.guardianZstCur?.cursor ?? ''), /codex-zst-v2/);
+
+  const forgedGuardian = runGuardianFamilyScenario({ swapGuardianToNormal: true });
+  assert.equal(
+    forgedGuardian.secondPlan.incompleteProviders.has('codex'),
+    true,
+    'Non-guardian archive replacing a codex-basic-v2 checkpoint must fail closed',
+  );
 });
 
 test('Live-Test Fix 2: serve-writer-worker prioritizes queued sync pushes ahead of queued background local_index', async () => {
