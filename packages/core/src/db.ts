@@ -17,6 +17,10 @@ const OBELISK_DIR = PATHS.dataDir;
 const LEGACY_DB_PATH = PATHS.legacyDbPath;
 const DB_PATH = PATHS.dbPath;
 const SCHEMA = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
+const SCHEMA_WITHOUT_DEFERRED_POPULATED_INDEXES = SCHEMA.replace(
+  /CREATE INDEX IF NOT EXISTS idx_messages_cwd[\s\S]*?;\s*/g,
+  '',
+);
 let legacyStorageWarningShown = false;
 
 function migrateLegacyDbIfNeeded() {
@@ -32,18 +36,31 @@ function migrateLegacyDbIfNeeded() {
   copyFileSync(LEGACY_DB_PATH, DB_PATH);
 }
 
-function openDb(): NodeSqliteDb {
+function openDb({ skipSchemaInstall = false }: { skipSchemaInstall?: boolean } = {}): NodeSqliteDb {
   migrateLegacyDbIfNeeded();
   mkdirSync(dirname(DB_PATH), { recursive: true });
   const db = new DatabaseSync(DB_PATH);
   configureConnection(db, { busyTimeoutMs: 250 });
-  migrateCoreSchemaColumns(db);
-  installSchema(db);
+  if (!skipSchemaInstall) {
+    migrateCoreSchemaColumns(db);
+    installSchema(db);
+  }
   return db;
 }
 
+function hasPopulatedMessagesTable(db: SqliteDb): boolean {
+  const hasMessages = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get(),
+  );
+  if (!hasMessages) return false;
+  return Boolean(db.prepare('SELECT 1 FROM messages LIMIT 1').get());
+}
+
 function installSchema(db: SqliteDb): void {
-  db.exec(SCHEMA);
+  // On an already-populated 0.x database, defer new multi-million-row `messages`
+  // secondary indexes (`idx_messages_cwd`) to `migrateCoreSchemaIndexes` so
+  // interactive writes (`serve` group push) and UI opens never block on DDL.
+  db.exec(hasPopulatedMessagesTable(db) ? SCHEMA_WITHOUT_DEFERRED_POPULATED_INDEXES : SCHEMA);
   migrateCoreSchemaColumns(db);
 }
 

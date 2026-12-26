@@ -3,7 +3,8 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -14,7 +15,26 @@ import {
   migrateCoreSchemaColumns,
   migrateCoreSchemaIndexes,
 } from '../packages/core/src/schema-migrations.ts';
+import { configureConnection } from '../packages/core/src/tx.ts';
+import { runIdleMaintenanceSlice } from '../packages/core/src/index-maintenance.ts';
+import { runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
+
+function runNodeEval(moduleCode, { home }) {
+  return spawnSync(
+    process.execPath,
+    ['--no-warnings', '--experimental-strip-types', '--input-type=module', '-e', moduleCode],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        OBELISK_HOME: join(home, '.obelisk'),
+      },
+    },
+  );
+}
 
 const SCHEMA_SQL = readFileSync(
   new URL('../packages/core/src/schema.sql', import.meta.url),
@@ -353,3 +373,174 @@ test('migrateCoreSchemaIndexes upgrades a legacy 0.x DB one index per transactio
 
   db.close();
 });
+
+test('configureConnection sets auto_vacuum=INCREMENTAL before WAL on new DBs and applies adaptive bounded cache_size with temp_store=DEFAULT', () => {
+  const dir = makeTempDir('obelisk-1-0-autovac-');
+  const dbPath = join(dir, 'fresh.sqlite');
+  const db = new DatabaseSync(dbPath);
+  configureConnection(db, { busyTimeoutMs: 250, totalMemBytes: 2 * 1024 * 1024 * 1024 });
+  db.exec(SCHEMA_SQL);
+
+  assert.equal(db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum, 2);
+  assert.equal(String(db.prepare('PRAGMA journal_mode').get()?.journal_mode).toLowerCase(), 'wal');
+  assert.equal(db.prepare('PRAGMA cache_size').get()?.cache_size, -16384);
+  assert.equal(db.prepare('PRAGMA temp_store').get()?.temp_store, 0);
+
+  const dbLargeMem = new DatabaseSync(join(dir, 'fresh-large.sqlite'));
+  configureConnection(dbLargeMem, { busyTimeoutMs: 250, totalMemBytes: 16 * 1024 * 1024 * 1024 });
+  assert.equal(dbLargeMem.prepare('PRAGMA cache_size').get()?.cache_size, -32768);
+  dbLargeMem.close();
+  db.close();
+});
+
+test('runIdleMaintenanceSlice progressively finishes pending indexes, seeds sqlite_stat1, populates Tier 1 sqlite_stat4 histograms, and incrementally vacuums freelist pages', () => {
+  const dir = makeTempDir('obelisk-1-0-maint-');
+  const dbPath = join(dir, 'maint.sqlite');
+  const db = new DatabaseSync(dbPath);
+  configureConnection(db, { busyTimeoutMs: 250 });
+  db.exec(buildLegacy0xSchemaSql());
+  migrateCoreSchemaColumns(db);
+
+  // Seed skewed projects (600 sessions in -proj-huge, 10 in -proj-tiny)
+  const insSession = db.prepare(
+    'INSERT INTO sessions (id, project, started_at, repo) VALUES (?, ?, ?, ?)',
+  );
+  db.exec('BEGIN');
+  for (let i = 0; i < 600; i++) {
+    insSession.run(`huge-${i}`, '-proj-huge', '2026-12-20T00:00:00.000Z', 'tommy/obelisk');
+  }
+  for (let i = 0; i < 10; i++) {
+    insSession.run(`tiny-${i}`, '-proj-tiny', '2026-12-25T00:00:00.000Z', 'tommy/tiny');
+  }
+  db.exec('COMMIT');
+
+  // Phase 1: slices advance index migrations one step at a time first
+  let guard = 0;
+  while (hasPendingCoreSchemaIndexes(db) && guard++ < 10) {
+    const res = runIdleMaintenanceSlice(db);
+    assert.equal(res.kind, 'index_migration');
+  }
+  assert.equal(hasPendingCoreSchemaIndexes(db), false);
+
+  // Phase 2: cold-start bootstrap seeds sqlite_stat1 and restores analysis_limit = 0
+  const seedRes = runIdleMaintenanceSlice(db);
+  assert.equal(seedRes.kind, 'bootstrap_stats');
+  assert.equal(db.prepare('PRAGMA analysis_limit').get()?.analysis_limit, 0);
+  const stat1Count = Number(db.prepare('SELECT COUNT(*) AS c FROM sqlite_stat1').get()?.c ?? 0);
+  assert.ok(stat1Count > 0, 'expected sqlite_stat1 rows after bootstrap seed');
+
+  // Phase 3: subsequent idle slices populate full sqlite_stat4 for Tier 1 indexes
+  const sliceKinds = [];
+  for (let i = 0; i < 15; i++) {
+    const s = runIdleMaintenanceSlice(db);
+    sliceKinds.push(s.kind);
+    if (!s.hasMore && s.kind === 'noop') break;
+  }
+  assert.ok(sliceKinds.includes('analyze_tier1'), `expected analyze_tier1 in ${sliceKinds.join(',')}`);
+  const stat4Proj = Number(
+    db
+      .prepare("SELECT COUNT(*) AS c FROM sqlite_stat4 WHERE idx = 'idx_sessions_project_start'")
+      .get()?.c ?? 0,
+  );
+  assert.ok(stat4Proj > 0, 'expected sqlite_stat4 skew samples for idx_sessions_project_start');
+  assert.equal(db.prepare('PRAGMA analysis_limit').get()?.analysis_limit, 0);
+
+  // Phase 4: create > 64 freelist pages on an INCREMENTAL auto_vacuum DB and verify incremental_vacuum(500)
+  db.exec('BEGIN');
+  const insBlob = db.prepare(
+    'INSERT INTO tool_results (tool_use_id, session_id, content, is_error) VALUES (?, ?, ?, 0)',
+  );
+  const payload = 'x'.repeat(9000);
+  for (let i = 0; i < 120; i++) {
+    insBlob.run(`bulk-${i}`, 'huge-0', payload);
+  }
+  db.exec('COMMIT');
+  db.exec("DELETE FROM tool_results WHERE tool_use_id LIKE 'bulk-%'");
+  const freeBefore = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0);
+  assert.ok(freeBefore > 64, `expected > 64 freelist pages before vacuum slice, got ${freeBefore}`);
+
+  const vacSlice = runIdleMaintenanceSlice(db);
+  assert.equal(vacSlice.kind, 'incremental_vacuum');
+  const freeAfter = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0);
+  assert.ok(freeAfter < freeBefore, `expected freelist to shrink (${freeBefore} -> ${freeAfter})`);
+
+  db.close();
+});
+
+test('passive CLI refresh converges pending 1.0 indexes past recent_build debounce while ignoreDaemonOwnership and active daemons never run DDL', () => {
+  const home = makeTempDir('obelisk-1-0-cli-mig-');
+  const obeliskDir = join(home, '.obelisk');
+  mkdirSync(obeliskDir, { recursive: true });
+  const dbPath = join(obeliskDir, 'obelisk.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec(buildLegacy0xSchemaSql());
+  migrateCoreSchemaColumns(db);
+  // Mark __last_build__ fresh right now: pending 1.0 index upgrades must bypass recent_build
+  // when no daemon is active, BUT must still respect __app_heartbeat__ / __serve_heartbeat__!
+  db.prepare(
+    "INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__last_build__', ?, 0)",
+  ).run(Date.now());
+  db.prepare(
+    "INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__serve_heartbeat__', ?, 0)",
+  ).run(Date.now());
+  db.close();
+
+  // 1. Active daemon owns writes -> passive CLI query must NOT drop/upgrade indexes
+  const qPath = join(home, 'q.mjs');
+  writeFileSync(qPath, 'return overview().totals.sessions;');
+  const whileDaemon = runCli(['--query', qPath], { home });
+  assert.equal(whileDaemon.status, 0, whileDaemon.stderr || whileDaemon.stdout);
+
+  const check1 = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(
+    hasPendingCoreSchemaIndexes(check1),
+    true,
+    'passive query must not touch indexes while __serve_heartbeat__ is fresh',
+  );
+  check1.close();
+
+  // 2. Clear daemon heartbeat -> passive query bypasses fresh __last_build__ to converge 1.0 indexes
+  const w = new DatabaseSync(dbPath);
+  w.exec("DELETE FROM index_state WHERE jsonl_path = '__serve_heartbeat__'");
+  w.close();
+
+  const withoutDaemon = runCli(['--query', qPath], { home });
+  assert.equal(withoutDaemon.status, 0, withoutDaemon.stderr || withoutDaemon.stdout);
+
+  const check2 = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(
+    hasPendingCoreSchemaIndexes(check2),
+    false,
+    'passive CLI refresh must converge pending 1.0 indexes even when __last_build__ was recent',
+  );
+  const stat1Rows = Number(
+    check2.prepare('SELECT COUNT(*) AS c FROM sqlite_stat1').get()?.c ?? 0,
+  );
+  assert.ok(stat1Rows > 0, 'expected bootstrap sqlite_stat1 after passive convergence');
+  check2.close();
+
+  // 3. Direct ignoreDaemonOwnership: true carve-out must NEVER run index DDL or maintenance
+  const db3 = new DatabaseSync(dbPath);
+  db3.exec('DROP INDEX IF EXISTS idx_messages_cwd');
+  assert.equal(hasPendingCoreSchemaIndexes(db3), true);
+  db3.close();
+
+  // Run buildIndex directly against a custom isolated OBELISK_HOME? buildIndex uses DB_PATH
+  // loaded at module init, so verify via subprocess with OBELISK_HOME!
+  const probeScript = `
+    import { buildIndex } from ${JSON.stringify(new URL('../packages/core/src/indexer.ts', import.meta.url).href)};
+    buildIndex({ ignoreDaemonOwnership: true, allowMarkerReplay: false, changedPaths: [${JSON.stringify(join(home, 'nonexistent.jsonl'))}] });
+  `;
+  const sub = runNodeEval(probeScript, { home });
+  assert.equal(sub.status, 0, sub.stderr || sub.stdout);
+
+  const check3 = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(
+    hasPendingCoreSchemaIndexes(check3),
+    true,
+    'ignoreDaemonOwnership: true carve-out must skip DDL index migration and maintenance',
+  );
+  check3.close();
+});
+

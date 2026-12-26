@@ -199,7 +199,17 @@ function migrateDb(db: Database.Database) {
   if (typeof db.exec !== 'function' || typeof db.prepare !== 'function') return;
   migrateCoreSchemaColumns(db);
   const schemaPath = resolveSchemaPath();
-  if (schemaPath) db.exec(fs.readFileSync(schemaPath, 'utf8'));
+  if (schemaPath) {
+    const rawSchema = fs.readFileSync(schemaPath, 'utf8');
+    const populatedMessages = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get(),
+    ) && Boolean(db.prepare('SELECT 1 FROM messages LIMIT 1').get());
+    db.exec(
+      populatedMessages
+        ? rawSchema.replace(/CREATE INDEX IF NOT EXISTS idx_messages_cwd[\s\S]*?;\s*/g, '')
+        : rawSchema,
+    );
+  }
   migrateCoreSchemaColumns(db);
 }
 

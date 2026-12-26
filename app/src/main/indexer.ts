@@ -51,7 +51,12 @@ import {
   type StoredProviderState,
 } from '../../../packages/core/src/provider-indexing.ts';
 import { runWriteTransaction, configureConnection, betterSqliteTransactionAdapter } from '../../../packages/core/src/tx.ts';
-import { migrateCoreSchemaColumns } from '../../../packages/core/src/schema-migrations.ts';
+import { runIdleMaintenanceSlice, refreshAllPlannerStats } from '../../../packages/core/src/index-maintenance.ts';
+import {
+  hasPendingCoreSchemaIndexes,
+  migrateCoreSchemaColumns,
+  migrateCoreSchemaIndexes,
+} from '../../../packages/core/src/schema-migrations.ts';
 import { acquireWriterLease, writerLockPathFor } from '../../../packages/core/src/writer-lease.ts';
 import { runRetryableWriteTransaction, isBeginBusyFailure, hasUnusableTransaction } from '../../../packages/core/src/write-coordinator.ts';
 import { resolveObeliskPaths } from '../../../packages/core/src/paths.ts';
@@ -76,7 +81,18 @@ function resolveSchemaPath() {
 }
 
 function installSchema(db: Database.Database, schemaPath = resolveSchemaPath()) {
-  db.exec(fs.readFileSync(schemaPath, 'utf8'));
+  const rawSchema = fs.readFileSync(schemaPath, 'utf8');
+  const populatedMessages =
+    typeof db.prepare === 'function'
+    && Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get(),
+    )
+    && Boolean(db.prepare('SELECT 1 FROM messages LIMIT 1').get());
+  db.exec(
+    populatedMessages
+      ? rawSchema.replace(/CREATE INDEX IF NOT EXISTS idx_messages_cwd[\s\S]*?;\s*/g, '')
+      : rawSchema,
+  );
   migrateCoreSchemaColumns(db);
 }
 
@@ -619,6 +635,8 @@ function buildIndex({
           try { snapshot?.close(); }
           finally { previousDb?.close(); }
         }
+        migrateCoreSchemaIndexes(db);
+        refreshAllPlannerStats(db);
         for (const sessionId of finalizeAffectedSessionIds) affectedSessionIds.add(sessionId);
         return {
           files,
@@ -683,6 +701,14 @@ function buildIndex({
           });
         }
         throw error;
+      }
+      try {
+        migrateCoreSchemaIndexes(db, { maxSteps: 1 });
+        if (!hasPendingCoreSchemaIndexes(db)) {
+          runIdleMaintenanceSlice(db);
+        }
+      } catch (error) {
+        if (!isBeginBusyFailure(error)) throw error;
       }
       for (const sessionId of finalizeAffectedSessionIds) affectedSessionIds.add(sessionId);
       return {
