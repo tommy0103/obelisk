@@ -349,6 +349,27 @@ async function prepareTurnForWire(params: {
   };
 }
 
+/** Slice prepared turns along turn boundaries; a single oversized turn gets its own chunk. */
+function sliceTurnChunks(
+  items: readonly PreparedTurnWireItem[],
+  targetBytes: number,
+): PreparedTurnWireItem[][] {
+  const chunks: PreparedTurnWireItem[][] = [];
+  let current: PreparedTurnWireItem[] = [];
+  let currentBytes = 0;
+  for (const item of items) {
+    if (current.length > 0 && currentBytes + item.wireJsonBytes > targetBytes) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += item.wireJsonBytes;
+  }
+  if (current.length > 0 || chunks.length === 0) chunks.push(current);
+  return chunks;
+}
+
 export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<RemoteSyncStats> {
   const paths = resolveObeliskPaths();
   const dataDir = options.dataDir ?? paths.dataDir;
@@ -433,9 +454,12 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const deleteSyncedSessionStmt = syncDb.prepare('DELETE FROM synced_sessions WHERE session_id = ?');
-    const listProviderSessionsStmt = syncDb.prepare(
-      'SELECT session_id, jsonl_path, unit_key FROM synced_sessions WHERE provider = ?',
-    );
+    // A first backfill writes progress to synced_sessions before any cursor exists.
+    // Adapters need the cursor to prove who owns the source, so list only sessions that have one.
+    const listProviderSessionsStmt = syncDb.prepare(`
+      SELECT session_id, jsonl_path, unit_key FROM synced_sessions
+      WHERE provider = ?1 AND session_id IN (SELECT session_id FROM sync_cursors WHERE provider = ?1)
+    `);
 
     const readStoredCursor = (key: string): Cursor => {
       const row = readCursorStmt.get(key);
@@ -810,36 +834,19 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         ...(hit.session.started_by ? { started_by: hit.session.started_by } : {}),
       };
 
-      // Slice `preparedDelta` along turn boundaries into progressive chunks (`<= bulkChunkTargetBytes` in Bulk Lane).
-      const chunks: PreparedTurnWireItem[][] = [];
-      let currentChunk: PreparedTurnWireItem[] = [];
-      let currentChunkBytes = 0;
       const effectiveChunkTarget =
         estimatedDeltaBytes < fastLaneMaxBytes ? fastLaneMaxBytes : bulkChunkTargetBytes;
-
-      for (const item of preparedDelta) {
-        if (
-          currentChunk.length > 0
-          && currentChunkBytes + item.wireJsonBytes > effectiveChunkTarget
-        ) {
-          chunks.push(currentChunk);
-          currentChunk = [];
-          currentChunkBytes = 0;
-        }
-        currentChunk.push(item);
-        currentChunkBytes += item.wireJsonBytes;
-      }
-      if (currentChunk.length > 0 || preparedDelta.length === 0) {
-        chunks.push(currentChunk);
-      }
+      let chunks = sliceTurnChunks(preparedDelta, effectiveChunkTarget);
 
       let activeHead: string | null = full ? null : prevHeadId;
       let activePrefixLen = full ? 0 : replaceFrom;
       let selfHealed = false;
       let sessionFailed = false;
+      let sendEnvelope = full;
 
-      for (const chunk of chunks) {
-        const patch: SyncSessionPatch = full && activePrefixLen === 0
+      for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+        const chunk = chunks[chunkIdx]!;
+        const patch: SyncSessionPatch = sendEnvelope
           ? {
               ...baseMeta,
               mode: 'envelope',
@@ -873,6 +880,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
           turnsReused += single.turns_reused;
           activePrefixLen += chunk.length;
           activeHead = single.head_id;
+          sendEnvelope = false;
 
           // Checkpoint progressive prefix immediately so interrupted Bulk Lane backfills resume cleanly!
           const prefixTurnIds = nextTurnIds.slice(0, activePrefixLen);
@@ -890,20 +898,26 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
           continue;
         }
 
-        // Self-healing on `previous_head_not_found` or `missing_turn_refs` via `mode: "envelope"`!
+        // Self-healing on `previous_head_not_found` or `missing_turn_refs`: restart with an envelope.
+        // It truncates the stored session to its own turns, so turns known to the server can only
+        // be sent as refs inside that first chunk; later chunks carry full turns.
         if (
           (single.code === 'previous_head_not_found' || single.code === 'missing_turn_refs')
           && !selfHealed
         ) {
           selfHealed = true;
           const serverKnown = new Set(single.known_turn_ids ?? []);
-          const healTurns: SyncTurnInput[] = [];
-          for (const fullTurn of turns) {
-            if (serverKnown.has(fullTurn.id)) {
-              healTurns.push({ ref: fullTurn.id });
+          const healTurns: PreparedTurnWireItem[] = [];
+          let healBytes = 0;
+          for (const turn of turns) {
+            const wireInput = { ref: turn.id };
+            const refBytes = Buffer.byteLength(JSON.stringify(wireInput), 'utf8');
+            let item: PreparedTurnWireItem;
+            if (serverKnown.has(turn.id) && healBytes + refBytes <= bulkChunkTargetBytes) {
+              item = { turnId: turn.id, wireInput, wireJsonBytes: refBytes, casUploaded: false };
             } else {
-              const prep = await prepareTurnForWire({
-                turn: fullTurn,
+              item = await prepareTurnForWire({
+                turn,
                 codec,
                 target: options.target,
                 dataDir,
@@ -911,46 +925,16 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
                 compressedSpillBytes: casCompSpill,
                 ...(options.signal ? { signal: options.signal } : {}),
               });
-              if (prep.casUploaded) casBlobsUploaded++;
-              healTurns.push(prep.wireInput);
+              if (item.casUploaded) casBlobsUploaded++;
             }
+            healBytes += item.wireJsonBytes;
+            healTurns.push(item);
           }
-
-          const healRes = await remotePushSync({
-            target: options.target,
-            dataDir,
-            request: {
-              patches: [
-                {
-                  ...baseMeta,
-                  mode: 'envelope',
-                  turns: healTurns,
-                },
-              ],
-            },
-            preferredCodec: codec,
-            ...(options.signal ? { signal: options.signal } : {}),
-          });
-          chunksPushed++;
-          const healed = healRes.results[0];
-          if (healed?.ok) {
-            turnsWritten += healed.turns_written;
-            turnsReused += healed.turns_reused;
-            activeHead = healed.head_id;
-            activePrefixLen = nextTurnIds.length;
-            upsertSyncedSessionStmt.run(
-              work.sessionId,
-              work.provider.name,
-              primaryUnitKey,
-              sourceRef,
-              activeHead,
-              JSON.stringify(nextTurnIds),
-              null,
-              null,
-              Date.now(),
-            );
-            break;
-          }
+          chunks = sliceTurnChunks(healTurns, bulkChunkTargetBytes);
+          chunkIdx = -1;
+          activePrefixLen = 0;
+          sendEnvelope = true;
+          continue;
         }
 
         sessionFailed = true;
