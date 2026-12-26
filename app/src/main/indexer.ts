@@ -54,8 +54,10 @@ import { runWriteTransaction, configureConnection, betterSqliteTransactionAdapte
 import { runIdleMaintenanceSlice, refreshAllPlannerStats } from '../../../packages/core/src/index-maintenance.ts';
 import {
   hasPendingCoreSchemaIndexes,
+  hasPopulatedCoreTables,
   migrateCoreSchemaColumns,
   migrateCoreSchemaIndexes,
+  stripDeferredPopulatedIndexes,
 } from '../../../packages/core/src/schema-migrations.ts';
 import { acquireWriterLease, writerLockPathFor } from '../../../packages/core/src/writer-lease.ts';
 import { runRetryableWriteTransaction, isBeginBusyFailure, hasUnusableTransaction } from '../../../packages/core/src/write-coordinator.ts';
@@ -81,18 +83,9 @@ function resolveSchemaPath() {
 }
 
 function installSchema(db: Database.Database, schemaPath = resolveSchemaPath()) {
+  migrateCoreSchemaColumns(db);
   const rawSchema = fs.readFileSync(schemaPath, 'utf8');
-  const populatedMessages =
-    typeof db.prepare === 'function'
-    && Boolean(
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get(),
-    )
-    && Boolean(db.prepare('SELECT 1 FROM messages LIMIT 1').get());
-  db.exec(
-    populatedMessages
-      ? rawSchema.replace(/CREATE INDEX IF NOT EXISTS idx_messages_cwd[\s\S]*?;\s*/g, '')
-      : rawSchema,
-  );
+  db.exec(hasPopulatedCoreTables(db) ? stripDeferredPopulatedIndexes(rawSchema) : rawSchema);
   migrateCoreSchemaColumns(db);
 }
 
@@ -288,6 +281,7 @@ interface BuildIndexResult {
   inventoryIssues: ProviderInventoryIssue[];
   /** Most recently written transcripts (ADR-0009 hot-set seeding). */
   watchHints?: string[];
+  hasMoreMaintenance?: boolean;
   reason?: string;
 }
 
@@ -702,13 +696,18 @@ function buildIndex({
         }
         throw error;
       }
+      let hasMoreMaintenance = false;
       try {
         migrateCoreSchemaIndexes(db, { maxSteps: 1 });
-        if (!hasPendingCoreSchemaIndexes(db)) {
-          runIdleMaintenanceSlice(db);
+        if (hasPendingCoreSchemaIndexes(db)) {
+          hasMoreMaintenance = true;
+        } else {
+          const slice = runIdleMaintenanceSlice(db);
+          hasMoreMaintenance = slice.hasMore;
         }
       } catch (error) {
         if (!isBeginBusyFailure(error)) throw error;
+        hasMoreMaintenance = true;
       }
       for (const sessionId of finalizeAffectedSessionIds) affectedSessionIds.add(sessionId);
       return {
@@ -722,6 +721,7 @@ function buildIndex({
         complete: providerResult.complete,
         incompleteProviders,
         inventoryIssues,
+        hasMoreMaintenance,
         watchHints: readRecentTranscriptHints(db, undefined, registry),
       };
     } finally {
@@ -740,7 +740,45 @@ function buildIndex({
   }
 }
 
+function runMaintenanceSlice({
+  dbPath = DEFAULT_DB_PATH,
+  schemaPath = resolveSchemaPath(),
+  DatabaseImpl = Database,
+}: {
+  dbPath?: string;
+  schemaPath?: string;
+  DatabaseImpl?: DatabaseConstructor;
+} = {}): { readonly kind: string; readonly hasMore: boolean } {
+  const lease = acquireWriterLease({
+    lockPath: writerLockPathFor(dbPath),
+    openDb: lockPath => new DatabaseImpl(lockPath),
+    waitMs: 100,
+    retryDelayMs: 20,
+  });
+  if (!lease) {
+    return { kind: 'writer_busy', hasMore: true };
+  }
+  let db: Database.Database | null = null;
+  try {
+    db = openIndexDb({ dbPath, schemaPath, DatabaseImpl });
+    const slice = runIdleMaintenanceSlice(db);
+    return { kind: slice.kind, hasMore: slice.hasMore };
+  } catch (error) {
+    if (isBeginBusyFailure(error)) {
+      return { kind: 'database_busy', hasMore: true };
+    }
+    throw error;
+  } finally {
+    if (db) {
+      checkpointDb(db);
+      db.close();
+    }
+    lease.release();
+  }
+}
+
 export {
   buildIndex,
+  runMaintenanceSlice,
   writeHeartbeat,
 };

@@ -22,7 +22,11 @@ import { createUpdateLifecycle } from './update-lifecycle.ts';
 import { createUpdateService } from './update-service.ts';
 import { acquireWriterLease, writerLockPathFor } from '../../../packages/core/src/writer-lease.ts';
 import { configureReadConnection } from '../../../packages/core/src/tx.ts';
-import { migrateCoreSchemaColumns } from '../../../packages/core/src/schema-migrations.ts';
+import {
+  hasPopulatedCoreTables,
+  migrateCoreSchemaColumns,
+  stripDeferredPopulatedIndexes,
+} from '../../../packages/core/src/schema-migrations.ts';
 import { createBuiltinProviderRegistry } from '../../../packages/core/src/providers/builtins.ts';
 import { defaultCodexHome } from '../../../packages/core/src/providers/codex.ts';
 import {
@@ -202,14 +206,7 @@ function migrateDb(db: Database.Database) {
   const schemaPath = resolveSchemaPath();
   if (schemaPath) {
     const rawSchema = fs.readFileSync(schemaPath, 'utf8');
-    const populatedMessages = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get(),
-    ) && Boolean(db.prepare('SELECT 1 FROM messages LIMIT 1').get());
-    db.exec(
-      populatedMessages
-        ? rawSchema.replace(/CREATE INDEX IF NOT EXISTS idx_messages_cwd[\s\S]*?;\s*/g, '')
-        : rawSchema,
-    );
+    db.exec(hasPopulatedCoreTables(db) ? stripDeferredPopulatedIndexes(rawSchema) : rawSchema);
   }
   migrateCoreSchemaColumns(db);
 }
@@ -302,6 +299,48 @@ function notifyIndexUpdated(result: {
   }
 }
 
+let appIdleMaintTimer: NodeJS.Timeout | null = null;
+let appIdleMaintInFlight = false;
+
+function clearAppIdleMaintTimer() {
+  if (appIdleMaintTimer !== null) {
+    clearTimeout(appIdleMaintTimer);
+    appIdleMaintTimer = null;
+  }
+}
+
+function scheduleAppIdleMaintenance(dbPath: string, delayMs = 150) {
+  if (
+    updateLifecycle.isBlocked()
+    || !indexerService
+    || !indexerWorker
+    || typeof indexerWorker.runMaintenanceSlice !== 'function'
+    || appIdleMaintInFlight
+    || appIdleMaintTimer !== null
+  ) {
+    return;
+  }
+  appIdleMaintTimer = setTimeout(() => {
+    appIdleMaintTimer = null;
+    if (updateLifecycle.isBlocked() || !indexerService || !indexerWorker || appIdleMaintInFlight) {
+      return;
+    }
+    appIdleMaintInFlight = true;
+    void indexerWorker
+      .runMaintenanceSlice({ dbPath })
+      .then((res) => {
+        appIdleMaintInFlight = false;
+        if (res?.hasMore && indexerService && !updateLifecycle.isBlocked()) {
+          scheduleAppIdleMaintenance(dbPath, 150);
+        }
+      })
+      .catch(() => {
+        appIdleMaintInFlight = false;
+      });
+  }, delayMs);
+  appIdleMaintTimer.unref?.();
+}
+
 function startIndexerService({ buildOnStart = false } = {}) {
   if (updateLifecycle.isBlocked()) return null;
   if (indexerService) return indexerService;
@@ -311,6 +350,7 @@ function startIndexerService({ buildOnStart = false } = {}) {
   const service = createWatchRunner({
     watchTargets: paths.providerRegistry.watchTargets(paths.providerRoots),
     runBatch: async ({ reason, changedPaths, retrySessionIds }) => {
+      clearAppIdleMaintTimer();
       if (!indexerWorker) throw new Error('Obelisk indexer worker is not running');
       const result = await indexerWorker.buildIndex({
         reason,
@@ -336,6 +376,9 @@ function startIndexerService({ buildOnStart = false } = {}) {
       } else {
         openDb(paths.dbPath);
         notifyIndexUpdated(result);
+        if ((result as { hasMoreMaintenance?: boolean } | null)?.hasMoreMaintenance) {
+          scheduleAppIdleMaintenance(paths.dbPath, 150);
+        }
       }
       return result;
     },
@@ -376,6 +419,7 @@ async function stopBackgroundResources(options: { stopWorker?: boolean } = {}) {
   try { await resourcesStop; } finally { resourcesStop = null; }
 }
 async function stopBackgroundResourcesNow({ stopWorker = false } = {}) {
+  clearAppIdleMaintTimer();
   // Close the ~/.obelisk watcher before the first await. close() flips its
   // `closed` flag synchronously and every parcel event callback guards on it,
   // so once this function yields, no teardown-time FSEvents delivery can

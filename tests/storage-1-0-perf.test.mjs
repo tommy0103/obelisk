@@ -4,11 +4,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { compactDatabase } from '../packages/core/src/compact.ts';
+import { installSchema as installCoreSchema } from '../packages/core/src/db.ts';
 import { createQueryPool } from '../packages/core/src/query-pool.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { createResidentReadDbPool } from '../packages/core/src/query-worker.ts';
@@ -19,7 +20,9 @@ import {
   migrateCoreSchemaIndexes,
 } from '../packages/core/src/schema-migrations.ts';
 import { configureConnection, configureReadConnection } from '../packages/core/src/tx.ts';
+import { isBeginBusyFailure } from '../packages/core/src/write-coordinator.ts';
 import { runIdleMaintenanceSlice } from '../packages/core/src/index-maintenance.ts';
+import { buildIndex as buildAppIndex, runMaintenanceSlice as runAppMaintenanceSlice } from '../app/src/main/indexer.ts';
 import { runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -52,6 +55,10 @@ function buildLegacy0xSchemaSql() {
     .replace(
       /CREATE INDEX IF NOT EXISTS idx_messages_ts[\s\S]*?;/,
       'CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);\nCREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(session_id, timestamp);',
+    )
+    .replace(
+      /CREATE INDEX IF NOT EXISTS idx_messages_main_timeline[\s\S]*?;/,
+      "CREATE INDEX IF NOT EXISTS idx_messages_main_timeline\n  ON messages(session_id, timestamp, uuid)\n  WHERE agent_id IS NULL AND COALESCE(visibility, 'visible') = 'visible';",
     )
     .replace(
       /CREATE INDEX IF NOT EXISTS idx_messages_time[\s\S]*?;/,
@@ -345,6 +352,7 @@ test('migrateCoreSchemaIndexes upgrades a legacy 0.x DB one index per transactio
     'index:idx_sessions_project_start',
     'index:idx_messages_time',
     'index:idx_messages_ts',
+    'index:idx_messages_main_timeline',
     'index:idx_messages_cwd',
     'index:idx_tr_failure_session',
   ]);
@@ -830,6 +838,229 @@ test('compactDatabase and CLI "obelisk compact" upgrade legacy auto_vacuum=NONE 
   assert.match(helpCli.stdout, /obelisk compact/);
   assert.match(helpCli.stdout, /--incremental/);
 });
+
+test('branch review regressions: main_timeline covering upgrade, Desktop idle continuation, resident stat4 schema_version reload, 2x WAL compact preflight, isBeginBusyFailure diagnostics, win32 stat failure cleanup, pre-repo installSchema safety, and Tier 2 idx_messages_cwd', () => {
+  const dir = makeTempDir('obelisk-1-0-review-fixes-');
+
+  // Finding #5: contended BEGIN IMMEDIATE in migrateCoreSchemaIndexes / runIdleMaintenanceSlice
+  // attaches WriteTxDiagnostics (`phase: 'begin'`) so `isBeginBusyFailure(err)` is true.
+  const busyPath = join(dir, 'busy.sqlite');
+  const busySetup = new DatabaseSync(busyPath);
+  configureConnection(busySetup, { busyTimeoutMs: 50 });
+  busySetup.exec(buildLegacy0xSchemaSql());
+  migrateCoreSchemaColumns(busySetup);
+  const holder = new DatabaseSync(busyPath);
+  holder.exec('PRAGMA busy_timeout = 50; BEGIN IMMEDIATE;');
+  let caughtBusy = null;
+  try {
+    migrateCoreSchemaIndexes(busySetup, { maxSteps: 1 });
+  } catch (err) {
+    caughtBusy = err;
+  } finally {
+    holder.exec('ROLLBACK');
+    holder.close();
+    busySetup.close();
+  }
+  assert.ok(caughtBusy, 'expected SQLITE_BUSY while another connection holds BEGIN IMMEDIATE');
+  assert.equal(
+    isBeginBusyFailure(caughtBusy),
+    true,
+    'expected migrateCoreSchemaIndexes busy error to satisfy isBeginBusyFailure()',
+  );
+
+  // Finding #3 + Minor #1 + Declined #1:
+  // - Tier 1 ANALYZE bumps schema_version so an ALREADY-OPEN resident read-only DatabaseSync
+  //   automatically reloads new sqlite_stat4 rows;
+  // - Dropping/recreating an index invalidates its stat watermark so the next slice re-analyzes it;
+  // - idx_messages_cwd is Tier 2 (bounded analysis_limit), not Tier 1 full-scan.
+  const statPath = join(dir, 'stat-reload.sqlite');
+  const statWriter = new DatabaseSync(statPath);
+  configureConnection(statWriter, { busyTimeoutMs: 250 });
+  statWriter.exec(SCHEMA_SQL);
+  statWriter.exec('BEGIN');
+  const insSess = statWriter.prepare(
+    'INSERT INTO sessions (id, project, started_at) VALUES (?, ?, ?)',
+  );
+  for (let i = 0; i < 520; i++) {
+    insSess.run(`big-${i}`, '-proj-skewed', '2026-12-20T00:00:00.000Z');
+  }
+  insSess.run('one-small', '-proj-rare', '2026-12-25T00:00:00.000Z');
+  statWriter.exec('COMMIT');
+
+  // Seed bootstrap_stats ONLY (sqlite_stat4 still has 0 rows)
+  const boot = runIdleMaintenanceSlice(statWriter);
+  assert.equal(boot.kind, 'bootstrap_stats');
+
+  // Open resident read pool BEFORE Tier 1 sqlite_stat4 exists
+  const resPool = createResidentReadDbPool({ platform: 'darwin' });
+  let schemaVerBefore = 0;
+  resPool.withReadDb(statPath, (rdb) => {
+    schemaVerBefore = Number(rdb.prepare('PRAGMA schema_version').get()?.schema_version ?? 0);
+    // Warm SQLite's internal schema/stat cache on this connection
+    rdb.prepare("SELECT id FROM sessions WHERE project = '-proj-rare'").all();
+  });
+
+  // Run Tier 1 slices on writer
+  const tier1Targets = [];
+  for (let i = 0; i < 12; i++) {
+    const sl = runIdleMaintenanceSlice(statWriter);
+    if (sl.kind === 'analyze_tier1' && sl.target) tier1Targets.push(sl.target);
+    if (!sl.hasMore && sl.kind === 'noop') break;
+  }
+  assert.equal(
+    tier1Targets.includes('idx_messages_cwd'),
+    false,
+    'idx_messages_cwd scales O(messages) and must belong to Tier 2, not Tier 1',
+  );
+
+  let schemaVerAfter = 0;
+  resPool.withReadDb(statPath, (rdb) => {
+    schemaVerAfter = Number(rdb.prepare('PRAGMA schema_version').get()?.schema_version ?? 0);
+  });
+  assert.ok(
+    schemaVerAfter > schemaVerBefore,
+    `expected Tier 1 ANALYZE to bump schema_version (${schemaVerBefore} -> ${schemaVerAfter}) so resident readers reload sqlite_stat4`,
+  );
+  resPool.close();
+
+  // Minor #1: if an index is dropped and recreated, its stat1 entry disappears and the next
+  // idle slice must re-analyze it without waiting for +5% row growth
+  statWriter.exec('DROP INDEX idx_sessions_project_start');
+  migrateCoreSchemaIndexes(statWriter);
+  const healSlice = runIdleMaintenanceSlice(statWriter);
+  assert.equal(healSlice.kind, 'analyze_tier1');
+  assert.equal(healSlice.target, 'idx_sessions_project_start');
+  statWriter.close();
+
+  // Finding #4: full `obelisk compact` on same-volume DB + temp dir requires >= 2x DB size + headroom
+  const vacPath = join(dir, 'vac2x.sqlite');
+  const vacDb = new DatabaseSync(vacPath);
+  configureConnection(vacDb, { busyTimeoutMs: 250 });
+  vacDb.exec(SCHEMA_SQL);
+  vacDb.exec('BEGIN');
+  const insTr = vacDb.prepare(
+    'INSERT INTO tool_results (tool_use_id, session_id, content, is_error) VALUES (?, ?, ?, 0)',
+  );
+  const chunk = 'Z'.repeat(9000);
+  for (let i = 0; i < 400; i++) insTr.run(`v-${i}`, 's', chunk);
+  vacDb.exec('COMMIT');
+  vacDb.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  vacDb.close();
+  const vacSizeBytes = readFileSync(vacPath).byteLength;
+  assert.ok(vacSizeBytes > 2_000_000);
+  // 1.5x + 256 MiB would have falsely passed 1x preflight, but must fail 2x same-volume WAL VACUUM preflight!
+  const onePointFiveXPlusHeadroom = Math.floor(vacSizeBytes * 1.5) + 256 * 1024 * 1024;
+  assert.throws(
+    () =>
+      compactDatabase({
+        dbPath: vacPath,
+        availableDiskBytesOverride: onePointFiveXPlusHeadroom,
+        sameTempFilesystemOverride: true,
+      }),
+    /Insufficient free disk space/i,
+  );
+
+  // Finding #6: win32 resident pool closes cached handle if exactStatSync throws ENOENT during burst window
+  const winPath = join(dir, 'win-enoent.sqlite');
+  const winSetup = new DatabaseSync(winPath);
+  winSetup.exec(SCHEMA_SQL);
+  winSetup.close();
+  const winPool = createResidentReadDbPool({ platform: 'win32', winIdleCloseMs: 5000 });
+  winPool.withReadDb(winPath, (rdb) => {
+    rdb.prepare('SELECT COUNT(*) FROM sessions').get();
+  });
+  assert.equal(winPool.hasOpenHandle(), true);
+  unlinkSync(winPath);
+  assert.throws(() => winPool.withReadDb(winPath, () => {}), /ENOENT/);
+  assert.equal(
+    winPool.hasOpenHandle(),
+    false,
+    'expected win32 pool to close cached handle when stat fails on missing DB path',
+  );
+
+  // Finding #7: installCoreSchema on a populated legacy DB missing `sessions.repo` adds columns
+  // BEFORE running schema DDL (no `no such column: repo`) and defers all 1.0 covering index rebuilds
+  const oldColPath = join(dir, 'pre-repo.sqlite');
+  const oldColDb = new DatabaseSync(oldColPath);
+  oldColDb.exec(`
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, project TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, git_branch TEXT, version TEXT, message_count INTEGER DEFAULT 0, jsonl_path TEXT);
+    CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, type TEXT, parent_uuid TEXT, timestamp TEXT, role TEXT, text TEXT, is_sidechain INTEGER DEFAULT 0, agent_id TEXT, input_tokens INTEGER, output_tokens INTEGER, cwd TEXT, skill TEXT, turn_duration_ms INTEGER);
+    CREATE TABLE tool_calls (id TEXT PRIMARY KEY, message_uuid TEXT, session_id TEXT, name TEXT, input_json TEXT, file_path TEXT);
+    CREATE TABLE tool_results (tool_use_id TEXT PRIMARY KEY, message_uuid TEXT, session_id TEXT, content TEXT, file_path TEXT, is_error INTEGER DEFAULT 0);
+    INSERT INTO sessions (id, project, started_at) VALUES ('s-pre', '-p', '2026-01-01T00:00:00Z');
+    INSERT INTO messages (uuid, session_id, timestamp, role, text, cwd) VALUES ('m-pre', 's-pre', '2026-01-01T00:00:00Z', 'user', 'hi', '/tmp/p');
+  `);
+  installCoreSchema(oldColDb);
+  assert.equal(coreSchemaNeedsMigration(oldColDb), false);
+  // Populated table covering indexes must remain deferred for migrateCoreSchemaIndexes!
+  assert.equal(hasPendingCoreSchemaIndexes(oldColDb), true);
+  oldColDb.close();
+
+  // Finding #2: Desktop app/src/main/indexer.ts exposes `hasMoreMaintenance` and `runMaintenanceSlice`
+  // so idle Desktop sessions converge all covering indexes and Tier 1 stats without waiting 25-55 min!
+  const appDir = join(dir, 'app-home');
+  mkdirSync(join(appDir, '.claude', 'projects'), { recursive: true });
+  const appDbPath = join(appDir, 'obelisk.sqlite');
+  const appSeed = new DatabaseSync(appDbPath);
+  appSeed.exec('PRAGMA journal_mode = WAL;');
+  appSeed.exec(buildLegacy0xSchemaSql());
+  migrateCoreSchemaColumns(appSeed);
+  appSeed.prepare('INSERT INTO sessions (id, project, started_at) VALUES (?, ?, ?)').run(
+    's-app',
+    '-app-proj',
+    '2026-12-25T00:00:00.000Z',
+  );
+  appSeed.close();
+
+  // Inject node:sqlite compatibility wrapper matching better-sqlite3 constructor shape for indexer.ts
+  class NodeSqliteAsBetter {
+    constructor(p, opts) {
+      this._db = opts?.readonly ? new DatabaseSync(p, { readOnly: true }) : new DatabaseSync(p);
+    }
+    get inTransaction() {
+      return this._db.isTransaction;
+    }
+    exec(sql) {
+      return this._db.exec(sql);
+    }
+    prepare(sql) {
+      return this._db.prepare(sql);
+    }
+    pragma(s) {
+      return this._db.exec(`PRAGMA ${s}`);
+    }
+    close() {
+      return this._db.close();
+    }
+  }
+
+  const appBuildRes = buildAppIndex({
+    dbPath: appDbPath,
+    claudeDir: join(appDir, '.claude'),
+    projectsDir: join(appDir, '.claude', 'projects'),
+    providerSettings: { retiredProviders: ['codex', 'copilot', 'kimi', 'kiro', 'opencode', 'pi', 'omp', 'deepseek', 'dsbot', 'hermes', 'devin', 'zcode', 'minimax', 'antigravity', 'antigravity-cli', 'codexhost-antigravity'] },
+    DatabaseImpl: NodeSqliteAsBetter,
+  });
+  assert.equal(
+    appBuildRes.hasMoreMaintenance,
+    true,
+    'expected Desktop buildIndex to report hasMoreMaintenance: true when index steps remain',
+  );
+
+  let slices = 0;
+  while (slices++ < 25) {
+    const sl = runAppMaintenanceSlice({ dbPath: appDbPath, DatabaseImpl: NodeSqliteAsBetter });
+    if (!sl.hasMore) break;
+  }
+  const appCheck = new DatabaseSync(appDbPath, { readOnly: true });
+  assert.equal(hasPendingCoreSchemaIndexes(appCheck), false);
+  assert.ok(
+    Number(appCheck.prepare('SELECT COUNT(*) AS c FROM sqlite_stat1').get()?.c ?? 0) > 0,
+    'expected Desktop idle maintenance slices to converge indexes and stats',
+  );
+  appCheck.close();
+});
+
 
 
 

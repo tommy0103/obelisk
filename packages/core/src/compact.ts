@@ -6,6 +6,7 @@
 // usage or multi-minute startup stalls) and never exposes a remote HTTP trigger.
 
 import { existsSync, statfsSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -23,6 +24,8 @@ interface CompactDatabaseOptions {
   readonly dbPath?: string;
   readonly incremental?: boolean;
   readonly availableDiskBytesOverride?: number;
+  readonly availableTempDiskBytesOverride?: number;
+  readonly sameTempFilesystemOverride?: boolean;
   readonly onNotice?: (message: string) => void;
 }
 
@@ -65,6 +68,27 @@ function readAvailableDiskBytes(dirPath: string): number | null {
 
 function formatMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function resolveSqliteTempDir(fallbackDir: string): string {
+  for (const key of ['SQLITE_TMPDIR', 'TMPDIR', 'TMP', 'TEMP'] as const) {
+    const raw = process.env[key];
+    if (typeof raw === 'string' && raw.trim() && existsSync(raw.trim())) {
+      return resolve(raw.trim());
+    }
+  }
+  const sysTmp = tmpdir();
+  return existsSync(sysTmp) ? resolve(sysTmp) : fallbackDir;
+}
+
+function sharesFilesystemDevice(dirA: string, dirB: string): boolean {
+  try {
+    return (
+      statSync(dirA, { bigint: true }).dev === statSync(dirB, { bigint: true }).dev
+    );
+  } catch {
+    return true;
+  }
 }
 
 function inspectPreflightState(dbPath: string): {
@@ -137,13 +161,35 @@ export function compactDatabase(options: CompactDatabaseOptions = {}): CompactDa
 
   const beforeBytes = totalDbDiskBytes(resolvedDbPath);
   if (!incremental) {
-    const requiredBytes = beforeBytes + FULL_VACUUM_HEADROOM_BYTES;
-    const availableBytes =
-      options.availableDiskBytesOverride ?? readAvailableDiskBytes(dirname(resolvedDbPath));
-    if (availableBytes !== null && availableBytes < requiredBytes) {
-      throw new Error(
-        `Insufficient free disk space to compact ${resolvedDbPath}: requires at least ${formatMiB(requiredBytes)} free (${formatMiB(availableBytes)} available)`,
-      );
+    const dbDir = dirname(resolvedDbPath);
+    const tempDir = resolveSqliteTempDir(dbDir);
+    const sameFs =
+      options.sameTempFilesystemOverride ?? sharesFilesystemDevice(dbDir, tempDir);
+    const availableDbBytes =
+      options.availableDiskBytesOverride ?? readAvailableDiskBytes(dbDir);
+    if (sameFs) {
+      // In WAL mode, VACUUM materializes a ~1x temporary copy AND writes ~1x pages
+      // into `-wal` before unlinking the temp file and truncating `-wal` / `.sqlite`.
+      const requiredSameFsBytes = 2 * beforeBytes + FULL_VACUUM_HEADROOM_BYTES;
+      if (availableDbBytes !== null && availableDbBytes < requiredSameFsBytes) {
+        throw new Error(
+          `Insufficient free disk space to compact ${resolvedDbPath}: WAL VACUUM on a single filesystem requires at least ${formatMiB(requiredSameFsBytes)} free (${formatMiB(availableDbBytes)} available)`,
+        );
+      }
+    } else {
+      const requiredPerVolumeBytes = beforeBytes + FULL_VACUUM_HEADROOM_BYTES;
+      if (availableDbBytes !== null && availableDbBytes < requiredPerVolumeBytes) {
+        throw new Error(
+          `Insufficient free disk space on database volume for ${resolvedDbPath}: requires at least ${formatMiB(requiredPerVolumeBytes)} free (${formatMiB(availableDbBytes)} available)`,
+        );
+      }
+      const availableTmpBytes =
+        options.availableTempDiskBytesOverride ?? readAvailableDiskBytes(tempDir);
+      if (availableTmpBytes !== null && availableTmpBytes < requiredPerVolumeBytes) {
+        throw new Error(
+          `Insufficient free disk space in temporary directory (${tempDir}) to compact ${resolvedDbPath}: requires at least ${formatMiB(requiredPerVolumeBytes)} free (${formatMiB(availableTmpBytes)} available)`,
+        );
+      }
     }
   }
 

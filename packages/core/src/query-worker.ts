@@ -297,7 +297,13 @@ export function createResidentReadDbPool(
   const acquire = (rawDbPath: string): DatabaseSync => {
     clearWinIdleTimer();
     const resolvedPath = resolve(rawDbPath);
-    const disk = exactStatSync(resolvedPath);
+    let disk;
+    try {
+      disk = exactStatSync(resolvedPath);
+    } catch (err) {
+      closeCached();
+      throw err;
+    }
     if (
       cached !== null
       && (cached.dbPath !== resolvedPath || cached.dev !== disk.dev || cached.ino !== disk.ino)
@@ -306,16 +312,25 @@ export function createResidentReadDbPool(
     }
     if (cached === null) {
       const db = new DatabaseSync(resolvedPath, { readOnly: true });
-      configureReadConnection(db, {
-        busyTimeoutMs: 250,
-        platform,
-        ...(options.totalMemBytes !== undefined ? { totalMemBytes: options.totalMemBytes } : {}),
-      });
-      if (
-        typeof (db as unknown as { enableDefensive?: (v: boolean) => void }).enableDefensive
-        === 'function'
-      ) {
-        (db as unknown as { enableDefensive: (v: boolean) => void }).enableDefensive(true);
+      try {
+        configureReadConnection(db, {
+          busyTimeoutMs: 250,
+          platform,
+          ...(options.totalMemBytes !== undefined ? { totalMemBytes: options.totalMemBytes } : {}),
+        });
+        if (
+          typeof (db as unknown as { enableDefensive?: (v: boolean) => void }).enableDefensive
+          === 'function'
+        ) {
+          (db as unknown as { enableDefensive: (v: boolean) => void }).enableDefensive(true);
+        }
+      } catch (err) {
+        try {
+          db.close();
+        } catch {
+          // Preserve primary configuration failure.
+        }
+        throw err;
       }
       cached = {
         dbPath: resolvedPath,

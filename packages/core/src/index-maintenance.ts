@@ -4,16 +4,20 @@
 // Progressive background maintenance for multi-GB to multi-ten-GB Obelisk SQLite stores:
 //   1. Single-index incremental DDL convergence (`migrateCoreSchemaIndexes`)
 //   2. Sub-second cold-start `sqlite_stat1` seed (`analysis_limit = 4000`)
-//   3. Tier 1 single-index `ANALYZE <index>` (`analysis_limit = 0`) for small/partial
-//      skew-sensitive indexes so `sqlite_stat4` project/failure histograms stay accurate
-//      in tens of milliseconds without touching main table heaps
+//   3. Tier 1 single-index `ANALYZE <index>` (`analysis_limit = 0`) for genuinely small /
+//      selective skew-sensitive indexes (`idx_sessions_*` and `idx_tr_failure_session`)
+//      so `sqlite_stat4` project/failure histograms stay accurate in milliseconds,
+//      bumping `PRAGMA schema_version` without allocating pages so resident read-only
+//      `query-worker` handles reload statistics automatically
 //   4. Tier 2 bounded single-index `ANALYZE <index>` (`analysis_limit = 4000`) on large
-//      monotonic message/tool indexes so multi-GB indexes are never full-scanned
+//      `O(messages)` / `O(tool_*)` indexes (including `idx_messages_cwd`) so multi-GB
+//      indexes are never full-scanned
 //   5. Bounded `PRAGMA incremental_vacuum(500)` (~2 MiB per idle slice) when
 //      `auto_vacuum = INCREMENTAL` and `freelist_count > 64`
 
 import { hasPendingCoreSchemaIndexes, migrateCoreSchemaIndexes } from './schema-migrations.ts';
 import type { SqliteDb } from './sqlite-types.ts';
+import { runWriteTransaction } from './tx.ts';
 
 const BOOTSTRAP_ANALYSIS_LIMIT = 4000;
 const INCREMENTAL_VACUUM_MIN_FREELIST = 64;
@@ -33,7 +37,6 @@ const TIER1_SKEW_INDEXES: readonly TrackedIndexSpec[] = [
   { name: 'idx_sessions_catalogue_order', table: 'sessions', tier: 1, minRowidDelta: 500, minDeltaRatio: 0.05 },
   { name: 'idx_sessions_source', table: 'sessions', tier: 1, minRowidDelta: 500, minDeltaRatio: 0.05 },
   { name: 'idx_sessions_repo', table: 'sessions', tier: 1, minRowidDelta: 500, minDeltaRatio: 0.05 },
-  { name: 'idx_messages_cwd', table: 'messages', tier: 1, minRowidDelta: 10_000, minDeltaRatio: 0.05 },
   { name: 'idx_tr_failure_session', table: 'tool_results', tier: 1, minRowidDelta: 10_000, minDeltaRatio: 0.05 },
 ];
 
@@ -41,6 +44,7 @@ const TIER2_LARGE_INDEXES: readonly TrackedIndexSpec[] = [
   { name: 'idx_messages_time', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
   { name: 'idx_messages_ts', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
   { name: 'idx_messages_main_timeline', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
+  { name: 'idx_messages_cwd', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
   { name: 'idx_tc_session_name', table: 'tool_calls', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
   { name: 'idx_tr_session', table: 'tool_results', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
 ];
@@ -73,7 +77,7 @@ function isDbInTransaction(db: SqliteDb): boolean {
   return false;
 }
 
-function runShortWriteTx(db: SqliteDb, work: () => void): void {
+function runShortWriteTx(db: SqliteDb, label: string, work: () => void): void {
   if (isDbInTransaction(db)) {
     db.exec('SAVEPOINT obelisk_maint_slice');
     try {
@@ -91,20 +95,28 @@ function runShortWriteTx(db: SqliteDb, work: () => void): void {
     return;
   }
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    work();
-    db.exec('COMMIT');
-  } catch (err) {
-    if (isDbInTransaction(db)) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // Keep primary error.
-      }
-    }
-    throw err;
-  }
+  runWriteTransaction(
+    {
+      exec: (sql) => db.exec(sql),
+      inTransaction: () => isDbInTransaction(db),
+    },
+    work,
+    { label },
+  );
+}
+
+/**
+ * SQLite's `ANALYZE <index_name>` updates `sqlite_stat1` / `sqlite_stat4` rows without
+ * incrementing `PRAGMA schema_version` once the stat tables already exist, so long-lived
+ * read-only connections would otherwise keep stale in-memory planner histograms. Creating
+ * and immediately dropping a transient view inside the same write transaction increments
+ * `schema_version` with zero net schema change and zero page allocation, prompting warm
+ * readers to re-run `sqlite3AnalysisLoad()` while keeping their B-tree page cache hot.
+ */
+function bumpMainSchemaCookie(db: SqliteDb): void {
+  db.exec(
+    'CREATE VIEW IF NOT EXISTS __obelisk_stat_epoch AS SELECT 1; DROP VIEW IF EXISTS __obelisk_stat_epoch;',
+  );
 }
 
 function hasObject(db: SqliteDb, type: 'table' | 'index', name: string): boolean {
@@ -126,7 +138,6 @@ function readTableMaxRowid(
     cache.set(table, 0);
     return 0;
   }
-  // O(log N) rightmost B-tree spine probe (~3-4 page reads even on a 100 GB DB).
   const row = db.prepare(`SELECT COALESCE(MAX(rowid), 0) AS max_id FROM ${table}`).get();
   const maxId = Number(row?.max_id ?? 0);
   cache.set(table, maxId);
@@ -136,6 +147,12 @@ function readTableMaxRowid(
 function isStat1Populated(db: SqliteDb): boolean {
   if (!hasObject(db, 'table', 'sqlite_stat1')) return false;
   return Boolean(db.prepare('SELECT 1 FROM sqlite_stat1 LIMIT 1').get());
+}
+
+function readStat1IndexedNames(db: SqliteDb): Set<string> {
+  if (!hasObject(db, 'table', 'sqlite_stat1')) return new Set();
+  const rows = db.prepare('SELECT DISTINCT idx FROM sqlite_stat1 WHERE idx IS NOT NULL').all();
+  return new Set(rows.map((r) => String(r.idx)));
 }
 
 function writeStatWatermark(
@@ -173,12 +190,18 @@ function indexNeedsRefresh(
   db: SqliteDb,
   spec: TrackedIndexSpec,
   watermarks: ReadonlyMap<string, number>,
+  stat1Names: ReadonlySet<string>,
   maxRowidCache: Map<string, number>,
 ): { readonly due: boolean; readonly currentMaxRowid: number } {
   if (!hasObject(db, 'index', spec.name)) {
     return { due: false, currentMaxRowid: 0 };
   }
   const currentMaxRowid = readTableMaxRowid(db, spec.table, maxRowidCache);
+  // If an index was dropped/rebuilt and lost its sqlite_stat1 entry (while its table
+  // is non-empty), refresh it immediately even if an older watermark exists.
+  if (currentMaxRowid > 0 && !stat1Names.has(spec.name)) {
+    return { due: true, currentMaxRowid };
+  }
   const key = statMarkerKey(spec.name);
   const prev = watermarks.get(key);
   if (prev === undefined) {
@@ -191,14 +214,6 @@ function indexNeedsRefresh(
   };
 }
 
-/**
- * Executes at most ONE short maintenance unit under the caller's writer lease:
- *   1. One pending 1.0 covering-index DDL step, else
- *   2. Sub-second `analysis_limit = 4000` cold-start `sqlite_stat1` seed, else
- *   3. One Tier 1 `analysis_limit = 0; ANALYZE <index>` (`sqlite_stat4` histogram), else
- *   4. One Tier 2 `analysis_limit = 4000; ANALYZE <index>` (`sqlite_stat1` refresh), else
- *   5. One `PRAGMA incremental_vacuum(500)` slice when `auto_vacuum = INCREMENTAL`.
- */
 export function runIdleMaintenanceSlice(db: SqliteDb): IdleMaintenanceSliceResult {
   // 1. Progressive single-index migration
   if (hasPendingCoreSchemaIndexes(db)) {
@@ -217,17 +232,16 @@ export function runIdleMaintenanceSlice(db: SqliteDb): IdleMaintenanceSliceResul
   if (!isStat1Populated(db)) {
     const now = Date.now();
     try {
-      runShortWriteTx(db, () => {
+      runShortWriteTx(db, 'maint:bootstrap-stats', () => {
         db.exec(`PRAGMA analysis_limit = ${BOOTSTRAP_ANALYSIS_LIMIT}`);
         db.exec('ANALYZE');
-        // Tier 2 large indexes are satisfied by the bounded bootstrap pass;
-        // Tier 1 watermarks stay unset so subsequent slices upgrade them with full stat4!
         for (const spec of TIER2_LARGE_INDEXES) {
           if (hasObject(db, 'index', spec.name)) {
             const maxId = readTableMaxRowid(db, spec.table, maxRowidCache);
             writeStatWatermark(db, spec, maxId, now);
           }
         }
+        bumpMainSchemaCookie(db);
       });
     } finally {
       db.exec('PRAGMA analysis_limit = 0');
@@ -236,52 +250,47 @@ export function runIdleMaintenanceSlice(db: SqliteDb): IdleMaintenanceSliceResul
   }
 
   const watermarks = readStoredWatermarks(db);
+  const stat1Names = readStat1IndexedNames(db);
   const now = Date.now();
 
-  // 3. Tier 1 skew-sensitive small/partial indexes -> full sqlite_stat4 (`analysis_limit = 0`)
-  const dueTier1: { readonly spec: TrackedIndexSpec; readonly currentMaxRowid: number }[] = [];
+  // 3. Tier 1 skew-sensitive small/selective indexes -> full sqlite_stat4 (`analysis_limit = 0`)
   for (const spec of TIER1_SKEW_INDEXES) {
-    const check = indexNeedsRefresh(db, spec, watermarks, maxRowidCache);
-    if (check.due) dueTier1.push({ spec, currentMaxRowid: check.currentMaxRowid });
-  }
-  if (dueTier1.length > 0) {
-    const picked = dueTier1[0]!;
+    const check = indexNeedsRefresh(db, spec, watermarks, stat1Names, maxRowidCache);
+    if (!check.due) continue;
     try {
-      runShortWriteTx(db, () => {
+      runShortWriteTx(db, `maint:tier1:${spec.name}`, () => {
         db.exec('PRAGMA analysis_limit = 0');
-        db.exec(`ANALYZE ${picked.spec.name}`);
-        writeStatWatermark(db, picked.spec, picked.currentMaxRowid, now);
+        db.exec(`ANALYZE ${spec.name}`);
+        writeStatWatermark(db, spec, check.currentMaxRowid, now);
+        bumpMainSchemaCookie(db);
       });
     } finally {
       db.exec('PRAGMA analysis_limit = 0');
     }
     return {
       kind: 'analyze_tier1',
-      target: picked.spec.name,
+      target: spec.name,
       hasMore: true,
     };
   }
 
   // 4. Tier 2 large indexes -> bounded sqlite_stat1 refresh (`analysis_limit = 4000`)
-  const dueTier2: { readonly spec: TrackedIndexSpec; readonly currentMaxRowid: number }[] = [];
   for (const spec of TIER2_LARGE_INDEXES) {
-    const check = indexNeedsRefresh(db, spec, watermarks, maxRowidCache);
-    if (check.due) dueTier2.push({ spec, currentMaxRowid: check.currentMaxRowid });
-  }
-  if (dueTier2.length > 0) {
-    const picked = dueTier2[0]!;
+    const check = indexNeedsRefresh(db, spec, watermarks, stat1Names, maxRowidCache);
+    if (!check.due) continue;
     try {
-      runShortWriteTx(db, () => {
+      runShortWriteTx(db, `maint:tier2:${spec.name}`, () => {
         db.exec(`PRAGMA analysis_limit = ${BOOTSTRAP_ANALYSIS_LIMIT}`);
-        db.exec(`ANALYZE ${picked.spec.name}`);
-        writeStatWatermark(db, picked.spec, picked.currentMaxRowid, now);
+        db.exec(`ANALYZE ${spec.name}`);
+        writeStatWatermark(db, spec, check.currentMaxRowid, now);
+        bumpMainSchemaCookie(db);
       });
     } finally {
       db.exec('PRAGMA analysis_limit = 0');
     }
     return {
       kind: 'analyze_tier2',
-      target: picked.spec.name,
+      target: spec.name,
       hasMore: true,
     };
   }
@@ -305,16 +314,11 @@ export function runIdleMaintenanceSlice(db: SqliteDb): IdleMaintenanceSliceResul
   return { kind: 'noop', hasMore: false };
 }
 
-/**
- * Full statistics refresh used after explicit `obelisk --build` (`force: true`)
- * or `obelisk compact`: seeds bounded `sqlite_stat1` across all tables and then
- * upgrades every Tier 1 skew-sensitive index with `analysis_limit = 0` (`sqlite_stat4`).
- */
 export function refreshAllPlannerStats(db: SqliteDb): void {
   const maxRowidCache = new Map<string, number>();
   const now = Date.now();
   try {
-    runShortWriteTx(db, () => {
+    runShortWriteTx(db, 'maint:refresh-all-tier2', () => {
       db.exec(`PRAGMA analysis_limit = ${BOOTSTRAP_ANALYSIS_LIMIT}`);
       db.exec('ANALYZE');
       for (const spec of TIER2_LARGE_INDEXES) {
@@ -322,13 +326,15 @@ export function refreshAllPlannerStats(db: SqliteDb): void {
           writeStatWatermark(db, spec, readTableMaxRowid(db, spec.table, maxRowidCache), now);
         }
       }
+      bumpMainSchemaCookie(db);
     });
     for (const spec of TIER1_SKEW_INDEXES) {
       if (!hasObject(db, 'index', spec.name)) continue;
-      runShortWriteTx(db, () => {
+      runShortWriteTx(db, `maint:refresh-tier1:${spec.name}`, () => {
         db.exec('PRAGMA analysis_limit = 0');
         db.exec(`ANALYZE ${spec.name}`);
         writeStatWatermark(db, spec, readTableMaxRowid(db, spec.table, maxRowidCache), now);
+        bumpMainSchemaCookie(db);
       });
     }
   } finally {

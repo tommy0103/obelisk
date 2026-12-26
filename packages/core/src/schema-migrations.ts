@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import type { SqliteDb } from './sqlite-types.ts';
+import { runWriteTransaction } from './tx.ts';
 
 const COLUMN_MIGRATIONS = [
   ['sessions', 'source', "TEXT DEFAULT 'claude'"],
@@ -46,11 +47,13 @@ type IndexMigrationStep =
  * inside single-quoted string literals (such as `'Exit code %'`).
  */
 function normalizeIndexDdl(rawSql: string): string {
-  const withoutComments = rawSql.replace(/--[^\r\n]*/g, ' ');
   const literals: string[] = [];
-  const tokenized = withoutComments.replace(/'(?:''|[^'])*'/g, (lit) => {
+  // Tokenize single-quoted literals and `--` line comments in a single pass so
+  // `--` inside `'...'` is never mistaken for a comment.
+  const tokenized = rawSql.replace(/'(?:''|[^'])*'|--[^\r\n]*/g, (match) => {
+    if (match.startsWith('--')) return ' ';
     const idx = literals.length;
-    literals.push(lit);
+    literals.push(match);
     return `__LIT_${idx}__`;
   });
   const collapsed = tokenized
@@ -77,8 +80,8 @@ function defineEnsureStep(name: string, table: string, createSql: string): Index
 //   1. Drop redundant 50+ MB `idx_messages_session` first so subsequent index builds
 //      reuse its freed in-file B-tree pages without growing the `.sqlite` file.
 //   2. Upgrade small `idx_sessions_project_start` (< 20 ms).
-//   3-4. Upgrade `idx_messages_time` and `idx_messages_ts` to eliminate 30s+ scan stalls.
-//   5-6. Build partial covering `idx_messages_cwd` and `idx_tr_failure_session`.
+//   3-5. Upgrade `idx_messages_time`, `idx_messages_ts`, and covering `idx_messages_main_timeline`.
+//   6-7. Build partial covering `idx_messages_cwd` and `idx_tr_failure_session`.
 const CORE_INDEX_MIGRATION_STEPS: readonly IndexMigrationStep[] = [
   {
     kind: 'drop',
@@ -101,6 +104,11 @@ const CORE_INDEX_MIGRATION_STEPS: readonly IndexMigrationStep[] = [
     'CREATE INDEX idx_messages_ts ON messages(session_id, timestamp DESC, role, is_meta, visibility, agent_id, uuid)',
   ),
   defineEnsureStep(
+    'idx_messages_main_timeline',
+    'messages',
+    "CREATE INDEX idx_messages_main_timeline ON messages(session_id, timestamp, uuid, visibility, agent_id) WHERE agent_id IS NULL AND COALESCE(visibility, 'visible') = 'visible'",
+  ),
+  defineEnsureStep(
     'idx_messages_cwd',
     'messages',
     "CREATE INDEX idx_messages_cwd ON messages(cwd, session_id, timestamp DESC) WHERE cwd IS NOT NULL AND cwd != ''",
@@ -111,6 +119,34 @@ const CORE_INDEX_MIGRATION_STEPS: readonly IndexMigrationStep[] = [
     "CREATE INDEX idx_tr_failure_session ON tool_results(session_id, message_uuid, tool_use_id) WHERE is_error = 1 OR content LIKE 'Exit code %'",
   ),
 ];
+
+const DEFERRED_POPULATED_INDEX_NAMES: readonly string[] = CORE_INDEX_MIGRATION_STEPS
+  .filter((s): s is Extract<IndexMigrationStep, { kind: 'ensure' }> => s.kind === 'ensure')
+  .map((s) => s.name);
+
+const DEFERRED_POPULATED_INDEX_RE = new RegExp(
+  `CREATE\\s+INDEX\\s+IF\\s+NOT\\s+EXISTS\\s+(?:${DEFERRED_POPULATED_INDEX_NAMES.join('|')})\\b[\\s\\S]*?;\\s*`,
+  'g',
+);
+
+export function hasPopulatedCoreTables(db: SqliteDb): boolean {
+  if (typeof db.prepare !== 'function') return false;
+  for (const table of ['messages', 'sessions', 'tool_results'] as const) {
+    if (!tableExists(db, table)) continue;
+    if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) return true;
+  }
+  return false;
+}
+
+/**
+ * Strips large 1.0 covering-index CREATE statements when installing base tables/triggers
+ * onto an already-populated database so Electron's UI main thread and real-time sync pushes
+ * never block synchronously on multi-GB index builds; `migrateCoreSchemaIndexes` builds
+ * them incrementally in background slices.
+ */
+export function stripDeferredPopulatedIndexes(schemaSql: string): string {
+  return schemaSql.replace(DEFERRED_POPULATED_INDEX_RE, '');
+}
 
 function tableExists(db: SqliteDb, table: string): boolean {
   return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
@@ -162,7 +198,7 @@ function isDbInTransaction(db: SqliteDb): boolean {
   return false;
 }
 
-function runIsolatedDdlStep(db: SqliteDb, work: () => void): void {
+function runIsolatedDdlStep(db: SqliteDb, label: string, work: () => void): void {
   if (isDbInTransaction(db)) {
     db.exec('SAVEPOINT obelisk_idx_mig');
     try {
@@ -180,20 +216,19 @@ function runIsolatedDdlStep(db: SqliteDb, work: () => void): void {
     return;
   }
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    work();
-    db.exec('COMMIT');
-  } catch (error) {
-    if (isDbInTransaction(db)) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // Preserve primary DDL failure.
-      }
-    }
-    throw error;
-  }
+  runWriteTransaction(
+    {
+      exec: (sql) => db.exec(sql),
+      inTransaction: () => isDbInTransaction(db),
+    },
+    work,
+    { label },
+  );
+}
+
+function clearIndexStatWatermark(db: SqliteDb, indexName: string): void {
+  if (!tableExists(db, 'index_state')) return;
+  db.prepare('DELETE FROM index_state WHERE jsonl_path = ?').run(`__maint_stat_v1:${indexName}__`);
 }
 
 interface CoreIndexMigrationOptions {
@@ -262,14 +297,16 @@ export function migrateCoreSchemaIndexes(
     }
 
     if (step.kind === 'drop') {
-      runIsolatedDdlStep(db, () => {
+      runIsolatedDdlStep(db, `drop:${step.name}`, () => {
         db.exec(`DROP INDEX IF EXISTS ${step.name}`);
+        clearIndexStatWatermark(db, step.name);
       });
       applied.push(`drop:${step.name}`);
     } else {
-      runIsolatedDdlStep(db, () => {
+      runIsolatedDdlStep(db, `index:${step.name}`, () => {
         db.exec(`DROP INDEX IF EXISTS ${step.name}`);
         db.exec(step.createSql);
+        clearIndexStatWatermark(db, step.name);
       });
       applied.push(`index:${step.name}`);
     }

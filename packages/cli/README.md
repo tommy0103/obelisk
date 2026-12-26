@@ -145,9 +145,11 @@ obelisk --build
 
 Fresh 1.0 databases initialize SQLite with `auto_vacuum = INCREMENTAL` and reclaim
 freed pages automatically in bounded idle slices. Existing `0.x` databases keep
-`auto_vacuum = NONE` across automatic index upgrades so startup never requires 2x
-temporary disk space; run `obelisk compact` once on demand (with at least 1x DB
-size + `256 MiB` free disk space) to defragment cold B-tree pages, reclaim
+`auto_vacuum = NONE` across automatic index upgrades so startup never requires
+temporary disk space; run `obelisk compact` once on demand (requiring at least
+`2x` DB size + `256 MiB` free disk space when the database and system temp
+directory share a volume, or `1x` + `256 MiB` on each volume when `SQLITE_TMPDIR`
+points to a separate disk) to defragment cold B-tree pages, reclaim
 historical freelist pages, and permanently enable incremental auto-vacuum:
 
 ```bash

@@ -66,7 +66,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_agent ON messages(agent_id);
 CREATE INDEX IF NOT EXISTS idx_messages_ts
   ON messages(session_id, timestamp DESC, role, is_meta, visibility, agent_id, uuid);
 CREATE INDEX IF NOT EXISTS idx_messages_main_timeline
-  ON messages(session_id, timestamp, uuid)
+  ON messages(session_id, timestamp, uuid, visibility, agent_id)
   WHERE agent_id IS NULL AND COALESCE(visibility, 'visible') = 'visible';
 CREATE INDEX IF NOT EXISTS idx_messages_time
   ON messages(timestamp DESC, session_id, role, is_meta, visibility, uuid);

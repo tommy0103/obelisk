@@ -326,6 +326,17 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
     try {
       db = openDb({ skipSchemaInstall: ignoreDaemonOwnership && existsSync(DB_PATH) });
       if (ignoreDaemonOwnership && coreSchemaNeedsMigration(db)) {
+        try {
+          if (shouldSkipBuild(db, { ignoreRecentBuild: true }).reason === 'daemon_active') {
+            db.close();
+            return { skip: true, reason: 'daemon_active' };
+          }
+        } catch (err) {
+          if (!isMissingIndexStateTable(err)) {
+            db.close();
+            throw err;
+          }
+        }
         installSchema(db);
       }
     } catch (error) {

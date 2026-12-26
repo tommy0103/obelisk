@@ -9,7 +9,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, trunc, truncJson, extractText, extractContentType, extractMessageIsMeta, filePath, isDir, readLines } from './parsing.ts';
 import { resolveObeliskPaths, warnLegacyStorageIgnored } from './paths.ts';
 import { configureConnection, configureReadConnection } from './tx.ts';
-import { migrateCoreSchemaColumns } from './schema-migrations.ts';
+import {
+  hasPopulatedCoreTables,
+  migrateCoreSchemaColumns,
+  stripDeferredPopulatedIndexes,
+} from './schema-migrations.ts';
 import type { NodeSqliteDb, SqliteDb } from './sqlite-types.ts';
 
 const PATHS = resolveObeliskPaths();
@@ -17,10 +21,7 @@ const OBELISK_DIR = PATHS.dataDir;
 const LEGACY_DB_PATH = PATHS.legacyDbPath;
 const DB_PATH = PATHS.dbPath;
 const SCHEMA = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
-const SCHEMA_WITHOUT_DEFERRED_POPULATED_INDEXES = SCHEMA.replace(
-  /CREATE INDEX IF NOT EXISTS idx_messages_cwd[\s\S]*?;\s*/g,
-  '',
-);
+const SCHEMA_WITHOUT_DEFERRED_POPULATED_INDEXES = stripDeferredPopulatedIndexes(SCHEMA);
 let legacyStorageWarningShown = false;
 
 function migrateLegacyDbIfNeeded() {
@@ -48,19 +49,12 @@ function openDb({ skipSchemaInstall = false }: { skipSchemaInstall?: boolean } =
   return db;
 }
 
-function hasPopulatedMessagesTable(db: SqliteDb): boolean {
-  const hasMessages = Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get(),
-  );
-  if (!hasMessages) return false;
-  return Boolean(db.prepare('SELECT 1 FROM messages LIMIT 1').get());
-}
-
 function installSchema(db: SqliteDb): void {
-  // On an already-populated 0.x database, defer new multi-million-row `messages`
-  // secondary indexes (`idx_messages_cwd`) to `migrateCoreSchemaIndexes` so
-  // interactive writes (`serve` group push) and UI opens never block on DDL.
-  db.exec(hasPopulatedMessagesTable(db) ? SCHEMA_WITHOUT_DEFERRED_POPULATED_INDEXES : SCHEMA);
+  // Always add missing columns on existing legacy tables BEFORE running SCHEMA
+  // so indexes referencing newly added columns (e.g. `sessions.repo`) never fail,
+  // and defer 1.0 covering index builds on already-populated DBs to background slices.
+  migrateCoreSchemaColumns(db);
+  db.exec(hasPopulatedCoreTables(db) ? SCHEMA_WITHOUT_DEFERRED_POPULATED_INDEXES : SCHEMA);
   migrateCoreSchemaColumns(db);
 }
 
