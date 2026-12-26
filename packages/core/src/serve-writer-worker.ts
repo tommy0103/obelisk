@@ -8,11 +8,12 @@
 // `obelisk.sqlite` whenever `(dev, ino)` changes after a Desktop atomic rebuild.
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 
+import { isPathWithin } from '../../adaptive-watcher/src/index.ts';
 import { writeHostedMemoryMarkdown } from './cas-blobs.ts';
 import { ATTUNE_MEMORY_COLUMNS, installSchema, openWriterLeaseDb, probeAttuneMemoryLayer } from './db.ts';
 import {
@@ -37,6 +38,7 @@ import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts'
 import { exactStatSync } from './providers/exact-stat.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import { createProviderRegistry } from './providers/registry.ts';
 import type { RegisteredMachineRole } from './server-auth.ts';
 import { migrateCoreSchemaColumns } from './schema-migrations.ts';
 import type { NodeSqliteDb } from './sqlite-types.ts';
@@ -346,16 +348,77 @@ function processLocalIndex(msg: Extract<ServeWriterRequestMessage, { type: 'loca
         outPayload = { deferred: false, complete: false };
       } else {
         const mode = msg.sessionStorageMode ?? resolveSessionStorageMode(settingsRead.settings);
-        const { registry } = createConfiguredBuiltinProviderRuntime(settingsRead.settings, {
+        const { roots, registry } = createConfiguredBuiltinProviderRuntime(settingsRead.settings, {
           ...(init.homeDir ? { homeDir: init.homeDir } : {}),
           openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
           openHermesStore: openHermesStoreWithNodeSqlite,
           openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
         });
 
-        const plan = createProviderIndexPlan(active, registry, {
+        const isTargetedPaths = Boolean(
+          msg.changedPaths
+            && msg.changedPaths.length > 0
+            && msg.changedPaths.every((p) => isAbsolute(p)),
+        );
+
+        let effectiveRegistry = registry;
+        if (isTargetedPaths) {
+          const changedVariants = msg.changedPaths!.map((p) => {
+            const lex = resolve(p);
+            let phys = lex;
+            try {
+              phys = realpathSync(lex);
+            } catch {
+              // Deleted file keeps lexical path.
+            }
+            return [lex, phys] as const;
+          });
+          const overlapsChanged = (candidateBase: string | undefined): boolean => {
+            if (!candidateBase) return false;
+            const baseLex = resolve(candidateBase);
+            let basePhys = baseLex;
+            try {
+              basePhys = realpathSync(baseLex);
+            } catch {
+              // Missing directory/file keeps lexical path.
+            }
+            for (const [cLex, cPhys] of changedVariants) {
+              if (
+                isPathWithin(baseLex, cLex)
+                || isPathWithin(cLex, baseLex)
+                || isPathWithin(basePhys, cPhys)
+                || isPathWithin(cPhys, basePhys)
+              ) {
+                return true;
+              }
+            }
+            return false;
+          };
+          const listProviderPathsStmt = active.prepare(
+            'SELECT jsonl_path FROM sessions WHERE source = ? AND jsonl_path IS NOT NULL AND jsonl_path != ?',
+          );
+          const matchedProviders = registry.list().filter((provider) => {
+            const explicitRoot = roots[provider.name];
+            const effectiveRoot = explicitRoot ?? provider.descriptor.defaultRoot;
+            const targets = effectiveRoot ? provider.watchTargets(effectiveRoot) : [];
+            if (
+              overlapsChanged(explicitRoot)
+              || overlapsChanged(effectiveRoot)
+              || targets.some((t) => overlapsChanged(t.path))
+            ) {
+              return true;
+            }
+            const rows = listProviderPathsStmt.all(provider.name, '');
+            return rows.some(
+              (r) => typeof r.jsonl_path === 'string' && overlapsChanged(r.jsonl_path),
+            );
+          });
+          effectiveRegistry = createProviderRegistry(matchedProviders);
+        }
+
+        const plan = createProviderIndexPlan(active, effectiveRegistry, {
           ...(msg.changedPaths && msg.changedPaths.length > 0
-            ? { changedPaths: [...msg.changedPaths] }
+            ? { changedPaths: [...msg.changedPaths], allowMarkerReplay: false }
             : {}),
           readMode: 'normal',
           sessionStorageMode: mode,

@@ -2259,6 +2259,39 @@ test('Live-Test Fix 2: serve-writer-worker prioritizes queued sync pushes ahead 
       ['push1', 'push2', 'local_index'],
       `Expected queued remote pushes to coalesce and complete ahead of background local_index, got ${JSON.stringify(completionOrder)}`,
     );
+
+    // Also verify targeted `runLocalIndex({ changedPaths })` skips full provider marker replay (`allowMarkerReplay: false`)
+    // when an existing provider's `indexVersionMarker` is missing from `index_state`!
+    const existingClaudeFile = seedLocalClaudeSession(srvDir, {
+      sessionId: 'marker-skip-targeted',
+      replyText: 'Indexed before marker clearance',
+    });
+    const fullInit = await writer.runLocalIndex({});
+    assert.equal(fullInit.complete, true);
+    const dbCheck = new DatabaseSync(dbPath);
+    try {
+      dbCheck.prepare("DELETE FROM index_state WHERE substr(jsonl_path, 1, 2) = '__'").run();
+    } finally {
+      dbCheck.close();
+    }
+    const targetedRes = await writer.runLocalIndex({
+      changedPaths: [join(srvDir, '.gemini', 'antigravity', 'unrelated-file.pb')],
+    });
+    assert.equal(targetedRes.complete, true);
+    const dbAfter = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const claudeMarkers = dbAfter
+        .prepare("SELECT jsonl_path FROM index_state WHERE substr(jsonl_path, 1, 8) = '__claude'")
+        .all();
+      assert.equal(
+        claudeMarkers.length,
+        0,
+        'Targeted single-path local_index must not escalate into a full provider marker replay',
+      );
+      assert.ok(existingClaudeFile);
+    } finally {
+      dbAfter.close();
+    }
   } finally {
     await writer.close();
   }
