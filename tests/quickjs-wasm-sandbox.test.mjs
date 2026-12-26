@@ -1,0 +1,817 @@
+// Copyright (C) 2026 tommy0103 and contributors.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { installSchema } from '../packages/core/src/db.ts';
+import { buildQueryWorkerPermissionArgs, createQueryPool } from '../packages/core/src/query-pool.ts';
+import { createQuickJsWasmScriptRunner } from '../packages/core/src/quickjs-runner.ts';
+import { registerRemoteMachine, remoteAttune, remoteQuery } from '../packages/core/src/remote-client.ts';
+import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
+import { startObeliskServer } from '../packages/core/src/serve-http.ts';
+import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
+import { seedLocalClaudeSession } from './cli-test-helpers.mjs';
+import { makeTempDir } from './temp-dirs.mjs';
+
+function createIsolatedRegistryForHome(home) {
+  return createBuiltinProviderRegistry(
+    {
+      claude: join(home, '.claude'),
+      codex: join(home, '.codex'),
+      pi: join(home, '.pi', 'agent', 'sessions'),
+      omp: join(home, '.omp', 'agent', 'sessions'),
+      deepseek: join(home, '.dsh', 'sessions'),
+      dsbot: join(home, '.dsbot', 'sessions'),
+      kimi: join(home, '.kimi'),
+      antigravity: join(home, '.gemini', 'antigravity'),
+      'antigravity-cli': join(home, '.ag-cli'),
+      'codexhost-antigravity': join(home, '.codexhost'),
+      copilot: join(home, '.copilot'),
+      hermes: join(home, '.hermes'),
+      opencode: join(home, '.opencode'),
+      kiro: join(home, '.kiro'),
+      minimax: join(home, '.minimax'),
+      devin: join(home, '.devin'),
+      zcode: join(home, '.zcode'),
+    },
+    { homeDir: home, cwd: home },
+  );
+}
+
+test('QuickJS-NG WASM ScriptRunner enforces per-request 32 MiB linear memory isolation, zero host globals, ES2023+, async/timers, deadlock detection, and JS interrupt deadlines', async () => {
+  const runner = createQuickJsWasmScriptRunner();
+  assert.equal(runner.kind, 'quickjs-wasm');
+
+  // 1. ES2023+ intrinsics (`toSorted`, `Object.groupBy`), async/await, setTimeout, and zero host leakage.
+  const basic = await runner.runScript({
+    api: {
+      echo: (a, b) => ({ aType: typeof a, aVal: a ?? 'was-nullish', aIsUndef: a === undefined, b }),
+    },
+    script: `
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const sorted = [3, 1, 2].toSorted();
+      const grouped = Object.groupBy([{ k: 'a', v: 1 }, { k: 'b', v: 2 }, { k: 'a', v: 3 }], (x) => x.k);
+      Object.prototype.pollutedByReq1 = 'leaked';
+      const globalRef = Function('return this')();
+      return {
+        sorted,
+        groupedA: grouped.a.map((x) => x.v),
+        processType: typeof process,
+        requireType: typeof require,
+        fetchType: typeof fetch,
+        wasmBridgeHidden: typeof __obelisk_host_call,
+        globalProcessType: typeof globalRef.process,
+        undefPreserved: echo(undefined, 'ok'),
+      };
+    `,
+    stepTimeoutMs: 2_000,
+    totalTimeoutMs: 5_000,
+  });
+
+  assert.deepEqual(basic, {
+    sorted: [1, 2, 3],
+    groupedA: [1, 3],
+    processType: 'undefined',
+    requireType: 'undefined',
+    fetchType: 'undefined',
+    wasmBridgeHidden: 'undefined',
+    globalProcessType: 'undefined',
+    undefPreserved: { aType: 'undefined', aVal: 'was-nullish', aIsUndef: true, b: 'ok' },
+  });
+
+  // 2. Ephemeral per-request WASM instance: prototype pollution from request 1 MUST NOT persist into request 2!
+  const cleanAfterPollution = await runner.runScript({
+    api: {},
+    script: 'return ({}).pollutedByReq1 === undefined;',
+    stepTimeoutMs: 2_000,
+    totalTimeoutMs: 5_000,
+  });
+  assert.equal(cleanAfterPollution, true);
+
+  // 3. Hard 32 MiB WASM linear memory ceiling catches > 32 MiB allocations cleanly without crashing the host process!
+  await assert.rejects(
+    () =>
+      runner.runScript({
+        api: {},
+        script: 'const big = "x".repeat(40 * 1024 * 1024); return big.length;',
+        stepTimeoutMs: 5_000,
+        totalTimeoutMs: 5_000,
+      }),
+    /out of memory|memory limit/i,
+  );
+
+  // Subsequent runs on the same runner succeed cleanly after an OOM throw.
+  assert.equal(
+    await runner.runScript({
+      api: {},
+      script: 'return 6 * 7;',
+      stepTimeoutMs: 2_000,
+      totalTimeoutMs: 5_000,
+    }),
+    42,
+  );
+
+  // 4. Single-step JS infinite loop is interrupted by QuickJS `JS_SetInterruptHandler` within stepTimeoutMs!
+  const spinStart = performance.now();
+  await assert.rejects(
+    () =>
+      runner.runScript({
+        api: {},
+        script: 'while (true) {}',
+        stepTimeoutMs: 120,
+        totalTimeoutMs: 5_000,
+      }),
+    /interrupted|timed out|stalled/i,
+  );
+  const spinElapsed = performance.now() - spinStart;
+  assert.ok(spinElapsed < 1_500, `Expected fast WASM interrupt (< 1500ms), got ${spinElapsed.toFixed(1)}ms`);
+
+  // 5. Unresolvable deadlocked Promise (`await new Promise(() => {})` with no pending timers) fails immediately!
+  const deadlockStart = performance.now();
+  await assert.rejects(
+    () =>
+      runner.runScript({
+        api: {},
+        script: 'return await new Promise(() => {});',
+        stepTimeoutMs: 5_000,
+        totalTimeoutMs: 10_000,
+      }),
+    /unresolved Promise/i,
+  );
+  assert.ok(performance.now() - deadlockStart < 500);
+});
+
+test('obelisk serve /v1/rpc/query and /v1/rpc/attune execute on QuickJS-NG WASM with full prototype-chain option validation, poison-getter safety, error-class fidelity, typo hints, and cross-machine memory writes', async () => {
+  const srvDir = makeTempDir('obelisk-qjs-srv-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+
+  const cliHome = makeTempDir('obelisk-qjs-cli-');
+  const cliDataDir = join(cliHome, '.obelisk');
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: false,
+  };
+
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'WASM-Client' });
+    seedLocalClaudeSession(cliHome, {
+      sessionId: 'wasm-ses-1',
+      replyText: 'QuickJS WASM needle response',
+    });
+    await runRemoteSyncOnce({
+      target,
+      dataDir: cliDataDir,
+      homeDir: cliHome,
+      providerRegistry: createIsolatedRegistryForHome(cliHome),
+    });
+
+    // 1. Verify server is NOT running V8 (`process` / `WebAssembly` / `Buffer` absent inside remote query!)
+    //    and supported scope options work across class getters, null-prototype objects, and callables!
+    const parity = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: `
+        const all = sessions();
+        const sid = all[0].id;
+        const classOpts = new class { get sessionId() { return sid; } };
+        const bareOpts = Object.assign(Object.create(null), { sessionId: sid });
+        function* gen() {}
+        const callableOpts = [function () {}, async function () {}, gen, async function* () {}, gen.bind(null)]
+          .map((fn) => Object.assign(fn, { sessionId: sid }));
+        const hitsPerVariant = [classOpts, bareOpts, ...callableOpts].map(
+          (opts) => search('needle', opts).length,
+        );
+        return {
+          noNodeBuffer: typeof Buffer === 'undefined',
+          noNodeProcess: typeof process === 'undefined',
+          hitsPerVariant,
+          helpHelpers: help().helpers,
+          sqlCount: sql('SELECT COUNT(*) AS c FROM sessions')[0].c,
+        };
+      `,
+    });
+    assert.equal(parity.noNodeBuffer, true, 'Remote query must run in QuickJS WASM, not Node V8');
+    assert.equal(parity.noNodeProcess, true);
+    assert.deepEqual(parity.hitsPerVariant, [1, 1, 1, 1, 1, 1, 1]);
+    assert.ok(parity.helpHelpers.includes('search'));
+    assert.equal(parity.sqlCount, 1);
+
+    // 2. Unsupported option rejection across prototype chain, non-enumerable properties, callables, and poison getters
+    //    (getter on unsupported option MUST NOT be invoked before rejection!).
+    for (const [helper, option, expr] of [
+      ['search', 'sessions', "search('needle', { sessions: ['x'], limit: 10 })"],
+      ['search', 'branch', "search('needle', Object.create({ branch: 'main' }))"],
+      ['search', 'branch', "search('needle', Object.defineProperty({}, 'branch', { value: 'main' }))"],
+      ['search', 'branch', "search('needle', Object.defineProperty(() => {}, 'branch', { value: 'main' }))"],
+      ['search', 'branch', "search('needle', Object.setPrototypeOf(() => {}, { branch: 'main' }))"],
+      ['search', 'branch', "search('needle', Object.defineProperty(function* () {}, 'branch', { value: 'main' }))"],
+      ['thread', 'limit', "thread('x', new class { get limit() { throw new Error('POISON_GETTER_CALLED'); } })"],
+    ]) {
+      await assert.rejects(
+        () => remoteQuery({ target, dataDir: cliDataDir, script: `return ${expr};` }),
+        (err) => {
+          assert.equal(
+            err.message,
+            `${helper}() does not support option ${option}; see help('${helper}') for supported options`,
+          );
+          return true;
+        },
+      );
+    }
+
+    // 3. Error class fidelity inside script (`try { sessions({ limit: -1 }) } catch (e) { e instanceof RangeError }`)
+    //    and top-level typo hint (`searhc('needle')`).
+    const errClasses = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: `
+        let rangeOk = false;
+        let typeOk = false;
+        try { sessions({ limit: -1 }); } catch (e) { rangeOk = e instanceof RangeError && e.name === 'RangeError'; }
+        try { search('needle', { bogusOpt: 1 }); } catch (e) { typeOk = e instanceof TypeError && e.name === 'TypeError'; }
+        return { rangeOk, typeOk };
+      `,
+    });
+    assert.deepEqual(errClasses, { rangeOk: true, typeOk: true });
+
+    await assert.rejects(
+      () => remoteQuery({ target, dataDir: cliDataDir, script: "return searhc('needle');" }),
+      /if you meant search\(\), see help\('search'\)/,
+    );
+
+    // 4. Remote `/v1/rpc/attune` runs inside QuickJS-NG WASM, persists hosted Markdown, and returns full record!
+    const projDir = join(cliHome, 'proj');
+    mkdirSync(projDir, { recursive: true });
+    writeFileSync(join(projDir, 'wasm-note.md'), '# QuickJS WASM Memory\n\nZero host V8 RCE.\n');
+
+    const attuneOut = await remoteAttune({
+      target,
+      dataDir: cliDataDir,
+      cwd: projDir,
+      script: `
+        const rec = remember({
+          path: 'wasm-note.md',
+          project: 'wasm-proj',
+          summary: 'Server attune runs inside QuickJS-NG WASM linear memory',
+        });
+        return {
+          noNodeProcess: typeof process === 'undefined',
+          noSearchInAttune: typeof search === 'undefined',
+          id: rec.id,
+          summary: rec.summary,
+        };
+      `,
+    });
+    assert.equal(attuneOut.noNodeProcess, true);
+    assert.equal(attuneOut.noSearchInAttune, true);
+    assert.equal(typeof attuneOut.id, 'string');
+
+    const recalled = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: `return raw(${JSON.stringify(attuneOut.id)}).text;`,
+    });
+    assert.match(recalled, /Zero host V8 RCE/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('QueryPool spawns query-worker under Node --permission blocking server.json, machine.json, fs.write, child_process, and worker_threads while allowing empty-HOME startup and post-boot memories/ reads', async () => {
+  const emptyHome = makeTempDir('obelisk-perm-home-');
+  const srvDataDir = join(emptyHome, '.obelisk');
+  mkdirSync(srvDataDir, { recursive: true });
+  const serverJsonPath = join(srvDataDir, 'server.json');
+  const machineJsonPath = join(srvDataDir, 'machine.json');
+  const settingsJsonPath = join(srvDataDir, 'settings.json');
+  const dbPath = join(srvDataDir, 'obelisk.sqlite');
+  writeFileSync(serverJsonPath, '{"token_sha256":"secret_hash"}');
+  writeFileSync(machineJsonPath, '{"machine_secret":"secret_mac"}');
+  writeFileSync(settingsJsonPath, '{}');
+
+  const permArgs = buildQueryWorkerPermissionArgs({
+    dbPath,
+    settingsPath: settingsJsonPath,
+    homeDir: emptyHome,
+  });
+  assert.ok(
+    permArgs.some((a) => a === '--permission' || a === '--experimental-permission'),
+    `Expected Node permission flag in worker args, got: ${JSON.stringify(permArgs)}`,
+  );
+
+  // Prove at the OS/Node process boundary that a process spawned with `permArgs`
+  // CANNOT read `server.json` or `machine.json`, CANNOT write anywhere, CANNOT spawn
+  // child processes, and CANNOT spawn worker_threads, even if code ran outside WASM!
+  const probeScript = `
+    const fs = require('node:fs');
+    const cp = require('node:child_process');
+    const wt = require('node:worker_threads');
+    const checkDenied = (fn) => {
+      try {
+        fn();
+        return false;
+      } catch (err) {
+        return err && err.code === 'ERR_ACCESS_DENIED';
+      }
+    };
+    const report = {
+      permissionActive: typeof process.permission?.has === 'function',
+      serverJsonDenied: checkDenied(() => fs.readFileSync(${JSON.stringify(serverJsonPath)}, 'utf8')),
+      machineJsonDenied: checkDenied(() => fs.readFileSync(${JSON.stringify(machineJsonPath)}, 'utf8')),
+      remoteJsonDenied: checkDenied(() => fs.existsSync(${JSON.stringify(join(srvDataDir, 'remote.json'))})),
+      writeDenied: checkDenied(() => fs.writeFileSync(${JSON.stringify(join(srvDataDir, 'memories', 'escape.txt'))}, 'x')),
+      tmpWriteDenied: checkDenied(() => fs.writeFileSync(${JSON.stringify(join(emptyHome, 'escape.txt'))}, 'x')),
+      childDenied: checkDenied(() => cp.spawnSync(process.execPath, ['-v'])),
+      workerDenied: checkDenied(() => new wt.Worker('1+1', { eval: true })),
+      nonExistentPiAllowed: fs.existsSync(${JSON.stringify(join(emptyHome, '.pi', 'agent', 'settings.json'))}) === false,
+      settingsReadable: fs.readFileSync(${JSON.stringify(settingsJsonPath)}, 'utf8') === '{}',
+    };
+    process.stdout.write(JSON.stringify(report));
+  `;
+
+  const probe = spawnSync(process.execPath, [...permArgs, '-e', probeScript], {
+    encoding: 'utf8',
+    env: { TZ: 'UTC', HOME: emptyHome, USERPROFILE: emptyHome, OBELISK_HOME: srvDataDir },
+  });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+  assert.deepEqual(JSON.parse(probe.stdout), {
+    permissionActive: true,
+    serverJsonDenied: true,
+    machineJsonDenied: true,
+    remoteJsonDenied: true,
+    writeDenied: true,
+    tmpWriteDenied: true,
+    childDenied: true,
+    workerDenied: true,
+    nonExistentPiAllowed: true,
+    settingsReadable: true,
+  });
+
+  // Also prove a warm 1-worker QueryPool booted BEFORE `memories/` has any files can
+  // still read newly persisted hosted memories via `raw(memId)` on that same warm worker!
+  const liveSrvHome = makeTempDir('obelisk-perm-live-');
+  const liveSrvDataDir = join(liveSrvHome, '.obelisk');
+  const srv = await startObeliskServer({
+    dataDir: liveSrvDataDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+    queryConcurrency: 1,
+  });
+  const cliHome = makeTempDir('obelisk-perm-cli-');
+  const cliDataDir = join(cliHome, '.obelisk');
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: false,
+  };
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Perm-Client' });
+    // Warm the single worker before any memory file exists in `memories/`.
+    const warmCount = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: 'return sessions().length;',
+    });
+    assert.equal(warmCount, 0);
+
+    // Now write a hosted memory and read it back on the SAME warm `--permission` worker!
+    const noteDir = join(cliHome, 'notes');
+    mkdirSync(noteDir, { recursive: true });
+    writeFileSync(join(noteDir, 'post-boot.md'), '# Created After Worker Boot\n\nReadable under wildcard.\n');
+    const mem = await remoteAttune({
+      target,
+      dataDir: cliDataDir,
+      cwd: noteDir,
+      script: `return remember({ path: 'post-boot.md', project: 'perm-test', summary: 'Memory created after warm worker boot' });`,
+    });
+    const text = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: `return raw(${JSON.stringify(mem.id)}).text;`,
+    });
+    assert.match(text, /Readable under wildcard/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Review regressions #1, #3, #5, #7: QuickJS-NG WASM preserves UTF-16 surrogates across 32 KiB chunks, survives Prelude/prototype tampering, handles recursion & async OOM & 20 MiB helper replies without C assertions, and recovers from transient WASM load failure', async () => {
+  // #7: Transient WASM engine load failure must not permanently poison the runner.
+  let attempts = 0;
+  const flakyRunner = createQuickJsWasmScriptRunner({
+    readWasmBytes(wasmPath) {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error('transient EMFILE');
+        err.code = 'EMFILE';
+        throw err;
+      }
+      return readFileSync(wasmPath);
+    },
+  });
+  await assert.rejects(
+    () =>
+      flakyRunner.runScript({
+        api: {},
+        script: 'return 1;',
+        stepTimeoutMs: 2000,
+        totalTimeoutMs: 5000,
+      }),
+    /transient EMFILE/,
+  );
+  const recovered = await flakyRunner.runScript({
+    api: {},
+    script: 'return 42;',
+    stepTimeoutMs: 2000,
+    totalTimeoutMs: 5000,
+  });
+  assert.equal(recovered, 42);
+
+  const runner = createQuickJsWasmScriptRunner();
+
+  // #1: UTF-16 surrogate pair & unpaired high surrogate straddling 32768-code-unit chunk boundaries.
+  const surrogateRes = await runner.runScript({
+    api: {},
+    script: `
+      const pairAtBoundary = 'a'.repeat(32767) + '😀' + 'b';
+      const unpairedBeforePair = 'a'.repeat(32767) + '\\uD800' + '😀' + 'z';
+      return { pairAtBoundary, unpairedBeforePair };
+    `,
+    stepTimeoutMs: 5000,
+    totalTimeoutMs: 10_000,
+  });
+  const expectedPair = 'a'.repeat(32767) + '😀' + 'b';
+  assert.equal(surrogateRes.pairAtBoundary.length, expectedPair.length);
+  assert.equal(surrogateRes.pairAtBoundary, expectedPair);
+  // JSON stringification turns lone \uD800 into \uD800 which JSON.parse restores to identical code units.
+  const expectedUnpaired = 'a'.repeat(32767) + '\uD800' + '😀' + 'z';
+  assert.equal(surrogateRes.unpairedBeforePair.length, expectedUnpaired.length);
+  assert.equal(surrogateRes.unpairedBeforePair, expectedUnpaired);
+
+  // #3: Caught recursion, uncaught recursion, async microtask OOM, and 20 MiB single helper reply.
+  const caughtRecursion = await runner.runScript({
+    api: {},
+    script: `
+      try {
+        const dive = (n) => 1 + dive(n + 1);
+        return dive(0);
+      } catch (err) {
+        return { caught: true, name: err.name };
+      }
+    `,
+    stepTimeoutMs: 5000,
+    totalTimeoutMs: 10_000,
+  });
+  assert.deepEqual(caughtRecursion, { caught: true, name: 'RangeError' });
+
+  await assert.rejects(
+    () =>
+      runner.runScript({
+        api: {},
+        script: `
+          await Promise.resolve();
+          const chunks = [];
+          while (true) chunks.push('x'.repeat(1024 * 1024));
+        `,
+        stepTimeoutMs: 5000,
+        totalTimeoutMs: 10_000,
+      }),
+    (err) => {
+      assert.doesNotMatch(err.message, /Assertion failed|list_empty|null/i);
+      assert.match(err.message, /out of memory/i);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () =>
+      runner.runScript({
+        api: {},
+        script: `
+          await Promise.resolve();
+          let node = { v: 1 };
+          while (true) node = { prev: node };
+        `,
+        stepTimeoutMs: 5000,
+        totalTimeoutMs: 10_000,
+      }),
+    (err) => {
+      assert.notEqual(err.message, 'null');
+      assert.doesNotMatch(err.message, /Assertion failed|list_empty/i);
+      assert.match(err.message, /out of memory/i);
+      return true;
+    },
+  );
+
+  const bigHelperCaught = await runner.runScript({
+    api: {
+      hugeRows: () => 'R'.repeat(20 * 1024 * 1024),
+    },
+    script: `
+      try {
+        hugeRows();
+        return { ok: false };
+      } catch (err) {
+        return { ok: true, name: err.name, msg: err.message };
+      }
+    `,
+    stepTimeoutMs: 5000,
+    totalTimeoutMs: 10_000,
+  });
+  assert.equal(bigHelperCaught.ok, true);
+  assert.equal(bigHelperCaught.name, 'RangeError');
+  assert.match(bigHelperCaught.msg, /16 MiB/);
+
+  // #5: Prelude & prototype tampering cannot corrupt JSON output, break timers, bypass option checks,
+  //     double-call toJSON(), or mis-serialize boxed primitives.
+  const tamperRes = await runner.runScript({
+    api: {
+      search: (_q, opts) => ({ gotOpts: opts ?? null }),
+    },
+    script: `
+      let toJsonCalls = 0;
+      const custom = {
+        toJSON() {
+          toJsonCalls += 1;
+          return {
+            ok: 1,
+            toJSON() {
+              toJsonCalls += 100;
+              return 'WRONG_SECOND_CALL';
+            },
+          };
+        },
+      };
+
+      // Aggressively tamper with globals and prototypes AFTER Prelude initialization!
+      JSON.stringify = () => 'NOT_VALID_JSON';
+      JSON.parse = () => ({ tampered: true });
+      Object.prototype.toJSON = () => 'PROTO_HACK';
+      Array.prototype.toJSON = () => 'ARRAY_PROTO_HACK';
+      Set.prototype.has = () => false;
+      Array.prototype.includes = () => true;
+      String.prototype.slice = () => 'HACK';
+      Number.isFinite = () => true;
+      Math.floor = () => NaN;
+
+      await new Promise((resolve) => setTimeout(resolve, 5));
+
+      let protoBypassBlocked = false;
+      try {
+        search('needle', Object.create({ branch: 'main' }));
+      } catch (e) {
+        protoBypassBlocked = e instanceof TypeError && /does not support option branch/.test(e.message);
+      }
+
+      delete Object.prototype.toJSON;
+      delete Array.prototype.toJSON;
+
+      const validCall = search('needle', { sessionId: 's1' });
+      return {
+        protoBypassBlocked,
+        validCall,
+        nanAsNull: NaN,
+        boxedStr: new String('hello'),
+        boxedNum: new Number(99),
+        boxedBool: new Boolean(true),
+        custom,
+        afterCustom: { get calls() { return toJsonCalls; } },
+      };
+    `,
+    stepTimeoutMs: 5000,
+    totalTimeoutMs: 10_000,
+  });
+  assert.equal(tamperRes.protoBypassBlocked, true);
+  assert.deepEqual(tamperRes.validCall, { gotOpts: { sessionId: 's1' } });
+  assert.equal(tamperRes.nanAsNull, null);
+  assert.equal(tamperRes.boxedStr, 'hello');
+  assert.equal(tamperRes.boxedNum, 99);
+  assert.equal(tamperRes.boxedBool, true);
+  assert.deepEqual(tamperRes.custom, { ok: 1 });
+  assert.deepEqual(tamperRes.afterCustom, { calls: 1 });
+});
+
+test('Review regressions #2, #4, #5, #6: XDG & symlinked dataDir stay carved out under --permission, quote-heavy 10 MiB JSON passes QueryPool IPC, and messages()/Object.prototype option checks match local query.ts', async () => {
+  // #2 & #6: XDG `~/.local/share/obelisk` AND symlinked `<dataDir>` + `.kimi-code` / `.ds-bot` + `~/...` settings.
+  const baseTmp = makeTempDir('obelisk-perm-xdg-');
+  const homeReal = join(baseTmp, 'real-home');
+  const homeLink = join(baseTmp, 'link-home');
+  mkdirSync(join(homeReal, '.local', 'share', 'obelisk', 'tls'), { recursive: true });
+  mkdirSync(join(homeReal, 'custom-claude'), { recursive: true });
+  mkdirSync(join(homeReal, 'custom-codex'), { recursive: true });
+  symlinkSync(homeReal, homeLink);
+
+  const xdgDataDirLink = join(homeLink, '.local', 'share', 'obelisk');
+  const serverJsonLink = join(xdgDataDirLink, 'server.json');
+  const tlsKeyLink = join(xdgDataDirLink, 'tls', 'server.key');
+  const settingsLink = join(xdgDataDirLink, 'settings.json');
+  const dbLink = join(xdgDataDirLink, 'obelisk.sqlite');
+  writeFileSync(serverJsonLink, '{"token_sha256":"xdg_secret"}');
+  writeFileSync(tlsKeyLink, 'PRIVATE_KEY');
+  writeFileSync(
+    settingsLink,
+    JSON.stringify({
+      claudeDir: '~/custom-claude',
+      providerRoots: { codex: ['~/custom-codex'] },
+    }),
+  );
+
+  const xdgPermArgs = buildQueryWorkerPermissionArgs({
+    dbPath: dbLink,
+    settingsPath: settingsLink,
+    homeDir: homeLink,
+  });
+
+  const checkScript = `
+    const has = (p) => process.permission.has('fs.read', p);
+    process.stdout.write(JSON.stringify({
+      serverJsonLinkAllowed: has(${JSON.stringify(serverJsonLink)}),
+      serverJsonRealAllowed: has(${JSON.stringify(join(homeReal, '.local', 'share', 'obelisk', 'server.json'))}),
+      tlsKeyLinkAllowed: has(${JSON.stringify(tlsKeyLink)}),
+      memoriesLinkAllowed: has(${JSON.stringify(join(xdgDataDirLink, 'memories', 'm_1', 'p', 'note.md'))}),
+      memoriesRealAllowed: has(${JSON.stringify(join(homeReal, '.local', 'share', 'obelisk', 'memories', 'm_1', 'p', 'note.md'))}),
+      blobsLinkAllowed: has(${JSON.stringify(join(xdgDataDirLink, 'blobs', 'ab.zst'))}),
+      kimiCodeAllowed: has(${JSON.stringify(join(homeLink, '.kimi-code', 'sessions', 'k1.jsonl'))}),
+      dsBotAllowed: has(${JSON.stringify(join(homeLink, '.ds-bot', 'sessions', 'd1.jsonl'))}),
+      customClaudeAllowed: has(${JSON.stringify(join(homeLink, 'custom-claude', 'projects', 'c1.jsonl'))}),
+      customCodexAllowed: has(${JSON.stringify(join(homeLink, 'custom-codex', 'sessions', 'cx1.jsonl'))}),
+    }));
+  `;
+  const permCheck = spawnSync(process.execPath, [...xdgPermArgs, '-e', checkScript], {
+    encoding: 'utf8',
+    env: { TZ: 'UTC', HOME: homeLink, USERPROFILE: homeLink, OBELISK_HOME: xdgDataDirLink },
+  });
+  assert.equal(permCheck.status, 0, permCheck.stderr || permCheck.stdout);
+  assert.deepEqual(JSON.parse(permCheck.stdout), {
+    serverJsonLinkAllowed: false,
+    serverJsonRealAllowed: false,
+    tlsKeyLinkAllowed: false,
+    memoriesLinkAllowed: true,
+    memoriesRealAllowed: true,
+    blobsLinkAllowed: true,
+    kimiCodeAllowed: true,
+    dsBotAllowed: true,
+    customClaudeAllowed: true,
+    customCodexAllowed: true,
+  });
+
+  // #4 & #5: End-to-end over `startObeliskServer`:
+  //   - `Object.defineProperty(Object.prototype, 'branch', ...)` rejected on `search()`
+  //   - `messages({ uuid: 'x', limit: undefined })` rejected with `limit is not supported with uuid`
+  //   - `messages([])` rejected with `messages() requires uuid, around, or sessionId`
+  //   - `10.5 MiB` quote/newline-heavy result passes `QueryPool` IPC without hitting double-escaped frame cap
+  //   - `17 MiB` result still rejects cleanly with `exceeds 16 MiB response limit`
+  const srv = await startObeliskServer({
+    dataDir: join(makeTempDir('obelisk-reg-srv-'), '.obelisk'),
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+    queryConcurrency: 1,
+  });
+  const cliDataDir = join(makeTempDir('obelisk-reg-cli-'), '.obelisk');
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: false,
+  };
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Reg-Client' });
+
+    await assert.rejects(
+      () =>
+        remoteQuery({
+          target,
+          dataDir: cliDataDir,
+          script: `
+            Object.defineProperty(Object.prototype, 'branch', { value: 'main', configurable: true });
+            return search('needle', {});
+          `,
+        }),
+      /search\(\) does not support option branch/,
+    );
+
+    await assert.rejects(
+      () =>
+        remoteQuery({
+          target,
+          dataDir: cliDataDir,
+          script: `return messages({ uuid: 'msg-1', limit: undefined });`,
+        }),
+      /messages\(\) limit is not supported with uuid/,
+    );
+
+    await assert.rejects(
+      () =>
+        remoteQuery({
+          target,
+          dataDir: cliDataDir,
+          script: `return messages([]);`,
+        }),
+      /messages\(\) requires uuid, around, or sessionId; see help\('messages'\)/,
+    );
+
+    const quoteHeavy = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: `return '"\\n'.repeat(3_500_000);`,
+    });
+    assert.equal(quoteHeavy.length, 7_000_000);
+
+    await assert.rejects(
+      () =>
+        remoteQuery({
+          target,
+          dataDir: cliDataDir,
+          script: `return 'Z'.repeat(17 * 1024 * 1024);`,
+        }),
+      /exceeds 16 MiB response limit/,
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Live-Test Fix 4: QueryPool retains 1 warm resident query-worker across idle reaper windows while reaping burst workers 2..N and shutting down cleanly on close()', async () => {
+  const tmp = makeTempDir('obelisk-warm-pool-');
+  const dataDir = join(tmp, '.obelisk');
+  mkdirSync(dataDir, { recursive: true });
+  const dbPath = join(dataDir, 'obelisk.sqlite');
+  const settingsPath = join(dataDir, 'settings.json');
+  writeFileSync(settingsPath, '{}\n', 'utf8');
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    installSchema(db);
+  } finally {
+    db.close();
+  }
+
+  const pool = createQueryPool({
+    dbPath,
+    settingsPath,
+    concurrency: 2,
+    idleReapMs: 150,
+  });
+
+  try {
+    // 1. Run 2 concurrent queries so QueryPool scales up to 2 OS worker processes.
+    const [r1, r2] = await Promise.all([
+      pool.runQuery({
+        script: 'await new Promise((r) => setTimeout(r, 80)); return sessions().length + 1;',
+      }),
+      pool.runQuery({
+        script: 'await new Promise((r) => setTimeout(r, 80)); return sessions().length + 2;',
+      }),
+    ]);
+    assert.deepEqual([r1, r2], [1, 2]);
+    const burstPids = pool.workerPids();
+    assert.equal(burstPids.length, 2, `Expected 2 workers during concurrent burst, got ${JSON.stringify(burstPids)}`);
+
+    // 2. Wait past `idleReapMs` (150ms): burst worker #2 MUST be reaped while 1 warm resident worker stays alive!
+    await new Promise((r) => setTimeout(r, 280));
+    const idlePids = pool.workerPids();
+    assert.equal(
+      idlePids.length,
+      1,
+      `Expected 1 warm resident worker to remain after idle reap, got ${JSON.stringify(idlePids)}`,
+    );
+    const keptPid = idlePids[0];
+    assert.ok(burstPids.includes(keptPid));
+
+    // 3. Subsequent query executes immediately on the SAME warm resident worker PID (zero cold respawn)
+    //    and picks up settings.json changes when settings.json mtime updates!
+    const t0 = performance.now();
+    const warmRes = await pool.runQuery({ script: 'return sessions().length + 10;' });
+    const warmMs = performance.now() - t0;
+    assert.equal(warmRes, 10);
+    assert.deepEqual(pool.workerPids(), [keptPid]);
+    assert.ok(warmMs < 200, `Expected warm resident query < 200ms, took ${warmMs.toFixed(1)}ms`);
+
+    writeFileSync(settingsPath, JSON.stringify({ claudeDir: join(tmp, 'custom-claude') }) + '\n', 'utf8');
+    const afterSettingsRes = await pool.runQuery({ script: 'return sessions().length + 20;' });
+    assert.equal(afterSettingsRes, 20);
+    assert.deepEqual(pool.workerPids(), [keptPid]);
+  } finally {
+    await pool.close();
+  }
+
+  assert.deepEqual(pool.workerPids(), []);
+});
