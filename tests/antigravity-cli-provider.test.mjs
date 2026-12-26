@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +18,7 @@ import { createProviderIndexPlan, indexProviderPlan } from '../packages/core/src
 import { ensureFtsReady, refreshSessionProjectPaths } from '../packages/core/src/index-finalize.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { prepareRetainedSnapshot } from '../packages/core/src/snapshot.ts';
+import { runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -594,6 +595,88 @@ for (const [label, brokenBody] of [
     db.close();
   });
 }
+
+const DAMAGED_LINE = '{"step_index":1,"type":"PLANNER_';
+const damagedTranscriptSteps = [
+  { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-11-25T08:00:00Z', content: '<USER_REQUEST>\nOpening request\n</USER_REQUEST>' },
+  { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-25T08:00:02Z', content: 'Answer after the damaged line.' },
+  { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-11-25T08:00:03Z', content: '<USER_REQUEST>\nClosing request\n</USER_REQUEST>' },
+];
+
+function damagedTranscriptState(home, conversationId) {
+  const script = join(home, 'state.js');
+  writeFileSync(script, `return {
+    sources: sql("SELECT source, COUNT(*) AS n FROM messages GROUP BY source ORDER BY source"),
+    lastLine: raw('antigravity-cli:${conversationId}:L000004')?.text ?? null,
+  };`);
+  const result = runCli(['--query', script], { home });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return { ...JSON.parse(result.stdout), stderr: result.stderr };
+}
+
+test('one damaged line in an Antigravity transcript does not stop --build from publishing any provider', () => {
+  const home = makeTempDir('obelisk-ag-cli-damaged-build-');
+  const conversationId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  seedLocalClaudeSession(home);
+  const [first, ...rest] = damagedTranscriptSteps;
+  writeTranscript(join(home, '.gemini', 'antigravity-cli'), conversationId, [first, DAMAGED_LINE, ...rest]);
+
+  const build = runCli(['--build'], { home });
+  assert.equal(build.status, 0, build.stderr || build.stdout);
+
+  assert.deepEqual(damagedTranscriptState(home, conversationId), {
+    sources: [{ source: 'antigravity-cli', n: 3 }, { source: 'claude', n: 2 }],
+    lastLine: JSON.stringify(rest.at(-1)),
+    stderr: '',
+  });
+});
+
+test('an indexed Antigravity session keeps updating after a damaged line, and a rebuild agrees', () => {
+  const home = makeTempDir('obelisk-ag-cli-damaged-append-');
+  const conversationId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const [first, ...rest] = damagedTranscriptSteps;
+  const file = writeTranscript(join(home, '.gemini', 'antigravity-cli'), conversationId, [first]);
+  assert.equal(runCli(['--build'], { home }).status, 0);
+  assert.deepEqual(damagedTranscriptState(home, conversationId).sources, [{ source: 'antigravity-cli', n: 1 }]);
+
+  appendFileSync(file, `${[DAMAGED_LINE, ...rest.map((step) => JSON.stringify(step))].join('\n')}\n`);
+  const updated = damagedTranscriptState(home, conversationId);
+  assert.deepEqual(updated, {
+    sources: [{ source: 'antigravity-cli', n: 3 }],
+    lastLine: JSON.stringify(rest.at(-1)),
+    stderr: '',
+  });
+
+  assert.equal(runCli(['--build'], { home }).status, 0);
+  assert.deepEqual(damagedTranscriptState(home, conversationId), updated);
+});
+
+test('a tool output after a damaged line is never attached to a call that precedes the damage', () => {
+  const rootDir = makeTempDir('obelisk-ag-cli-damaged-tools-');
+  const conversationId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const call = (stepIndex, command) => ({ step_index: stepIndex, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: `2026-11-25T08:00:0${stepIndex}Z`, tool_calls: [{ name: 'run_command', args: { CommandLine: command } }] });
+  const output = (stepIndex, content) => ({ step_index: stepIndex, source: 'MODEL', type: 'RUN_COMMAND', status: 'DONE', created_at: `2026-11-25T08:00:0${stepIndex}Z`, content });
+  writeTranscript(rootDir, conversationId, [
+    damagedTranscriptSteps[0],
+    call(1, 'first'),
+    `{"step_index":2,"type":"RUN_COM${JSON.stringify(call(3, 'second'))}`,
+    output(4, 'output of second'),
+    call(5, 'third'),
+    '{"step_index":5,"type":"SYSTEM_',
+    output(6, 'output of third'),
+  ]);
+  const provider = createAntigravityCliProvider({ rootDir });
+  const [unit] = provider.discover({ lastCursor: () => null });
+  const records = [...provider.parse(unit, null)];
+
+  const commandOf = new Map(records.filter((r) => r.kind === 'tool_call').map((r) => [r.id, JSON.parse(r.input_json).CommandLine]));
+  assert.deepEqual([...commandOf.values()], ['first', 'third']);
+  assert.deepEqual(
+    records.filter((r) => r.kind === 'tool_result').map((r) => [commandOf.get(r.tool_use_id), r.content]),
+    [['third', 'output of third']],
+  );
+  assert.ok(records.some((r) => r.kind === 'message' && r.text === 'output of second'), 'the unmatched output stays readable');
+});
 
 test('preserves title, project, and started_by when switching from transcript.jsonl to transcript_full.jsonl under DB lock', () => {
   const rootDir = makeTempDir('obelisk-ag-cli-switch-lock-');

@@ -305,8 +305,10 @@ type TranscriptValidation =
   | { readonly ok: true; readonly lines: string[] }
   | { readonly ok: false; readonly reason: string };
 
-// Reject empty, truncated, or malformed transcripts before replacing indexed
-// history or certifying an empty inventory.
+// Reject empty or truncated transcripts, and those without a single readable
+// step, before replacing indexed history or certifying an empty inventory.
+// A newline-terminated line that is not JSON will not be completed by a later
+// append, so it costs only itself: the other steps keep their line numbers.
 function validateTranscriptBuffer(buffer: Buffer): TranscriptValidation {
   if (buffer.length === 0) {
     return { ok: false, reason: 'Antigravity transcript is empty' };
@@ -321,15 +323,18 @@ function validateTranscriptBuffer(buffer: Buffer): TranscriptValidation {
   let validSteps = 0;
   for (const line of lines) {
     if (!line.trim()) continue;
+    let value: unknown;
     try {
-      const step = object(JSON.parse(line));
-      if (step === null || typeof step.type !== 'string') {
-        return { ok: false, reason: 'Antigravity transcript contains a non-step JSON line' };
-      }
-      validSteps++;
+      value = JSON.parse(line);
     } catch {
-      return { ok: false, reason: 'Antigravity transcript contains invalid JSON' };
+      // parsedLines() skips the same line when the transcript is projected.
+      continue;
     }
+    const step = object(value);
+    if (step === null || typeof step.type !== 'string') {
+      return { ok: false, reason: 'Antigravity transcript contains a non-step JSON line' };
+    }
+    validSteps++;
   }
   if (validSteps === 0) {
     return { ok: false, reason: 'Antigravity transcript has no steps' };
@@ -388,6 +393,8 @@ const HARNESS_STEPS: Readonly<Record<string, HarnessKind>> = {
 interface ParsedLine {
   readonly lineIndex: number;
   readonly step: JsonObject;
+  /** An unreadable line, which may have held any step, precedes this one. */
+  readonly afterGap: boolean;
 }
 
 interface ToolOutput {
@@ -397,12 +404,16 @@ interface ToolOutput {
 
 function parsedLines(lines: readonly string[]): ParsedLine[] {
   const out: ParsedLine[] = [];
+  let afterGap = false;
   for (const [lineIndex, line] of lines.entries()) {
     if (!line.trim()) continue;
     try {
       const step = object(JSON.parse(line));
-      if (step !== null) out.push({ lineIndex, step });
+      if (step === null) continue;
+      out.push({ lineIndex, step, afterGap });
+      afterGap = false;
     } catch {
+      afterGap = true;
       // A malformed line cannot be projected; raw() still serves it by line number.
     }
   }
@@ -432,8 +443,10 @@ function pairOutputs(steps: readonly ParsedLine[], id: string): Map<number, stri
   const answered = new Set<string>();
   const outputs = new Map<number, string>();
   let pending: string[] = [];
-  for (const { lineIndex, step } of steps) {
-    if (step.type === 'USER_INPUT') pending = [];
+  for (const { lineIndex, step, afterGap } of steps) {
+    // The unreadable line may have been a newer response, so log order no longer
+    // says which call the next output answers. Step indexes still do.
+    if (afterGap || step.type === 'USER_INPUT') pending = [];
     if (step.type === 'PLANNER_RESPONSE') {
       pending = Array.isArray(step.tool_calls)
         ? step.tool_calls.map((_: unknown, callIndex: number) => callIdOf(toolsUuid(id, lineIndex), callIndex))
