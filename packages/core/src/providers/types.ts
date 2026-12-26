@@ -225,6 +225,8 @@ export interface SubagentRecord {
   agent_id: string;
   session_id: string;
   parent_tool_use_id?: string | null;
+  /** Immediate parent subagent canonical id for nested depth >= 2 runs under root `session_id`. */
+  parent_agent_id?: string | null;
   agent_type?: string | null;
   description?: string | null;
   duration_ms?: number | null;

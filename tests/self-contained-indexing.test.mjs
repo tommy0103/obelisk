@@ -815,3 +815,133 @@ test('cross-session started_by=agent subagent units (opencode) converge in disco
     rawDb.close();
   }
 });
+
+test('self-contained root-tree countMode=delta incrementally folds multi-child and depth>=2 grandchild appends identically to a fresh cursor=null parse', async () => {
+  const { persistSelfContainedUnit } = await import('../packages/core/src/usf-incremental.ts');
+
+  const rootFile = join(makeTempDir('sc-root-tree-delta-'), 'root-rollout.jsonl');
+  writeFileSync(rootFile, '{}\n');
+  const SID = 'codex:tree-root';
+  const C1 = 'codex:tree-c1';
+  const C2 = 'codex:tree-c2';
+  const G1 = 'codex:tree-g1';
+  const G2 = 'codex:tree-g2';
+  const ts = (s) => `2026-07-03T12:00:${String(s).padStart(2, '0')}.000Z`;
+  const msg = (uuid, role, text, s, extra = {}) => ({
+    kind: 'message',
+    uuid,
+    session_id: SID,
+    type: role,
+    parent_uuid: null,
+    timestamp: ts(s),
+    role,
+    text,
+    content_type: 'text',
+    is_meta: 0,
+    visibility: 'visible',
+    model: 'gpt-5.4',
+    is_sidechain: extra.agent_id ? 1 : 0,
+    agent_id: null,
+    input_tokens: null,
+    output_tokens: null,
+    cwd: '/work/tree',
+    skill: null,
+    source: 'codex',
+    ...extra,
+  });
+
+  const step1Records = [
+    msg('r:1', 'user', 'Turn 0 user question', 1, { parent_uuid: null }),
+    msg('r:2', 'assistant', null, 2, { parent_uuid: 'r:1', content_type: 'tool_use', call_id: 'gen_r_0' }),
+    { kind: 'tool_call', id: 'call_c1', message_uuid: 'r:2', session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"c1"}', file_path: null },
+    { kind: 'tool_call', id: 'call_c2', message_uuid: 'r:2', session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"c2"}', file_path: null },
+    // Child C1 spawns linked Grandchild G1
+    { kind: 'subagent', session_id: SID, agent_id: C1, parent_tool_use_id: 'call_c1', agent_type: 'worker', description: 'C1' },
+    msg('c1:1', 'user', 'C1 task', 3, { agent_id: C1, is_meta: 1, harness_kind: 'task' }),
+    msg('c1:2', 'assistant', null, 4, { agent_id: C1, parent_uuid: 'c1:1', content_type: 'tool_use' }),
+    { kind: 'tool_call', id: 'call_g1', message_uuid: 'c1:2', session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"g1"}', file_path: null },
+    { kind: 'subagent', session_id: SID, agent_id: G1, parent_tool_use_id: 'call_g1', parent_agent_id: C1, agent_type: 'explorer', description: 'G1' },
+    msg('g1:1', 'user', 'G1 task', 5, { agent_id: G1, is_meta: 1, harness_kind: 'task' }),
+    // Child C2 + initially unlinked Grandchild G2 (spawn output not landed yet)
+    { kind: 'subagent', session_id: SID, agent_id: C2, parent_tool_use_id: 'call_c2', agent_type: 'worker', description: 'C2' },
+    msg('c2:1', 'user', 'C2 task', 6, { agent_id: C2, is_meta: 1, harness_kind: 'task' }),
+    { kind: 'subagent', session_id: SID, agent_id: G2, parent_tool_use_id: null, parent_agent_id: C2, agent_type: 'explorer', description: 'G2' },
+    msg('g2:1', 'user', 'G2 task', 7, { agent_id: G2, is_meta: 1, harness_kind: 'task' }),
+    { kind: 'session', id: SID, title: 'Tree', project: '-work-tree', started_at: ts(1), ended_at: ts(7), git_branch: 'main', version: '0.179.0', message_count: 1, countMode: 'total', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  // Step 2: Child-only root-tree delta! Main root R emits NO messages (only SessionRecord countMode='delta'),
+  // while C1, C2, G1, and G2 ALL append concurrently in one IndexUnit delta.
+  const step2Delta = [
+    msg('c1:3', 'assistant', 'C1 interim check', 8, { agent_id: C1, parent_uuid: 'c1:2' }),
+    { kind: 'subagent', session_id: SID, agent_id: C1, parent_tool_use_id: 'call_c1', agent_type: 'worker', description: 'C1' },
+    msg('g1:2', 'assistant', 'G1 finished analysis', 9, { agent_id: G1, parent_uuid: 'g1:1' }),
+    { kind: 'subagent', session_id: SID, agent_id: G1, parent_tool_use_id: 'call_g1', parent_agent_id: C1, agent_type: 'explorer', description: 'G1', duration_ms: 4000, total_tokens: 120 },
+    msg('c2:2', 'assistant', 'C2 working', 10, { agent_id: C2, parent_uuid: 'c2:1' }),
+    { kind: 'subagent', session_id: SID, agent_id: C2, parent_tool_use_id: 'call_c2', agent_type: 'worker', description: 'C2' },
+    msg('g2:2', 'assistant', 'G2 unlinked progress', 11, { agent_id: G2, parent_uuid: 'g2:1' }),
+    { kind: 'subagent', session_id: SID, agent_id: G2, parent_tool_use_id: null, parent_agent_id: C2, agent_type: 'explorer', description: 'G2' },
+    { kind: 'session', id: SID, title: 'Tree', project: '-work-tree', started_at: ts(1), ended_at: ts(11), git_branch: 'main', version: '0.179.0', message_count: 0, countMode: 'delta', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  // Step 3: Mixed main + child delta! Root R completes its split gen_r_0 assistant call and starts Turn 1,
+  // while C2 emits tool_call(call_g2) and G2 supplies parent_tool_use_id='call_g2' + final message.
+  const step3Delta = [
+    msg('r:3', 'assistant', 'Both children launched.', 12, { parent_uuid: 'r:2', call_id: 'gen_r_0' }),
+    msg('r:4', 'user', 'Turn 1 follow-up', 13, { parent_uuid: 'r:3' }),
+    msg('r:5', 'assistant', 'Turn 1 answer', 14, { parent_uuid: 'r:4' }),
+    msg('c2:3', 'assistant', null, 15, { agent_id: C2, parent_uuid: 'c2:2', content_type: 'tool_use' }),
+    { kind: 'tool_call', id: 'call_g2', message_uuid: 'c2:3', session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"g2"}', file_path: null },
+    { kind: 'subagent', session_id: SID, agent_id: C2, parent_tool_use_id: 'call_c2', agent_type: 'worker', description: 'C2' },
+    msg('g2:3', 'assistant', 'G2 linked completion', 16, { agent_id: G2, parent_uuid: 'g2:2' }),
+    { kind: 'subagent', session_id: SID, agent_id: G2, parent_tool_use_id: 'call_g2', parent_agent_id: C2, agent_type: 'explorer', description: 'G2', duration_ms: 9000, total_tokens: 200 },
+    { kind: 'session', id: SID, title: 'Tree', project: '-work-tree', started_at: ts(1), ended_at: ts(16), git_branch: 'main', version: '0.179.0', message_count: 3, countMode: 'delta', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  const fullRecords = [
+    ...step1Records.filter((r) => r.kind !== 'session'),
+    ...step2Delta.filter((r) => r.kind !== 'session'),
+    ...step3Delta.filter((r) => r.kind !== 'session'),
+    { kind: 'session', id: SID, title: 'Tree', project: '-work-tree', started_at: ts(1), ended_at: ts(16), git_branch: 'main', version: '0.179.0', message_count: 4, countMode: 'total', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  const unit = { key: rootFile, sessionId: SID };
+  const makeProvider = (byCursor) => ({
+    name: 'codex',
+    descriptor: { id: 'codex', name: 'Codex', vendor: 'OpenAI', defaultRoot: rootFile, color: '#10a37f' },
+    indexVersionMarker: '__test_tree_v1__',
+    watchTargets: () => [],
+    discover: () => [unit],
+    *parse(_u, cursor) {
+      const entry = byCursor.get(cursor ?? 'null');
+      for (const r of entry.records) yield r;
+      return entry.nextCursor;
+    },
+    raw: () => null,
+  });
+
+  const incDb = openTrackedIndexDb('sc-tree-inc-').rawDb;
+  const fullDb = openTrackedIndexDb('sc-tree-full-').rawDb;
+  try {
+    const incProvider = makeProvider(
+      new Map([
+        ['null', { records: step1Records, nextCursor: '100:10:c1' }],
+        ['100:10:c1', { records: step2Delta, nextCursor: '200:20:c2' }],
+        ['200:20:c2', { records: step3Delta, nextCursor: '300:30:c3' }],
+      ]),
+    );
+    const cur1 = persistSelfContainedUnit(incDb, incProvider, unit, null);
+    const cur2 = persistSelfContainedUnit(incDb, incProvider, unit, cur1);
+    persistSelfContainedUnit(incDb, incProvider, unit, cur2);
+
+    const fullProvider = makeProvider(new Map([['null', { records: fullRecords, nextCursor: '300:30:c3' }]]));
+    persistSelfContainedUnit(fullDb, fullProvider, unit, null);
+
+    const [incEnv] = exportIndexedSessionsAsUsf(incDb, selectIndexedSessions(incDb, { sessionIds: [SID] }));
+    const [fullEnv] = exportIndexedSessionsAsUsf(fullDb, selectIndexedSessions(fullDb, { sessionIds: [SID] }));
+    assert.deepEqual(incEnv.session, fullEnv.session, 'incremental multi-child + depth>=2 root-tree delta must match full snapshot UsfSession and lt1_ turn digests');
+  } finally {
+    incDb.close();
+    fullDb.close();
+  }
+});
