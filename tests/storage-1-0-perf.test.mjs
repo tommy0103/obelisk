@@ -166,21 +166,32 @@ test('schema.sql installs 1.0 descending covering indexes, drops redundant idx_m
     ['new-5', 'new-4', 'new-3'],
   );
 
-  // Ascending per-session scan still uses idx_messages_ts without a temp sort B-tree
-  const eqpAsc = db
-    .prepare(
-      "EXPLAIN QUERY PLAN SELECT uuid FROM messages WHERE session_id = 's-new' ORDER BY timestamp ASC",
-    )
-    .all()
-    .map((r) => String(r.detail));
-  assert.ok(
-    eqpAsc.some((d) => d.includes('idx_messages_ts')),
-    `expected idx_messages_ts for ASC session timeline: ${eqpAsc.join(' | ')}`,
-  );
-  assert.equal(
-    eqpAsc.some((d) => d.includes('USE TEMP B-TREE')),
-    false,
-    `unexpected temp sort on session timeline: ${eqpAsc.join(' | ')}`,
+  // Ascending and descending per-session scans both use idx_messages_ts without a temp sort B-tree,
+  // and unordered `WHERE session_id = ?` queries preserve pre-1.0 chronological (ASC) row order.
+  for (const dir of ['ASC', 'DESC']) {
+    const eqpDir = db
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT uuid FROM messages WHERE session_id = 's-new' ORDER BY timestamp ${dir}`,
+      )
+      .all()
+      .map((r) => String(r.detail));
+    assert.ok(
+      eqpDir.some((d) => d.includes('idx_messages_ts')),
+      `expected idx_messages_ts for ${dir} session timeline: ${eqpDir.join(' | ')}`,
+    );
+    assert.equal(
+      eqpDir.some((d) => d.includes('USE TEMP B-TREE')),
+      false,
+      `unexpected temp sort on ${dir} session timeline: ${eqpDir.join(' | ')}`,
+    );
+  }
+  const unorderedFirst = db
+    .prepare("SELECT uuid, text FROM messages WHERE session_id = 's-new'")
+    .get();
+  assert.deepEqual(
+    { uuid: unorderedFirst?.uuid, text: unorderedFirst?.text },
+    { uuid: 'new-1', text: 'new body 1' },
+    'unordered WHERE session_id = ? must return earliest message first for 0.x backwards compatibility',
   );
 
   db.close();

@@ -101,7 +101,7 @@ const CORE_INDEX_MIGRATION_STEPS: readonly IndexMigrationStep[] = [
   defineEnsureStep(
     'idx_messages_ts',
     'messages',
-    'CREATE INDEX idx_messages_ts ON messages(session_id, timestamp DESC, role, is_meta, visibility, agent_id, uuid)',
+    'CREATE INDEX idx_messages_ts ON messages(session_id, timestamp, role, is_meta, visibility, agent_id, uuid)',
   ),
   defineEnsureStep(
     'idx_messages_main_timeline',

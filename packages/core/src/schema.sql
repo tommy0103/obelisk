@@ -64,7 +64,7 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
 END;
 CREATE INDEX IF NOT EXISTS idx_messages_agent ON messages(agent_id);
 CREATE INDEX IF NOT EXISTS idx_messages_ts
-  ON messages(session_id, timestamp DESC, role, is_meta, visibility, agent_id, uuid);
+  ON messages(session_id, timestamp, role, is_meta, visibility, agent_id, uuid);
 CREATE INDEX IF NOT EXISTS idx_messages_main_timeline
   ON messages(session_id, timestamp, uuid, visibility, agent_id)
   WHERE agent_id IS NULL AND COALESCE(visibility, 'visible') = 'visible';

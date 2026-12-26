@@ -13,11 +13,12 @@ test('canonical transcript persistence schema changes only by explicit decision'
   assert.equal(
     createHash('sha256').update(schema).digest('hex'),
     // 2026-12-26: 1.0 storage/query covering index suite — drop redundant
-    // idx_messages_session; upgrade idx_messages_ts, idx_messages_time,
+    // idx_messages_session; upgrade idx_messages_ts (chronological ASC for 0.x
+    // session compatibility + forward/reverse B-tree covering), idx_messages_time,
     // idx_messages_main_timeline, idx_sessions_project_start, and
-    // idx_tr_failure_session to descending/covering; add partial covering
-    // idx_messages_cwd. Zero table or column changes.
-    'ffa9bfbc1828f2ac03bdeae82fad7ba8e8e628dec05c93ab2b4a2923733e18a2',
+    // idx_tr_failure_session to covering; add partial covering idx_messages_cwd.
+    // Zero table or column changes.
+    '22fa27d1047e0170b7daa5bf754503fafee22a9a056db07fc40decb823574448',
   );
 });
 
