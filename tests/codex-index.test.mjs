@@ -697,28 +697,302 @@ test('ADR-0023 3-level root-tree indexing: ADR-0007 parity, external & self-cont
         assert.match(q.raw(`codex:${R}:000002`)?.text ?? '', /Orchestrate multi-level audit/);
         assert.match(q.raw(`codex:${C_ZST}:000003`)?.text ?? '', /Compressed child finding_/);
         assert.match(q.raw(`codex:${G}:000004`)?.text ?? '', /Grandchild send_input follow-up/);
+      }
 
-        // Simulate literal __codex_canonical_transcript_v7__ DB upgrade -> v8 backfill converges cleanly
+      // Simulate genuine pre-ADR-0023 single-file v7 DB (including phantom source='unknown' sessions
+      // for depth>=2 grandchildren & rootless orphans in self-contained mode, plus per-file child index_state rows)
+      // and verify v7 -> v8 backfill + force:true convergence!
+      if (readMode === 'normal') {
+        const { persistSelfContainedUnit } = await import('../packages/core/src/usf-incremental.ts');
+        const { readRecentTranscriptHints } = await import('../packages/core/src/provider-indexing.ts');
         const v7Db = new DatabaseSync(':memory:');
         installSchema(v7Db);
-        persist(v7Db, freshUnit, incProvider.parse(freshUnit, null));
+        const missingRootSid = 'codex:019f4000-0000-7000-8000-missing000000';
+
+        // Seed exact v7 single-file units (1 hop parent lookup -> G under codex:<C>, ORPHAN under missingRootSid)
+        const v7Units = [
+          { key: rPath, sessionId: `codex:${R}`, meta: { source: 'codex', threadRawId: R, parentThreadId: null } },
+          { key: cPath, sessionId: `codex:${R}`, meta: { source: 'codex', threadRawId: C, parentThreadId: R } },
+          { key: cZstPath, sessionId: `codex:${R}`, meta: { source: 'codex', threadRawId: C_ZST, parentThreadId: R } },
+          { key: gPath, sessionId: `codex:${C}`, meta: { source: 'codex', threadRawId: G, parentThreadId: C } },
+          { key: cLatePath, sessionId: `codex:${R}`, meta: { source: 'codex', threadRawId: C_LATE, parentThreadId: R } },
+          { key: orphanZstPath, sessionId: missingRootSid, meta: { source: 'codex', threadRawId: ORPHAN_ZST, parentThreadId: '019f4000-0000-7000-8000-missing000000' } },
+        ];
+        for (const u of v7Units) {
+          if (storageMode === 'self-contained') {
+            persistSelfContainedUnit(v7Db, incProvider, u, null);
+          } else {
+            persist(v7Db, u, incProvider.parse(u, null));
+          }
+        }
         v7Db.prepare('UPDATE subagents SET parent_tool_use_id = NULL').run();
         v7Db.prepare("INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__codex_canonical_transcript_v7__', 0, 0)").run();
-        const upgradePlan = createProviderIndexPlan(v7Db, incReg);
-        assert.equal(upgradePlan.items.length, 1, 'v7 marker schedules v8 root-tree backfill');
+
+        const upgradePlan = createProviderIndexPlan(v7Db, incReg, { sessionStorageMode: storageMode });
+        assert.equal(upgradePlan.items.length, 1, `v7 marker schedules v8 root-tree backfill (${storageMode})`);
         const upgradeRes = indexProviderPlanStrict({ db: v7Db, plan: upgradePlan });
         writeProviderIndexMarkers(v7Db, upgradePlan, upgradeRes);
+
+        assert.deepEqual(
+          v7Db.prepare('SELECT id, source FROM sessions ORDER BY id').all().map(r => ({ ...r })),
+          [{ id: `codex:${R}`, source: 'codex' }],
+          `v7 -> v8 backfill must purge phantom source=unknown sessions (${storageMode})`,
+        );
+        assert.equal(
+          v7Db.prepare('SELECT COUNT(*) AS c FROM messages WHERE session_id != ?').get(`codex:${R}`).c,
+          0,
+          `v7 -> v8 backfill must purge orphan/mis-parented v7 message rows (${storageMode})`,
+        );
+        assert.equal(
+          v7Db.prepare('SELECT COUNT(*) AS c FROM messages WHERE uuid LIKE ?').get(`codex:${R}:codex:%`).c,
+          0,
+          `v7 -> v8 backfill must never create collision-prefixed codex:<R>:codex:<G> duplicates (${storageMode})`,
+        );
         assert.deepEqual(
           v7Db.prepare('SELECT agent_id, parent_tool_use_id FROM subagents ORDER BY agent_id').all().map(r => ({ ...r })),
           subs,
-          'v7 -> v8 backfill populates all spawn_agent parent_tool_use_id links',
+          `v7 -> v8 backfill populates all spawn_agent parent_tool_use_id links (${storageMode})`,
         );
-        assert.equal(createProviderIndexPlan(v7Db, incReg).items.length, 0, 'v8 backfill converges to 0 items');
+        const nonMarkerPaths = v7Db
+          .prepare("SELECT jsonl_path FROM index_state WHERE jsonl_path NOT LIKE '\\_\\_%' ESCAPE '\\' ORDER BY jsonl_path")
+          .all()
+          .map(r => r.jsonl_path);
+        assert.deepEqual(
+          nonMarkerPaths,
+          [rPath],
+          `v7 -> v8 backfill must remove obsolete per-child/orphan index_state rows (${storageMode})`,
+        );
+        const hintsAfterUpgrade = readRecentTranscriptHints(v7Db, 64, incReg);
+        assert.equal(hintsAfterUpgrade.includes(cZstPath), false);
+        assert.equal(hintsAfterUpgrade.includes(orphanZstPath), false);
+        assert.equal(createProviderIndexPlan(v7Db, incReg, { sessionStorageMode: storageMode }).items.length, 0);
+
+        const forcePlan = createProviderIndexPlan(v7Db, incReg, { force: true, sessionStorageMode: storageMode });
+        assert.equal(forcePlan.retainedSessions.length, 0, `force rebuild after v7->v8 upgrade must retain 0 phantom sessions (${storageMode})`);
         v7Db.close();
       }
 
       incDb.close();
       fullDb.close();
     }
+  }
+});
+
+test('ADR-0023 review regressions: mid-session child .jsonl->.zst compression, two-phase spawn_agent metadata priority, unmaterialized link-only root archive/migration, and protected guardianRetractions', async () => {
+  const { unlinkSync } = await import('node:fs');
+  const { zstdCompressSync } = await import('node:zlib');
+  const { installSchema } = await import('../packages/core/src/db.ts');
+  const { createCodexProvider } = await import('../packages/core/src/providers/codex.ts');
+  const { createProviderRegistry } = await import('../packages/core/src/providers/registry.ts');
+  const { createProviderIndexPlan, indexProviderPlanStrict, writeProviderIndexMarkers } = await import('../packages/core/src/provider-indexing.ts');
+  const { exportIndexedSessionsAsUsf, selectIndexedSessions } = await import('../packages/core/src/trace-io.ts');
+
+  // 1. Mid-session child .jsonl -> .jsonl.zst compression under watcher changedPaths:[rPath] AND full-inventory self-contained mode
+  //    PLUS two-phase spawn_agent output arriving when child .jsonl is unchanged (preserving child agent_role/agent_nickname)
+  for (const storageMode of ['external', 'self-contained']) {
+    const rootDir = makeTempDir(`codex-mid-zst-${storageMode}-`);
+    const sessDir = join(rootDir, 'sessions', '2026', '06', '26');
+    mkdirSync(sessDir, { recursive: true });
+    const R = '019f5000-0000-7000-8000-000000000001';
+    const C = '019f5000-0000-7000-8000-000000000002';
+    const rPath = join(sessDir, `rollout-2026-06-26T10-00-00-${R}.jsonl`);
+    const cPath = join(sessDir, `rollout-2026-06-26T10-00-01-${C}.jsonl`);
+    const cZstPath = `${cPath}.zst`;
+
+    // Phase 1: R emits spawn_agent function_call (without output yet!) and C exists with explorer/Euler + reasoning + tool_call
+    writeFileSync(
+      rPath,
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: '2026-06-26T10:00:00.000Z', payload: { id: R, timestamp: '2026-06-26T10:00:00.000Z', cwd: '/work/midzst' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: '2026-06-26T10:00:00.100Z', payload: { type: 'user_message', message: 'Delegate to Euler' } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2026-06-26T10:00:00.500Z', payload: { type: 'function_call', call_id: 'sp_euler', name: 'spawn_agent', arguments: '{"agent_type":"default","task_name":"audit_slug"}' } }),
+      ].join('\n') + '\n',
+    );
+    const childContent = [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-26T10:00:01.000Z',
+        payload: {
+          id: C,
+          timestamp: '2026-06-26T10:00:01.000Z',
+          cwd: '/work/midzst',
+          agent_nickname: 'Euler',
+          agent_role: 'explorer',
+          source: { subagent: { thread_spawn: { parent_thread_id: R, depth: 1, agent_path: '/root/audit_slug', agent_nickname: 'Euler', agent_role: 'explorer' } } },
+        },
+      }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-26T10:00:01.100Z', payload: { type: 'user_message', message: 'Audit files' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-26T10:00:01.200Z', payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Checking directory' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-26T10:00:01.300Z', payload: { type: 'function_call', call_id: 'c_call_1', name: 'exec_command', arguments: '{"cmd":"ls"}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-26T10:00:01.400Z', payload: { type: 'function_call_output', call_id: 'c_call_1', output: 'ok' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-26T10:00:01.500Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Euler completed.' }] } }),
+    ].join('\n') + '\n';
+    writeFileSync(cPath, childContent);
+
+    const reg = createProviderRegistry([createCodexProvider({ rootDir })]);
+    const db = new DatabaseSync(':memory:');
+    installSchema(db);
+    const runPlan = (opts = {}) => {
+      const plan = createProviderIndexPlan(db, reg, { sessionStorageMode: storageMode, ...opts });
+      const res = indexProviderPlanStrict({ db, plan });
+      writeProviderIndexMarkers(db, plan, res);
+      return plan;
+    };
+    runPlan();
+
+    // Phase 2: R appends function_call_output while C.jsonl is UNCHANGED -> must keep explorer / Euler!
+    appendFileSync(
+      rPath,
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-26T10:00:02.000Z', payload: { type: 'function_call_output', call_id: 'sp_euler', output: '{"task_name":"/root/audit_slug"}' } }) + '\n',
+    );
+    runPlan({ changedPaths: [rPath] });
+    assert.deepEqual(
+      db.prepare('SELECT agent_id, parent_tool_use_id, agent_type, description FROM subagents WHERE session_id = ?').all(`codex:${R}`).map(r => ({ ...r })),
+      [{ agent_id: `codex:${C}`, parent_tool_use_id: `codex:${R}:sp_euler`, agent_type: 'explorer', description: 'Euler' }],
+      `two-phase spawn_agent output must preserve child session_meta agent_role/agent_nickname (${storageMode})`,
+    );
+
+    // Phase 3: Compress C.jsonl -> C.jsonl.zst and append assistant reply to R under watcher changedPaths:[rPath]
+    writeFileSync(cZstPath, zstdCompressSync(Buffer.from(childContent, 'utf8')));
+    unlinkSync(cPath);
+    appendFileSync(
+      rPath,
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-26T10:00:03.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'All wrapped up.' }] } }) + '\n',
+    );
+    runPlan({ changedPaths: [rPath] });
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS c FROM subagents WHERE session_id = ?').get(`codex:${R}`).c,
+      1,
+      `watcher changedPaths:[rPath] after C.jsonl->C.jsonl.zst must preserve child subagent (${storageMode})`,
+    );
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS c FROM messages WHERE agent_id = ?').get(`codex:${C}`).c > 0,
+      true,
+      `watcher changedPaths:[rPath] after C.jsonl->C.jsonl.zst must preserve child messages (${storageMode})`,
+    );
+    // Subsequent full-inventory run converges cleanly without duplicate tool_call errors
+    assert.equal(runPlan().items.length, 0);
+
+    if (storageMode === 'self-contained') {
+      const freshDb = new DatabaseSync(':memory:');
+      installSchema(freshDb);
+      const fp = createProviderIndexPlan(freshDb, reg, { sessionStorageMode: 'self-contained' });
+      const fr = indexProviderPlanStrict({ db: freshDb, plan: fp });
+      writeProviderIndexMarkers(freshDb, fp, fr);
+      const [incEnv] = exportIndexedSessionsAsUsf(db, selectIndexedSessions(db, { sessionIds: [`codex:${R}`] }));
+      const [freshEnv] = exportIndexedSessionsAsUsf(freshDb, selectIndexedSessions(freshDb, { sessionIds: [`codex:${R}`] }));
+      assert.deepEqual(incEnv.session, freshEnv.session, 'incremental mid-session .zst compression must match fresh full UsfSession');
+      freshDb.close();
+    }
+    db.close();
+  }
+
+  // 2. Unmaterialized Format-A spawn_agent link-only child does not block root .jsonl->.jsonl.zst archive transition or multi-root migration
+  {
+    const home = makeTempDir('codex-link-only-archive-');
+    const customRoot = join(home, 'custom-codex');
+    const defaultRoot = join(home, '.codex');
+    const sessDir = join(customRoot, 'sessions', '2026', '06', '26');
+    mkdirSync(sessDir, { recursive: true });
+    mkdirSync(join(defaultRoot, 'sessions'), { recursive: true });
+    const R_LINK = '019f5000-0000-7000-8000-000000000011';
+    const C_UNMAT = '019f5000-0000-7000-8000-000000000012';
+    const rPlain = join(sessDir, `rollout-2026-06-26T11-00-00-${R_LINK}.jsonl`);
+    const rContent = [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-06-26T11:00:00.000Z', payload: { id: R_LINK, timestamp: '2026-06-26T11:00:00.000Z', cwd: '/work/linkonly' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-26T11:00:01.000Z', payload: { type: 'user_message', message: 'Spawn aborted child' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-26T11:00:02.000Z', payload: { type: 'function_call', call_id: 'sp_unmat', name: 'spawn_agent', arguments: '{"agent_type":"worker"}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-26T11:00:03.000Z', payload: { type: 'function_call_output', call_id: 'sp_unmat', output: JSON.stringify({ agent_id: C_UNMAT }) } }),
+    ].join('\n') + '\n';
+    writeFileSync(rPlain, rContent);
+
+    const db = new DatabaseSync(':memory:');
+    installSchema(db);
+    const singleReg = createProviderRegistry([createCodexProvider({ rootDir: customRoot, homeDir: home })]);
+    const p1 = createProviderIndexPlan(db, singleReg);
+    writeProviderIndexMarkers(db, p1, indexProviderPlanStrict({ db, plan: p1 }));
+
+    // Compress R.jsonl -> R.jsonl.zst (no child file ever existed on disk)
+    writeFileSync(`${rPlain}.zst`, zstdCompressSync(Buffer.from(rContent, 'utf8')));
+    unlinkSync(rPlain);
+    const p2 = createProviderIndexPlan(db, singleReg);
+    assert.equal(p2.incompleteProviders.has('codex'), false, 'link-only unmaterialized spawn_agent must not block root archive replacement');
+    writeProviderIndexMarkers(db, p2, indexProviderPlanStrict({ db, plan: p2 }));
+
+    // Multi-root scope migration from single-root customRoot -> [defaultRoot, customRoot]
+    const multiReg = createProviderRegistry([createCodexProvider({ roots: [defaultRoot, customRoot], homeDir: home })]);
+    const p3 = createProviderIndexPlan(db, multiReg);
+    assert.equal(p3.incompleteProviders.has('codex'), false, 'link-only unmaterialized spawn_agent must not block multi-root scope migration');
+    writeProviderIndexMarkers(db, p3, indexProviderPlanStrict({ db, plan: p3 }));
+    db.close();
+  }
+
+  // 3. guardianRetractions on a live root-tree unit must never delete a protected child of a retained session
+  {
+    const home = makeTempDir('codex-protected-guardian-retract-');
+    const root = join(home, '.codex');
+    mkdirSync(join(root, 'sessions'), { recursive: true });
+    const S1 = '019f5000-0000-7000-8000-000000000021';
+    const X = '019f5000-0000-7000-8000-000000000022';
+    const S2 = '019f5000-0000-7000-8000-000000000023';
+    const Y = '019f5000-0000-7000-8000-000000000024';
+
+    const makeLines = (id, parent, text) =>
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-06-26T12:00:00.000Z',
+          payload: {
+            id,
+            timestamp: '2026-06-26T12:00:00.000Z',
+            cwd: '/work/g',
+            ...(parent ? { source: { subagent: { thread_spawn: { parent_thread_id: parent, depth: 1 } } } } : {}),
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-06-26T12:00:01.000Z',
+          payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] },
+        }),
+      ].join('\n') + '\n';
+
+    const s1ZstPath = join(root, 'sessions', `rollout-${S1}.jsonl.zst`);
+    writeFileSync(s1ZstPath, zstdCompressSync(Buffer.from(makeLines(S1, null, 'S1 root'), 'utf8')));
+    writeFileSync(join(root, 'sessions', `rollout-${X}.jsonl`), makeLines(X, S1, 'Protected child X message'));
+    writeFileSync(join(root, 'sessions', `rollout-${S2}.jsonl`), makeLines(S2, null, 'S2 root'));
+    const yPath = join(root, 'sessions', `rollout-${Y}.jsonl`);
+    writeFileSync(yPath, makeLines(Y, S2, 'S2 child Y message'));
+
+    const db = new DatabaseSync(':memory:');
+    installSchema(db);
+    const reg = createProviderRegistry([createCodexProvider({ rootDir: root, homeDir: home })]);
+    const p1 = createProviderIndexPlan(db, reg);
+    writeProviderIndexMarkers(db, p1, indexProviderPlanStrict({ db, plan: p1 }));
+
+    // Corrupt s1ZstPath so S1 (and protected child X) is quarantined & retained, while yPath in live S2 flips to guardian claiming id: X
+    writeFileSync(s1ZstPath, Buffer.from('corrupt-zst-payload'));
+    writeFileSync(
+      yPath,
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-26T12:05:00.000Z',
+        payload: { id: X, timestamp: '2026-06-26T12:05:00.000Z', cwd: '/work/g', source: { subagent: { other: 'guardian' } } },
+      }) + '\n',
+    );
+    const p2 = createProviderIndexPlan(db, reg);
+    assert.ok(p2.retainedSessions.some((s) => s.sessionId === `codex:${S1}`), 'corrupted S1 root archive must retain S1');
+    indexProviderPlanStrict({ db, plan: p2 });
+
+    assert.deepEqual(
+      db.prepare('SELECT text FROM messages WHERE agent_id = ?').all(`codex:${X}`).map(r => r.text),
+      ['Protected child X message'],
+      'guardianRetractions on S2 must never delete protected child X belonging to retained S1',
+    );
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS c FROM messages WHERE agent_id = ?').get(`codex:${Y}`).c,
+      0,
+      'S2 still retracts its own overwritten child Y',
+    );
+    db.close();
   }
 });

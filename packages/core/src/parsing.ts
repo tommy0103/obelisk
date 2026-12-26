@@ -664,10 +664,13 @@ function tryRealpath(path: string): string | null {
 
 function codexParentThreadId(meta: JsonRecord): string | null {
   const subagent = meta?.source?.subagent;
-  return subagent?.thread_spawn?.parent_thread_id
-    || meta?.forked_from_id
-    || subagent?.parent_thread_id
-    || null;
+  const rawParent = subagent?.thread_spawn?.parent_thread_id
+    ?? meta?.forked_from_id
+    ?? subagent?.parent_thread_id
+    ?? null;
+  return typeof rawParent === 'string' && rawParent.trim().length > 0
+    ? codexRawId(rawParent.trim())
+    : null;
 }
 
 // Legacy guardian threads surface as records from the internal auto-review

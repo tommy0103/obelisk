@@ -133,12 +133,16 @@ function deleteUnitTailCheckpoint(db: SqliteDb, unitKey: string): void {
   db.prepare('DELETE FROM index_state WHERE jsonl_path = ?').run(tailStateKey(unitKey));
 }
 
-function writeIndexStateCursor(db: SqliteDb, unitKey: string, cursor: Cursor): void {
+function writeIndexStateCursor(db: SqliteDb, unitKey: string, cursor: Cursor, indexMtime?: number): void {
   if (cursor == null) return;
   const [mtime, lines] = cursor.split(':');
+  const parsedMtime = Number(mtime);
+  const effectiveMtime = typeof indexMtime === 'number' && Number.isFinite(indexMtime)
+    ? Math.max(parsedMtime, indexMtime)
+    : parsedMtime;
   db.prepare(
     'INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, ?, ?, ?)',
-  ).run(unitKey, Number(mtime), Number(lines), cursor);
+  ).run(unitKey, effectiveMtime, Number(lines), cursor);
 }
 
 function readStoredProviderCursor(db: SqliteDb, unitKey: string): Cursor {
@@ -1075,7 +1079,35 @@ type StreamClassification =
   | { readonly kind: 'main-delta' }
   | { readonly kind: 'full-snapshot' };
 
+function lookupStoredToolOwnerAgentId(
+  db: SqliteDb,
+  sessionId: string,
+  record: ToolCallRecord | ToolResultRecord,
+): string | null {
+  if (record.message_uuid) {
+    const msgRow = db.prepare(
+      'SELECT agent_id FROM messages WHERE session_id = ? AND uuid = ?',
+    ).get(sessionId, record.message_uuid);
+    if (msgRow && typeof msgRow.agent_id === 'string' && msgRow.agent_id.length > 0) {
+      return msgRow.agent_id;
+    }
+  }
+  if (record.kind === 'tool_result' && record.tool_use_id) {
+    const tcRow = db.prepare(
+      `SELECT m.agent_id AS agent_id
+       FROM tool_calls tc
+       JOIN messages m ON m.uuid = tc.message_uuid AND m.session_id = tc.session_id
+       WHERE tc.session_id = ? AND tc.id = ?`,
+    ).get(sessionId, record.tool_use_id);
+    if (tcRow && typeof tcRow.agent_id === 'string' && tcRow.agent_id.length > 0) {
+      return tcRow.agent_id;
+    }
+  }
+  return null;
+}
+
 function classifyUnitRecords(
+  db: SqliteDb,
   unit: IndexUnit,
   records: readonly TranscriptRecord[],
   cursor: Cursor,
@@ -1120,9 +1152,12 @@ function classifyUnitRecords(
     } else if (r.kind === 'summary' || r.kind === 'message-turn-duration') {
       hasMainContent = true;
     } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
-      // Check if its message belongs to a child agent
+      // Check if its message belongs to a child agent (in this batch or persisted in an earlier delta phase)
       const msg = msgByUuid.get(r.message_uuid);
-      if (msg?.agent_id && msg.agent_id !== targetSessionId) hasChildContent = true;
+      const ownerAgentId = msg
+        ? (msg.agent_id ?? null)
+        : lookupStoredToolOwnerAgentId(db, targetSessionId, r);
+      if (ownerAgentId && ownerAgentId !== targetSessionId) hasChildContent = true;
       else hasMainContent = true;
     }
   }
@@ -1520,7 +1555,16 @@ function foldItemSequenceOntoOpenList(
     const targetCall = existingToolCalls.get(rec.tool_use_id);
     if (!targetCall) return;
     const carrier = messagesInDelta.get(rec.message_uuid);
-    const resAt = carrier?.timestamp != null && isUsfTime(carrier.timestamp) ? carrier.timestamp : undefined;
+    let rawResAt: string | null = carrier?.timestamp ?? null;
+    if (rawResAt == null && rec.message_uuid) {
+      const storedCarrier = db
+        .prepare('SELECT timestamp FROM messages WHERE session_id = ? AND uuid = ?')
+        .get(sessionId, rec.message_uuid);
+      if (storedCarrier && typeof storedCarrier.timestamp === 'string') {
+        rawResAt = storedCarrier.timestamp;
+      }
+    }
+    const resAt = rawResAt != null && isUsfTime(rawResAt) ? rawResAt : undefined;
     (targetCall as { file?: string }).file = targetCall.file ?? rec.file_path ?? undefined;
     if (targetCall.file === undefined) delete (targetCall as { file?: string }).file;
     (targetCall as { result?: unknown }).result = {
@@ -2253,15 +2297,19 @@ function foldMainTranscriptDelta(
         sameSessionChildByAgent.set(r.agent_id, bucket);
       }
     } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
+      let ownerAgentId: string | null = null;
       if (childMsgUuids.has(r.message_uuid)) {
         const ownerMsg = records.find(
           (m): m is MessageRecord => m.kind === 'message' && m.uuid === r.message_uuid,
         );
-        if (ownerMsg?.agent_id) {
-          const bucket = sameSessionChildByAgent.get(ownerMsg.agent_id) ?? [];
-          bucket.push(r);
-          sameSessionChildByAgent.set(ownerMsg.agent_id, bucket);
-        }
+        ownerAgentId = ownerMsg?.agent_id ?? null;
+      } else if (!records.some((m) => m.kind === 'message' && m.uuid === r.message_uuid)) {
+        ownerAgentId = lookupStoredToolOwnerAgentId(db, targetSessionId, r);
+      }
+      if (ownerAgentId && ownerAgentId !== targetSessionId) {
+        const bucket = sameSessionChildByAgent.get(ownerAgentId) ?? [];
+        bucket.push(r);
+        sameSessionChildByAgent.set(ownerAgentId, bucket);
       } else {
         deltaListed.push(r);
       }
@@ -2569,7 +2617,7 @@ export function persistSelfContainedUnit(
     if (r.kind === 'delete-session') retractedIds.add(r.sessionId);
   }
 
-  const classification = classifyUnitRecords(unit, records, effectiveCursor);
+  const classification = classifyUnitRecords(db, unit, records, effectiveCursor);
 
   // 3. Empty stream / tombstone / guardian retraction handling
   if (classification.kind === 'empty') {
@@ -2591,14 +2639,14 @@ export function persistSelfContainedUnit(
         } else {
           deleteSession(db, retId);
           deleteUnitTailCheckpoint(db, unit.key);
-          if (!tombstone) writeIndexStateCursor(db, unit.key, nextCursor);
+          if (!tombstone) writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
           else db.prepare('DELETE FROM index_state WHERE jsonl_path = ?').run(unit.key);
         }
       }
       return nextCursor;
     }
 
-    writeIndexStateCursor(db, unit.key, nextCursor);
+    writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
     return nextCursor;
   }
 
@@ -2618,7 +2666,7 @@ export function persistSelfContainedUnit(
     );
     persistUsf(db, envelope, { storeTurns: true, localSourceRef: localSourceRef || unit.key });
     applyMemoryRedirectsAndRetractions(db, unit, retractedIds, undefined, unitIsTombstone);
-    writeIndexStateCursor(db, unit.key, nextCursor);
+    writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
     return nextCursor;
   }
 
@@ -2632,7 +2680,7 @@ export function persistSelfContainedUnit(
       retractedIds.size > 0 ? computeAllUuidAliases(targetSessionId, records) : undefined,
       unitIsTombstone,
     );
-    writeIndexStateCursor(db, unit.key, nextCursor);
+    writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
     return nextCursor;
   }
 
@@ -2646,7 +2694,7 @@ export function persistSelfContainedUnit(
       retractedIds.size > 0 ? computeAllUuidAliases(targetSessionId, records) : undefined,
       unitIsTombstone,
     );
-    writeIndexStateCursor(db, unit.key, nextCursor);
+    writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
     return nextCursor;
   }
 
@@ -2748,6 +2796,6 @@ export function persistSelfContainedUnit(
     retractedIds.size > 0 ? computeAllUuidAliases(targetSessionId, ownRecords) : undefined,
     unitIsTombstone,
   );
-  writeIndexStateCursor(db, unit.key, nextCursor);
+  writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
   return nextCursor;
 }

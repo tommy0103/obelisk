@@ -228,6 +228,8 @@ interface CodexTreeMemberSpec {
   readonly parentAgentId: string | null;
   readonly depth: number;
   readonly agentPath: string | null;
+  readonly agentRole?: string | null;
+  readonly agentNickname?: string | null;
   readonly guardian: boolean;
   readonly verifiedDeviceShift?: boolean;
   readonly verifiedContinuity?: CodexVerifiedContinuityToken;
@@ -257,6 +259,8 @@ type CodexZstCursorMeta =
     threadRawId: string;
     parentThreadId: string;
     agentPath?: string | null;
+    agentRole?: string | null;
+    agentNickname?: string | null;
     depth?: number | null;
   }
   | {
@@ -372,11 +376,13 @@ function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
     if (value.kind === 'empty' && keys.length === 1) return { status: 'valid', meta: { kind: 'empty' } };
     if (value.kind === 'guardian' && keys.length === 1) return { status: 'valid', meta: { kind: 'guardian' } };
     if (value.kind === 'child') {
-      const allowedChildKeys = new Set(['kind', 'threadRawId', 'parentThreadId', 'agentPath', 'depth']);
+      const allowedChildKeys = new Set(['kind', 'threadRawId', 'parentThreadId', 'agentPath', 'agentRole', 'agentNickname', 'depth']);
       if (!keys.every((key) => allowedChildKeys.has(key))
         || typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
         || typeof value.parentThreadId !== 'string' || value.parentThreadId.length === 0
         || (value.agentPath !== undefined && !nullableString(value.agentPath))
+        || (value.agentRole !== undefined && !nullableString(value.agentRole))
+        || (value.agentNickname !== undefined && !nullableString(value.agentNickname))
         || (value.depth !== undefined && value.depth !== null
           && (!Number.isSafeInteger(value.depth) || (value.depth as number) < 0))) {
         return { status: 'invalid' };
@@ -388,6 +394,8 @@ function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
           threadRawId: value.threadRawId,
           parentThreadId: value.parentThreadId,
           ...(value.agentPath !== undefined ? { agentPath: value.agentPath as string | null } : {}),
+          ...(value.agentRole !== undefined ? { agentRole: value.agentRole as string | null } : {}),
+          ...(value.agentNickname !== undefined ? { agentNickname: value.agentNickname as string | null } : {}),
           ...(value.depth !== undefined ? { depth: value.depth as number | null } : {}),
         },
       };
@@ -1428,6 +1436,8 @@ function discoverAtRoot(
     const rawId = info.meta ? codexRawId(info.meta.id) : null;
     const parentId = info.meta ? codexParentThreadId(info.meta) : null;
     const agentPath = info.meta ? codexAgentPath(info.meta) : null;
+    const agentRole = info.meta ? codexAgentRole(info.meta) : null;
+    const agentNickname = info.meta ? codexAgentNickname(info.meta) : null;
     const indexedEntry = rawId ? sessionIndex.get(rawId) : undefined;
     const sessionId = info.guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '';
     return {
@@ -1436,9 +1446,12 @@ function discoverAtRoot(
       meta: {
         source: 'codex',
         guardian: info.guardian !== null,
+        guardianThreadRawId: info.guardian?.threadRawId ?? rawId,
         parentThreadId: parentId,
         threadRawId: rawId,
         agentPath,
+        agentRole,
+        agentNickname,
         rootScope,
         storeSuffix,
         legacyGuardian: undefined,
@@ -1524,7 +1537,8 @@ function discoverAtRoot(
   const activatedRootPaths = new Set<string>();
   if (!fullInventory) {
     for (const cf of [...changedFiles]) {
-      const ownerRoot = treeOwnerRootByMemberPath.get(normalize(cf));
+      const normCf = normalize(cf);
+      const ownerRoot = treeOwnerRootByMemberPath.get(normCf);
       if (ownerRoot !== undefined) {
         activatedRootPaths.add(ownerRoot);
         changedFiles.add(ownerRoot);
@@ -1532,6 +1546,36 @@ function discoverAtRoot(
           changedFiles.add(ownerRoot.slice(0, -'.zst'.length));
         } else {
           changedFiles.add(`${ownerRoot}.zst`);
+        }
+      }
+      if (priorTreeByRootPath.has(normCf)) {
+        activatedRootPaths.add(normCf);
+      }
+      const canonCf = normalize(canonical(cf));
+      if (priorTreeByRootPath.has(canonCf)) {
+        activatedRootPaths.add(canonCf);
+      }
+    }
+    // Expand every known member of activated root trees (including .zst/plain counterparts and relocated archives)
+    // so mid-session child compression or archive moves are never omitted from a watcher-triggered tree unit.
+    for (const rootNorm of activatedRootPaths) {
+      const priorTree = priorTreeByRootPath.get(rootNorm);
+      if (!priorTree) continue;
+      for (const [mp, mCur] of Object.entries(priorTree.treeMembers)) {
+        const normMp = normalize(mp);
+        const altMp = isCodexCompressedPath(normMp) ? normMp.slice(0, -'.zst'.length) : `${normMp}.zst`;
+        changedFiles.add(mp);
+        changedFiles.add(normMp);
+        changedFiles.add(altMp);
+        if (!presentDiskPaths.has(normMp) && !presentDiskPaths.has(altMp)) {
+          const cachedInfo = extractCachedCodexMemberInfo(mp, mCur);
+          if (cachedInfo?.rawId) {
+            const relocated = findCodexFile(rootDir, cachedInfo.rawId);
+            if (relocated !== null) {
+              changedFiles.add(relocated);
+              changedFiles.add(normalize(relocated));
+            }
+          }
         }
       }
     }
@@ -1572,6 +1616,8 @@ function discoverAtRoot(
         parentAgentId?: string | null;
         calculatedDepth?: number;
         agentPath?: string | null;
+        agentRole?: string | null;
+        agentNickname?: string | null;
         verifiedDeviceShift?: boolean;
         verifiedContinuity?: CodexVerifiedContinuityToken;
         identityOnly?: boolean;
@@ -1592,6 +1638,8 @@ function discoverAtRoot(
         parentAgentId: m.parentAgentId ?? null,
         depth: u.key === rootUnit.key ? 0 : (m.calculatedDepth ?? 1),
         agentPath: m.agentPath ?? null,
+        agentRole: m.agentRole ?? null,
+        agentNickname: m.agentNickname ?? null,
         guardian: false,
         ...((m.verifiedDeviceShift || unitContinuity !== undefined)
           ? { verifiedDeviceShift: true, ...(unitContinuity !== undefined ? { verifiedContinuity: unitContinuity } : {}) }
@@ -1649,10 +1697,27 @@ function discoverAtRoot(
       offlineAllowedChildRawIds,
     );
     const rootContinuity = options.verifiedContinuityByKey?.get(rootUnit.key) ?? rootMeta.verifiedContinuity;
+    let maxMemberMtime = 0;
+    for (const member of orderedMembers) {
+      const normM = normalize(member.path);
+      const cachedCur = embeddedLastCursor.get(normM);
+      let memberMtime = cachedCur !== undefined ? Number(cachedCur.split(':')[0]) : NaN;
+      if (!Number.isFinite(memberMtime) || changedFiles.has(member.path) || changedFiles.has(normM) || fullInventory) {
+        try {
+          memberMtime = statSync(member.path).mtimeMs;
+        } catch {
+          /* ignore offline or vanished file */
+        }
+      }
+      if (Number.isFinite(memberMtime) && memberMtime > maxMemberMtime) {
+        maxMemberMtime = memberMtime;
+      }
+    }
 
     return {
       key: rootUnit.key,
       sessionId: rootUnit.sessionId,
+      ...(maxMemberMtime > 0 ? { indexMtime: maxMemberMtime } : {}),
       ...(options.atomicGroup !== undefined ? { atomicGroup: options.atomicGroup } : {}),
       ...(options.retractSessionIds !== undefined && options.retractSessionIds.length > 0
         ? { retractSessionIds: options.retractSessionIds }
@@ -1694,10 +1759,12 @@ function discoverAtRoot(
     {
       pass1Evaluated = new Map<string, { unit: IndexUnit | null; readFailed: boolean }>(),
       allTargetsGuaranteedChildless = false,
+      outGuardiansByRawId,
       reportIssue,
     }: {
       pass1Evaluated?: ReadonlyMap<string, { unit: IndexUnit | null; readFailed: boolean }>;
       allTargetsGuaranteedChildless?: boolean;
+      outGuardiansByRawId?: Map<string, CodexGuardianRetractionSpec>;
       reportIssue: (issue: { path: string; error: string }) => void;
     },
   ): IndexUnit[] => {
@@ -1706,8 +1773,16 @@ function discoverAtRoot(
       for (const file of discoverCodexJsonlFiles(transcriptDir, reportIssue)) {
         const cached = pass1Evaluated.get(file.path);
         if (cached !== undefined) {
-          if (cached.unit !== null && !(cached.unit.meta as { guardian?: boolean })?.guardian) {
-            candidates.push(cached.unit);
+          if (cached.unit !== null) {
+            const cm = cached.unit.meta as { guardian?: boolean; guardianThreadRawId?: string | null; threadRawId?: string | null };
+            if (cm?.guardian) {
+              const gRaw = cm.guardianThreadRawId ?? cm.threadRawId ?? null;
+              if (gRaw && outGuardiansByRawId && !outGuardiansByRawId.has(gRaw)) {
+                outGuardiansByRawId.set(gRaw, { path: file.path, threadRawId: gRaw });
+              }
+            } else {
+              candidates.push(cached.unit);
+            }
           }
           continue;
         }
@@ -1736,6 +1811,8 @@ function discoverAtRoot(
                 parentThreadId: cachedInfo.parentRawId,
                 threadRawId: cachedInfo.rawId,
                 agentPath: cachedInfo.agentPath,
+                agentRole: cachedInfo.agentRole,
+                agentNickname: cachedInfo.agentNickname,
                 rootScope,
                 storeSuffix,
                 indexedTitle: indexedEntry?.title,
@@ -1761,7 +1838,13 @@ function discoverAtRoot(
           continue;
         }
         const unit = buildCensusUnit(file.path, info);
-        if (!(unit.meta as { guardian?: boolean })?.guardian && (unit.meta as { threadRawId?: string | null })?.threadRawId) {
+        const um = unit.meta as { guardian?: boolean; guardianThreadRawId?: string | null; threadRawId?: string | null };
+        if (um?.guardian) {
+          const gRaw = um.guardianThreadRawId ?? um.threadRawId ?? null;
+          if (gRaw && outGuardiansByRawId && !outGuardiansByRawId.has(gRaw)) {
+            outGuardiansByRawId.set(gRaw, { path: file.path, threadRawId: gRaw });
+          }
+        } else if (um?.threadRawId) {
           candidates.push(unit);
         }
       }
@@ -1787,7 +1870,7 @@ function discoverAtRoot(
         }
         continue;
       }
-      const ancestry = resolveCodexAncestry(m.threadRawId, censusParents);
+      const ancestry = resolveCodexAncestry(m.threadRawId, m.parentThreadId, censusParents);
       if (ancestry.cyclic || !censusRoots.has(ancestry.rootRawId)) continue;
       const sid = codexDbId(ancestry.rootRawId, rootScope) ?? '';
       if (!targetSessionIds.has(sid)) continue;
@@ -2029,6 +2112,8 @@ function discoverAtRoot(
     }
     const parentId = meta ? codexParentThreadId(meta) : null;
     const agentPath = meta ? codexAgentPath(meta) : null;
+    const agentRole = meta ? codexAgentRole(meta) : null;
+    const agentNickname = meta ? codexAgentNickname(meta) : null;
     const indexed = rawId ? sessionIndex.get(rawId) : undefined;
     const legacyGuardian = guardian !== null && rootScope !== null ? confirmedGuardians.get(file.path) : undefined;
     const immediateSessionId = guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '';
@@ -2127,6 +2212,8 @@ function discoverAtRoot(
         parentThreadId: parentId,
         threadRawId: rawId,
         agentPath,
+        agentRole,
+        agentNickname,
         exactMember,
         hadPriorCursor: priorCursor !== null,
         fileChanged,
@@ -2185,6 +2272,8 @@ function discoverAtRoot(
           parentThreadId: cachedInfo.parentRawId,
           threadRawId: cachedInfo.rawId,
           agentPath: cachedInfo.agentPath,
+          agentRole: cachedInfo.agentRole,
+          agentNickname: cachedInfo.agentNickname,
           rootScope,
           storeSuffix,
           indexedTitle: indexedEntry?.title,
@@ -2196,14 +2285,15 @@ function discoverAtRoot(
       unchangedOpaquePaths.push(path);
     }
   }
-  // If !fullInventory saw a new child whose parent was also newly created on disk (cursor === null)
-  // outside changedPaths, inspect unindexed inventory files so simultaneous parent+child creation resolves.
+  // If !fullInventory saw an active root or a new child whose parent was also newly created on disk (cursor === null)
+  // outside changedPaths, inspect unindexed (cursor === null) inventory files so simultaneous parent+child creation
+  // or mid-session child spawns/compressions attach cleanly without emitting unrelated unindexed roots.
   if (!fullInventory) {
     const hasUnresolvedParent = rawDiscovered.some((u) => {
       const m = u.meta as { guardian?: boolean; parentThreadId?: string | null };
       return !m.guardian && Boolean(m.parentThreadId) && !parentByRawId.has(m.parentThreadId!);
     });
-    if (hasUnresolvedParent) {
+    if (hasUnresolvedParent || liveRootRawIds.size > 0 || activatedRootPaths.size > 0) {
       for (const { path, cursor } of unchangedInventory) {
         const normPath = normalize(path);
         if (cursor !== null || discoveredByNormPath.has(normPath) || resolvedUnchangedUnits.has(normPath)) continue;
@@ -2213,13 +2303,15 @@ function discoverAtRoot(
           const built = buildCensusUnit(path, info);
           pass1Evaluated.set(path, { unit: built, readFailed: false });
           const bm = built.meta as { guardian?: boolean; threadRawId?: string | null; parentThreadId?: string | null };
-          if (!bm.guardian && bm.threadRawId) {
+          if (!bm.guardian && bm.threadRawId && (hasUnresolvedParent || Boolean(bm.parentThreadId))) {
             registerThreadEdge(bm.threadRawId, bm.parentThreadId ?? null);
             rawDiscovered.push(built);
             discoveredByNormPath.set(normPath, built);
           }
         } catch (error) {
-          reportPass1ReadIssue(sourceInventoryIssue(path, error));
+          if (hasUnresolvedParent) {
+            reportPass1ReadIssue(sourceInventoryIssue(path, error));
+          }
         }
       }
     }
@@ -2248,7 +2340,7 @@ function discoverAtRoot(
       m.resolvedRootRawId = m.threadRawId;
       return true;
     }
-    const ancestry = resolveCodexAncestry(m.threadRawId, parentByRawId);
+    const ancestry = resolveCodexAncestry(m.threadRawId, m.parentThreadId, parentByRawId);
     if (ancestry.cyclic || !liveRootRawIds.has(ancestry.rootRawId)) {
       if (!ancestry.cyclic) {
         const missingRootSessionId = codexDbId(ancestry.rootRawId, rootScope) ?? '';
@@ -2389,7 +2481,7 @@ function discoverAtRoot(
         if (!parentId) {
           recordReadableMember(codexDbId(rawId, rootScope) ?? '', rawId, null);
         } else {
-          const anc = resolveCodexAncestry(rawId, parentByRawId);
+          const anc = resolveCodexAncestry(rawId, parentId, parentByRawId);
           if (!anc.cyclic && liveRootRawIds.has(anc.rootRawId)) {
             recordReadableMember(codexDbId(anc.rootRawId, rootScope) ?? '', rawId, parentId);
           }
@@ -2688,9 +2780,11 @@ function discoverAtRoot(
       return priorSession !== undefined && (priorSession.memberSessionIds?.length ?? 0) === 0;
     });
   let censusComplete = !pass1ReadIncomplete;
+  const transitionGuardiansByRawId = new Map<string, CodexGuardianRetractionSpec>();
   const complete = collectTargetFamilyUnits(targetSessionIds, {
     pass1Evaluated,
     allTargetsGuaranteedChildless,
+    outGuardiansByRawId: transitionGuardiansByRawId,
     reportIssue: issue => {
       censusComplete = false;
       ctx.reportIncompleteInventory?.(issue);
@@ -2797,7 +2891,9 @@ function discoverAtRoot(
       const oldSessionRootCursor = ctx.previousCursor?.(oldSession.jsonlPath) ?? ctx.lastCursor(oldSession.jsonlPath);
       const oldSessionTree = extractCodexTreeState(oldSessionRootCursor);
       for (const memberId of oldSession.memberSessionIds ?? []) {
+        if (oldSession.linkOnlyMemberSessionIds?.has(memberId)) continue;
         const wireId = memberId.slice(memberId.lastIndexOf(':') + 1);
+        if (transitionGuardiansByRawId.has(wireId)) continue;
         const memberPath = memberPaths.get(wireId);
         const oldPath = memberPath === undefined ? null : join(oldRoot, relative(rootDir, memberPath));
         const embeddedOld = oldPath !== null && oldSessionTree !== null
@@ -2835,6 +2931,7 @@ function discoverAtRoot(
       ctx.reportIncompleteInventory?.({ path: root.key, error: 'Codex alias family no longer matches its historical sources' });
       continue;
     }
+    const transitionGuardianSpecs: CodexGuardianRetractionSpec[] = [];
     {
       const previous = indexed.get(sessionId);
       const availableIds = new Set(family.flatMap(unit => {
@@ -2842,8 +2939,13 @@ function discoverAtRoot(
         return meta.threadRawId ? [meta.threadRawId] : [];
       }));
       const missingMembers = (previous?.memberSessionIds ?? []).filter(memberId => {
-        if (verifiedShiftPaths.has(root.key) && previous?.linkOnlyMemberSessionIds?.has(memberId)) return false;
+        if (previous?.linkOnlyMemberSessionIds?.has(memberId)) return false;
         const raw = memberId.slice(memberId.lastIndexOf(':') + 1);
+        const gSpec = transitionGuardiansByRawId.get(raw);
+        if (gSpec !== undefined) {
+          transitionGuardianSpecs.push(gSpec);
+          return false;
+        }
         return !availableIds.has(raw);
       });
       if (missingMembers.length > 0) {
@@ -2859,6 +2961,7 @@ function discoverAtRoot(
       (u) => u.key === root.key || !secondaryDuplicateRoots.some((dup) => dup.key === u.key),
     );
     const primaryTreeUnit = assembleCodexTreeUnit(root, nonDuplicateMembers, {
+      ...(transitionGuardianSpecs.length > 0 ? { guardianRetractions: transitionGuardianSpecs } : {}),
       forceSnapshot: true,
       replaceSnapshot: true,
       duplicateEvidence,
@@ -3260,6 +3363,8 @@ interface CachedCodexMemberInfo {
   readonly rawId: string | null;
   readonly parentRawId: string | null;
   readonly agentPath: string | null;
+  readonly agentRole: string | null;
+  readonly agentNickname: string | null;
   readonly depth: number | null;
   readonly guardian: boolean;
   readonly empty: boolean;
@@ -3273,6 +3378,8 @@ function extractCachedCodexMemberInfo(filePath: string, cursor: Cursor): CachedC
       rawId: checkpoint.threadRawId,
       parentRawId: codexParentThreadId(checkpoint.meta),
       agentPath: codexAgentPath(checkpoint.meta),
+      agentRole: codexAgentRole(checkpoint.meta),
+      agentNickname: codexAgentNickname(checkpoint.meta),
       depth: codexSpawnDepth(checkpoint.meta),
       guardian: false,
       empty: false,
@@ -3280,24 +3387,26 @@ function extractCachedCodexMemberInfo(filePath: string, cursor: Cursor): CachedC
   }
   const rawParts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
   if (rawParts[5] === CODEX_BASIC_CURSOR_TAG) {
-    return { rawId: null, parentRawId: null, agentPath: null, depth: null, guardian: false, empty: true };
+    return { rawId: null, parentRawId: null, agentPath: null, agentRole: null, agentNickname: null, depth: null, guardian: false, empty: true };
   }
   if (isCodexCompressedPath(filePath)) {
     const zstMeta = decodeCodexZstMeta(cursor);
     if (zstMeta === null) return null;
     if (zstMeta.kind === 'empty') {
-      return { rawId: null, parentRawId: null, agentPath: null, depth: null, guardian: false, empty: true };
+      return { rawId: null, parentRawId: null, agentPath: null, agentRole: null, agentNickname: null, depth: null, guardian: false, empty: true };
     }
     if (zstMeta.kind === 'guardian') {
-      return { rawId: null, parentRawId: null, agentPath: null, depth: null, guardian: true, empty: false };
+      return { rawId: null, parentRawId: null, agentPath: null, agentRole: null, agentNickname: null, depth: null, guardian: true, empty: false };
     }
     if (zstMeta.kind === 'root') {
-      return { rawId: zstMeta.threadRawId, parentRawId: null, agentPath: null, depth: 0, guardian: false, empty: false };
+      return { rawId: zstMeta.threadRawId, parentRawId: null, agentPath: null, agentRole: null, agentNickname: null, depth: 0, guardian: false, empty: false };
     }
     return {
       rawId: zstMeta.threadRawId,
       parentRawId: zstMeta.parentThreadId,
       agentPath: zstMeta.agentPath ?? null,
+      agentRole: zstMeta.agentRole ?? null,
+      agentNickname: zstMeta.agentNickname ?? null,
       depth: zstMeta.depth ?? null,
       guardian: false,
       empty: false,
@@ -3307,12 +3416,16 @@ function extractCachedCodexMemberInfo(filePath: string, cursor: Cursor): CachedC
 }
 
 function resolveCodexAncestry(
-  rawId: string,
+  leafRawId: string,
+  immediateParentRawId: string,
   parentByRawId: ReadonlyMap<string, string | null>,
 ): { rootRawId: string; calculatedDepth: number; cyclic: boolean } {
-  const visited = new Set<string>([rawId]);
-  let current = rawId;
-  let hops = 0;
+  if (immediateParentRawId === leafRawId) {
+    return { rootRawId: leafRawId, calculatedDepth: 0, cyclic: true };
+  }
+  const visited = new Set<string>([leafRawId, immediateParentRawId]);
+  let current = immediateParentRawId;
+  let hops = 1;
   while (true) {
     const parent = parentByRawId.get(current) ?? null;
     if (parent === null) {
@@ -3514,7 +3627,8 @@ function isProjectedResponseMessage(payload: { type?: unknown; role?: unknown })
   return payload.type === 'message' && payload.role !== 'developer';
 }
 
-const SUBAGENT_NON_TASK_USER_ENVELOPE_RE = /^\s*<(?:turn_aborted|subagent_notification|permissions\b|collaboration_mode\b|model_switch\b)/;
+const SUBAGENT_NON_TASK_USER_ENVELOPE_RE =
+  /^\s*(?:#\s+AGENTS\.md instructions\b|<(?:turn_aborted|subagent_notification|permissions\b|collaboration_mode\b|model_switch\b|user_instructions\b|developer_instructions\b))/;
 
 function codexAgentMessageType(text: string | null): 'NEW_TASK' | 'FINAL_ANSWER' | 'MESSAGE' | null {
   if (typeof text !== 'string') return null;
@@ -4009,6 +4123,32 @@ function* parseCodexTree(
     return null;
   };
 
+  const memberMetaByAgentId = new Map<string, { agentRole: string | null; agentNickname: string | null }>();
+  for (let i = 1; i < members.length; i++) {
+    const m = members[i]!;
+    const aid = codexDbId(m.threadRawId, rootScope);
+    if (aid) {
+      memberMetaByAgentId.set(aid, {
+        agentRole: m.agentRole ?? null,
+        agentNickname: m.agentNickname ?? null,
+      });
+    }
+  }
+  const applyKnownChildSubagentMeta = (subRec: SubagentRecord): SubagentRecord => {
+    const known = memberMetaByAgentId.get(subRec.agent_id);
+    if (!known) return subRec;
+    return {
+      ...subRec,
+      ...(known.agentRole !== null ? { agent_type: known.agentRole } : {}),
+      ...(known.agentNickname !== null ? { description: known.agentNickname } : {}),
+    };
+  };
+  const mergeMaxIsoTimestamp = (a: string | null | undefined, b: string | null | undefined): string | null => {
+    if (!a) return b ?? null;
+    if (!b) return a;
+    return a >= b ? a : b;
+  };
+
   if (canTryIncremental && priorTree !== null) {
     const priorRootDecoded = decodeCodexCursor(_cursor);
     const priorRootMessageCount = priorRootDecoded?.messageCount ?? 0;
@@ -4114,8 +4254,14 @@ function* parseCodexTree(
     let sawCoopPlan = false;
     let sawVerifiedPlan = false;
     let sawNewMemberSnapshot = false;
+    let maxTreeEndedAt: string | null = null;
 
     const liveMemberNormPaths = new Set<string>(members.map((m) => normalize(m.path)));
+    const priorMemberRawIds = new Set<string>();
+    for (const [mp, mCur] of Object.entries(priorTree.treeMembers)) {
+      const info = extractCachedCodexMemberInfo(mp, mCur);
+      if (info?.rawId) priorMemberRawIds.add(info.rawId);
+    }
 
     // Preserve offline ENOENT descendants' cached member cursors during non-force incremental appends.
     for (const [mp, mCur] of Object.entries(priorTree.treeMembers)) {
@@ -4168,6 +4314,13 @@ function* parseCodexTree(
       const priorMemberCur = rawPriorMemberCur !== null
         ? withInheritedStoreSuffix(rawPriorMemberCur, _cursor)
         : null;
+
+      // If an already-indexed child rollout swapped path/representation (e.g. C.jsonl -> C.jsonl.zst
+      // or sessions/ -> archived_sessions/), switch to an atomic full-tree snapshot instead of replaying C as delta.
+      if (!isRoot && priorMemberCur === null && priorMemberRawIds.has(member.threadRawId)) {
+        fallbackToSnapshot = true;
+        break;
+      }
 
       // Fast O(1) unchanged member skip (including compressed .jsonl.zst children: 0 bytes read / 0 Zstd decompressions!).
       const canSkipUnchangedMember = priorMemberCur !== null
@@ -4316,9 +4469,13 @@ function* parseCodexTree(
       for (const rec of memberRecs) {
         if (rec.kind === 'session') {
           rootSessionRec = rec;
+          maxTreeEndedAt = mergeMaxIsoTimestamp(maxTreeEndedAt, rec.ended_at);
         } else if (rec.kind === 'subagent') {
           subagentsById.set(rec.agent_id, mergeCodexSubagentRecord(subagentsById.get(rec.agent_id), rec));
         } else {
+          if ((rec.kind === 'message' || rec.kind === 'summary') && rec.timestamp) {
+            maxTreeEndedAt = mergeMaxIsoTimestamp(maxTreeEndedAt, rec.timestamp);
+          }
           stagedRecords.push(rec);
         }
       }
@@ -4349,17 +4506,25 @@ function* parseCodexTree(
       }
       for (const subRec of subagentsById.values()) {
         if (metrics) metrics.emittedRecords++;
-        yield subRec;
+        yield applyKnownChildSubagentMeta(subRec);
       }
       if (rootSessionRec !== null) {
         const deltaCount = Math.max(0, rootSessionRec.message_count - priorRootMessageCount);
         if (metrics) metrics.emittedRecords++;
-        yield { ...rootSessionRec, message_count: deltaCount, countMode: 'delta' };
+        yield {
+          ...rootSessionRec,
+          ended_at: mergeMaxIsoTimestamp(rootSessionRec.ended_at, maxTreeEndedAt),
+          message_count: deltaCount,
+          countMode: 'delta',
+        };
       } else if (hasAnyOutput) {
         const synthSession = synthesizeDeltaSessionFromRootCursor(nextRootCursor);
         if (synthSession !== null) {
           if (metrics) metrics.emittedRecords++;
-          yield synthSession;
+          yield {
+            ...synthSession,
+            ended_at: mergeMaxIsoTimestamp(synthSession.ended_at, maxTreeEndedAt),
+          };
         }
       }
 
@@ -4406,6 +4571,7 @@ function* parseCodexTree(
   let snapshotRootCursor: string | null = null;
   const snapshotTreeMembers: Record<string, string> = {};
   const snapshotPendingPaths = new Map<string, CodexPendingSpawnPath>();
+  let snapshotMaxEndedAt: string | null = null;
 
   const guardianRetractionIds: string[] = [];
   for (const gSpec of sourceMeta.guardianRetractions ?? []) {
@@ -4422,9 +4588,14 @@ function* parseCodexTree(
     const gMetrics = createCodexParseMetrics();
     const gGen = parseSingleCodexFile(gUnit, null, gMetrics);
     let gStep = gGen.next();
+    let blockedByProtected = false;
     while (!gStep.done) {
       if (gStep.value.kind === 'delete-session') {
-        guardianRetractionIds.push(gStep.value.sessionId);
+        if (sourceMeta.protectedThreadIds?.has(gStep.value.sessionId)) {
+          blockedByProtected = true;
+        } else {
+          guardianRetractionIds.push(gStep.value.sessionId);
+        }
       }
       gStep = gGen.next();
     }
@@ -4433,7 +4604,7 @@ function* parseCodexTree(
       metrics.suffixBytesRead += gMetrics.suffixBytesRead;
       metrics.jsonLinesParsed += gMetrics.jsonLinesParsed;
     }
-    if (typeof gStep.value === 'string') {
+    if (!blockedByProtected && typeof gStep.value === 'string') {
       snapshotTreeMembers[normalize(gSpec.path)] = stripCodexStoreSuffix(gStep.value);
     }
   }
@@ -4484,9 +4655,13 @@ function* parseCodexTree(
         const rec = step.value;
         if (rec.kind === 'session') {
           snapshotRootSession = rec;
+          snapshotMaxEndedAt = mergeMaxIsoTimestamp(snapshotMaxEndedAt, rec.ended_at);
         } else if (rec.kind === 'subagent') {
           snapshotSubagentsById.set(rec.agent_id, mergeCodexSubagentRecord(snapshotSubagentsById.get(rec.agent_id), rec));
         } else if (rec.kind !== 'delete-session') {
+          if ((rec.kind === 'message' || rec.kind === 'summary') && rec.timestamp) {
+            snapshotMaxEndedAt = mergeMaxIsoTimestamp(snapshotMaxEndedAt, rec.timestamp);
+          }
           if (!emittedRootRetract) {
             emittedRootRetract = true;
             if (shouldRetractRoot) {
@@ -4514,6 +4689,10 @@ function* parseCodexTree(
     if (isRoot) {
       snapshotRootCursor = step.value;
     } else {
+      const childDecoded = decodeCodexCursor(step.value);
+      if (childDecoded?.endedAt) {
+        snapshotMaxEndedAt = mergeMaxIsoTimestamp(snapshotMaxEndedAt, childDecoded.endedAt);
+      }
       snapshotTreeMembers[normalize(member.path)] = stripCodexStoreSuffix(step.value);
     }
   }
@@ -4532,11 +4711,15 @@ function* parseCodexTree(
   }
   for (const subRec of snapshotSubagentsById.values()) {
     if (metrics) metrics.emittedRecords++;
-    yield subRec;
+    yield applyKnownChildSubagentMeta(subRec);
   }
   if (snapshotRootSession !== null) {
     if (metrics) metrics.emittedRecords++;
-    yield { ...snapshotRootSession, countMode: 'total' };
+    yield {
+      ...snapshotRootSession,
+      ended_at: mergeMaxIsoTimestamp(snapshotRootSession.ended_at, snapshotMaxEndedAt),
+      countMode: 'total',
+    };
   }
 
   for (const [mPath, { stat: beforeStat, continuity }] of snapshotMemberStats) {
@@ -6140,7 +6323,7 @@ function* parseSingleCodexFile(
       message_count: sm.n, countMode: 'total', jsonl_path: unit.key, source: 'codex',
       ...(standaloneAgentSession ? { started_by: 'agent' as const } : {}),
     };
-    if (standaloneAgentSession && immediateParentDbId) {
+    if (standaloneAgentSession && immediateParentDbId && immediateParentDbId !== sessionId) {
       if (metrics) metrics.emittedRecords++;
       yield {
         kind: 'subagent',
@@ -6157,6 +6340,8 @@ function* parseSingleCodexFile(
     && !cooperativeAppend
     && (scanFingerprint !== null || checkpointFingerprint.prefixMatches);
   const childAgentPath = codexAgentPath(meta);
+  const childAgentRole = codexAgentRole(meta);
+  const childAgentNickname = codexAgentNickname(meta);
   const childSpawnDepth = codexSpawnDepth(meta);
   const outCursor = compressed
     ? encodeCodexZstCursor(
@@ -6169,6 +6354,8 @@ function* parseSingleCodexFile(
           threadRawId,
           parentThreadId: parentRawId,
           ...(childAgentPath !== null ? { agentPath: childAgentPath } : {}),
+          ...(childAgentRole !== null ? { agentRole: childAgentRole } : {}),
+          ...(childAgentNickname !== null ? { agentNickname: childAgentNickname } : {}),
           ...(childSpawnDepth !== null ? { depth: childSpawnDepth } : {}),
         }
         : {
@@ -6396,8 +6583,8 @@ function codexThreadBelongsToRootSession(
   const visited = new Set<string>([leafThreadRawId]);
   let currentParent: string | null = immediateParentRawId;
   while (currentParent !== null) {
-    if (codexDbId(currentParent, rootScope) === expectedSessionId) return true;
     if (visited.has(currentParent)) return false;
+    if (codexDbId(currentParent, rootScope) === expectedSessionId) return true;
     visited.add(currentParent);
     if (cachedParentsByRawId.has(currentParent)) {
       currentParent = cachedParentsByRawId.get(currentParent) ?? null;
@@ -6716,6 +6903,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
     const entry = readStandaloneCodexEntry(resolved);
     if (entry === null) return null;
     if (entry.parentId !== null) {
+      if (entry.parentId === entry.rawId) return null;
       const childUnit = buildStandaloneChildUnit(entry);
       return childUnit === null ? null : [childUnit];
     }
@@ -6783,7 +6971,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
       membersByRootRawId.set(entry.rawId, list);
       continue;
     }
-    const ancestry = resolveCodexAncestry(entry.rawId, parentByRawId);
+    const ancestry = resolveCodexAncestry(entry.rawId, entry.parentId, parentByRawId);
     if (ancestry.cyclic) continue;
     if (rootsByRawId.has(ancestry.rootRawId)) {
       const list = membersByRootRawId.get(ancestry.rootRawId) ?? [];
@@ -7448,14 +7636,21 @@ export function createCodexProvider({
             guardianThreadRawId?: string;
             rootScope?: string | null;
             members?: readonly CodexTreeMemberSpec[];
+            guardianRetractions?: readonly CodexGuardianRetractionSpec[];
           };
           if (Array.isArray(meta.members) && meta.members.length > 0) {
             return meta.members
               .map((m) => codexDbId(m.threadRawId, meta.rootScope))
               .filter((id): id is string => id !== null);
           }
+          const ids: string[] = [];
           const single = codexDbId(meta.guardianThreadRawId ?? meta.threadRawId, meta.rootScope);
-          return single ? [single] : [];
+          if (single) ids.push(single);
+          for (const g of meta.guardianRetractions ?? []) {
+            const gid = codexDbId(g.threadRawId, meta.rootScope);
+            if (gid) ids.push(gid);
+          }
+          return ids;
         };
         for (const unit of units) {
           if (!unit.sessionId) continue;

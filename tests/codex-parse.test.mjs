@@ -2601,4 +2601,63 @@ test('ADR-0023 multi-turn subagent task boundaries: send_input and post-turn MES
     dbFull.prepare('SELECT uuid, role, content_type, visibility, is_meta, harness_kind, text FROM messages ORDER BY uuid').all(),
     'line-by-line incremental subagent parse must match full snapshot across send_input and post-turn MESSAGE boundaries',
   );
+
+  // Non-forked 0.171+ subagent without event_msg: user_message (userMessageEvents === false)
+  // carrying multiple preamble wrappers (# AGENTS.md + <user_instructions> + <developer_instructions>) before NEW_TASK
+  const eventlessChildId = '019f2000-0000-7000-8000-000000000203';
+  const eventlessLines = [
+    {
+      type: 'session_meta',
+      timestamp: '2026-06-23T03:00:00.000Z',
+      payload: {
+        id: eventlessChildId,
+        timestamp: '2026-06-23T03:00:00.000Z',
+        cwd: '/work/sub-turns',
+        agent_nickname: 'Noether',
+        agent_role: 'explorer',
+        source: { subagent: { thread_spawn: { parent_thread_id: parentId, depth: 1, agent_path: '/root/noether' } } },
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:00.100Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /work/sub-turns\n\n<INSTRUCTIONS>\nFollow rules.\n</INSTRUCTIONS>' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:00.200Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<user_instructions>\nKeep answers terse.\n</user_instructions>' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:00.300Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<developer_instructions>\nSandbox active.\n</developer_instructions>' }] },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:01.000Z',
+      payload: {
+        type: 'agent_message',
+        content: [{ type: 'input_text', text: 'Message Type: NEW_TASK\nTask name: /root/noether\nSender: /root\nPayload:\nAudit token refresh.' }],
+      },
+    },
+    {
+      type: 'response_item',
+      timestamp: '2026-06-23T03:00:02.000Z',
+      payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Audit done.' }] },
+    },
+  ];
+  const eventlessPath = writeFixture(eventlessLines);
+  const eventlessParsed = drain(parse({ key: eventlessPath, sessionId: `codex:${parentId}`, isSubagent: true, agentId: `codex:${eventlessChildId}` }, null));
+  const eventlessUsers = eventlessParsed.values.filter(r => r.kind === 'message' && r.role === 'user');
+  assert.deepEqual(
+    eventlessUsers.map(m => [m.is_meta, m.harness_kind, (m.text ?? '').split('\n')[0]]),
+    [
+      [1, 'other', '# AGENTS.md instructions for /work/sub-turns'],
+      [1, 'other', '<user_instructions>'],
+      [1, 'other', '<developer_instructions>'],
+      [1, 'task', 'Message Type: NEW_TASK'],
+    ],
+    'session-start preamble wrappers before NEW_TASK must never be misclassified as harness_kind=task',
+  );
 });

@@ -190,6 +190,35 @@ test('discoverStandalone across all 13 file/directory built-in providers parses 
     session_id: 'codex:01970000-0000-7000-8000-000000000001',
   });
 
+  // Self-parented single file (parent_thread_id === id) must not emit a self-referential UsfRunItem
+  const selfParentDir = makeTempDir('standalone-codex-self-parent-');
+  const selfParentFile = join(selfParentDir, 'rollout-self-parent.jsonl');
+  writeFileSync(
+    selfParentFile,
+    [
+      {
+        timestamp: '2026-07-10T11:05:00.000Z',
+        type: 'session_meta',
+        payload: {
+          id: '01970000-0000-7000-8000-000000000099',
+          timestamp: '2026-07-10T11:05:00.000Z',
+          cwd: '/work/codex',
+          source: { subagent: { thread_spawn: { parent_thread_id: '01970000-0000-7000-8000-000000000099', depth: 1 } } },
+        },
+      },
+      {
+        timestamp: '2026-07-10T11:05:01.000Z',
+        type: 'response_item',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Cyclic self parent' }] },
+      },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+  );
+  assert.equal(
+    registry.get('codex').discoverStandalone(selfParentFile),
+    null,
+    'standalone Codex discovery must reject cyclic self-parented single rollout files',
+  );
+
   const codexGrandchildFile = join(codexDir, 'rollout-grandchild.jsonl');
   writeFileSync(
     codexGrandchildFile,

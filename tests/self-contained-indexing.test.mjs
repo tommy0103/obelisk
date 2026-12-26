@@ -945,3 +945,81 @@ test('self-contained root-tree countMode=delta incrementally folds multi-child a
     fullDb.close();
   }
 });
+
+test('root-tree incremental delta routes straddled child ToolResultRecord onto child run instead of leaking top-level orphan tool_result', async () => {
+  const { persistSelfContainedUnit } = await import('../packages/core/src/usf-incremental.ts');
+  const SID = 'codex:root-straddled-tool';
+  const C = 'codex:child-straddled-tool';
+  const rootFile = join(makeTempDir('sc-straddled-tool-'), 'rollout-root.jsonl');
+  writeFileSync(rootFile, '{}\n');
+  const ts = (s) => `2026-06-25T11:00:${String(s).padStart(2, '0')}.000Z`;
+
+  const phase1 = [
+    { kind: 'message', uuid: `${SID}:000001`, parent_uuid: null, session_id: SID, agent_id: null, timestamp: ts(1), role: 'user', type: 'user', model: null, content_type: 'text', text: 'Run child exec', thinking: null, has_thinking: 0, input_tokens: null, output_tokens: null, cwd: '/work/tree', is_sidechain: 0, is_meta: 0, source: 'codex' },
+    { kind: 'message', uuid: `${SID}:000002`, parent_uuid: `${SID}:000001`, session_id: SID, agent_id: null, timestamp: ts(2), role: 'assistant', type: 'assistant', model: 'gpt-5', content_type: 'tool_use', text: null, thinking: null, has_thinking: 0, input_tokens: 10, output_tokens: 5, cwd: '/work/tree', is_sidechain: 0, is_meta: 0, source: 'codex' },
+    { kind: 'tool_call', id: `${SID}:spawn_1`, message_uuid: `${SID}:000002`, session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"c"}', file_path: null },
+    { kind: 'tool_result', tool_use_id: `${SID}:spawn_1`, message_uuid: `${SID}:000002`, session_id: SID, content: '{"task_name":"/root/c"}', file_path: null, is_error: 0 },
+    { kind: 'message', uuid: `${C}:000001`, parent_uuid: null, session_id: SID, agent_id: C, timestamp: ts(3), role: 'user', type: 'user', model: null, content_type: 'text', text: 'Inspect files', thinking: null, has_thinking: 0, input_tokens: null, output_tokens: null, cwd: '/work/tree', is_sidechain: 1, is_meta: 0, source: 'codex' },
+    { kind: 'message', uuid: `${C}:000002`, parent_uuid: `${C}:000001`, session_id: SID, agent_id: C, timestamp: ts(4), role: 'assistant', type: 'assistant', model: 'gpt-5-mini', content_type: 'tool_use', text: null, thinking: null, has_thinking: 0, input_tokens: 12, output_tokens: 4, cwd: '/work/tree', is_sidechain: 1, is_meta: 0, source: 'codex' },
+    { kind: 'tool_call', id: `${C}:child_exec_1`, message_uuid: `${C}:000002`, session_id: SID, name: 'exec_command', presentation: 'default', input_json: '{"cmd":"ls"}', file_path: null },
+    { kind: 'subagent', agent_id: C, session_id: SID, parent_tool_use_id: `${SID}:spawn_1`, agent_type: 'explorer', description: 'Child' },
+    { kind: 'session', id: SID, title: 'Straddled', project: '-work-tree', started_at: ts(1), ended_at: ts(4), git_branch: 'main', version: '0.179.0', message_count: 2, countMode: 'total', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  // Phase 2: child finishes tool call (ToolResultRecord without Phase 1's carrier MessageRecord!) and replies
+  const phase2Delta = [
+    { kind: 'tool_result', tool_use_id: `${C}:child_exec_1`, message_uuid: `${C}:000002`, session_id: SID, content: 'README.md', file_path: null, is_error: 0 },
+    { kind: 'message', uuid: `${C}:000003`, parent_uuid: `${C}:000002`, session_id: SID, agent_id: C, timestamp: ts(5), role: 'assistant', type: 'assistant', model: 'gpt-5-mini', content_type: 'text', text: 'Found README.md', thinking: null, has_thinking: 0, input_tokens: 15, output_tokens: 6, cwd: '/work/tree', is_sidechain: 1, is_meta: 0, source: 'codex' },
+    { kind: 'subagent', agent_id: C, session_id: SID, parent_tool_use_id: `${SID}:spawn_1`, agent_type: 'explorer', description: 'Child', duration_ms: 2000, total_tokens: 37 },
+    { kind: 'session', id: SID, title: 'Straddled', project: '-work-tree', started_at: ts(1), ended_at: ts(5), git_branch: 'main', version: '0.179.0', message_count: 0, countMode: 'delta', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  const fullRecords = [
+    ...phase1.filter((r) => r.kind !== 'session' && r.kind !== 'subagent'),
+    ...phase2Delta.filter((r) => r.kind !== 'session'),
+    { kind: 'session', id: SID, title: 'Straddled', project: '-work-tree', started_at: ts(1), ended_at: ts(5), git_branch: 'main', version: '0.179.0', message_count: 2, countMode: 'total', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  const unit = { key: rootFile, sessionId: SID };
+  const makeProvider = (byCursor) => ({
+    name: 'codex',
+    descriptor: { id: 'codex', name: 'Codex', vendor: 'OpenAI', defaultRoot: rootFile, color: '#10a37f' },
+    indexVersionMarker: '__test_straddled_v1__',
+    watchTargets: () => [],
+    discover: () => [unit],
+    *parse(_u, cursor) {
+      const entry = byCursor.get(cursor ?? 'null');
+      for (const r of entry.records) yield r;
+      return entry.nextCursor;
+    },
+    raw: () => null,
+  });
+
+  const incDb = openTrackedIndexDb('sc-straddled-inc-').rawDb;
+  const fullDb = openTrackedIndexDb('sc-straddled-full-').rawDb;
+  try {
+    const incProvider = makeProvider(
+      new Map([
+        ['null', { records: phase1, nextCursor: '100:8:c1' }],
+        ['100:8:c1', { records: phase2Delta, nextCursor: '200:12:c2' }],
+      ]),
+    );
+    const c1 = persistSelfContainedUnit(incDb, incProvider, unit, null);
+    persistSelfContainedUnit(incDb, incProvider, unit, c1);
+
+    const fullProvider = makeProvider(new Map([['null', { records: fullRecords, nextCursor: '200:12:c2' }]]));
+    persistSelfContainedUnit(fullDb, fullProvider, unit, null);
+
+    const [incEnv] = exportIndexedSessionsAsUsf(incDb, selectIndexedSessions(incDb, { sessionIds: [SID] }));
+    const [fullEnv] = exportIndexedSessionsAsUsf(fullDb, selectIndexedSessions(fullDb, { sessionIds: [SID] }));
+    assert.equal(
+      incEnv.session.turns[0].items.some((it) => it.type === 'tool_result'),
+      false,
+      'straddled child tool_result must never leak as a top-level root turn item',
+    );
+    assert.deepEqual(incEnv.session, fullEnv.session, 'straddled child tool_result delta must match full snapshot lt1_ digest');
+  } finally {
+    incDb.close();
+    fullDb.close();
+  }
+});

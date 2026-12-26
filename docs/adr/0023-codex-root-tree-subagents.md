@@ -38,17 +38,16 @@ exposed four structural failures:
      is assembled without a `SessionRecord` or main-thread messages, hitting
      `assembleSession()`'s `'unknown'` harness fallback and publishing a phantom
      `source = 'unknown'`, `message_count = 0` root session.
-2. **Multi-unit tearing in `self-contained` incremental indexing and
-   `remote-sync`.** `usf-incremental.ts` and `remote-sync.ts` only expand
-   sibling units when `provider.name === 'claude'`. Re-snapshotting a Codex root
-   unit alone erases previously persisted child `UsfAgentRun`s; syncing a child
-   unit alone overwrites the parent with a rootless `'unknown'` snapshot. In
-   addition, when `codex.parse(unit, nonNullCursor)` takes its ADR-0013
-   `cooperative-append` or `verified-append` fast path, it yields only newly
-   appended delta records followed by `{ kind: 'session', countMode: 'total' }`;
-   `classifyUnitRecords()` in `usf-incremental.ts` treats `countMode === 'total'`
-   as a full-session replay and replaces all prior turns with just the tail
-   delta.
+2. **Multi-unit tearing in `self-contained` incremental indexing and downstream
+   USF synchronization.** `usf-incremental.ts` only expands sibling units when
+   `provider.name === 'claude'`. Re-snapshotting a Codex root unit alone erases
+   previously persisted child `UsfAgentRun`s; syncing a child unit alone
+   overwrites the parent with a rootless `'unknown'` snapshot. In addition, when
+   `codex.parse(unit, nonNullCursor)` takes its ADR-0013 `cooperative-append` or
+   `verified-append` fast path, it yields only newly appended delta records
+   followed by `{ kind: 'session', countMode: 'total' }`; `classifyUnitRecords()`
+   in `usf-incremental.ts` treats `countMode === 'total'` as a full-session
+   replay and replaces all prior turns with just the tail delta.
 3. **Unlinked `spawn_agent` tool calls (`parent_tool_use_id = NULL` on 100% of
    real CLI subagents).** `codex.ts` only populates `parent_tool_use_id` on
    `event_msg` `collab_agent_spawn_end` (synthesizing a `'Agent'` tool call).
@@ -93,9 +92,10 @@ sidechain `messages` under the root `session_id`):
    - **Rootless orphan suppression:** Following ADR-0011 (`deepseek.ts`), a
      subagent component whose resolved root rollout is absent from the readable
      inventory emits **no** live `IndexUnit` (never promoting a child or
-     grandchild rollout into a headless session). Complete-census root deletions
-     retract via tombstones; incomplete or unreadable inventories quarantine and
-     `retainSession` fail-closed as today.
+     grandchild rollout into a headless session). Consistent with Codex's
+     existing non-force retention contract, absent roots are pruned only on
+     explicit `force` rebuilds (or `v7 -> v8` marker migration), while incomplete
+     or unreadable inventories quarantine and `retainSession` fail-closed.
    - **One `IndexUnit` = one root session tree:** Each live root rollout and all
      its readable descendants (`depth = 1..K`, ordered root-first then
      deterministically by `(depth, rawId, path)`) are grouped into a single
@@ -104,14 +104,15 @@ sidechain `messages` under the root `session_id`):
      `agentPath`, `agentRole`, `agentNickname`, `guardian`, file identity) directly
      on `unit.meta`.
    - **Per-member ADR-0013 read plans inside a tree checkpoint cursor:** The
-     tree cursor stores a versioned map `members: Record<memberPath, CodexMemberCursor>`
+     tree cursor stores a versioned map `treeMembers: Record<memberPath, CodexMemberCursor>`
      carrying each file's existing ADR-0013 v4/v8 offset, `dev`/`inoExact`,
      `birthtimeNs`, prefix hashes, Bloom dedup state, and open-call continuation,
-     plus a digest of the tree's membership and `(parentRawId, agentPath) -> childRawId`
-     directory:
+     plus the tree's `(parentRawId, agentPath) -> childRawId` directory:
      - *Incremental tree delta (`countMode: 'delta'`)*: When the live member set
-       (no removed/reclassified/guardian-flipped member) and spawn-directory
-       mappings are compatible, unchanged members (including compressed
+       and spawn-directory mappings are compatible (preserving cached
+       `treeMembers` checkpoints when an already-indexed child rollout is
+       temporarily `ENOENT` during a non-force refresh, matching Codex's offline
+       child retention contract), unchanged members (including compressed
        `.jsonl.zst` children) perform **zero file reads or Zstandard
        decompression**; newly appended or newly spawned members run their
        per-file `cooperative-append`, `verified-append`, or first-sight scan,
@@ -120,13 +121,14 @@ sidechain `messages` under the root `session_id`):
        and background subagent records in `O(\text{delta} + |T_{\text{affected}}|)`
        without misclassifying partial appends as full-session replacements.
      - *Full-tree snapshot fallback (`delete-session` + `countMode: 'total'`)*:
-       When a member disappears, fails prefix/identity verification, flips to
-       `guardian`, or lacks a compatible tree cursor, `parse()` emits a root
-       `delete-session` followed by a full deterministic parse of all live tree
-       members (`countMode: 'total'`). Because the entire tree lives in one
-       `IndexUnit`, `external`, `self-contained`, `trace export`, and
-       `remote-sync` all observe atomic whole-tree snapshots with zero sibling
-       tearing.
+       When a `force` rebuild runs or a member transitions representation
+       (`.jsonl -> .jsonl.zst`), fails prefix/identity verification, flips to
+       `guardian`, changes spawn-directory ambiguity, or lacks a compatible tree
+       cursor, `parse()` emits a root `delete-session` followed by a full
+       deterministic parse of all live tree members (`countMode: 'total'`).
+       Because the entire tree lives in one `IndexUnit`, `external`,
+       `self-contained`, `trace export`, and downstream synchronization consumers
+       all observe atomic whole-tree snapshots with zero sibling tearing.
    - **Changed-path routing & `watchHints`:** Watcher paths across any
      `sessions/YYYY/MM/DD/` or `archived_sessions/` directory route through a
      lookup table built from current member paths, checkpointed member paths (so
@@ -198,13 +200,13 @@ sidechain `messages` under the root `session_id`):
        active turn and all `MESSAGE` deliveries in root sessions remain
        `harness_kind: 'notification'`.
 
-5. **Canonical marker & background migration.**
+5. **Canonical marker & migration cleanup.**
    - Bump `CODEX_CANONICAL_TRANSCRIPT_MARKER` from
      `__codex_canonical_transcript_v7__` to `__codex_canonical_transcript_v8__`
      and require `rootTreeV1: true` on tree cursors so pre-v8 per-file cursors
-     cleanly rebuild once into root-tree cursors (and under `obelisk serve` /
-     `remote-primary`, replay in the background Bulk Lane without blocking
-     foreground queries).
+     cleanly rebuild once into root-tree cursors while atomically purging stale
+     `v7` headless child/orphan sessions and per-child `index_state` rows (and
+     remaining compatible with background daemon replay).
    - `raw()` continues resolving subagent message UUIDs (`codex:<memberRawId>:<line>`)
      to the exact member rollout path recorded in the tree cursor or rollout
      inventory.

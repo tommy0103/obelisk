@@ -259,3 +259,137 @@ test('ADR-0023 root-tree discovery groups 3-level R -> C -> G across days/archiv
   assert.deepEqual(routedDeleted.map((u) => u.key), [rootPath]);
   db.close();
 });
+
+test('self-parented spoof rollout cannot infiltrate a valid root tree or clobber root messages, and archived .zst trees do not enter readRecentTranscriptHints', async () => {
+  const { utimesSync } = await import('node:fs');
+  const { zstdCompressSync } = await import('node:zlib');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { installSchema } = await import('../packages/core/src/db.ts');
+  const { persist } = await import('../packages/core/src/persist.ts');
+  const { readRecentTranscriptHints } = await import('../packages/core/src/provider-indexing.ts');
+  const { createProviderRegistry } = await import('../packages/core/src/providers/registry.ts');
+
+  const rootDir = makeTempDir('obelisk-codex-self-parent-and-zst-hints-');
+  const d1 = join(rootDir, 'sessions', '2026', '06', '20');
+  const d2 = join(rootDir, 'sessions', '2026', '06', '21');
+  const archDir = join(rootDir, 'archived_sessions');
+  mkdirSync(d1, { recursive: true });
+  mkdirSync(d2, { recursive: true });
+  mkdirSync(archDir, { recursive: true });
+
+  const R = '019f3000-0000-7000-8000-000000000101';
+  const G = '019f3000-0000-7000-8000-000000000102';
+  const ZST_ONLY = '019f3000-0000-7000-8000-000000000103';
+
+  const realRootPath = join(d1, `rollout-2026-06-20T23-55-00-${R}.jsonl`);
+  const spoofSelfParentPath = join(d1, `rollout-2026-06-20T23-56-00-${R}-spoof.jsonl`);
+  const nextDayChildPath = join(d2, `rollout-2026-06-21T02-30-00-${G}.jsonl`);
+  const archivedZstRootPath = join(archDir, `rollout-2026-06-21T03-00-00-${ZST_ONLY}.jsonl.zst`);
+
+  writeFileSync(
+    realRootPath,
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-06-20T23:55:00.000Z', payload: { id: R, timestamp: '2026-06-20T23:55:00.000Z', cwd: '/work/codex' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-20T23:55:01.000Z', payload: { type: 'user_message', message: 'Legitimate root prompt' } }),
+    ].join('\n') + '\n',
+  );
+  // Spoofed file claiming id=R AND parent_thread_id=R
+  writeFileSync(
+    spoofSelfParentPath,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-20T23:56:00.000Z',
+        payload: {
+          id: R,
+          timestamp: '2026-06-20T23:56:00.000Z',
+          cwd: '/work/codex',
+          source: { subagent: { thread_spawn: { parent_thread_id: R, depth: 1 } } },
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-06-20T23:56:01.000Z',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Self-parent spoof clobbering root!' }] },
+      }),
+    ].join('\n') + '\n',
+  );
+  writeFileSync(
+    nextDayChildPath,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-21T02:30:00.000Z',
+        payload: {
+          id: G,
+          timestamp: '2026-06-21T02:30:00.000Z',
+          cwd: '/work/codex',
+          source: { subagent: { thread_spawn: { parent_thread_id: R, depth: 1 } } },
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-06-21T02:30:05.000Z',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Overnight child completion' }] },
+      }),
+    ].join('\n') + '\n',
+  );
+  writeFileSync(
+    archivedZstRootPath,
+    zstdCompressSync(
+      Buffer.from(
+        [
+          JSON.stringify({ type: 'session_meta', timestamp: '2026-06-21T03:00:00.000Z', payload: { id: ZST_ONLY, timestamp: '2026-06-21T03:00:00.000Z', cwd: '/work/codex' } }),
+          JSON.stringify({ type: 'event_msg', timestamp: '2026-06-21T03:00:01.000Z', payload: { type: 'user_message', message: 'Archived zst root' } }),
+        ].join('\n') + '\n',
+        'utf8',
+      ),
+    ),
+  );
+
+  const day1 = new Date('2026-06-20T23:55:01.000Z');
+  const day2 = new Date('2026-06-21T02:30:05.000Z');
+  const day2Late = new Date('2026-06-21T03:00:01.000Z');
+  utimesSync(realRootPath, day1, day1);
+  utimesSync(nextDayChildPath, day2, day2);
+  utimesSync(archivedZstRootPath, day2Late, day2Late);
+
+  const provider = createCodexProvider({ rootDir });
+  const registry = createProviderRegistry([provider]);
+  const db = new DatabaseSync(':memory:');
+  installSchema(db);
+  for (const u of provider.discover({ lastCursor: () => null })) {
+    persist(db, u, provider.parse(u, null));
+  }
+
+  // 1. Spoofed self-parent file was rejected: root message intact, zero self-referential subagent rows
+  assert.deepEqual(
+    db.prepare('SELECT uuid, agent_id, is_sidechain, text FROM messages WHERE session_id = ? ORDER BY uuid').all(`codex:${R}`).map(r => ({ ...r })),
+    [
+      { uuid: `codex:${R}:000002`, agent_id: null, is_sidechain: 0, text: 'Legitimate root prompt' },
+      { uuid: `codex:${G}:000002`, agent_id: `codex:${G}`, is_sidechain: 1, text: 'Overnight child completion' },
+    ],
+  );
+  assert.equal(
+    db.prepare('SELECT COUNT(*) AS c FROM subagents WHERE agent_id = session_id').get().c,
+    0,
+    'self-referential subagents row (agent_id === session_id) must never be emitted',
+  );
+
+  // 2. Multi-day child updates sessions.ended_at and index_state.mtime
+  assert.equal(
+    db.prepare('SELECT ended_at FROM sessions WHERE id = ?').get(`codex:${R}`).ended_at,
+    '2026-06-21T02:30:05.000Z',
+    'external sessions.ended_at must include overnight descendant activity',
+  );
+  assert.ok(
+    db.prepare('SELECT mtime FROM index_state WHERE jsonl_path = ?').get(realRootPath).mtime >= day2.getTime(),
+    'root-tree index_state.mtime must reflect newer active descendant mtime',
+  );
+
+  // 3. Immutable .jsonl.zst archive is excluded from readRecentTranscriptHints
+  const hints = readRecentTranscriptHints(db, 64, registry);
+  assert.equal(hints.includes(archivedZstRootPath), false, 'immutable .jsonl.zst archives must not consume hot-watcher hint slots');
+  assert.ok(hints.includes(realRootPath) && hints.includes(nextDayChildPath));
+  db.close();
+});

@@ -38,6 +38,8 @@ export interface IndexUnit {
   /** Set for subagent transcripts, whose messages carry an agent id. */
   isSubagent?: boolean;
   agentId?: string;
+  /** Optional aggregate mtime (ms) written to index_state.mtime when descendants are newer than the root file. */
+  indexMtime?: number;
   /** Adapter-private payload, opaque to the orchestration. */
   meta?: unknown;
   /** Previously indexed sessions atomically retracted by persist before this unit is written. */
