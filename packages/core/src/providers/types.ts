@@ -402,7 +402,7 @@ export interface ProviderAdapter extends Provider {
    * Called in the indexing worker; no source reads belong in the main process.
    * Files may be absent temporarily (for example, a checkpointed WAL).
    */
-  watchHints?(unitKey: string): readonly string[];
+  watchHints?(unitKey: string, cursor?: Cursor): readonly string[];
   /**
    * Inspect a standalone file or directory outside configured roots and return
    * self-contained `IndexUnit`s ready for `parse(unit, null)` when it matches

@@ -264,9 +264,9 @@ test('replaying unchanged compressed parent preserves child contributions', () =
   const db = freshDb();
   const cursorMap = new Map();
 
-  // Initial discovery and persistence of parent + child
+  // Initial discovery and persistence of parent + child as one root-tree unit
   const initialUnits = provider.discover({ lastCursor: (k) => cursorMap.get(k) ?? null });
-  assert.equal(initialUnits.length, 2);
+  assert.equal(initialUnits.length, 1);
 
   for (const unit of initialUnits) {
     cursorMap.set(unit.key, persist(db, unit, provider.parse(unit, null)));
@@ -1167,8 +1167,8 @@ test('Plain to Compressed to Resumed Plaintext atomically preserves unchanged ch
     assert.deepEqual(projection(), initial, 'unidentifiable child parsing cannot commit a root-only projection');
     writeFileSync(child, Buffer.concat([childBytes, Buffer.from('{"timestamp":"2026-11-20T01:21:07.979Z","ordinal":45671,\n')]));
     const compressed = run([plain, archive, child]);
-    assert.equal(compressed.items.length, 2);
-    assert.ok(compressed.items.every(item => item.unit.atomicGroup === compressed.items[0].unit.atomicGroup));
+    assert.equal(compressed.items.length, 1);
+    assert.ok(compressed.items[0].unit.atomicGroup);
     assert.deepEqual(projection(), initial, 'a torn line in a child rollout is skipped without blocking archive replacement');
     writeFileSync(child, childBytes);
     run([child]);
@@ -1176,7 +1176,7 @@ test('Plain to Compressed to Resumed Plaintext atomically preserves unchanged ch
     writeFileSync(plain, bytes); // upstream materializes into a new inode
     unlinkSync(archive);
     const resumedPlan = createProviderIndexPlan(db, registry, { changedPaths: [plain, archive], readMode: 'strict' });
-    assert.equal(resumedPlan.items.length, 2);
+    assert.equal(resumedPlan.items.length, 1);
     writeFileSync(child, '');
     db.exec('BEGIN');
     assert.throws(() => indexProviderPlanStrict({ db, plan: resumedPlan }), /complete stable snapshot/);
@@ -1184,7 +1184,11 @@ test('Plain to Compressed to Resumed Plaintext atomically preserves unchanged ch
     assert.deepEqual(projection(), initial, 'identity lost after census cannot commit a partial family');
     writeFileSync(child, childBytes);
     const failing = { ...provider, *parse(unit, cursor) {
-      if (unit.key === child) throw new Error('injected child source failure');
+      if (unit.key === child || unit.meta?.members?.some(m => m.path === child)) {
+        // Yield a root delete-session mid-transaction before throwing to prove transaction rollback preserves both root & child rows!
+        yield { kind: 'delete-session', sessionId };
+        throw new Error('injected child source failure');
+      }
       return yield* provider.parse(unit, cursor);
     } };
     const failingPlan = { ...resumedPlan, items: resumedPlan.items.map(item => ({ ...item, provider: failing })) };
@@ -1264,8 +1268,8 @@ test('reused rollout inode with newer birthtime retains family while child is un
     assert.deepEqual(projection(), initial, 'root replacement retains the previously indexed family');
     writeFileSync(child, childBytes);
     const settled = run([plain, child]);
-    assert.equal(settled.items.length, 2);
-    assert.equal(settled.items[0].unit.atomicGroup, settled.items[1].unit.atomicGroup);
+    assert.equal(settled.items.length, 1);
+    assert.ok(settled.items[0].unit.atomicGroup);
     assert.equal(settled.incompleteProviders.has('codex'), false);
     assert.deepEqual(projection(), initial);
     assert.equal(db.prepare('SELECT count(*) n FROM messages WHERE session_id=?').get(sessionId).n, 80);
@@ -1639,11 +1643,15 @@ test('archive transition census skips unrelated unchanged .jsonl.zst archives wh
     });
     assert.equal(planWithChild.incompleteProviders.size, 0);
     assert.deepEqual(
-      planWithChild.items.map(item => item.unit.key).sort(),
-      [targetChildZst, targetZst].sort(),
-      'transition plans the complete target family',
+      planWithChild.items.map(item => item.unit.key),
+      [targetZst],
+      'transition plans the complete target family in one atomic root-tree unit',
     );
-    assert.equal(planWithChild.items[0].unit.atomicGroup, planWithChild.items[1].unit.atomicGroup);
+    assert.deepEqual(
+      planWithChild.items[0].unit.meta.members.map(m => m.path).sort(),
+      [targetChildZst, targetZst].sort(),
+    );
+    assert.ok(planWithChild.items[0].unit.atomicGroup);
     assert.equal(opened.includes(otherRootZst), false, 'unrelated root archive is not opened');
     assert.equal(opened.includes(otherChildZst), false, 'unrelated child archive is not opened');
     assert.equal(opened.includes(guardianZst), false, 'unrelated guardian archive is not opened');
@@ -1654,6 +1662,11 @@ test('archive transition census skips unrelated unchanged .jsonl.zst archives wh
 
     // 2. Metadata-less legacy cursors need one identity pass before they can
     //    be excluded from a duplicate-root family, regardless of filenames.
+    const otherRootRow = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(otherRootZst);
+    const otherRootMetaB64 = otherRootRow.cursor.split(':codex-store-v1:')[0].split(':codex-zst-meta-v1:')[1];
+    const otherChildEmbedded = JSON.parse(Buffer.from(otherRootMetaB64, 'base64url').toString('utf8')).treeMembers[otherChildZst];
+    db.prepare('INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, 0, 0, ?)')
+      .run(otherChildZst, otherChildEmbedded);
     for (const legacyPath of [otherRootZst, otherChildZst, guardianZst]) {
       const row = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(legacyPath);
       const stripped = row.cursor.replace(/:codex-zst-meta-v1:[^:]+/, '');
@@ -1669,11 +1682,12 @@ test('archive transition census skips unrelated unchanged .jsonl.zst archives wh
     });
     assert.equal(soloPlan.incompleteProviders.size, 0);
     assert.deepEqual(soloPlan.items.map(item => item.unit.key).sort(),
-      [soloZst, otherRootZst, otherChildZst, guardianZst].sort());
+      [soloZst, otherRootZst, guardianZst].sort());
     db.exec('BEGIN');
     indexProviderPlanStrict({ db, plan: soloPlan });
     db.exec('COMMIT');
-    for (const path of [otherRootZst, otherChildZst, guardianZst]) {
+    db.prepare('DELETE FROM index_state WHERE jsonl_path=?').run(otherChildZst);
+    for (const path of [otherRootZst, guardianZst]) {
       assert.match(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor, /:codex-zst-meta-v1:/);
     }
     opened.length = 0;
@@ -2458,7 +2472,28 @@ async function deviceShiftIndex(t, tag, rootSet = false) {
     shift() { assert.deepEqual(apply().inventoryIssues, []); shifted = false; },
     texts: () => db.prepare("SELECT text FROM messages WHERE role='user' AND (text LIKE 'original-%' OR text LIKE 'modified-%') ORDER BY text")
       .all().map(row => row.text),
-    cursor: path => db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path)?.cursor,
+    cursor: path => {
+      const direct = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path)?.cursor;
+      if (direct !== undefined) return direct;
+      for (const row of db.prepare("SELECT cursor FROM index_state WHERE cursor IS NOT NULL AND jsonl_path NOT LIKE '\\_\\_%' ESCAPE '\\'").all()) {
+        const cur = String(row.cursor);
+        const storeIdx = cur.indexOf(':codex-store-v1:');
+        const storeTail = storeIdx >= 0 ? cur.slice(storeIdx) : '';
+        const withoutStore = storeIdx >= 0 ? cur.slice(0, storeIdx) : cur;
+        let members;
+        if (withoutStore.includes(':codex-zst-meta-v1:')) {
+          const metaB64 = withoutStore.split(':codex-zst-meta-v1:')[1];
+          try { members = JSON.parse(Buffer.from(metaB64, 'base64url').toString('utf8'))?.treeMembers; } catch { /* ignore */ }
+        } else {
+          const parts = withoutStore.split(':');
+          if (parts.length >= 6) {
+            try { members = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'))?.treeMembers; } catch { /* ignore */ }
+          }
+        }
+        if (members && typeof members[path] === 'string') return `${members[path]}${storeTail}`;
+      }
+      return undefined;
+    },
     setCursor: (path, cursor) => db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(cursor, path),
     path: key => db.prepare('SELECT jsonl_path FROM sessions WHERE id=?').get(`codex:${id(key)}`)?.jsonl_path,
   };

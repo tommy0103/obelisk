@@ -213,7 +213,7 @@ function buildRetiredHintExclusion(
 
 export function readRecentTranscriptHints(db: SqliteDb, limit = WATCH_HINT_LIMIT, registry?: ProviderRegistry): string[] {
   const statement = db.prepare(
-    "SELECT jsonl_path FROM index_state WHERE jsonl_path NOT LIKE '\\_\\_%' ESCAPE '\\' ORDER BY mtime DESC",
+    "SELECT jsonl_path, cursor FROM index_state WHERE jsonl_path NOT LIKE '\\_\\_%' ESCAPE '\\' ORDER BY mtime DESC",
   );
   // Many session units may expand to one store. Budget after expansion rather
   // than truncating the unit census and starving the next channel. Both runtime
@@ -235,7 +235,8 @@ export function readRecentTranscriptHints(db: SqliteDb, limit = WATCH_HINT_LIMIT
     if (hints.length >= limit) break;
     const key = String(row.jsonl_path);
     if (shouldSkipRetired?.(key)) continue;
-    const providerFiles = adapters.flatMap(provider => provider.watchHints?.(key) ?? []);
+    const rowCursor = typeof row.cursor === 'string' ? row.cursor : null;
+    const providerFiles = adapters.flatMap(provider => provider.watchHints?.(key, rowCursor) ?? []);
     if (providerFiles.length > 0) {
       // An adapter may include a currently absent WAL: polling must also see
       // its creation when the writer resumes without a native notification.

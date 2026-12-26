@@ -409,9 +409,9 @@ test('strict parent rewrite stages its complete known family', () => {
   assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
   writeFileSync(parentPath, `${JSON.stringify({ type: 'session_meta', timestamp: '2026-06-15T10:00:00Z', payload: { id: parent, cwd: '/tmp/codex-multi-root' } })}\n${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:00:01Z', payload: { type: 'user_message', message: 'rewritten parent with more bytes than before and changed prefix' } })}\n`);
   const plan = planCodex(db, provider, { readMode: 'strict' });
-  assert.equal(plan.items.length, 2);
-  assert.equal(new Set(plan.items.map(item => item.unit.atomicGroup)).size, 1);
-  assert.ok(plan.items.every(item => item.unit.meta.forceSnapshot === true));
+  assert.equal(plan.items.length, 1);
+  assert.ok(plan.items[0].unit.atomicGroup);
+  assert.equal(plan.items[0].unit.meta.forceSnapshot, true);
   const indexed = indexProviderPlanStrict({ db, plan });
   assert.equal(indexed.complete, true);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM messages WHERE text='cached child'").get().n, 1);
@@ -547,18 +547,28 @@ test('raw verifies legacy parent and child content without changing their checkp
   const provider = createCodexProvider({ roots: [root], homeDir: home });
   assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
   const cursorAt = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?');
-  const setCursor = db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?');
+  const upsertCursor = db.prepare('INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed, cursor) VALUES (?, 0, 0, ?)');
+  const initialRootCursor = cursorAt.get(parentPath).cursor;
+  const initialStoreTail = initialRootCursor.slice(initialRootCursor.indexOf(':codex-store-v1:'));
+  const initialRootState = JSON.parse(
+    Buffer.from(initialRootCursor.split(':codex-store-v1:')[0].split(':')[5], 'base64url').toString('utf8'),
+  );
+  upsertCursor.run(childPath, `${initialRootState.treeMembers[childPath]}${initialStoreTail}`);
   const legacy = (path, device, inode) => {
     const parts = cursorAt.get(path).cursor.split(':');
     const state = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
     assert.equal(state.verifiedPrefix, true);
     delete state.sourceIdentityEncoding;
+    delete state.rootTreeV1;
+    delete state.treeMembers;
+    delete state.treeSpawnDir;
+    delete state.pendingSpawnPaths;
     state.dev = device;
     state.sourceInode = inode;
     parts[4] = inode;
     parts[5] = Buffer.from(JSON.stringify(state)).toString('base64url');
     const cursor = parts.join(':');
-    setCursor.run(cursor, path);
+    upsertCursor.run(path, cursor);
     return cursor;
   };
   const parentCursor = legacy(parentPath, '0', '0');
@@ -626,9 +636,10 @@ test('legacy standalone alias child retraction commits with the migrated parent 
 
   const provider = createCodexProvider({ roots: [aliasRoot, realRoot], homeDir: home });
   const plan = planCodex(db, provider, { changedPaths: [parentPath] });
+  assert.equal(plan.items.length, 1);
   const parent = plan.items.find(({ unit }) => unit.key === parentPath).unit;
-  const child = plan.items.find(({ unit }) => unit.key === childPath).unit;
-  assert.equal(parent.atomicGroup, child.atomicGroup);
+  assert.ok(parent.atomicGroup);
+  assert.ok(parent.meta.members.some(m => m.path === childPath));
   assert.deepEqual(new Set(parent.retractSessionIds), new Set([oldParent, oldChild]));
   assert.equal(indexProviderPlanStrict({ db, plan }).complete, true);
   assert.deepEqual(db.prepare('SELECT id FROM sessions ORDER BY id').all().map(row => row.id), [parent.sessionId]);
@@ -971,7 +982,7 @@ test('cross-root copies stay isolated across messages, tools, subagents, session
   const registry = createProviderRegistry([provider]);
   const db = freshDb();
   const plan = createProviderIndexPlan(db, registry);
-  assert.equal(plan.items.length, 4);
+  assert.equal(plan.items.length, 2);
   const res = indexProviderPlanStrict({ db, plan });
   assert.equal(res.complete, true);
 
@@ -1897,7 +1908,23 @@ test('confirmed Codex root quarantines unreadable, replaced, truncated, prefix-m
   const registry = createProviderRegistry([provider]);
   assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
 
-  const beforeCursorOf = path => db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor;
+  const beforeCursorOf = path => {
+    const direct = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path)?.cursor;
+    if (direct !== undefined) return direct;
+    for (const row of db.prepare("SELECT cursor FROM index_state WHERE cursor IS NOT NULL AND jsonl_path NOT LIKE '\\_\\_%' ESCAPE '\\'").all()) {
+      const cur = String(row.cursor);
+      const storeIdx = cur.indexOf(':codex-store-v1:');
+      const storeTail = storeIdx >= 0 ? cur.slice(storeIdx) : '';
+      const parts = (storeIdx >= 0 ? cur.slice(0, storeIdx) : cur).split(':');
+      if (parts.length >= 6) {
+        try {
+          const members = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'))?.treeMembers;
+          if (members && typeof members[path] === 'string') return `${members[path]}${storeTail}`;
+        } catch { /* ignore */ }
+      }
+    }
+    throw new Error(`Missing cursor for ${path}`);
+  };
   const savedCursors = {
     replaced: beforeCursorOf(replacedPath),
     tamperParent: beforeCursorOf(tamperParentPath),
@@ -2554,15 +2581,30 @@ test('family recovery checks complete readable inventory for sole missing child 
   const storeTag = ':codex-store-v1:';
   const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
   const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-  const shiftRow = (db, path, delta) => {
-    const [base, suffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor.split(storeTag);
+  const shiftMemberBase = (base, delta) => {
     const parts = base.split(':');
+    if (parts[5] === 'codex-zst-v2' || parts[5] === 'codex-basic-v2') {
+      parts[6] = String(BigInt(parts[6]) + delta);
+      return parts.join(':');
+    }
     const data = decodePart(parts[5]);
     data.dev = String(BigInt(data.dev) + delta);
+    if (data.treeMembers) {
+      const nextMembers = {};
+      for (const [mp, mc] of Object.entries(data.treeMembers)) {
+        nextMembers[mp] = shiftMemberBase(mc, delta);
+      }
+      data.treeMembers = nextMembers;
+    }
     parts[5] = encodePart(data);
+    return parts.join(':');
+  };
+  const shiftRow = (db, path, delta) => {
+    const [base, suffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor.split(storeTag);
+    const shiftedBase = shiftMemberBase(base, delta);
     const store = decodePart(suffix);
     store.identity = store.identity.replace(/^[^:]+/, String(BigInt(store.identity.split(':')[0]) + delta));
-    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${parts.join(':')}${storeTag}${encodePart(store)}`, path);
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${shiftedBase}${storeTag}${encodePart(store)}`, path);
   };
 
   // (a) Shifted parent + missing sole child (memberSessionIds.length === 1) must refuse direct --build.
@@ -2578,14 +2620,16 @@ test('family recovery checks complete readable inventory for sole missing child 
     const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
     t.after(() => db.close());
     shiftRow(db, parentPath, 7n);
-    shiftRow(db, childPath, 7n);
     unlinkSync(childPath);
 
     const buildRes = runCli(['--build'], { home });
     assert.notEqual(buildRes.status, 0, 'direct --build must fail closed when sole child is missing');
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM subagents').get().n, 1);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 6);
-    assert.ok(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath));
+    const retainedRootState = decodePart(
+      db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor.split(storeTag)[0].split(':')[5],
+    );
+    assert.ok(retainedRootState.treeMembers?.[childPath]);
   }
 
   // (b) Shifted parent with append + two present, settled children converges cleanly.
@@ -2839,11 +2883,11 @@ test('non-canonical base64url store and state payloads fail closed across raw, d
   assert.equal(indexProviderPlanStrict({ db, plan: createProviderIndexPlan(db, registry) }).complete, true);
 
   const liveCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor;
-  const childCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childFile).cursor;
   const [liveBase, liveSuffix] = liveCursor.split(storeTag);
   assert.ok(liveSuffix, 'expected store checkpoint suffix on head');
   const liveParts = liveBase.split(':');
   const liveState = JSON.parse(Buffer.from(liveParts[5], 'base64url').toString('utf8'));
+  const childCursor = `${liveState.treeMembers[childFile]}${storeTag}${liveSuffix}`;
   const shiftedDev = String(BigInt(liveState.dev) + 7n);
   const shiftedParts = [...liveParts];
   shiftedParts[5] = Buffer.from(JSON.stringify({ ...liveState, dev: shiftedDev })).toString('base64url');
@@ -2929,14 +2973,18 @@ test('non-canonical base64url store and state payloads fail closed across raw, d
     );
   }
 
-  // Restore parent cursor and verify subagent raw lookup fails closed when child cursor has trailing `!`.
+  // Restore parent cursor and verify subagent raw lookup fails closed when embedded child cursor has trailing `!`.
   db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(liveCursor, file);
   assert.match(query.raw(childUuid)?.text ?? '', /strict base64url child/);
-  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${childCursor}!`, childFile);
+  const corruptChildTreeCursor = [...liveParts.slice(0, 5), Buffer.from(JSON.stringify({
+    ...liveState,
+    treeMembers: { ...liveState.treeMembers, [childFile]: `${childCursor}!` },
+  })).toString('base64url')].join(':') + `${storeTag}${liveSuffix}`;
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(corruptChildTreeCursor, file);
   assert.equal(query.raw(childUuid), null, 'subagent raw() must fail closed on trailing ! in child store suffix');
 
-  // Restore child cursor and verify malformed outer state (parts[5] with trailing !) also fails closed.
-  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(childCursor, childFile);
+  // Restore tree cursor and verify malformed outer state (parts[5] with trailing !) also fails closed.
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(liveCursor, file);
   const corruptStateLive = [...liveParts.slice(0, 5), `${liveParts[5]}!`].join(':') + `${storeTag}${liveSuffix}`;
   const corruptStateShifted = [...shiftedParts.slice(0, 5), `${shiftedParts[5]}!`].join(':') + `${storeTag}${validShiftedSuffix}`;
   for (const badStateCursor of [corruptStateLive, corruptStateShifted]) {
@@ -2951,15 +2999,26 @@ test('built CLI incremental --query retains incomplete family on child EACCES un
   const storeTag = ':codex-store-v1:';
   const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
   const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-  const shiftCursor = (cursor, delta) => {
-    const [base, suffix] = cursor.split(storeTag);
+  const shiftBaseCursor = (base, delta, shiftEmbeddedMembers = false) => {
     const parts = base.split(':');
     const data = decodePart(parts[5]);
     data.dev = String(BigInt(data.dev) + delta);
+    if (shiftEmbeddedMembers && data.treeMembers) {
+      const nextMembers = {};
+      for (const [mp, mc] of Object.entries(data.treeMembers)) {
+        nextMembers[mp] = shiftBaseCursor(mc, delta, false);
+      }
+      data.treeMembers = nextMembers;
+    }
     parts[5] = encodePart(data);
+    return parts.join(':');
+  };
+  const shiftCursor = (cursor, delta, shiftEmbeddedMembers = false) => {
+    const [base, suffix] = cursor.split(storeTag);
+    const shiftedBase = shiftBaseCursor(base, delta, shiftEmbeddedMembers);
     const store = decodePart(suffix);
     store.identity = store.identity.replace(/^[^:]+/, String(BigInt(store.identity.split(':')[0]) + delta));
-    return `${parts.join(':')}${storeTag}${encodePart(store)}`;
+    return `${shiftedBase}${storeTag}${encodePart(store)}`;
   };
 
   for (const shiftChild of [true, false]) {
@@ -2975,14 +3034,11 @@ test('built CLI incremental --query retains incomplete family on child EACCES un
     const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'));
     try {
       const liveParentCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor;
-      const liveChildCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath).cursor;
-      const shiftedParentCursor = shiftCursor(liveParentCursor, 7n);
-      const expectedChildCursor = shiftChild ? shiftCursor(liveChildCursor, 7n) : liveChildCursor;
+      const liveChildBase = decodePart(liveParentCursor.split(storeTag)[0].split(':')[5]).treeMembers[childPath];
+      const shiftedParentCursor = shiftCursor(liveParentCursor, 7n, shiftChild);
+      const expectedChildBase = shiftChild ? shiftBaseCursor(liveChildBase, 7n, false) : liveChildBase;
 
       db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(shiftedParentCursor, parentPath);
-      if (shiftChild) {
-        db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(expectedChildCursor, childPath);
-      }
       db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
 
       const queryPath = join(home, 'query.mjs');
@@ -3007,8 +3063,9 @@ test('built CLI incremental --query retains incomplete family on child EACCES un
         assert.deepEqual(out1.subagents, [{ agent_id: `codex:${childId}`, session_id: `codex:${parentId}` }]);
         assert.deepEqual(out1.disjointTexts, ['eacces disjoint rollout']);
 
-        assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor, shiftedParentCursor);
-        assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath).cursor, expectedChildCursor);
+        const retainedCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor;
+        assert.equal(retainedCursor, shiftedParentCursor);
+        assert.equal(decodePart(retainedCursor.split(storeTag)[0].split(':')[5]).treeMembers[childPath], expectedChildBase);
         const disjointCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(disjointPath)?.cursor ?? null;
         assert.ok(disjointCursor !== null && disjointCursor.includes(storeTag));
       } finally {
@@ -3025,11 +3082,11 @@ test('built CLI incremental --query retains incomplete family on child EACCES un
 
       const liveDev = String(statSync(parentPath, { bigint: true }).dev);
       const liveRootDev = String(statSync(root, { bigint: true }).dev);
-      for (const path of [parentPath, childPath]) {
-        const [base, suffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor.split(storeTag);
-        assert.equal(decodePart(base.split(':')[5]).dev, liveDev);
-        assert.equal(decodePart(suffix).identity.split(':')[0], liveRootDev);
-      }
+      const [healedParentBase, healedParentSuffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor.split(storeTag);
+      const healedParentState = decodePart(healedParentBase.split(':')[5]);
+      assert.equal(healedParentState.dev, liveDev);
+      assert.equal(decodePart(healedParentSuffix).identity.split(':')[0], liveRootDev);
+      assert.equal(decodePart(healedParentState.treeMembers[childPath].split(':')[5]).dev, liveDev);
     } finally {
       db.close();
     }
@@ -3040,19 +3097,44 @@ test('mixed .jsonl and .zst archive family preserves shifted checkpoint legs acr
   const storeTag = ':codex-store-v1:';
   const decodePart = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
   const encodePart = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-  const shiftAnyCursor = (cursor, delta) => {
-    const [base, suffix] = cursor.split(storeTag);
-    const parts = base.split(':');
+  const zstMetaTag = ':codex-zst-meta-v1:';
+  const shiftAnyBase = (base, delta) => {
+    const hasZstMeta = base.includes(zstMetaTag);
+    const [zstHead, zstMetaB64] = hasZstMeta ? base.split(zstMetaTag) : [base, null];
+    const parts = zstHead.split(':');
     if (parts[5] === 'codex-zst-v2' || parts[5] === 'codex-basic-v2') {
       parts[6] = String(BigInt(parts[6]) + delta);
-    } else {
-      const data = decodePart(parts[5]);
-      data.dev = String(BigInt(data.dev) + delta);
-      parts[5] = encodePart(data);
+      if (hasZstMeta && zstMetaB64) {
+        const meta = decodePart(zstMetaB64);
+        if (meta.treeMembers) {
+          const nextMembers = {};
+          for (const [mp, mc] of Object.entries(meta.treeMembers)) {
+            nextMembers[mp] = shiftAnyBase(mc, delta);
+          }
+          meta.treeMembers = nextMembers;
+        }
+        return `${parts.join(':')}${zstMetaTag}${encodePart(meta)}`;
+      }
+      return parts.join(':');
     }
+    const data = decodePart(parts[5]);
+    data.dev = String(BigInt(data.dev) + delta);
+    if (data.treeMembers) {
+      const nextMembers = {};
+      for (const [mp, mc] of Object.entries(data.treeMembers)) {
+        nextMembers[mp] = shiftAnyBase(mc, delta);
+      }
+      data.treeMembers = nextMembers;
+    }
+    parts[5] = encodePart(data);
+    return parts.join(':');
+  };
+  const shiftAnyCursor = (cursor, delta) => {
+    const [base, suffix] = cursor.split(storeTag);
+    const shiftedBase = shiftAnyBase(base, delta);
     const store = decodePart(suffix);
     store.identity = store.identity.replace(/^[^:]+/, String(BigInt(store.identity.split(':')[0]) + delta));
-    return `${parts.join(':')}${storeTag}${encodePart(store)}`;
+    return `${shiftedBase}${storeTag}${encodePart(store)}`;
   };
 
   // (a) Plain .jsonl parent + compressed .jsonl.zst child: torn append on .jsonl parent preserves both old dev legs.
@@ -3071,12 +3153,10 @@ test('mixed .jsonl and .zst archive family preserves shifted checkpoint legs acr
     const liveDev = String(statSync(parentPath, { bigint: true }).dev);
     const liveRootDev = String(statSync(root, { bigint: true }).dev);
     const shiftedParentCursor = shiftAnyCursor(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentPath).cursor, 7n);
-    const shiftedChildCursor = shiftAnyCursor(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childZstPath).cursor, 7n);
     const shiftedDev = decodePart(shiftedParentCursor.split(storeTag)[0].split(':')[5]).dev;
     const shiftedRootDev = decodePart(shiftedParentCursor.split(storeTag)[1]).identity.split(':')[0];
 
     db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(shiftedParentCursor, parentPath);
-    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(shiftedChildCursor, childZstPath);
     db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
 
     const tornEvent = `${JSON.stringify({ type: 'event_msg', timestamp: '2026-06-15T10:05:00Z', payload: { type: 'user_message', message: 'mixed parent healed append' } })}\n`;
@@ -3118,15 +3198,14 @@ test('mixed .jsonl and .zst archive family preserves shifted checkpoint legs acr
     const parentAfterHeal = db.prepare('SELECT cursor, replay_required FROM index_state WHERE jsonl_path=?').get(parentPath);
     assert.equal(parentAfterHeal.replay_required, 0);
     const [healedBase, healedSuffix] = parentAfterHeal.cursor.split(storeTag);
-    assert.equal(decodePart(healedBase.split(':')[5]).dev, liveDev);
+    const healedState = decodePart(healedBase.split(':')[5]);
+    assert.equal(healedState.dev, liveDev);
     assert.equal(decodePart(healedSuffix).identity.split(':')[0], liveRootDev);
     assert.equal(Number(healedBase.split(':')[2]), statSync(parentPath).size);
 
-    const childAfterHeal = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childZstPath).cursor;
-    const [zstBase, zstSuffix] = childAfterHeal.split(storeTag);
+    const zstBase = healedState.treeMembers[childZstPath].split(zstMetaTag)[0];
     assert.equal(zstBase.split(':')[5], 'codex-zst-v2');
     assert.equal(zstBase.split(':')[6], String(statSync(childZstPath, { bigint: true }).dev));
-    assert.equal(decodePart(zstSuffix).identity.split(':')[0], liveRootDev);
   }
 
   // (b) Compressed .jsonl.zst parent + plain .jsonl child: torn append on .jsonl child heals cleanly without splitting family.
@@ -3145,10 +3224,6 @@ test('mixed .jsonl and .zst archive family preserves shifted checkpoint legs acr
     db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(
       shiftAnyCursor(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentZstPath).cursor, 7n),
       parentZstPath,
-    );
-    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(
-      shiftAnyCursor(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath).cursor, 7n),
-      childPath,
     );
     db.prepare("DELETE FROM index_state WHERE jsonl_path='__last_build__'").run();
 
@@ -3178,9 +3253,11 @@ test('mixed .jsonl and .zst archive family preserves shifted checkpoint legs acr
     assert.deepEqual(out2.texts, ['mixed zst parent init', 'mixed plain child init', 'mixed child healed append']);
     assert.deepEqual(out2.subagents, [{ agent_id: `codex:${childId}`, session_id: `codex:${parentId}` }]);
 
-    const [childBase, childSuffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childPath).cursor.split(storeTag);
+    const [healedZstParentBase, healedZstParentSuffix] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(parentZstPath).cursor.split(storeTag);
+    const healedZstMeta = decodePart(healedZstParentBase.split(zstMetaTag)[1]);
+    const childBase = healedZstMeta.treeMembers[childPath];
     assert.equal(decodePart(childBase.split(':')[5]).dev, String(statSync(childPath, { bigint: true }).dev));
-    assert.equal(decodePart(childSuffix).identity.split(':')[0], String(statSync(root, { bigint: true }).dev));
+    assert.equal(decodePart(healedZstParentSuffix).identity.split(':')[0], String(statSync(root, { bigint: true }).dev));
     assert.equal(Number(childBase.split(':')[2]), statSync(childPath).size);
   }
 });
@@ -3200,10 +3277,10 @@ test('valid base64url JSON payloads with invalid field types or numeric domains 
   assert.equal(indexProviderPlanStrict({ db, plan: createProviderIndexPlan(db, registry) }).complete, true);
 
   const liveCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(file).cursor;
-  const childCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(childFile).cursor;
   const [liveBase, liveSuffix] = liveCursor.split(storeTag);
   const liveParts = liveBase.split(':');
   const liveState = JSON.parse(Buffer.from(liveParts[5], 'base64url').toString('utf8'));
+  const childCursor = `${liveState.treeMembers[childFile]}${storeTag}${liveSuffix}`;
   const liveStore = JSON.parse(Buffer.from(liveSuffix, 'base64url').toString('utf8'));
 
   const shiftedDev = String(BigInt(liveState.dev) + 7n);
@@ -3269,7 +3346,7 @@ test('valid base64url JSON payloads with invalid field types or numeric domains 
     }
   }
 
-  // Child store suffix with invalid field types also fails closed on subagent raw().
+  // Child store suffix with invalid field types inside embedded treeMembers also fails closed on subagent raw().
   db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(liveCursor, file);
   const [childBase] = childCursor.split(storeTag);
   for (const badChildStore of [
@@ -3278,10 +3355,14 @@ test('valid base64url JSON payloads with invalid field types or numeric domains 
     { ...liveStore, birthtimeNs: '-9' },
     { ...liveStore, identity: '1.5:2:3' },
   ]) {
-    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(`${childBase}${storeTag}${encodeJson(badChildStore)}`, childFile);
+    const badChildTreeCursor = [...liveParts.slice(0, 5), encodeJson({
+      ...liveState,
+      treeMembers: { ...liveState.treeMembers, [childFile]: `${childBase}${storeTag}${encodeJson(badChildStore)}` },
+    })].join(':') + `${storeTag}${liveSuffix}`;
+    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(badChildTreeCursor, file);
     assert.equal(query.raw(childUuid), null);
   }
-  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(childCursor, childFile);
+  db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(liveCursor, file);
 
   // 2. Valid base64url JSON payloads with invalid field types / numeric domains / blooms in parts[5] (decodeCodexCursor / decodeBloom).
   const invalidStateObjects = [

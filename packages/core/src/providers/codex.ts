@@ -41,9 +41,15 @@ import type {
   ProviderAdapter,
   RawLookup,
   RawRecord,
+  SessionRecord,
+  SubagentRecord,
 } from './types.ts';
 
 export const name = 'codex';
+// v8 groups root and multi-depth descendant rollouts into atomic root-tree
+// IndexUnits with per-member ADR-0013 cursors, suppresses rootless orphans,
+// links dual-format spawn_agent tool calls (UUID and 0.171+ agent_path), and
+// splits multi-turn subagent tasks on send_input and settled-turn send_message.
 // v7 hides inherited parent context in forked subagent rollouts, ignores copied
 // parent session_meta timestamps when computing subagent duration_ms, and
 // projects response_item:agent_message inter-agent deliveries.
@@ -51,7 +57,7 @@ export const name = 'codex';
 // attribution (including tool-only and silent encrypted-reasoning steps),
 // duplicate `total_token_usage` suppression, and subagent cumulative totals.
 // v5 normalized transcript timestamps and session bounds to canonical UTC ms.
-const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v7__';
+const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v8__';
 const CODEX_SESSIONS_DIR = 'sessions';
 const CODEX_ARCHIVED_SESSIONS_DIR = 'archived_sessions';
 
@@ -207,6 +213,41 @@ const CODEX_ZST_LEGACY_CURSOR_TAG = 'codex-zst-v1';
 const CODEX_ZST_META_CURSOR_TAG = ':codex-zst-meta-v1:';
 const CODEX_BASIC_CURSOR_TAG = 'codex-basic-v2';
 const CODEX_STORE_CURSOR_TAG = ':codex-store-v1:';
+const CODEX_MAX_TREE_MEMBERS = 8192;
+
+interface CodexPendingSpawnPath {
+  readonly toolId: string;
+  readonly agentType: string | null;
+  readonly description: string | null;
+}
+
+interface CodexTreeMemberSpec {
+  readonly path: string;
+  readonly threadRawId: string;
+  readonly parentThreadId: string | null;
+  readonly parentAgentId: string | null;
+  readonly depth: number;
+  readonly agentPath: string | null;
+  readonly guardian: boolean;
+  readonly verifiedDeviceShift?: boolean;
+  readonly verifiedContinuity?: CodexVerifiedContinuityToken;
+  readonly identityOnly?: boolean;
+  readonly identityStat?: CodexStats;
+  readonly historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
+}
+
+interface CodexGuardianRetractionSpec {
+  readonly path: string;
+  readonly threadRawId: string | null;
+  readonly legacyGuardian?: { sessionId: string; mtime: number };
+}
+
+interface CodexTreeCursorState {
+  readonly rootTreeV1: true;
+  readonly treeMembers: Record<string, string>;
+  readonly treeSpawnDir: Record<string, string | null>;
+  readonly pendingSpawnPaths: Record<string, CodexPendingSpawnPath>;
+}
 
 type CodexZstCursorMeta =
   | { kind: 'empty' }
@@ -228,6 +269,10 @@ type CodexZstCursorMeta =
     version: string | null;
     threadTitle: string | null;
     duplicateProof?: { paths: string[]; digest: string; signatures: string[] };
+    rootTreeV1?: true;
+    treeMembers?: Record<string, string>;
+    treeSpawnDir?: Record<string, string | null>;
+    pendingSpawnPaths?: Record<string, CodexPendingSpawnPath>;
   };
 
 type CodexZstMetaParseResult =
@@ -347,22 +392,32 @@ function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
         },
       };
     }
-    if (value.kind === 'root' && (keys.length === 8 || keys.length === 9)) {
-      if (typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
+    if (value.kind === 'root') {
+      const allowedRootKeys = new Set([
+        'kind', 'threadRawId', 'project', 'startedAt', 'endedAt', 'gitBranch',
+        'version', 'threadTitle', 'duplicateProof', 'rootTreeV1', 'treeMembers',
+        'treeSpawnDir', 'pendingSpawnPaths',
+      ]);
+      if (!keys.every((key) => allowedRootKeys.has(key))
+        || typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
         || !nullableString(value.project)
         || !nullableString(value.startedAt)
         || !nullableString(value.endedAt)
         || !nullableString(value.gitBranch)
         || !nullableString(value.version)
         || !nullableString(value.threadTitle)
-        || (keys.length === 9 && (!isRecord(value.duplicateProof)
+        || (value.duplicateProof !== undefined && (!isRecord(value.duplicateProof)
           || !Array.isArray(value.duplicateProof.paths)
           || !value.duplicateProof.paths.every((path: unknown) => typeof path === 'string')
           || !Array.isArray(value.duplicateProof.signatures)
           || !value.duplicateProof.signatures.every((signature: unknown) => typeof signature === 'string')
           || value.duplicateProof.signatures.length !== value.duplicateProof.paths.length
           || typeof value.duplicateProof.digest !== 'string'
-          || !/^[a-f0-9]{64}$/.test(value.duplicateProof.digest)))) {
+          || !/^[a-f0-9]{64}$/.test(value.duplicateProof.digest)))
+        || (value.rootTreeV1 !== undefined && value.rootTreeV1 !== true)
+        || (value.treeMembers !== undefined && !isValidTreeMembers(value.treeMembers))
+        || (value.treeSpawnDir !== undefined && !isValidTreeSpawnDir(value.treeSpawnDir))
+        || (value.pendingSpawnPaths !== undefined && !isValidPendingSpawnPaths(value.pendingSpawnPaths))) {
         return { status: 'invalid' };
       }
       return {
@@ -380,6 +435,10 @@ function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
             && Array.isArray(value.duplicateProof.signatures) && typeof value.duplicateProof.digest === 'string'
             ? { duplicateProof: { paths: value.duplicateProof.paths, digest: value.duplicateProof.digest,
               signatures: value.duplicateProof.signatures } } : {}),
+          ...(value.rootTreeV1 === true ? { rootTreeV1: true as const } : {}),
+          ...(value.treeMembers !== undefined ? { treeMembers: value.treeMembers as Record<string, string> } : {}),
+          ...(value.treeSpawnDir !== undefined ? { treeSpawnDir: value.treeSpawnDir as Record<string, string | null> } : {}),
+          ...(value.pendingSpawnPaths !== undefined ? { pendingSpawnPaths: value.pendingSpawnPaths as Record<string, CodexPendingSpawnPath> } : {}),
         },
       };
     }
@@ -910,7 +969,7 @@ function verifyCodexMemberContinuity(
     const parentId = info.meta ? codexParentThreadId(info.meta) : null;
     if (priorThreadRawId !== null && parentId !== priorParentId) return false;
     if (info.guardian !== null && priorThreadRawId !== null && info.guardian.threadRawId !== priorThreadRawId) return false;
-    if (expectedSessionId !== null && info.guardian === null) {
+    if (expectedSessionId !== null && info.guardian === null && !(priorThreadRawId !== null && parentId !== null)) {
       const dbWithPriorScope = codexDbId(parentId || rawId, priorScope);
       const dbWithExpectedScope = codexDbId(parentId || rawId, expectedRootScope);
       if (dbWithPriorScope !== expectedSessionId && dbWithExpectedScope !== expectedSessionId) return false;
@@ -1368,6 +1427,7 @@ function discoverAtRoot(
   const buildCensusUnit = (filePath: string, info: ReturnType<typeof readCodexRolloutInfo>): IndexUnit => {
     const rawId = info.meta ? codexRawId(info.meta.id) : null;
     const parentId = info.meta ? codexParentThreadId(info.meta) : null;
+    const agentPath = info.meta ? codexAgentPath(info.meta) : null;
     const indexedEntry = rawId ? sessionIndex.get(rawId) : undefined;
     const sessionId = info.guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '';
     return {
@@ -1378,6 +1438,7 @@ function discoverAtRoot(
         guardian: info.guardian !== null,
         parentThreadId: parentId,
         threadRawId: rawId,
+        agentPath,
         rootScope,
         storeSuffix,
         legacyGuardian: undefined,
@@ -1388,6 +1449,246 @@ function discoverAtRoot(
       },
     };
   };
+
+  const allTranscriptFiles = codexTranscriptDirs(rootDir).flatMap((transcriptDir) =>
+    discoverCodexJsonlFiles(transcriptDir, reportPass1ReadIssue),
+  );
+  const presentDiskPaths = new Set<string>(allTranscriptFiles.map((f) => normalize(f.path)));
+
+  const embeddedLastCursor = new Map<string, string>();
+  const embeddedPreviousCursor = new Map<string, string>();
+  const priorTreeByRootPath = new Map<string, CodexTreeCursorState>();
+  const treeOwnerRootByMemberPath = new Map<string, string>();
+  const rootsNeedingTreeUpgrade = new Set<string>();
+
+  const registerCandidateRootCursors = (candidateRootPath: string): void => {
+    const normRoot = normalize(candidateRootPath);
+    const lastCur = ctx.lastCursor(candidateRootPath);
+    if (lastCur !== null) {
+      const tree = extractCodexTreeState(lastCur);
+      if (tree !== null) {
+        priorTreeByRootPath.set(normRoot, tree);
+        for (const [mp, mCur] of Object.entries(tree.treeMembers)) {
+          const normMp = normalize(mp);
+          embeddedLastCursor.set(normMp, withInheritedStoreSuffix(mCur, lastCur));
+          treeOwnerRootByMemberPath.set(normMp, normRoot);
+          const altMp = isCodexCompressedPath(normMp) ? normMp.slice(0, -'.zst'.length) : `${normMp}.zst`;
+          if (!treeOwnerRootByMemberPath.has(altMp)) {
+            treeOwnerRootByMemberPath.set(altMp, normRoot);
+          }
+        }
+      } else if (ctx.snapshotRequired) {
+        const cachedInfo = extractCachedCodexMemberInfo(candidateRootPath, lastCur);
+        const isNonRoot = cachedInfo !== null && (cachedInfo.empty || cachedInfo.guardian || cachedInfo.parentRawId !== null);
+        if (!isNonRoot) {
+          rootsNeedingTreeUpgrade.add(normRoot);
+        }
+      }
+    }
+    if (!isCensusPass) {
+      const prevCur = ctx.previousCursor?.(candidateRootPath) ?? null;
+      const treePrev = extractCodexTreeState(prevCur);
+      if (treePrev !== null) {
+        for (const [mp, mCur] of Object.entries(treePrev.treeMembers)) {
+          embeddedPreviousCursor.set(normalize(mp), withInheritedStoreSuffix(mCur, prevCur));
+        }
+      }
+    }
+  };
+
+  for (const session of indexedList) {
+    registerCandidateRootCursors(session.jsonlPath);
+  }
+  for (const file of allTranscriptFiles) {
+    registerCandidateRootCursors(file.path);
+    if (isCodexCompressedPath(file.path)) {
+      registerCandidateRootCursors(canonical(file.path));
+    }
+  }
+
+  const effectiveLastCursor = (filePath: string): Cursor => {
+    const norm = normalize(filePath);
+    if (embeddedLastCursor.has(norm)) return embeddedLastCursor.get(norm)!;
+    return ctx.lastCursor(filePath);
+  };
+  const effectivePreviousCursor = (filePath: string): Cursor => {
+    if (isCensusPass) return null;
+    const norm = normalize(filePath);
+    if (embeddedPreviousCursor.has(norm)) return embeddedPreviousCursor.get(norm)!;
+    const directPrev = ctx.previousCursor?.(filePath);
+    if (directPrev !== undefined && directPrev !== null) return directPrev;
+    return effectiveLastCursor(filePath);
+  };
+
+  const fullInventory = ctx.changedPaths === undefined || dirContinuity === 'device-shifted';
+  const activatedRootPaths = new Set<string>();
+  if (!fullInventory) {
+    for (const cf of [...changedFiles]) {
+      const ownerRoot = treeOwnerRootByMemberPath.get(normalize(cf));
+      if (ownerRoot !== undefined) {
+        activatedRootPaths.add(ownerRoot);
+        changedFiles.add(ownerRoot);
+        if (isCodexCompressedPath(ownerRoot)) {
+          changedFiles.add(ownerRoot.slice(0, -'.zst'.length));
+        } else {
+          changedFiles.add(`${ownerRoot}.zst`);
+        }
+      }
+    }
+  }
+
+  const assembleCodexTreeUnit = (
+    rootUnit: IndexUnit,
+    memberUnits: readonly IndexUnit[],
+    options: {
+      guardianRetractions?: readonly CodexGuardianRetractionSpec[];
+      forceSnapshot?: boolean;
+      replaceSnapshot?: boolean;
+      duplicateEvidence?: { paths: string[]; digest: string; stats: CodexStats[] };
+      metadataOnly?: boolean;
+      atomicGroup?: string;
+      retractSessionIds?: string[];
+      redirectRetractedSessionMemories?: IndexUnit['redirectRetractedSessionMemories'];
+      aliasEvidence?: ReadonlyMap<string, { sessionId: string; cursor: string; path: string; verifiedDeviceShift: boolean }[]>;
+      verifiedContinuityByKey?: ReadonlyMap<string, CodexVerifiedContinuityToken>;
+    } = {},
+  ): IndexUnit => {
+    const rootMeta = rootUnit.meta as {
+      threadRawId: string;
+      indexedTitle?: string;
+      indexedUpdatedAt?: string | null;
+      sessionIndexChanged?: boolean;
+      verifiedDeviceShift?: boolean;
+      verifiedContinuity?: CodexVerifiedContinuityToken;
+      identityOnly?: boolean;
+      identityStat?: CodexStats;
+      historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
+    };
+    const specsByPath = new Map<string, CodexTreeMemberSpec>();
+    for (const u of memberUnits) {
+      const m = u.meta as {
+        threadRawId: string;
+        parentThreadId?: string | null;
+        parentAgentId?: string | null;
+        calculatedDepth?: number;
+        agentPath?: string | null;
+        verifiedDeviceShift?: boolean;
+        verifiedContinuity?: CodexVerifiedContinuityToken;
+        identityOnly?: boolean;
+        identityStat?: CodexStats;
+        historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
+      };
+      const unitContinuity = options.verifiedContinuityByKey?.get(u.key) ?? m.verifiedContinuity;
+      const unitAliases = [
+        ...(m.historicalAliases ?? []),
+        ...(historicalAliasesByPath.get(canonical(u.key)) ?? []),
+        ...(options.aliasEvidence?.get(canonical(u.key)) ?? []),
+      ];
+      const normPath = normalize(u.key);
+      specsByPath.set(normPath, {
+        path: u.key,
+        threadRawId: m.threadRawId,
+        parentThreadId: m.parentThreadId ?? null,
+        parentAgentId: m.parentAgentId ?? null,
+        depth: u.key === rootUnit.key ? 0 : (m.calculatedDepth ?? 1),
+        agentPath: m.agentPath ?? null,
+        guardian: false,
+        ...((m.verifiedDeviceShift || unitContinuity !== undefined)
+          ? { verifiedDeviceShift: true, ...(unitContinuity !== undefined ? { verifiedContinuity: unitContinuity } : {}) }
+          : {}),
+        ...(m.identityOnly ? { identityOnly: true, identityStat: m.identityStat } : {}),
+        ...(unitAliases.length > 0 ? { historicalAliases: unitAliases } : {}),
+      });
+    }
+    const rootNorm = normalize(rootUnit.key);
+    if (!specsByPath.has(rootNorm)) {
+      const rootContinuity = options.verifiedContinuityByKey?.get(rootUnit.key) ?? rootMeta.verifiedContinuity;
+      const rootAliases = [
+        ...(rootMeta.historicalAliases ?? []),
+        ...(historicalAliasesByPath.get(canonical(rootUnit.key)) ?? []),
+        ...(options.aliasEvidence?.get(canonical(rootUnit.key)) ?? []),
+      ];
+      specsByPath.set(rootNorm, {
+        path: rootUnit.key,
+        threadRawId: rootMeta.threadRawId,
+        parentThreadId: null,
+        parentAgentId: null,
+        depth: 0,
+        agentPath: null,
+        guardian: false,
+        ...((rootMeta.verifiedDeviceShift || rootContinuity !== undefined)
+          ? { verifiedDeviceShift: true, ...(rootContinuity !== undefined ? { verifiedContinuity: rootContinuity } : {}) }
+          : {}),
+        ...(rootMeta.identityOnly ? { identityOnly: true, identityStat: rootMeta.identityStat } : {}),
+        ...(rootAliases.length > 0 ? { historicalAliases: rootAliases } : {}),
+      });
+    }
+    const rootSpec = specsByPath.get(rootNorm)!;
+    const descendantSpecs = [...specsByPath.values()]
+      .filter((s) => normalize(s.path) !== rootNorm)
+      .sort((a, b) => a.depth - b.depth || a.threadRawId.localeCompare(b.threadRawId) || a.path.localeCompare(b.path));
+    const orderedMembers = [rootSpec, ...descendantSpecs];
+
+    const priorTree = priorTreeByRootPath.get(rootNorm);
+    const offlineAllowedChildRawIds = new Set<string>();
+    if (priorTree !== null && priorTree !== undefined && !ctx.force && !options.replaceSnapshot) {
+      for (const [mp, mCur] of Object.entries(priorTree.treeMembers)) {
+        const normMp = normalize(mp);
+        const altMp = isCodexCompressedPath(normMp) ? normMp.slice(0, -'.zst'.length) : `${normMp}.zst`;
+        if (!presentDiskPaths.has(normMp) && !presentDiskPaths.has(altMp)) {
+          const offlineInfo = extractCachedCodexMemberInfo(mp, mCur);
+          if (offlineInfo?.rawId && !offlineInfo.guardian && !offlineInfo.empty) {
+            offlineAllowedChildRawIds.add(offlineInfo.rawId);
+          }
+        }
+      }
+    }
+    const spawnDirectory = buildCodexTreeSpawnDirectory(
+      orderedMembers,
+      priorTree?.treeSpawnDir,
+      offlineAllowedChildRawIds,
+    );
+    const rootContinuity = options.verifiedContinuityByKey?.get(rootUnit.key) ?? rootMeta.verifiedContinuity;
+
+    return {
+      key: rootUnit.key,
+      sessionId: rootUnit.sessionId,
+      ...(options.atomicGroup !== undefined ? { atomicGroup: options.atomicGroup } : {}),
+      ...(options.retractSessionIds !== undefined && options.retractSessionIds.length > 0
+        ? { retractSessionIds: options.retractSessionIds }
+        : {}),
+      ...(options.redirectRetractedSessionMemories !== undefined
+        ? { redirectRetractedSessionMemories: options.redirectRetractedSessionMemories }
+        : {}),
+      meta: {
+        kind: 'codex-root-tree',
+        source: 'codex',
+        guardian: false,
+        parentThreadId: null,
+        threadRawId: rootMeta.threadRawId,
+        rootScope,
+        storeSuffix,
+        indexedTitle: rootMeta.indexedTitle,
+        indexedUpdatedAt: rootMeta.indexedUpdatedAt,
+        sessionIndexChanged: Boolean(rootMeta.sessionIndexChanged),
+        members: orderedMembers,
+        spawnDirectory,
+        ...(options.guardianRetractions && options.guardianRetractions.length > 0
+          ? { guardianRetractions: options.guardianRetractions }
+          : {}),
+        ...((rootMeta.verifiedDeviceShift || rootContinuity !== undefined)
+          ? { verifiedDeviceShift: true, ...(rootContinuity !== undefined ? { verifiedContinuity: rootContinuity } : {}) }
+          : {}),
+        ...(rootMeta.identityOnly ? { identityOnly: true, identityStat: rootMeta.identityStat } : {}),
+        ...(options.forceSnapshot ? { forceSnapshot: true } : {}),
+        ...(options.replaceSnapshot ? { replaceSnapshot: true } : {}),
+        ...(options.duplicateEvidence !== undefined ? { duplicateEvidence: options.duplicateEvidence } : {}),
+        ...(options.metadataOnly ? { metadataOnly: true } : {}),
+        ...(rootSpec.historicalAliases ? { historicalAliases: rootSpec.historicalAliases } : {}),
+      },
+    };
+  };
+
   const collectTargetFamilyUnits = (
     targetSessionIds: ReadonlySet<string>,
     {
@@ -1400,17 +1701,17 @@ function discoverAtRoot(
       reportIssue: (issue: { path: string; error: string }) => void;
     },
   ): IndexUnit[] => {
-    const matched: IndexUnit[] = [];
+    const candidates: IndexUnit[] = [];
     for (const transcriptDir of codexTranscriptDirs(rootDir)) {
       for (const file of discoverCodexJsonlFiles(transcriptDir, reportIssue)) {
         const cached = pass1Evaluated.get(file.path);
         if (cached !== undefined) {
-          if (cached.unit !== null && targetSessionIds.has(cached.unit.sessionId)) {
-            matched.push(cached.unit);
+          if (cached.unit !== null && !(cached.unit.meta as { guardian?: boolean })?.guardian) {
+            candidates.push(cached.unit);
           }
           continue;
         }
-        const cursor = ctx.lastCursor(file.path);
+        const cursor = effectiveLastCursor(file.path);
         let unchangedSource = false;
         if (cursor !== null) {
           try {
@@ -1421,40 +1722,34 @@ function discoverAtRoot(
           }
         }
         if (unchangedSource && cursor !== null) {
-          const checkpoint = decodeCodexCursor(cursor);
-          if (checkpoint !== null) {
-            const parentId = codexParentThreadId(checkpoint.meta);
-            const cachedSessionId = codexDbId(parentId || checkpoint.threadRawId, rootScope) ?? '';
-            if (!targetSessionIds.has(cachedSessionId)) continue;
-          } else {
-            const rawParts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
-            if (rawParts[5] === CODEX_BASIC_CURSOR_TAG) continue;
-            if (isCodexCompressedPath(file.path)) {
-              const zstMeta = decodeCodexZstMeta(cursor);
-              if (zstMeta !== null) {
-                if (zstMeta.kind === 'empty' || zstMeta.kind === 'guardian') continue;
-                const cachedSessionId = codexDbId(
-                  zstMeta.kind === 'child' ? zstMeta.parentThreadId : zstMeta.threadRawId,
-                  rootScope,
-                ) ?? '';
-                if (!targetSessionIds.has(cachedSessionId)) continue;
-                const parentThreadId = zstMeta.kind === 'child' ? zstMeta.parentThreadId : null;
-                const indexedEntry = sessionIndex.get(zstMeta.threadRawId);
-                matched.push({
-                  key: file.path,
-                  sessionId: cachedSessionId,
-                  meta: { source: 'codex', guardian: false, parentThreadId, threadRawId: zstMeta.threadRawId,
-                    rootScope, storeSuffix, indexedTitle: indexedEntry?.title, indexedUpdatedAt: indexedEntry?.updatedAt },
-                });
-                continue;
-              } else {
-                const exactIds = indexedIdsByExactPath.get(file.path);
-                if (exactIds !== undefined && exactIds.length > 0) {
-                  if (exactIds.every(id => !targetSessionIds.has(id))) continue;
-                } else if (allTargetsGuaranteedChildless) {
-                  continue;
-                }
-              }
+          const cachedInfo = extractCachedCodexMemberInfo(file.path, cursor);
+          if (cachedInfo !== null) {
+            if (cachedInfo.empty || cachedInfo.guardian || cachedInfo.rawId === null) continue;
+            if (allTargetsGuaranteedChildless && cachedInfo.parentRawId !== null) continue;
+            const indexedEntry = sessionIndex.get(cachedInfo.rawId);
+            candidates.push({
+              key: file.path,
+              sessionId: '',
+              meta: {
+                source: 'codex',
+                guardian: false,
+                parentThreadId: cachedInfo.parentRawId,
+                threadRawId: cachedInfo.rawId,
+                agentPath: cachedInfo.agentPath,
+                rootScope,
+                storeSuffix,
+                indexedTitle: indexedEntry?.title,
+                indexedUpdatedAt: indexedEntry?.updatedAt,
+              },
+            });
+            continue;
+          }
+          if (isCodexCompressedPath(file.path)) {
+            const exactIds = indexedIdsByExactPath.get(file.path);
+            if (exactIds !== undefined && exactIds.length > 0) {
+              if (exactIds.every(id => !targetSessionIds.has(id))) continue;
+            } else if (allTargetsGuaranteedChildless) {
+              continue;
             }
           }
         }
@@ -1466,326 +1761,549 @@ function discoverAtRoot(
           continue;
         }
         const unit = buildCensusUnit(file.path, info);
-        if (targetSessionIds.has(unit.sessionId)) matched.push(unit);
+        if (!(unit.meta as { guardian?: boolean })?.guardian && (unit.meta as { threadRawId?: string | null })?.threadRawId) {
+          candidates.push(unit);
+        }
       }
+    }
+    const censusParents = new Map<string, string | null>();
+    const censusRoots = new Set<string>();
+    for (const unit of candidates) {
+      const m = unit.meta as { threadRawId: string; parentThreadId: string | null };
+      if (!m.parentThreadId) {
+        censusParents.set(m.threadRawId, null);
+        censusRoots.add(m.threadRawId);
+      } else if (!censusParents.has(m.threadRawId)) {
+        censusParents.set(m.threadRawId, m.parentThreadId);
+      }
+    }
+    const matched: IndexUnit[] = [];
+    for (const unit of candidates) {
+      const m = unit.meta as { threadRawId: string; parentThreadId: string | null };
+      if (!m.parentThreadId) {
+        const sid = codexDbId(m.threadRawId, rootScope) ?? '';
+        if (targetSessionIds.has(sid)) {
+          matched.push({ ...unit, sessionId: sid, meta: { ...(unit.meta as object), calculatedDepth: 0, parentAgentId: null } });
+        }
+        continue;
+      }
+      const ancestry = resolveCodexAncestry(m.threadRawId, censusParents);
+      if (ancestry.cyclic || !censusRoots.has(ancestry.rootRawId)) continue;
+      const sid = codexDbId(ancestry.rootRawId, rootScope) ?? '';
+      if (!targetSessionIds.has(sid)) continue;
+      matched.push({
+        ...unit,
+        sessionId: sid,
+        meta: {
+          ...(unit.meta as object),
+          calculatedDepth: ancestry.calculatedDepth,
+          parentAgentId: ancestry.calculatedDepth >= 2 ? codexDbId(m.parentThreadId, rootScope) : null,
+        },
+      });
     }
     return matched;
   };
   if (censusTargetSessionIds !== undefined) {
-    return collectTargetFamilyUnits(censusTargetSessionIds, {
+    const familyUnits = collectTargetFamilyUnits(censusTargetSessionIds, {
       reportIssue: reportPass1ReadIssue,
     });
+    const bySession = new Map<string, IndexUnit[]>();
+    for (const unit of familyUnits) {
+      const list = bySession.get(unit.sessionId) ?? [];
+      list.push(unit);
+      bySession.set(unit.sessionId, list);
+    }
+    const treeUnits: IndexUnit[] = [];
+    for (const [, fam] of bySession) {
+      const roots = fam
+        .filter((u) => !(u.meta as { parentThreadId?: string | null }).parentThreadId)
+        .sort((a, b) => a.key.localeCompare(b.key));
+      if (roots[0]) {
+        treeUnits.push(assembleCodexTreeUnit(roots[0], fam));
+      }
+    }
+    return treeUnits;
   }
   const pass1Evaluated = new Map<string, { unit: IndexUnit | null; readFailed: boolean }>();
   let opaqueIdentityIncomplete = false;
-  // A shift can change every member's unit key. Widen the census while
-  // keeping watcher hints (notably session_index.jsonl title invalidations).
-  const fullInventory = ctx.changedPaths === undefined || dirContinuity === 'device-shifted';
   const verifiedShiftPaths = new Set<string>();
   const unchangedInventory: { path: string; cursor: Cursor }[] = [];
   const openedPaths = new Set<string>();
   const verifiedContinuityByKey = new Map<string, CodexVerifiedContinuityToken>();
-  const rawDiscovered: IndexUnit[] = codexTranscriptDirs(rootDir).flatMap((transcriptDir) => (
-    discoverCodexJsonlFiles(transcriptDir, reportPass1ReadIssue).flatMap<IndexUnit>((file) => {
-      if (initialQuarantinedSessionIds.size > 0) {
-        const owner = indexedByPath.get(file.path) ?? indexedByPath.get(canonical(file.path));
-        if (owner && initialQuarantinedSessionIds.has(owner)) {
-          pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+  const rawDiscovered: IndexUnit[] = allTranscriptFiles.flatMap<IndexUnit>((file) => {
+    if (initialQuarantinedSessionIds.size > 0) {
+      const owner = indexedByPath.get(file.path) ?? indexedByPath.get(canonical(file.path));
+      if (owner && initialQuarantinedSessionIds.has(owner)) {
+        pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+        return [];
+      }
+    }
+    const normFilePath = normalize(file.path);
+    const fileChanged = changedFiles.has(normFilePath);
+    const scopeMigration = forcedMigrationPaths.has(canonical(file.path)) || historicalAliasesByPath.has(canonical(file.path));
+    const needsTreeUpgrade = rootsNeedingTreeUpgrade.has(normFilePath);
+    if (!fullInventory && !sessionIndexChanged && !fileChanged && !scopeMigration && !needsTreeUpgrade
+      && unmigratedSessionsInRoot.length === 0) {
+      const cursor = effectiveLastCursor(file.path);
+      const meta = decodeCodexZstMeta(cursor);
+      const needsIdentity = cursor !== null && isCodexCompressedPath(file.path)
+        && parseCodexZstMeta(cursor).status === 'absent';
+      unchangedInventory.push({ path: file.path, cursor });
+      if (meta?.kind === 'root' && meta.duplicateProof
+        && meta.duplicateProof.paths.some(path => changedFiles.has(normalize(path)))) {
+        // Already pushed into unchangedInventory above.
+      }
+      if (!needsIdentity) return [];
+    }
+    const cursor = effectiveLastCursor(file.path);
+    const priorCursor = effectivePreviousCursor(file.path);
+    // Compression changes the unit key. Consult the missing plain sibling's
+    // checkpoint for children too: indexedSessions only lists family roots.
+    let archiveProof: CodexArchiveProof | undefined;
+    let archiveCursor: string | null = null;
+    if (!isCensusPass && isCodexCompressedPath(file.path) && dirContinuity === 'device-shifted') {
+      const plain = canonical(file.path);
+      if (priorCursor === null || indexedByPath.has(plain) || embeddedPreviousCursor.has(normalize(plain)) || embeddedLastCursor.has(normalize(plain))) {
+        const previous = effectivePreviousCursor(plain);
+        const parsed = parseCodexStore(previous);
+        if (previous !== null && parsed.status === 'valid'
+          && codexDirectoryContinuity(parsed.store, liveRootStat) === 'device-shifted') {
+          archiveCursor = previous;
+          const prior = decodeCodexCursor(previous);
+          const owner = indexedByPath.get(plain)
+            ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
+          const proof = checkArchive(plain, previous, rootDir);
+          const priorOwner = prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, prior.rootScope);
+          if (!proof?.preservesIndexedLength || !owner || (indexedByPath.has(plain) && owner !== priorOwner)
+            || !storeMatchesRoot(parsed.store)) {
+            const rootOwner = treeOwnerRootByMemberPath.get(normalize(plain));
+            const rootOwnerId = rootOwner ? indexedByPath.get(rootOwner) : undefined;
+            quarantineSession([owner, rootOwnerId].filter((x): x is string => Boolean(x)), {
+              path: file.path, error: proof && !proof.preservesIndexedLength
+                ? 'Codex archive is shorter than its previously indexed rollout'
+                : 'Codex archive no longer matches its historical rollout',
+            });
+            pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+            return [];
+          }
+          archiveProof = proof;
+        }
+      }
+    }
+    const unchangedSource = !archiveProof && cursor !== null && !codexCursorSignatureDiffers(cursor, file.path, rootScope);
+    const cursorStoreStatus = parseCodexStore(cursor).status;
+    const unchangedStore = cursorStoreStatus !== 'invalid'
+      && (storeSuffix === undefined || !cursor?.includes(CODEX_STORE_CURSOR_TAG) || cursor.endsWith(storeSuffix));
+    const opaqueLegacy = cursor !== null && isCodexCompressedPath(file.path)
+      && parseCodexZstMeta(cursor).status === 'absent';
+    const identityOnly = unchangedSource && unchangedStore && opaqueLegacy;
+    const indexedSessionId = indexedByPath.get(file.path);
+    if (unchangedSource && !identityOnly && !scopeMigration && !sessionIndexChanged && !fileChanged && !needsTreeUpgrade
+      && indexedSessionId !== undefined
+      && storeSuffix !== undefined && cursorStoreStatus === 'absent'
+      && cursorIdentifiesCodexFile(cursor, file.path, { unshared: true })) {
+      const cachedInfo = extractCachedCodexMemberInfo(file.path, cursor);
+      if (!isCensusPass && fullInventory) unchangedInventory.push({ path: file.path, cursor });
+      return [{
+        key: file.path,
+        sessionId: indexedSessionId,
+        meta: {
+          source: 'codex',
+          guardian: false,
+          parentThreadId: null,
+          threadRawId: cachedInfo?.rawId ?? null,
+          rootScope,
+          storeSuffix,
+          storeOnlyCandidate: true,
+        },
+      }];
+    }
+    // A session-index-only refresh must update the aggregate, but a
+    // strengthened cursor already contains the identity needed to construct
+    // the normal-session unit. Avoid reopening every historical rollout for
+    // guardian classification when its source signature is unchanged.
+    if (sessionIndexChanged && !fileChanged && !scopeMigration && !needsTreeUpgrade && unchangedSource && unchangedStore) {
+      const checkpoint = decodeCodexCursor(cursor);
+      if (checkpoint !== null) {
+        const parentId = codexParentThreadId(checkpoint.meta);
+        if (parentId !== null) {
+          unchangedInventory.push({ path: file.path, cursor });
           return [];
         }
+        const indexed = sessionIndex.get(checkpoint.threadRawId);
+        const sessionId = codexDbId(checkpoint.threadRawId, rootScope) ?? '';
+        return [{
+          key: file.path,
+          sessionId,
+          meta: {
+            source: 'codex', guardian: false, parentThreadId: null, threadRawId: checkpoint.threadRawId,
+            rootScope,
+            storeSuffix,
+            indexedTitle: indexed?.title,
+            indexedUpdatedAt: indexed?.updatedAt,
+            sessionIndexChanged: true,
+            metadataEligible: trustedCursorIdentity(checkpoint)
+              && checkpoint.threadRawId === codexRawId(checkpoint.meta.id)
+              && checkpoint.sourceInode === checkpoint.inode
+              && indexedBySessionId.get(sessionId)?.jsonlPath === file.path,
+          },
+        }];
       }
-      const fileChanged = changedFiles.has(normalize(file.path));
-      const scopeMigration = forcedMigrationPaths.has(canonical(file.path)) || historicalAliasesByPath.has(canonical(file.path));
-      if (!fullInventory && !sessionIndexChanged && !fileChanged && !scopeMigration
-        && unmigratedSessionsInRoot.length === 0) {
-        const cursor = ctx.lastCursor(file.path);
-        const meta = decodeCodexZstMeta(cursor);
-        const needsIdentity = cursor !== null && isCodexCompressedPath(file.path)
-          && parseCodexZstMeta(cursor).status === 'absent';
-        if (meta?.kind === 'root' && meta.duplicateProof
-          && meta.duplicateProof.paths.some(path => changedFiles.has(normalize(path)))) {
-          unchangedInventory.push({ path: file.path, cursor });
-        }
-        if (!needsIdentity) return [];
-      }
-      const cursor = ctx.lastCursor(file.path);
-      const priorCursor = isCensusPass ? null : (ctx.previousCursor?.(file.path) ?? cursor);
-      // Compression changes the unit key. Consult the missing plain sibling's
-      // checkpoint for children too: indexedSessions only lists family roots.
-      let archiveProof: CodexArchiveProof | undefined;
-      let archiveCursor: string | null = null;
-      if (!isCensusPass && isCodexCompressedPath(file.path) && dirContinuity === 'device-shifted') {
-        const plain = canonical(file.path);
-        if (priorCursor === null || indexedByPath.has(plain)) {
-          const previous = ctx.previousCursor?.(plain) ?? ctx.lastCursor(plain);
-          const parsed = parseCodexStore(previous);
-          if (previous !== null && parsed.status === 'valid'
-            && codexDirectoryContinuity(parsed.store, liveRootStat) === 'device-shifted') {
-            archiveCursor = previous;
-            const prior = decodeCodexCursor(previous);
-            const owner = indexedByPath.get(plain)
-              ?? (prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, rootScope));
-            const proof = checkArchive(plain, previous, rootDir);
-            const priorOwner = prior && codexDbId(codexParentThreadId(prior.meta) || prior.threadRawId, prior.rootScope);
-            if (!proof?.preservesIndexedLength || !owner || (indexedByPath.has(plain) && owner !== priorOwner)
-              || !storeMatchesRoot(parsed.store)) {
-              quarantineSession(owner ? [owner] : [], {
-                path: file.path, error: proof && !proof.preservesIndexedLength
-                  ? 'Codex archive is shorter than its previously indexed rollout'
-                  : 'Codex archive no longer matches its historical rollout',
-              });
-              pass1Evaluated.set(file.path, { unit: null, readFailed: true });
-              return [];
-            }
-            archiveProof = proof;
+      const rawParts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
+      if (rawParts[5] === CODEX_BASIC_CURSOR_TAG) return [];
+      if (isCodexCompressedPath(file.path)) {
+        const zstMeta = decodeCodexZstMeta(cursor);
+        if (zstMeta !== null) {
+          if (zstMeta.kind !== 'root') {
+            if (zstMeta.kind === 'child') unchangedInventory.push({ path: file.path, cursor });
+            return [];
           }
-        }
-      }
-      const unchangedSource = !archiveProof && cursor !== null && !codexCursorSignatureDiffers(cursor, file.path, rootScope);
-      const cursorStoreStatus = parseCodexStore(cursor).status;
-      const unchangedStore = cursorStoreStatus !== 'invalid'
-        && (storeSuffix === undefined || !cursor?.includes(CODEX_STORE_CURSOR_TAG) || cursor.endsWith(storeSuffix));
-      const opaqueLegacy = cursor !== null && isCodexCompressedPath(file.path)
-        && parseCodexZstMeta(cursor).status === 'absent';
-      const identityOnly = unchangedSource && unchangedStore && opaqueLegacy;
-      const indexedSessionId = indexedByPath.get(file.path);
-      if (unchangedSource && !identityOnly && !scopeMigration && !sessionIndexChanged && !fileChanged && indexedSessionId !== undefined
-        && storeSuffix !== undefined && cursorStoreStatus === 'absent'
-        && cursorIdentifiesCodexFile(cursor, file.path, { unshared: true })) {
-        if (!isCensusPass && fullInventory) unchangedInventory.push({ path: file.path, cursor });
-        return [{ key: file.path, sessionId: indexedSessionId, meta: { rootScope, storeSuffix, storeOnly: true } }];
-      }
-      // A session-index-only refresh must update the aggregate, but a
-      // strengthened cursor already contains the identity needed to construct
-      // the normal-session unit. Avoid reopening every historical rollout for
-      // guardian classification when its source signature is unchanged.
-      if (sessionIndexChanged && !fileChanged && !scopeMigration && unchangedSource && unchangedStore) {
-        const checkpoint = decodeCodexCursor(cursor);
-        if (checkpoint !== null) {
-          const parentId = codexParentThreadId(checkpoint.meta);
-          const indexed = sessionIndex.get(checkpoint.threadRawId);
-          const sessionId = codexDbId(parentId || checkpoint.threadRawId, rootScope) ?? '';
+          const indexed = sessionIndex.get(zstMeta.threadRawId);
           return [{
             key: file.path,
-            sessionId,
+            sessionId: codexDbId(zstMeta.threadRawId, rootScope) ?? '',
             meta: {
-              source: 'codex', guardian: false, parentThreadId: parentId, threadRawId: checkpoint.threadRawId,
+              source: 'codex', guardian: false, parentThreadId: null, threadRawId: zstMeta.threadRawId,
               rootScope,
               storeSuffix,
               indexedTitle: indexed?.title,
               indexedUpdatedAt: indexed?.updatedAt,
-              metadataEligible: !parentId && trustedCursorIdentity(checkpoint)
-                && checkpoint.threadRawId === codexRawId(checkpoint.meta.id)
-                && checkpoint.sourceInode === checkpoint.inode
-                && indexedBySessionId.get(sessionId)?.jsonlPath === file.path,
+              sessionIndexChanged: true,
+              metadataOnly: indexedBySessionId.get(codexDbId(zstMeta.threadRawId, rootScope) ?? '')?.jsonlPath === file.path,
             },
           }];
         }
-        const rawParts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
-        if (rawParts[5] === CODEX_BASIC_CURSOR_TAG) return [];
-        if (isCodexCompressedPath(file.path)) {
-          const zstMeta = decodeCodexZstMeta(cursor);
-          if (zstMeta !== null) {
-            if (zstMeta.kind !== 'root') {
-              if (fullInventory && zstMeta.kind === 'child') unchangedInventory.push({ path: file.path, cursor });
-              return [];
-            }
-            const indexed = sessionIndex.get(zstMeta.threadRawId);
-            return [{
-              key: file.path,
-              sessionId: codexDbId(zstMeta.threadRawId, rootScope) ?? '',
-              meta: {
-                source: 'codex', guardian: false, parentThreadId: null, threadRawId: zstMeta.threadRawId,
-                rootScope,
-                storeSuffix,
-                indexedTitle: indexed?.title,
-                indexedUpdatedAt: indexed?.updatedAt,
-                sessionIndexChanged: true,
-                metadataOnly: indexedBySessionId.get(codexDbId(zstMeta.threadRawId, rootScope) ?? '')?.jsonlPath === file.path,
-              },
-            }];
-          }
-        }
       }
-      // Skip unchanged files before paying for guardian detection: guardian
-      // status is content-derived, so a file whose cursor signature still
-      // matches cannot have changed status. Pre-v3 databases may still hold
-      // guardian session rows; the v3 marker bump forces one full replay that
-      // retracts them.
-      if (!sessionIndexChanged && !fileChanged && !scopeMigration && unchangedSource && unchangedStore && !identityOnly) {
-        if (!isCensusPass && fullInventory) unchangedInventory.push({ path: file.path, cursor });
+    }
+    // Skip unchanged files before paying for guardian detection: guardian
+    // status is content-derived, so a file whose cursor signature still
+    // matches cannot have changed status. Pre-v3 databases may still hold
+    // guardian session rows; the v3 marker bump forces one full replay that
+    // retracts them.
+    if (!sessionIndexChanged && !fileChanged && !scopeMigration && !needsTreeUpgrade && unchangedSource && unchangedStore && !identityOnly) {
+      if (!isCensusPass) unchangedInventory.push({ path: file.path, cursor });
+      return [];
+    }
+    const priorDecoded = priorCursor === null ? null : decodeCodexCursor(priorCursor);
+    const fallbackRawParent = priorDecoded ? (codexParentThreadId(priorDecoded.meta) || priorDecoded.threadRawId) : null;
+    const ownerRootPath = treeOwnerRootByMemberPath.get(normFilePath);
+    const ownerRootSessionId = ownerRootPath ? indexedByPath.get(ownerRootPath) : undefined;
+    const fallbackSessionIds = new Set<string>([
+      ...(indexedSessionId !== undefined ? [indexedSessionId] : []),
+      ...(ownerRootSessionId !== undefined ? [ownerRootSessionId] : []),
+      ...(fallbackRawParent ? [
+        codexDbId(fallbackRawParent, priorDecoded?.rootScope ?? rootScope) ?? '',
+        codexDbId(fallbackRawParent, rootScope) ?? '',
+      ] : []),
+    ]);
+    let guardian: { threadRawId: string; lineNum: number } | null;
+    let meta: any;
+    let identityStat: CodexStats | undefined;
+    try {
+      if (identityOnly) identityStat = codexStatSync(file.path);
+      const info = archiveProof?.info ?? readCodexRolloutInfo(file.path);
+      if (identityStat !== undefined && (!sameStat(identityStat, codexStatSync(file.path))
+        || codexCursorSignatureDiffers(cursor!, file.path, rootScope))) {
+        throw new RetryableSourceReadError(file.path, 'Legacy Codex archive changed during identity discovery');
+      }
+      openedPaths.add(file.path);
+      guardian = info.guardian;
+      meta = info.meta;
+      pass1Evaluated.set(file.path, { unit: buildCensusUnit(file.path, info), readFailed: false });
+    } catch (error) {
+      pass1ReadIncomplete = true;
+      if (opaqueLegacy) opaqueIdentityIncomplete = true;
+      pass1Evaluated.set(file.path, { unit: null, readFailed: true });
+      if (!isCensusPass && priorCursor !== null) {
+        quarantineSession(fallbackSessionIds, sourceInventoryIssue(file.path, error));
+      } else {
+        ctx.reportIncompleteInventory?.(sourceInventoryIssue(file.path, error));
+      }
+      return [];
+    }
+    const rawId = meta ? codexRawId(meta.id) : null;
+    if (rawId === null && guardian === null && priorCursor !== null
+      && (!identityOnly || fallbackSessionIds.size > 0)) {
+      quarantineSession(fallbackSessionIds, { path: file.path, error: 'Previously indexed rollout has no readable session identity' });
+      return [];
+    }
+    const parentId = meta ? codexParentThreadId(meta) : null;
+    const agentPath = meta ? codexAgentPath(meta) : null;
+    const indexed = rawId ? sessionIndex.get(rawId) : undefined;
+    const legacyGuardian = guardian !== null && rootScope !== null ? confirmedGuardians.get(file.path) : undefined;
+    const immediateSessionId = guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '';
+    let exactMember = unchangedSource;
+    let verifiedDeviceShift = false;
+    let verifiedContinuity: CodexVerifiedContinuityToken | undefined;
+    if (archiveProof && archiveCursor) {
+      const stat = archiveProof.stat;
+      verifiedDeviceShift = true;
+      verifiedShiftPaths.add(file.path);
+      verifiedContinuity = {
+        dev: stat.devExact, inode: stat.inoExact, birthtimeNs: stat.birthtimeNsExact,
+        priorCursor: archiveCursor, archiveStat: stat, rootDir,
+        expectedSessionId: immediateSessionId, expectedRootScope: rootScope,
+      };
+      verifiedContinuityByKey.set(file.path, verifiedContinuity);
+    } else if (!isCensusPass && priorCursor !== null && (!unchangedSource || !unchangedStore) && legacyGuardian === undefined) {
+      const memberStoreParsed = parseCodexStore(priorCursor);
+      if (cursorStoreStatus === 'invalid' || memberStoreParsed.status === 'invalid') {
+        quarantineSession([...fallbackSessionIds, ...(immediateSessionId ? [immediateSessionId] : [])], {
+          path: file.path,
+          error: 'Codex store checkpoint is invalid',
+        });
         return [];
       }
-      const priorDecoded = priorCursor === null ? null : decodeCodexCursor(priorCursor);
-      const fallbackRawParent = priorDecoded ? (codexParentThreadId(priorDecoded.meta) || priorDecoded.threadRawId) : null;
-      const fallbackSessionIds = new Set<string>([
-        ...(indexedSessionId !== undefined ? [indexedSessionId] : []),
-        ...(fallbackRawParent ? [
-          codexDbId(fallbackRawParent, priorDecoded?.rootScope ?? rootScope) ?? '',
-          codexDbId(fallbackRawParent, rootScope) ?? '',
-        ] : []),
-      ]);
-      let guardian: { threadRawId: string; lineNum: number } | null;
-      let meta: any;
-      let identityStat: CodexStats | undefined;
-      try {
-        if (identityOnly) identityStat = codexStatSync(file.path);
-        const info = archiveProof?.info ?? readCodexRolloutInfo(file.path);
-        if (identityStat !== undefined && (!sameStat(identityStat, codexStatSync(file.path))
-          || codexCursorSignatureDiffers(cursor!, file.path, rootScope))) {
-          throw new RetryableSourceReadError(file.path, 'Legacy Codex archive changed during identity discovery');
-        }
-        openedPaths.add(file.path);
-        guardian = info.guardian;
-        meta = info.meta;
-        pass1Evaluated.set(file.path, { unit: buildCensusUnit(file.path, info), readFailed: false });
-      } catch (error) {
-        pass1ReadIncomplete = true;
-        if (opaqueLegacy) opaqueIdentityIncomplete = true;
-        pass1Evaluated.set(file.path, { unit: null, readFailed: true });
-        if (!isCensusPass && priorCursor !== null) {
-          quarantineSession(fallbackSessionIds, sourceInventoryIssue(file.path, error));
-        } else {
-          ctx.reportIncompleteInventory?.(sourceInventoryIssue(file.path, error));
-        }
-        return [];
-      }
-      const rawId = meta ? codexRawId(meta.id) : null;
-      if (rawId === null && guardian === null && priorCursor !== null
-        && (!identityOnly || fallbackSessionIds.size > 0)) {
-        quarantineSession(fallbackSessionIds, { path: file.path, error: 'Previously indexed rollout has no readable session identity' });
-        return [];
-      }
-      const parentId = meta ? codexParentThreadId(meta) : null;
-      const indexed = rawId ? sessionIndex.get(rawId) : undefined;
-      const legacyGuardian = guardian !== null && rootScope !== null ? confirmedGuardians.get(file.path) : undefined;
-      const unitSessionId = guardian === null ? codexDbId(parentId || rawId, rootScope) ?? '' : '';
-      let exactMember = unchangedSource;
-      let verifiedDeviceShift = false;
-      let verifiedContinuity: CodexVerifiedContinuityToken | undefined;
-      if (archiveProof && archiveCursor) {
-        const stat = archiveProof.stat;
-        verifiedDeviceShift = true;
-        verifiedShiftPaths.add(file.path);
-        verifiedContinuity = {
-          dev: stat.devExact, inode: stat.inoExact, birthtimeNs: stat.birthtimeNsExact,
-          priorCursor: archiveCursor, archiveStat: stat, rootDir,
-          expectedSessionId: unitSessionId, expectedRootScope: rootScope,
-        };
-        verifiedContinuityByKey.set(file.path, verifiedContinuity);
-      } else if (!isCensusPass && priorCursor !== null && (!unchangedSource || !unchangedStore) && legacyGuardian === undefined) {
-        const memberStoreParsed = parseCodexStore(priorCursor);
-        if (cursorStoreStatus === 'invalid' || memberStoreParsed.status === 'invalid') {
-          quarantineSession([...fallbackSessionIds, ...(unitSessionId ? [unitSessionId] : [])], {
-            path: file.path,
-            error: 'Codex store checkpoint is invalid',
-          });
-          return [];
-        }
-        const memberStore = memberStoreParsed.status === 'valid' ? memberStoreParsed.store : null;
-        if (!unchangedSource) {
-          const memberDirContinuity = memberStore !== null
-            ? (verifiedStoreIdentities.has(codexStoreKey(memberStore)) || storeMatchesRoot(memberStore)
-              ? codexDirectoryContinuity(memberStore, liveRootStat)
-              : 'mismatch')
-            : 'exact';
-          const memberAllowDeviceShift = memberStore !== null
-            ? memberDirContinuity === 'device-shifted'
-            : allowLegacyDeviceShift;
-          const memberIdentity = codexFileIdentity(priorCursor);
-          const priorExpectedScope = priorDecoded?.rootScope ?? (indexedSessionId !== undefined
-            ? (/^codex:([^:]+):[^:]+$/.exec(indexedSessionId)?.[1] ?? null)
-            : rootScope);
-          const continuity = verifyCodexMemberContinuity(
-            file.path,
+      const memberStore = memberStoreParsed.status === 'valid' ? memberStoreParsed.store : null;
+      if (!unchangedSource) {
+        const memberDirContinuity = memberStore !== null
+          ? (verifiedStoreIdentities.has(codexStoreKey(memberStore)) || storeMatchesRoot(memberStore)
+            ? codexDirectoryContinuity(memberStore, liveRootStat)
+            : 'mismatch')
+          : 'exact';
+        const memberAllowDeviceShift = memberStore !== null
+          ? memberDirContinuity === 'device-shifted'
+          : allowLegacyDeviceShift;
+        const memberIdentity = codexFileIdentity(priorCursor);
+        const priorExpectedScope = priorDecoded?.rootScope ?? (indexedSessionId !== undefined
+          ? (/^codex:([^:]+):[^:]+$/.exec(indexedSessionId)?.[1] ?? null)
+          : rootScope);
+        const continuity = verifyCodexMemberContinuity(
+          file.path,
+          priorCursor,
+          indexedSessionId ?? (immediateSessionId || null),
+          priorExpectedScope,
+          {
+            rootDir,
+            allowDeviceShift: memberAllowDeviceShift,
+            rolloutInfo: { guardian, meta },
+          },
+        );
+        exactMember = continuity.status === 'exact';
+        if (continuity.status === 'device-shifted') {
+          verifiedDeviceShift = true;
+          verifiedShiftPaths.add(file.path);
+          verifiedContinuity = {
+            dev: continuity.stat.devExact,
+            inode: continuity.stat.inoExact,
+            birthtimeNs: continuity.stat.birthtimeNsExact,
             priorCursor,
-            indexedSessionId ?? (unitSessionId || null),
-            priorExpectedScope,
-            {
-              rootDir,
-              allowDeviceShift: memberAllowDeviceShift,
-              rolloutInfo: { guardian, meta },
-            },
-          );
-          exactMember = continuity.status === 'exact';
-          if (continuity.status === 'device-shifted') {
-            verifiedDeviceShift = true;
-            verifiedShiftPaths.add(file.path);
-            verifiedContinuity = {
-              dev: continuity.stat.devExact,
-              inode: continuity.stat.inoExact,
-              birthtimeNs: continuity.stat.birthtimeNsExact,
-              priorCursor,
-              rootDir,
-              expectedSessionId: indexedSessionId ?? (unitSessionId || null),
-              expectedRootScope: priorExpectedScope,
-            };
-            verifiedContinuityByKey.set(file.path, verifiedContinuity);
-          } else if (continuity.status === 'mismatch') {
-            let memberDevDiffers = false;
-            if (memberIdentity !== null) {
-              const inspected = inspectCodexPath(file.path, { noFollow: true });
-              memberDevDiffers = inspected.status === 'ok' && !cursorIntegerMatches(memberIdentity.device, inspected.stat.devExact);
-            }
-            const quarantinedByShiftOrError = continuity.reason === 'error'
-              || continuity.reason === 'symlink'
-              || dirContinuity === 'device-shifted'
-              || memberDevDiffers;
-            if (quarantinedByShiftOrError) {
-              const issue = continuity.reason === 'error'
-                ? sourceInventoryIssue(file.path, continuity.error)
-                : { path: file.path, error: 'Codex rollout no longer matches its historical source' };
-              quarantineSession([...fallbackSessionIds, ...(unitSessionId ? [unitSessionId] : [])], issue);
-              return [];
-            }
+            rootDir,
+            expectedSessionId: indexedSessionId ?? (immediateSessionId || null),
+            expectedRootScope: priorExpectedScope,
+          };
+          verifiedContinuityByKey.set(file.path, verifiedContinuity);
+        } else if (continuity.status === 'mismatch') {
+          let memberDevDiffers = false;
+          if (memberIdentity !== null) {
+            const inspected = inspectCodexPath(file.path, { noFollow: true });
+            memberDevDiffers = inspected.status === 'ok' && !cursorIntegerMatches(memberIdentity.device, inspected.stat.devExact);
+          }
+          const quarantinedByShiftOrError = continuity.reason === 'error'
+            || continuity.reason === 'symlink'
+            || dirContinuity === 'device-shifted'
+            || memberDevDiffers;
+          if (quarantinedByShiftOrError) {
+            const issue = continuity.reason === 'error'
+              ? sourceInventoryIssue(file.path, continuity.error)
+              : { path: file.path, error: 'Codex rollout no longer matches its historical source' };
+            quarantineSession([...fallbackSessionIds, ...(immediateSessionId ? [immediateSessionId] : [])], issue);
+            return [];
           }
         }
       }
-      // A file at a new path can claim a known child's ID even when its
-      // original disappeared. Require evidence for the member and its owner.
-      if (shiftedOwners.size > 0 && !scopeMigration) {
-        const memberId = codexDbId(rawId, rootScope) ?? '';
-        const owner = shiftedOwners.get(memberId);
-        // A parent's spawn event reserves the child ID before its first
-        // rollout exists. It cannot vouch for a reparented or replayed file.
-        const firstChild = parentId !== null && priorCursor === null
-          && indexedBySessionId.get(unitSessionId)?.linkOnlyMemberSessionIds?.has(memberId);
-        if (owner && (owner !== unitSessionId || (!exactMember && !verifiedDeviceShift && !firstChild))) {
-          quarantineSession([owner, unitSessionId], {
-            path: file.path, error: 'Codex rollout cannot verify its previous contribution',
-          });
-          return [];
-        }
-      }
-      return [{
-        key: file.path,
-        sessionId: unitSessionId,
-        ...(legacyGuardian === undefined ? {} : {
-          atomicGroup: `guardian-replay:${legacyGuardian.sessionId}`,
-          retractSessionIds: [legacyGuardian.sessionId],
-        }),
+    }
+    return [{
+      key: file.path,
+      sessionId: immediateSessionId,
+      ...(legacyGuardian === undefined ? {} : {
+        atomicGroup: `guardian-replay:${legacyGuardian.sessionId}`,
+        retractSessionIds: [legacyGuardian.sessionId],
+      }),
+      meta: {
+        source: 'codex',
+        guardian: guardian !== null,
+        guardianThreadRawId: guardian?.threadRawId ?? rawId,
+        parentThreadId: parentId,
+        threadRawId: rawId,
+        agentPath,
+        exactMember,
+        hadPriorCursor: priorCursor !== null,
+        fileChanged,
+        scopeMigration,
+        needsTreeUpgrade,
+        rootScope,
+        storeSuffix,
+        ...(verifiedDeviceShift ? { verifiedDeviceShift: true, verifiedContinuity } : {}),
+        legacyGuardian,
+        indexedTitle: indexed?.title,
+        indexedUpdatedAt: indexed?.updatedAt,
+        sessionIndexChanged,
+        guardChildProjection: (indexedBySessionId.get(immediateSessionId)?.memberSessionIds?.length ?? 0) > 0,
+        ...(identityOnly ? { identityOnly: true, identityStat } : {}),
+      },
+    }];
+  });
+
+  // Resolve transitive ancestry (G -> C -> R) across all pass-1 and cached unchanged rollouts.
+  const discoveredByNormPath = new Map<string, IndexUnit>();
+  for (const unit of rawDiscovered) {
+    discoveredByNormPath.set(normalize(unit.key), unit);
+  }
+  const parentByRawId = new Map<string, string | null>();
+  const liveRootRawIds = new Set<string>();
+  const registerThreadEdge = (rawId: string | null | undefined, parentId: string | null | undefined): void => {
+    if (!rawId) return;
+    if (!parentId) {
+      parentByRawId.set(rawId, null);
+      liveRootRawIds.add(rawId);
+    } else if (!parentByRawId.has(rawId)) {
+      parentByRawId.set(rawId, parentId);
+    }
+  };
+  for (const unit of rawDiscovered) {
+    const m = unit.meta as { guardian?: boolean; threadRawId?: string | null; parentThreadId?: string | null };
+    if (m.guardian || !m.threadRawId) continue;
+    registerThreadEdge(m.threadRawId, m.parentThreadId ?? null);
+  }
+  const resolvedUnchangedUnits = new Map<string, IndexUnit>();
+  const unchangedOpaquePaths: string[] = [];
+  for (const { path, cursor } of unchangedInventory) {
+    const normPath = normalize(path);
+    if (discoveredByNormPath.has(normPath)) continue;
+    const cachedInfo = extractCachedCodexMemberInfo(path, cursor);
+    if (cachedInfo !== null) {
+      if (cachedInfo.empty || cachedInfo.guardian || cachedInfo.rawId === null) continue;
+      registerThreadEdge(cachedInfo.rawId, cachedInfo.parentRawId);
+      const indexedEntry = sessionIndex.get(cachedInfo.rawId);
+      resolvedUnchangedUnits.set(normPath, {
+        key: path,
+        sessionId: '',
         meta: {
           source: 'codex',
-          guardian: guardian !== null,
-          parentThreadId: parentId,
-          threadRawId: rawId,
+          guardian: false,
+          parentThreadId: cachedInfo.parentRawId,
+          threadRawId: cachedInfo.rawId,
+          agentPath: cachedInfo.agentPath,
           rootScope,
           storeSuffix,
-          ...(verifiedDeviceShift ? { verifiedDeviceShift: true, verifiedContinuity } : {}),
-          legacyGuardian,
-          indexedTitle: indexed?.title,
-          indexedUpdatedAt: indexed?.updatedAt,
-          sessionIndexChanged,
-          guardChildProjection: (indexedBySessionId.get(unitSessionId)?.memberSessionIds?.length ?? 0) > 0,
-          ...(identityOnly ? { identityOnly: true, identityStat } : {}),
+          indexedTitle: indexedEntry?.title,
+          indexedUpdatedAt: indexedEntry?.updatedAt,
+          sessionIndexChanged: false,
         },
-      }];
-    })
-  ));
+      });
+    } else if (cursor !== null) {
+      unchangedOpaquePaths.push(path);
+    }
+  }
+  // If !fullInventory saw a new child whose parent was also newly created on disk (cursor === null)
+  // outside changedPaths, inspect unindexed inventory files so simultaneous parent+child creation resolves.
+  if (!fullInventory) {
+    const hasUnresolvedParent = rawDiscovered.some((u) => {
+      const m = u.meta as { guardian?: boolean; parentThreadId?: string | null };
+      return !m.guardian && Boolean(m.parentThreadId) && !parentByRawId.has(m.parentThreadId!);
+    });
+    if (hasUnresolvedParent) {
+      for (const { path, cursor } of unchangedInventory) {
+        const normPath = normalize(path);
+        if (cursor !== null || discoveredByNormPath.has(normPath) || resolvedUnchangedUnits.has(normPath)) continue;
+        try {
+          const info = readCodexRolloutInfo(path);
+          openedPaths.add(path);
+          const built = buildCensusUnit(path, info);
+          pass1Evaluated.set(path, { unit: built, readFailed: false });
+          const bm = built.meta as { guardian?: boolean; threadRawId?: string | null; parentThreadId?: string | null };
+          if (!bm.guardian && bm.threadRawId) {
+            registerThreadEdge(bm.threadRawId, bm.parentThreadId ?? null);
+            rawDiscovered.push(built);
+            discoveredByNormPath.set(normPath, built);
+          }
+        } catch (error) {
+          reportPass1ReadIssue(sourceInventoryIssue(path, error));
+        }
+      }
+    }
+  }
+
+  const rootlessSurvivingChildren: { missingRootSessionId: string; rootRawId: string; parentId: string }[] = [];
+  const assignTransitiveOwner = (unit: IndexUnit): boolean => {
+    const m = unit.meta as {
+      guardian?: boolean;
+      threadRawId?: string | null;
+      parentThreadId?: string | null;
+      calculatedDepth?: number;
+      parentAgentId?: string | null;
+      resolvedRootRawId?: string | null;
+      suppressedOrphan?: boolean;
+    };
+    if (m.guardian) return true;
+    if (!m.threadRawId) {
+      unit.sessionId = '';
+      return true;
+    }
+    if (!m.parentThreadId) {
+      unit.sessionId = codexDbId(m.threadRawId, rootScope) ?? '';
+      m.calculatedDepth = 0;
+      m.parentAgentId = null;
+      m.resolvedRootRawId = m.threadRawId;
+      return true;
+    }
+    const ancestry = resolveCodexAncestry(m.threadRawId, parentByRawId);
+    if (ancestry.cyclic || !liveRootRawIds.has(ancestry.rootRawId)) {
+      if (!ancestry.cyclic) {
+        const missingRootSessionId = codexDbId(ancestry.rootRawId, rootScope) ?? '';
+        rootlessSurvivingChildren.push({
+          missingRootSessionId,
+          rootRawId: ancestry.rootRawId,
+          parentId: m.parentThreadId,
+        });
+      }
+      unit.sessionId = '';
+      m.suppressedOrphan = true;
+      return false;
+    }
+    unit.sessionId = codexDbId(ancestry.rootRawId, rootScope) ?? '';
+    m.calculatedDepth = ancestry.calculatedDepth;
+    m.parentAgentId = ancestry.calculatedDepth >= 2 ? codexDbId(m.parentThreadId, rootScope) : null;
+    m.resolvedRootRawId = ancestry.rootRawId;
+    return true;
+  };
+
+  for (const unit of rawDiscovered) {
+    const keep = assignTransitiveOwner(unit);
+    if (!keep) continue;
+    const m = unit.meta as {
+      guardian?: boolean;
+      threadRawId?: string | null;
+      parentThreadId?: string | null;
+      exactMember?: boolean;
+      verifiedDeviceShift?: boolean;
+      hadPriorCursor?: boolean;
+      scopeMigration?: boolean;
+      storeOnlyCandidate?: boolean;
+    };
+    // Deferred shiftedOwners verification now runs against the resolved transitive root sessionId.
+    if (!m.guardian && !m.storeOnlyCandidate && shiftedOwners.size > 0 && !m.scopeMigration && m.threadRawId) {
+      const memberId = codexDbId(m.threadRawId, rootScope) ?? '';
+      const owner = shiftedOwners.get(memberId);
+      const firstChild = m.parentThreadId !== null && !m.hadPriorCursor
+        && indexedBySessionId.get(unit.sessionId)?.linkOnlyMemberSessionIds?.has(memberId);
+      if (owner && (owner !== unit.sessionId || (!m.exactMember && !m.verifiedDeviceShift && !firstChild))) {
+        quarantineSession([owner, unit.sessionId], {
+          path: unit.key, error: 'Codex rollout cannot verify its previous contribution',
+        });
+      }
+    }
+  }
+  for (const unit of resolvedUnchangedUnits.values()) {
+    assignTransitiveOwner(unit);
+  }
+
   const directlyQuarantinedSessionIds = new Set(quarantinedSessionIds);
   const safeMetadata = opaqueIdentityIncomplete ? rawDiscovered.filter(unit => {
-    const meta = unit.meta as { metadataOnly?: boolean; metadataEligible?: boolean };
-    return (meta.metadataOnly === true || meta.metadataEligible === true)
+    const meta = unit.meta as { metadataOnly?: boolean; metadataEligible?: boolean; suppressedOrphan?: boolean };
+    return !meta.suppressedOrphan
+      && (meta.metadataOnly === true || meta.metadataEligible === true)
       && !directlyQuarantinedSessionIds.has(unit.sessionId);
   }).map(unit => ({ ...unit, preserveSessionHistory: true, meta: { ...(unit.meta as object), metadataOnly: true } })) : [];
   const safeMetadataIds = new Set(safeMetadata.map(unit => unit.sessionId));
@@ -1812,8 +2330,8 @@ function discoverAtRoot(
     };
     for (const unit of rawDiscovered) {
       if (!unit.sessionId || quarantinedSessionIds.has(unit.sessionId)) continue;
-      const meta = unit.meta as { parentThreadId?: string | null; threadRawId?: string | null; storeOnly?: boolean };
-      if (meta.storeOnly) continue;
+      const meta = unit.meta as { parentThreadId?: string | null; threadRawId?: string | null; storeOnlyCandidate?: boolean; suppressedOrphan?: boolean; guardian?: boolean };
+      if (meta.storeOnlyCandidate || meta.suppressedOrphan || meta.guardian) continue;
       recordReadableMember(unit.sessionId, meta.threadRawId, meta.parentThreadId);
       if (!openedPaths.has(unit.key) && meta.threadRawId) {
         const list = unopenedDiscoveredBySession.get(unit.sessionId) ?? [];
@@ -1822,63 +2340,37 @@ function discoverAtRoot(
       }
     }
     const unchangedMembersBySession = new Map<string, { path: string; rawId: string; parentId: string | null }[]>();
-    const unchangedOpaquePaths: string[] = [];
-    for (const { path, cursor } of unchangedInventory) {
-      const checkpoint = decodeCodexCursor(cursor);
-      if (checkpoint !== null) {
-        const rawId = checkpoint.threadRawId;
-        const parentId = codexParentThreadId(checkpoint.meta);
-        const sessionId = codexDbId(parentId || rawId, rootScope) ?? '';
-        if (!sessionId || quarantinedSessionIds.has(sessionId)) continue;
-        recordReadableMember(sessionId, rawId, parentId);
-        const list = unchangedMembersBySession.get(sessionId) ?? [];
-        list.push({ path, rawId, parentId });
-        unchangedMembersBySession.set(sessionId, list);
-      } else if (isCodexCompressedPath(path)) {
-        const zstMeta = decodeCodexZstMeta(cursor);
-        if (zstMeta !== null) {
-          if (zstMeta.kind === 'empty' || zstMeta.kind === 'guardian') continue;
-          const rawId = zstMeta.threadRawId;
-          const parentId = zstMeta.kind === 'child' ? zstMeta.parentThreadId : null;
-          const sessionId = codexDbId(parentId || rawId, rootScope) ?? '';
-          if (!sessionId || quarantinedSessionIds.has(sessionId)) continue;
-          recordReadableMember(sessionId, rawId, parentId);
-          const list = unchangedMembersBySession.get(sessionId) ?? [];
-          list.push({ path, rawId, parentId });
-          unchangedMembersBySession.set(sessionId, list);
-        } else {
-          unchangedOpaquePaths.push(path);
-        }
-      } else {
-        unchangedOpaquePaths.push(path);
-      }
+    for (const unit of resolvedUnchangedUnits.values()) {
+      if (!unit.sessionId || quarantinedSessionIds.has(unit.sessionId)) continue;
+      const meta = unit.meta as { parentThreadId?: string | null; threadRawId?: string | null; suppressedOrphan?: boolean };
+      if (meta.suppressedOrphan || !meta.threadRawId) continue;
+      recordReadableMember(unit.sessionId, meta.threadRawId, meta.parentThreadId);
+      const list = unchangedMembersBySession.get(unit.sessionId) ?? [];
+      list.push({ path: unit.key, rawId: meta.threadRawId, parentId: meta.parentThreadId ?? null });
+      unchangedMembersBySession.set(unit.sessionId, list);
     }
     // Missing parent with surviving child on disk: retain projection & safe cursor
     // for the whole family instead of letting orphan child updates detach it.
-    const survivingChildren: { sessionId: string; parentId: string | null }[] = [
-      ...rawDiscovered.flatMap(unit => {
-        if (!unit.sessionId || quarantinedSessionIds.has(unit.sessionId)) return [];
-        const meta = unit.meta as { parentThreadId?: string | null; storeOnly?: boolean };
-        return !meta.storeOnly && meta.parentThreadId ? [{ sessionId: unit.sessionId, parentId: meta.parentThreadId }] : [];
-      }),
-      ...(fullInventory && (dirContinuity === 'device-shifted' || verifiedShiftPaths.size > 0)
-        ? [...unchangedMembersBySession.entries()].flatMap(([sessionId, entries]) =>
-          entries.filter(e => e.parentId !== null).map(e => ({ sessionId, parentId: e.parentId })))
-        : []),
-    ];
-    for (const child of survivingChildren) {
-      if (!child.parentId || readableRootIds.has(child.sessionId) || quarantinedSessionIds.has(child.sessionId)) continue;
-      const previous = indexedBySessionId.get(child.sessionId);
-      if (previous !== undefined && existingCodexRepresentation(previous.jsonlPath) === null
-        && !historicalAliasesByPath.has(canonical(previous.jsonlPath))) {
-        quarantineSession([child.sessionId], {
-          path: previous.jsonlPath,
-          error: 'Missing contributor during Codex session reconciliation',
-        });
+    for (const child of rootlessSurvivingChildren) {
+      const candidateOwnerIds = [
+        ...(child.missingRootSessionId ? [child.missingRootSessionId] : []),
+        ...(unmigratedByRawParentId.get(child.rootRawId) ?? []),
+      ];
+      for (const candidateId of candidateOwnerIds) {
+        if (!candidateId || readableRootIds.has(candidateId) || quarantinedSessionIds.has(candidateId)) continue;
+        const previous = indexedBySessionId.get(candidateId);
+        if (previous !== undefined && existingCodexRepresentation(previous.jsonlPath) === null
+          && !historicalAliasesByPath.has(canonical(previous.jsonlPath))) {
+          quarantineSession(candidateOwnerIds, {
+            path: previous.jsonlPath,
+            error: 'Missing contributor during Codex session reconciliation',
+          });
+        }
       }
     }
     // Missing or unreadable historical child after device shift when full root is scanned: retain family.
     if (fullInventory && (dirContinuity === 'device-shifted' || verifiedShiftPaths.size > 0)) {
+      const opaqueResolved: { rawId: string; parentId: string | null }[] = [];
       for (const path of unchangedOpaquePaths) {
         try {
           const info = readCodexRolloutInfo(path);
@@ -1887,10 +2379,20 @@ function discoverAtRoot(
           const rawId = info.meta ? codexRawId(info.meta.id) : null;
           if (rawId === null) continue;
           const parentId = info.meta ? codexParentThreadId(info.meta) : null;
-          const sessionId = codexDbId(parentId || rawId, rootScope) ?? '';
-          recordReadableMember(sessionId, rawId, parentId);
+          registerThreadEdge(rawId, parentId);
+          opaqueResolved.push({ rawId, parentId });
         } catch {
           /* unreadable opaque contributor stays excluded from readable inventory */
+        }
+      }
+      for (const { rawId, parentId } of opaqueResolved) {
+        if (!parentId) {
+          recordReadableMember(codexDbId(rawId, rootScope) ?? '', rawId, null);
+        } else {
+          const anc = resolveCodexAncestry(rawId, parentByRawId);
+          if (!anc.cyclic && liveRootRawIds.has(anc.rootRawId)) {
+            recordReadableMember(codexDbId(anc.rootRawId, rootScope) ?? '', rawId, parentId);
+          }
         }
       }
       for (const session of indexedList) {
@@ -1932,7 +2434,14 @@ function discoverAtRoot(
       }
     }
   }
-  const discovered = rawDiscovered.filter(unit => !quarantinedSessionIds.has(unit.sessionId));
+
+  const discovered = rawDiscovered.filter(unit => {
+    const m = unit.meta as { suppressedOrphan?: boolean; guardian?: boolean; threadRawId?: string | null };
+    if (m.suppressedOrphan) return false;
+    if (m.guardian || !m.threadRawId) return true;
+    return !quarantinedSessionIds.has(unit.sessionId);
+  });
+
   // Switching archive representation or root identity scope can replace or
   // rename the root while leaving unchanged child cursors behind. A root
   // snapshot retracts its whole session, so publish every contributor in one
@@ -1947,13 +2456,14 @@ function discoverAtRoot(
   }
   const transitions = new Map<string, { unitKeys: Set<string>; retractSessionIds: Set<string> }>();
   for (const unit of discovered) {
-    const meta = unit.meta as { guardian?: boolean; parentThreadId?: string | null; threadRawId?: string };
+    const meta = unit.meta as { guardian?: boolean; parentThreadId?: string | null; threadRawId?: string; resolvedRootRawId?: string | null };
     if (meta.guardian || !unit.sessionId) continue;
     const path = canonical(unit.key);
     const aliasIds = (historicalAliasesByPath.get(path) ?? []).map(entry => entry.sessionId);
     const directIds = indexedByCanonicalPath.get(path) ?? [];
-    const unmigratedParentIds = meta.parentThreadId
-      ? (unmigratedByRawParentId.get(meta.parentThreadId) ?? []).filter(id => id !== unit.sessionId)
+    const lookupRootRaw = meta.resolvedRootRawId ?? meta.parentThreadId ?? null;
+    const unmigratedParentIds = meta.parentThreadId && lookupRootRaw
+      ? (unmigratedByRawParentId.get(lookupRootRaw) ?? []).filter(id => id !== unit.sessionId)
       : [];
     const retractions = [...new Set([
       ...[...aliasIds, ...directIds].filter(id => (
@@ -1964,7 +2474,7 @@ function discoverAtRoot(
     const previous = indexed.get(unit.sessionId);
     let archiveTransition = false;
     if (retractions.length === 0 && !meta.parentThreadId && previous && canonical(previous.jsonlPath) === path) {
-      const cursor = ctx.lastCursor(unit.key);
+      const cursor = effectiveLastCursor(unit.key);
       const prior = decodeCodexCursor(cursor);
       const stat = codexStatSync(unit.key);
       const hasKnownChildren = (previous.memberSessionIds?.length ?? 0) > 0;
@@ -1997,8 +2507,8 @@ function discoverAtRoot(
   const duplicateCandidates = new Set<string>();
   const observedRoots = new Map<string, number>();
   for (const unit of discovered) {
-    const meta = unit.meta as { guardian?: boolean; parentThreadId?: string | null };
-    if (unit.sessionId && !meta.guardian && !meta.parentThreadId && isCodexCompressedPath(unit.key)) {
+    const meta = unit.meta as { guardian?: boolean; parentThreadId?: string | null; storeOnlyCandidate?: boolean };
+    if (unit.sessionId && !meta.guardian && !meta.storeOnlyCandidate && !meta.parentThreadId && isCodexCompressedPath(unit.key)) {
       observedRoots.set(unit.sessionId, (observedRoots.get(unit.sessionId) ?? 0) + 1);
       if (indexed.has(unit.sessionId)) duplicateCandidates.add(unit.sessionId);
     }
@@ -2015,8 +2525,156 @@ function discoverAtRoot(
   }
   for (const [id, count] of unchangedRoots) if (count > 1) duplicateCandidates.add(id);
   for (const [id, count] of observedRoots) if (count > 1) duplicateCandidates.add(id);
+
+  const buildNonTransitionUnits = (excludedSessionIds: ReadonlySet<string>): IndexUnit[] => {
+    const out: IndexUnit[] = [];
+    const guardianRetractionsByRootPath = new Map<string, CodexGuardianRetractionSpec[]>();
+    const standaloneGuardianUnits: IndexUnit[] = [];
+
+    const resolveOwnerSessionIdForRootPath = (normRootPath: string): string | undefined => (
+      indexedByPath.get(normRootPath)
+      ?? resolvedUnchangedUnits.get(normRootPath)?.sessionId
+      ?? discoveredByNormPath.get(normRootPath)?.sessionId
+    );
+
+    for (const unit of discovered) {
+      const m = unit.meta as {
+        guardian?: boolean;
+        threadRawId?: string | null;
+        guardianThreadRawId?: string | null;
+        legacyGuardian?: { sessionId: string; mtime: number };
+      };
+      if (!m.guardian && !m.threadRawId) {
+        standaloneGuardianUnits.push(unit);
+        continue;
+      }
+      if (!m.guardian) continue;
+      const normKey = normalize(unit.key);
+      const ownerRootPath = m.legacyGuardian === undefined ? treeOwnerRootByMemberPath.get(normKey) : undefined;
+      if (ownerRootPath !== undefined) {
+        const ownerSessionId = resolveOwnerSessionIdForRootPath(ownerRootPath);
+        if (ownerSessionId && !quarantinedSessionIds.has(ownerSessionId)) {
+          const list = guardianRetractionsByRootPath.get(ownerRootPath) ?? [];
+          list.push({ path: unit.key, threadRawId: m.guardianThreadRawId ?? null });
+          guardianRetractionsByRootPath.set(ownerRootPath, list);
+          continue;
+        }
+      }
+      standaloneGuardianUnits.push(unit);
+    }
+
+    const discoveredMembersBySession = new Map<string, IndexUnit[]>();
+    for (const unit of discovered) {
+      const m = unit.meta as { guardian?: boolean };
+      if (m.guardian || !unit.sessionId || excludedSessionIds.has(unit.sessionId) || quarantinedSessionIds.has(unit.sessionId)) continue;
+      const list = discoveredMembersBySession.get(unit.sessionId) ?? [];
+      list.push(unit);
+      discoveredMembersBySession.set(unit.sessionId, list);
+    }
+
+    const allMembersBySession = new Map<string, Map<string, IndexUnit>>();
+    const sessionsWithUnembeddedDescendants = new Set<string>();
+    const addMember = (u: IndexUnit, checkEmbedded: boolean) => {
+      if (!u.sessionId || excludedSessionIds.has(u.sessionId) || quarantinedSessionIds.has(u.sessionId)) return;
+      const m = u.meta as { guardian?: boolean; suppressedOrphan?: boolean; parentThreadId?: string | null };
+      if (m.guardian || m.suppressedOrphan) return;
+      if (checkEmbedded && m.parentThreadId && !embeddedLastCursor.has(normalize(u.key))) {
+        sessionsWithUnembeddedDescendants.add(u.sessionId);
+      }
+      let byPath = allMembersBySession.get(u.sessionId);
+      if (byPath === undefined) {
+        byPath = new Map();
+        allMembersBySession.set(u.sessionId, byPath);
+      }
+      byPath.set(normalize(u.key), u);
+    };
+    for (const u of resolvedUnchangedUnits.values()) addMember(u, true);
+    for (const u of discovered) {
+      if (!(u.meta as { storeOnlyCandidate?: boolean }).storeOnlyCandidate) addMember(u, false);
+    }
+
+    const activatedSessionIds = new Set<string>([
+      ...discoveredMembersBySession.keys(),
+      ...sessionsWithUnembeddedDescendants,
+    ]);
+    for (const rootPath of activatedRootPaths) {
+      const sid = resolveOwnerSessionIdForRootPath(rootPath);
+      if (sid && !excludedSessionIds.has(sid) && !quarantinedSessionIds.has(sid)) activatedSessionIds.add(sid);
+    }
+    for (const rootPath of guardianRetractionsByRootPath.keys()) {
+      const sid = resolveOwnerSessionIdForRootPath(rootPath);
+      if (sid && !excludedSessionIds.has(sid) && !quarantinedSessionIds.has(sid)) activatedSessionIds.add(sid);
+    }
+
+    for (const sessionId of activatedSessionIds) {
+      const discList = discoveredMembersBySession.get(sessionId) ?? [];
+      const byPath = allMembersBySession.get(sessionId);
+      // Pure storeOnly shortcut when root has rootTreeV1 and zero descendants or guardians changed.
+      if (
+        discList.length === 1
+        && (discList[0]!.meta as { storeOnlyCandidate?: boolean }).storeOnlyCandidate === true
+        && !sessionsWithUnembeddedDescendants.has(sessionId)
+        && !guardianRetractionsByRootPath.has(normalize(discList[0]!.key))
+        && !activatedRootPaths.has(normalize(discList[0]!.key))
+      ) {
+        out.push({
+          key: discList[0]!.key,
+          sessionId,
+          meta: { rootScope, storeSuffix, storeOnly: true },
+        });
+        continue;
+      }
+
+      const memberList = [...(byPath?.values() ?? [])];
+      const roots = memberList
+        .filter((u) => !(u.meta as { parentThreadId?: string | null }).parentThreadId)
+        .sort((a, b) => a.key.localeCompare(b.key));
+      const oldPath = indexed.get(sessionId)?.jsonlPath;
+      const primaryRoot = roots.find((u) => u.key === oldPath)
+        ?? roots.find((u) => oldPath !== undefined && u.key === `${oldPath}.zst`)
+        ?? roots[0];
+      if (!primaryRoot) continue;
+      const gRetractions = guardianRetractionsByRootPath.get(normalize(primaryRoot.key));
+
+      const nonStoreDisc = discList.filter((u) => !(u.meta as { storeOnlyCandidate?: boolean }).storeOnlyCandidate);
+      const rootDiscMeta = (nonStoreDisc.length === 1 && nonStoreDisc[0]!.key === primaryRoot.key
+        ? nonStoreDisc[0]!.meta
+        : undefined) as {
+          metadataOnly?: boolean;
+          metadataEligible?: boolean;
+          sessionIndexChanged?: boolean;
+          fileChanged?: boolean;
+          scopeMigration?: boolean;
+          needsTreeUpgrade?: boolean;
+        } | undefined;
+      const metadataOnlyTree = Boolean(
+        rootDiscMeta
+        && (rootDiscMeta.metadataOnly === true || rootDiscMeta.metadataEligible === true)
+        && !rootDiscMeta.fileChanged
+        && !rootDiscMeta.scopeMigration
+        && !rootDiscMeta.needsTreeUpgrade
+        && !sessionsWithUnembeddedDescendants.has(sessionId)
+        && (!gRetractions || gRetractions.length === 0)
+        && !activatedRootPaths.has(normalize(primaryRoot.key)),
+      );
+
+      out.push(
+        assembleCodexTreeUnit(primaryRoot, memberList, {
+          guardianRetractions: gRetractions,
+          metadataOnly: metadataOnlyTree,
+          verifiedContinuityByKey,
+        }),
+      );
+    }
+
+    out.push(...standaloneGuardianUnits);
+    return out;
+  };
+
   const targetSessionIds = new Set([...transitions.keys(), ...duplicateCandidates]);
-  if (targetSessionIds.size === 0) return [...discovered, ...safeMetadata];
+  if (targetSessionIds.size === 0) {
+    return [...buildNonTransitionUnits(safeMetadataIds), ...safeMetadata];
+  }
   const provenanceIds = new Set<string>(targetSessionIds);
   for (const { unitKeys, retractSessionIds } of transitions.values()) {
     for (const id of retractSessionIds) provenanceIds.add(id);
@@ -2054,7 +2712,7 @@ function discoverAtRoot(
     const paths = roots.map(unit => unit.key).sort();
     try {
       const proofs = roots.map(unit => {
-        const cursor = ctx.lastCursor(unit.key);
+        const cursor = effectiveLastCursor(unit.key);
         if (cursor === null || codexCursorSignatureDiffers(cursor, unit.key, rootScope)) return null;
         const meta = decodeCodexZstMeta(cursor);
         return meta?.kind === 'root' ? meta.duplicateProof ?? null : null;
@@ -2078,7 +2736,7 @@ function discoverAtRoot(
     for (const unit of roots) transition.unitKeys.add(unit.key);
     transitions.set(sessionId, transition);
   }
-  const remaining = discovered.filter(unit => !transitions.has(unit.sessionId));
+  const remaining = buildNonTransitionUnits(new Set([...transitions.keys(), ...safeMetadataIds]));
   for (const [sessionId, { unitKeys, retractSessionIds }] of transitions) {
     const family = families.get(sessionId) ?? [];
     const roots = family.filter(unit => !(unit.meta as { parentThreadId?: string | null }).parentThreadId)
@@ -2136,11 +2794,20 @@ function discoverAtRoot(
       if (oldSession === undefined) continue;
       const oldRoot = deriveCodexRootFromSessionPath(oldSession.jsonlPath);
       if (oldRoot === null || oldRoot === rootDir) continue;
+      const oldSessionRootCursor = ctx.previousCursor?.(oldSession.jsonlPath) ?? ctx.lastCursor(oldSession.jsonlPath);
+      const oldSessionTree = extractCodexTreeState(oldSessionRootCursor);
       for (const memberId of oldSession.memberSessionIds ?? []) {
         const wireId = memberId.slice(memberId.lastIndexOf(':') + 1);
         const memberPath = memberPaths.get(wireId);
         const oldPath = memberPath === undefined ? null : join(oldRoot, relative(rootDir, memberPath));
-        const cursor = oldPath === null ? null : ctx.previousCursor?.(oldPath) ?? ctx.lastCursor(oldPath);
+        const embeddedOld = oldPath !== null && oldSessionTree !== null
+          ? (oldSessionTree.treeMembers[normalize(oldPath)] ?? oldSessionTree.treeMembers[oldPath] ?? null)
+          : null;
+        const cursor = oldPath === null
+          ? null
+          : embeddedOld !== null
+            ? withInheritedStoreSuffix(embeddedOld, oldSessionRootCursor)
+            : (ctx.previousCursor?.(oldPath) ?? ctx.lastCursor(oldPath));
         const memberStoreParsed = parseCodexStore(cursor);
         const memberStore = memberStoreParsed.status === 'valid' ? memberStoreParsed.store : null;
         const memberContinuity = memberPath === undefined || cursor === null || memberStoreParsed.status === 'invalid'
@@ -2186,30 +2853,52 @@ function discoverAtRoot(
         continue;
       }
     }
-    family.sort((a, b) => Number(b.key === root.key) - Number(a.key === root.key));
-    for (const [index, unit] of family.entries()) {
-      const isRootUnit = unit.key === root.key;
-      const isFinalUnit = index === family.length - 1;
-      const unitContinuity = verifiedContinuityByKey.get(unit.key);
+    const groupName = retractSessionIds.size > 0 ? `scope-migration:${sessionId}` : `archive-transition:${sessionId}`;
+    const secondaryDuplicateRoots = roots.filter((candidate) => candidate.key !== root.key);
+    const nonDuplicateMembers = family.filter(
+      (u) => u.key === root.key || !secondaryDuplicateRoots.some((dup) => dup.key === u.key),
+    );
+    const primaryTreeUnit = assembleCodexTreeUnit(root, nonDuplicateMembers, {
+      forceSnapshot: true,
+      replaceSnapshot: true,
+      duplicateEvidence,
+      atomicGroup: groupName,
+      ...(retractSessionIds.size > 0 ? {
+        retractSessionIds: [...retractSessionIds],
+        ...(secondaryDuplicateRoots.length === 0 ? {
+          redirectRetractedSessionMemories: {
+            newMessagePrefix: codexMessagePrefix(sessionId),
+            oldMessagePrefixes: new Map([...retractSessionIds].map(oldId => [oldId, codexMessagePrefix(oldId)])),
+          },
+        } : {}),
+      } : {}),
+      aliasEvidence,
+      verifiedContinuityByKey,
+    });
+    remaining.push(primaryTreeUnit);
+    for (const [dupIndex, dupUnit] of secondaryDuplicateRoots.entries()) {
+      const isFinalDup = dupIndex === secondaryDuplicateRoots.length - 1;
+      const dupContinuity = verifiedContinuityByKey.get(dupUnit.key);
       remaining.push({
-        ...unit,
-        atomicGroup: retractSessionIds.size > 0 ? `scope-migration:${sessionId}` : `archive-transition:${sessionId}`,
-        ...((isRootUnit || isFinalUnit) && retractSessionIds.size > 0 ? { retractSessionIds: [...retractSessionIds] } : {}),
-        ...(isFinalUnit && retractSessionIds.size > 0 ? {
+        ...dupUnit,
+        atomicGroup: groupName,
+        ...(isFinalDup && retractSessionIds.size > 0 ? {
+          retractSessionIds: [...retractSessionIds],
           redirectRetractedSessionMemories: {
             newMessagePrefix: codexMessagePrefix(sessionId),
             oldMessagePrefixes: new Map([...retractSessionIds].map(oldId => [oldId, codexMessagePrefix(oldId)])),
           },
         } : {}),
         meta: {
-          ...(unit.meta as object),
+          ...(dupUnit.meta as object),
           forceSnapshot: true,
-          replaceSnapshot: isRootUnit,
-          ...(duplicateEvidence === undefined ? {} : { duplicateEvidence, duplicateRoot: roots.some(candidate => candidate.key === unit.key) && !isRootUnit }),
-          ...(unitContinuity === undefined ? {} : { verifiedDeviceShift: true, verifiedContinuity: unitContinuity }),
+          replaceSnapshot: false,
+          duplicateEvidence,
+          duplicateRoot: true,
+          ...(dupContinuity === undefined ? {} : { verifiedDeviceShift: true, verifiedContinuity: dupContinuity }),
           historicalAliases: [
-            ...historicalAliasesByPath.get(canonical(unit.key)) ?? [],
-            ...aliasEvidence.get(canonical(unit.key)) ?? [],
+            ...historicalAliasesByPath.get(canonical(dupUnit.key)) ?? [],
+            ...aliasEvidence.get(canonical(dupUnit.key)) ?? [],
           ],
         },
       });
@@ -2305,6 +2994,10 @@ interface CodexCursorState {
   messageCount: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  rootTreeV1?: true;
+  treeMembers?: Record<string, string>;
+  treeSpawnDir?: Record<string, string | null>;
+  pendingSpawnPaths?: Record<string, CodexPendingSpawnPath>;
 }
 
 interface DecodedCodexCursor extends CodexCursorState {
@@ -2450,6 +3143,222 @@ function isOpenSpawnCall(value: unknown): value is CodexOpenSpawnCall {
     && nullableString(value.description);
 }
 
+function isPendingSpawnPath(value: unknown): value is CodexPendingSpawnPath {
+  return isRecord(value)
+    && typeof value.toolId === 'string'
+    && value.toolId.length > 0
+    && nullableString(value.agentType)
+    && nullableString(value.description);
+}
+
+function isValidTreeMembers(value: unknown): value is Record<string, string> {
+  return isRecord(value)
+    && Object.keys(value).length <= CODEX_MAX_TREE_MEMBERS
+    && Object.values(value).every(item => typeof item === 'string' && item.length > 0);
+}
+
+function isValidTreeSpawnDir(value: unknown): value is Record<string, string | null> {
+  return isRecord(value)
+    && Object.keys(value).length <= CODEX_MAX_TREE_MEMBERS
+    && Object.values(value).every(nullableString);
+}
+
+function isValidPendingSpawnPaths(value: unknown): value is Record<string, CodexPendingSpawnPath> {
+  return isRecord(value)
+    && Object.keys(value).length <= CODEX_MAX_OPEN_CALLS
+    && Object.values(value).every(isPendingSpawnPath);
+}
+
+function stripCodexStoreSuffix(cursor: string): string {
+  return cursor.split(CODEX_STORE_CURSOR_TAG)[0]!;
+}
+
+function withInheritedStoreSuffix(memberCursor: string, outerCursor: Cursor): string {
+  if (memberCursor.includes(CODEX_STORE_CURSOR_TAG)) return memberCursor;
+  if (outerCursor !== null && outerCursor.includes(CODEX_STORE_CURSOR_TAG)) {
+    return `${memberCursor}${outerCursor.slice(outerCursor.indexOf(CODEX_STORE_CURSOR_TAG))}`;
+  }
+  return memberCursor;
+}
+
+function extractCodexTreeState(cursor: Cursor): CodexTreeCursorState | null {
+  if (cursor === null) return null;
+  const decoded = decodeCodexCursor(cursor);
+  if (decoded !== null) {
+    if (decoded.rootTreeV1 !== true) return null;
+    return {
+      rootTreeV1: true,
+      treeMembers: decoded.treeMembers ?? {},
+      treeSpawnDir: decoded.treeSpawnDir ?? {},
+      pendingSpawnPaths: decoded.pendingSpawnPaths ?? {},
+    };
+  }
+  const zstMeta = decodeCodexZstMeta(cursor);
+  if (zstMeta?.kind === 'root' && zstMeta.rootTreeV1 === true) {
+    return {
+      rootTreeV1: true,
+      treeMembers: zstMeta.treeMembers ?? {},
+      treeSpawnDir: zstMeta.treeSpawnDir ?? {},
+      pendingSpawnPaths: zstMeta.pendingSpawnPaths ?? {},
+    };
+  }
+  return null;
+}
+
+function attachCodexTreeStateToRootCursor(
+  rootCursor: string,
+  treeState: CodexTreeCursorState,
+): string {
+  const storeIdx = rootCursor.indexOf(CODEX_STORE_CURSOR_TAG);
+  const storeTail = storeIdx >= 0 ? rootCursor.slice(storeIdx) : '';
+  const withoutStore = storeIdx >= 0 ? rootCursor.slice(0, storeIdx) : rootCursor;
+  const treePayload = {
+    rootTreeV1: true as const,
+    ...(Object.keys(treeState.treeMembers).length > 0 ? { treeMembers: treeState.treeMembers } : {}),
+    ...(Object.keys(treeState.treeSpawnDir).length > 0 ? { treeSpawnDir: treeState.treeSpawnDir } : {}),
+    ...(Object.keys(treeState.pendingSpawnPaths).length > 0 ? { pendingSpawnPaths: treeState.pendingSpawnPaths } : {}),
+  };
+
+  const decoded = decodeCodexCursor(withoutStore);
+  if (decoded !== null) {
+    const parts = withoutStore.split(':');
+    const {
+      mtimeMs: _m,
+      lineCount: _l,
+      size: _s,
+      ctimeMs: _c,
+      inode: _i,
+      rootTreeV1: _rt,
+      treeMembers: _tm,
+      treeSpawnDir: _ts,
+      pendingSpawnPaths: _ps,
+      ...restState
+    } = decoded;
+    const nextState = { ...restState, ...treePayload };
+    const encoded = Buffer.from(JSON.stringify(nextState)).toString('base64url');
+    return `${parts.slice(0, 5).join(':')}:${encoded}${storeTail}`;
+  }
+
+  const zstMeta = decodeCodexZstMeta(withoutStore);
+  if (zstMeta?.kind === 'root') {
+    const base = withoutStore.split(CODEX_ZST_META_CURSOR_TAG)[0]!;
+    const {
+      rootTreeV1: _rt,
+      treeMembers: _tm,
+      treeSpawnDir: _ts,
+      pendingSpawnPaths: _ps,
+      ...restMeta
+    } = zstMeta;
+    const nextMeta: CodexZstCursorMeta = { ...restMeta, ...treePayload };
+    return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify(nextMeta)).toString('base64url')}${storeTail}`;
+  }
+
+  return rootCursor;
+}
+
+interface CachedCodexMemberInfo {
+  readonly rawId: string | null;
+  readonly parentRawId: string | null;
+  readonly agentPath: string | null;
+  readonly depth: number | null;
+  readonly guardian: boolean;
+  readonly empty: boolean;
+}
+
+function extractCachedCodexMemberInfo(filePath: string, cursor: Cursor): CachedCodexMemberInfo | null {
+  if (cursor === null) return null;
+  const checkpoint = decodeCodexCursor(cursor);
+  if (checkpoint !== null) {
+    return {
+      rawId: checkpoint.threadRawId,
+      parentRawId: codexParentThreadId(checkpoint.meta),
+      agentPath: codexAgentPath(checkpoint.meta),
+      depth: codexSpawnDepth(checkpoint.meta),
+      guardian: false,
+      empty: false,
+    };
+  }
+  const rawParts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
+  if (rawParts[5] === CODEX_BASIC_CURSOR_TAG) {
+    return { rawId: null, parentRawId: null, agentPath: null, depth: null, guardian: false, empty: true };
+  }
+  if (isCodexCompressedPath(filePath)) {
+    const zstMeta = decodeCodexZstMeta(cursor);
+    if (zstMeta === null) return null;
+    if (zstMeta.kind === 'empty') {
+      return { rawId: null, parentRawId: null, agentPath: null, depth: null, guardian: false, empty: true };
+    }
+    if (zstMeta.kind === 'guardian') {
+      return { rawId: null, parentRawId: null, agentPath: null, depth: null, guardian: true, empty: false };
+    }
+    if (zstMeta.kind === 'root') {
+      return { rawId: zstMeta.threadRawId, parentRawId: null, agentPath: null, depth: 0, guardian: false, empty: false };
+    }
+    return {
+      rawId: zstMeta.threadRawId,
+      parentRawId: zstMeta.parentThreadId,
+      agentPath: zstMeta.agentPath ?? null,
+      depth: zstMeta.depth ?? null,
+      guardian: false,
+      empty: false,
+    };
+  }
+  return null;
+}
+
+function resolveCodexAncestry(
+  rawId: string,
+  parentByRawId: ReadonlyMap<string, string | null>,
+): { rootRawId: string; calculatedDepth: number; cyclic: boolean } {
+  const visited = new Set<string>([rawId]);
+  let current = rawId;
+  let hops = 0;
+  while (true) {
+    const parent = parentByRawId.get(current) ?? null;
+    if (parent === null) {
+      return { rootRawId: current, calculatedDepth: hops, cyclic: false };
+    }
+    if (visited.has(parent)) {
+      return { rootRawId: current, calculatedDepth: hops, cyclic: true };
+    }
+    visited.add(parent);
+    current = parent;
+    hops++;
+  }
+}
+
+function buildCodexTreeSpawnDirectory(
+  members: readonly { threadRawId: string; parentThreadId: string | null; agentPath: string | null }[],
+  offlineEntries?: Readonly<Record<string, string | null>>,
+  offlineAllowedChildRawIds?: ReadonlySet<string>,
+): Record<string, string | null> {
+  const dir: Record<string, string | null> = {};
+  for (const member of members) {
+    if (!member.parentThreadId || !member.agentPath) continue;
+    const key = `${member.parentThreadId}\0${member.agentPath}`;
+    if (!Object.hasOwn(dir, key)) {
+      dir[key] = member.threadRawId;
+    } else if (dir[key] !== member.threadRawId) {
+      dir[key] = null;
+    }
+  }
+  if (offlineEntries && offlineAllowedChildRawIds && offlineAllowedChildRawIds.size > 0) {
+    for (const [key, target] of Object.entries(offlineEntries)) {
+      if (target === null) {
+        dir[key] = null;
+        continue;
+      }
+      if (!offlineAllowedChildRawIds.has(target)) continue;
+      if (!Object.hasOwn(dir, key)) {
+        dir[key] = target;
+      } else if (dir[key] !== target) {
+        dir[key] = null;
+      }
+    }
+  }
+  return dir;
+}
+
 function isPendingSilentReasoning(value: unknown): value is CodexPendingSilentReasoning {
   return isRecord(value)
     && Number.isSafeInteger(value.line)
@@ -2526,7 +3435,11 @@ function decodeCodexCursor(cursor: Cursor): DecodedCodexCursor | null {
       || !nullableString(value.threadTitle)
       || !Number.isSafeInteger(value.messageCount)
       || !Number.isFinite(value.totalInputTokens)
-      || !Number.isFinite(value.totalOutputTokens)) {
+      || !Number.isFinite(value.totalOutputTokens)
+      || (value.rootTreeV1 !== undefined && value.rootTreeV1 !== true)
+      || (value.treeMembers !== undefined && !isValidTreeMembers(value.treeMembers))
+      || (value.treeSpawnDir !== undefined && !isValidTreeSpawnDir(value.treeSpawnDir))
+      || (value.pendingSpawnPaths !== undefined && !isValidPendingSpawnPaths(value.pendingSpawnPaths))) {
       return null;
     }
     // Keep #148 v4 cursors readable. They simply lack the strengthened offset
@@ -2666,6 +3579,34 @@ function resolveCodexSpawnOutputTarget(
   return null;
 }
 
+function extractPendingCodexSpawnPath(
+  rawOutput: string | null,
+  spawnCall: CodexOpenSpawnCall,
+): { rawTaskPath: string; agentType: string | null; description: string | null } | null {
+  if (typeof rawOutput !== 'string' || rawOutput.length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawOutput);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  if (typeof parsed.agent_id === 'string' && parsed.agent_id.trim().length > 0) return null;
+  const rawTaskPath = typeof parsed.task_name === 'string' && parsed.task_name.trim().length > 0
+    ? parsed.task_name.trim()
+    : typeof parsed.agent_path === 'string' && parsed.agent_path.trim().length > 0
+      ? parsed.agent_path.trim()
+      : null;
+  if (rawTaskPath === null) return null;
+  const nickname = boundedString(parsed.nickname, 256);
+  const slug = rawTaskPath.split('/').filter(Boolean).pop() ?? null;
+  return {
+    rawTaskPath,
+    agentType: spawnCall.agentType,
+    description: nickname ?? spawnCall.description ?? slug,
+  };
+}
+
 function visibleMessageDigest(role: unknown, text: unknown): string {
   return sha256(codexVisibleMessageKey(role, text));
 }
@@ -2757,7 +3698,870 @@ function fingerprintCodexFile(
   return fingerprint.finish();
 }
 
+function mergeCodexSubagentRecord(
+  existing: SubagentRecord | undefined,
+  incoming: SubagentRecord,
+): SubagentRecord {
+  if (existing === undefined) return { ...incoming };
+  const parent_tool_use_id = incoming.parent_tool_use_id ?? existing.parent_tool_use_id;
+  const parent_agent_id = incoming.parent_agent_id ?? existing.parent_agent_id;
+  const agent_type = incoming.agent_type ?? existing.agent_type;
+  const description = incoming.description ?? existing.description;
+  const duration_ms = incoming.duration_ms ?? existing.duration_ms;
+  const total_tokens = incoming.total_tokens ?? existing.total_tokens;
+  return {
+    kind: 'subagent',
+    agent_id: incoming.agent_id,
+    session_id: incoming.session_id,
+    ...(parent_tool_use_id !== undefined ? { parent_tool_use_id } : {}),
+    ...(parent_agent_id !== undefined ? { parent_agent_id } : {}),
+    ...(agent_type !== undefined ? { agent_type } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(duration_ms !== undefined ? { duration_ms } : {}),
+    ...(total_tokens !== undefined ? { total_tokens } : {}),
+  };
+}
+
 export function* parse(
+  unit: IndexUnit,
+  _cursor: Cursor,
+  metrics?: CodexParseMetrics,
+  testHooks?: CodexParseTestHooks,
+): Generator<TranscriptRecord, Cursor> {
+  const kind = (unit.meta as { kind?: unknown } | undefined)?.kind;
+  if (kind === 'codex-root-tree') {
+    return yield* parseCodexTree(unit, _cursor, metrics, testHooks);
+  }
+  return yield* parseSingleCodexFile(unit, _cursor, metrics, testHooks);
+}
+
+function* parseCodexTree(
+  unit: IndexUnit,
+  _cursor: Cursor,
+  metrics?: CodexParseMetrics,
+  testHooks?: CodexParseTestHooks,
+): Generator<TranscriptRecord, Cursor> {
+  if (parseCodexStore(_cursor).status === 'invalid') {
+    throw new RetryableSourceReadError(unit.key, 'Codex store checkpoint is invalid');
+  }
+  const sourceMeta = unit.meta as {
+    kind: 'codex-root-tree';
+    rootScope?: string | null;
+    members: readonly CodexTreeMemberSpec[];
+    spawnDirectory?: Readonly<Record<string, string | null>>;
+    guardianRetractions?: readonly CodexGuardianRetractionSpec[];
+    protectedThreadIds?: ReadonlySet<string>;
+    sessionIndexChanged?: boolean;
+    indexedTitle?: string;
+    indexedUpdatedAt?: string | null;
+    metadataOnly?: boolean;
+    identityOnly?: boolean;
+    identityStat?: CodexStats;
+    forceSnapshot?: boolean;
+    replaceSnapshot?: boolean;
+    duplicateEvidence?: { paths: string[]; digest: string; stats: CodexStats[] };
+    duplicateRoot?: boolean;
+    readMode?: unknown;
+    verifiedDeviceShift?: boolean;
+    verifiedContinuity?: CodexVerifiedContinuityToken;
+    historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
+    [key: string]: unknown;
+  };
+
+  const rootScope = typeof sourceMeta.rootScope === 'string' && sourceMeta.rootScope.length > 0
+    ? sourceMeta.rootScope
+    : null;
+  const readMode = sourceMeta.readMode === 'strict' ? 'strict' : 'normal';
+  const members = sourceMeta.members;
+  const liveSpawnDir: Record<string, string | null> = { ...(sourceMeta.spawnDirectory ?? {}) };
+
+  if (sourceMeta.metadataOnly && !sourceMeta.forceSnapshot) {
+    const priorTree = extractCodexTreeState(_cursor);
+    const singleGen = parseSingleCodexFile(
+      { ...unit, meta: { ...sourceMeta, kind: undefined } },
+      _cursor,
+      metrics,
+      testHooks,
+    );
+    let step = singleGen.next();
+    while (!step.done) {
+      yield step.value;
+      step = singleGen.next();
+    }
+    const nextCur = step.value;
+    if (nextCur === null || priorTree === null) return nextCur;
+    return attachCodexTreeStateToRootCursor(nextCur, priorTree);
+  }
+
+  if (sourceMeta.forceSnapshot) {
+    const evidence = sourceMeta.duplicateEvidence;
+    const verifyDuplicates = () => {
+      if (evidence === undefined) return;
+      for (const [index, path] of evidence.paths.entries()) {
+        if (!sameStat(evidence.stats[index]!, codexStatSync(path))) {
+          throw new RetryableSourceReadError(path, 'Codex duplicate root changed during family publication');
+        }
+      }
+    };
+    verifyDuplicates();
+    for (const member of members) {
+      if (member.historicalAliases?.some(({ sessionId: aliasSessionId, cursor, path, verifiedDeviceShift }) => {
+        const aliasRoot = deriveCodexRootFromSessionPath(path);
+        if (aliasRoot === null || tryRealpath(path) !== path) return true;
+        const continuity = verifyCodexMemberContinuity(path, cursor, aliasSessionId ?? null, rootScope, {
+          rootDir: aliasRoot,
+          allowDeviceShift: verifiedDeviceShift === true,
+        });
+        return continuity.status === 'mismatch';
+      })) {
+        throw new RetryableSourceReadError(member.path, 'Codex alias no longer matches its historical source');
+      }
+    }
+    const freshUnit: IndexUnit = {
+      ...unit,
+      meta: { ...sourceMeta, forceSnapshot: false, replaceSnapshot: false },
+    };
+    const innerMetrics = metrics ? createCodexParseMetrics() : undefined;
+    const fresh = parseCodexTree(freshUnit, null, innerMetrics, testHooks);
+    const records: TranscriptRecord[] = [];
+    let step: IteratorResult<TranscriptRecord, Cursor>;
+    try {
+      step = fresh.next();
+      while (!step.done) {
+        records.push(step.value);
+        step = fresh.next();
+      }
+    } finally {
+      if (metrics && innerMetrics) {
+        metrics.sourceBytesRead += innerMetrics.sourceBytesRead;
+        metrics.suffixBytesRead += innerMetrics.suffixBytesRead;
+        metrics.jsonLinesParsed += innerMetrics.jsonLinesParsed;
+        metrics.plan = innerMetrics.plan;
+      }
+    }
+    const identified = records.some((record) => record.kind === 'session' && record.id === unit.sessionId)
+      && members.slice(1).every((member) => {
+        const childId = codexDbId(member.threadRawId, rootScope);
+        return childId !== null && records.some(
+          (record) => record.kind === 'subagent' && record.agent_id === childId && record.session_id === unit.sessionId,
+        );
+      });
+    for (const member of members) {
+      if (member.verifiedContinuity?.archiveStat) {
+        assertCodexContinuityToken(member.path, member.verifiedContinuity, { revalidateFull: true });
+      }
+    }
+    if (step.value === null || !identified) {
+      throw new RetryableSourceReadError(unit.key, 'Archive contributor did not produce a complete stable snapshot');
+    }
+    verifyDuplicates();
+    if (sourceMeta.replaceSnapshot) {
+      if (metrics) metrics.emittedRecords++;
+      yield { kind: 'delete-session', sessionId: unit.sessionId };
+    }
+    if (!sourceMeta.duplicateRoot) {
+      for (const record of records) {
+        if (metrics) metrics.emittedRecords++;
+        yield record;
+      }
+    }
+    verifyDuplicates();
+    if (evidence !== undefined && (sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot)) {
+      const meta = decodeCodexZstMeta(step.value);
+      if (meta?.kind !== 'root') throw new RetryableSourceReadError(unit.key, 'Duplicate root lacks a valid archive cursor');
+      const storeIdx = step.value.indexOf(CODEX_STORE_CURSOR_TAG);
+      const storeTail = storeIdx >= 0 ? step.value.slice(storeIdx) : '';
+      const withoutStore = storeIdx >= 0 ? step.value.slice(0, storeIdx) : step.value;
+      const base = withoutStore.split(CODEX_ZST_META_CURSOR_TAG)[0]!;
+      return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify({
+        ...meta,
+        duplicateProof: {
+          paths: evidence.paths,
+          digest: evidence.digest,
+          signatures: evidence.stats.map(codexDuplicateStatSignature),
+        },
+      })).toString('base64url')}${storeTail}`;
+    }
+    return step.value;
+  }
+
+  const priorTree = extractCodexTreeState(_cursor);
+  const hasGuardianRetractions = (sourceMeta.guardianRetractions?.length ?? 0) > 0;
+
+  // Non-destructive legacy compressed archive identity upgrade (+ optional session_index metadata delta).
+  if (
+    !sourceMeta.forceSnapshot
+    && !sourceMeta.replaceSnapshot
+    && !hasGuardianRetractions
+    && members.length > 0
+    && members[0]!.identityOnly === true
+  ) {
+    const idTreeMembers: Record<string, string> = { ...(priorTree?.treeMembers ?? {}) };
+    let upgradedRootCursor: string | null = null;
+    for (let idx = 0; idx < members.length; idx++) {
+      const member = members[idx]!;
+      const isRoot = idx === 0;
+      const normMemberPath = normalize(member.path);
+      const existingMemberCur = isRoot ? null : (idTreeMembers[normMemberPath] ?? null);
+      if (
+        !isRoot
+        && !member.identityOnly
+        && existingMemberCur !== null
+        && !codexCursorSignatureDiffers(withInheritedStoreSuffix(existingMemberCur, _cursor), member.path, rootScope)
+      ) {
+        continue;
+      }
+      const memberStat = member.identityStat ?? codexStatSync(member.path);
+      const memberUnit: IndexUnit = {
+        key: member.path,
+        sessionId: unit.sessionId,
+        meta: {
+          source: 'codex',
+          guardian: false,
+          threadRawId: member.threadRawId,
+          parentThreadId: member.parentThreadId,
+          parentAgentId: member.parentAgentId,
+          rootScope,
+          readMode,
+          spawnDirectory: liveSpawnDir,
+          protectedThreadIds: sourceMeta.protectedThreadIds,
+          identityOnly: true,
+          identityStat: memberStat,
+          ...(isRoot ? {
+            indexedTitle: sourceMeta.indexedTitle,
+            indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
+            sessionIndexChanged: sourceMeta.sessionIndexChanged,
+          } : {}),
+        },
+      };
+      const gen = parseSingleCodexFile(memberUnit, isRoot ? _cursor : null, metrics, isRoot ? testHooks : undefined);
+      let step = gen.next();
+      while (!step.done) {
+        yield step.value;
+        step = gen.next();
+      }
+      if (step.value === null) return _cursor;
+      if (isRoot) {
+        upgradedRootCursor = step.value;
+      } else {
+        idTreeMembers[normMemberPath] = stripCodexStoreSuffix(step.value);
+      }
+    }
+    if (upgradedRootCursor === null) return _cursor;
+    return attachCodexTreeStateToRootCursor(upgradedRootCursor, {
+      rootTreeV1: true,
+      treeMembers: idTreeMembers,
+      treeSpawnDir: liveSpawnDir,
+      pendingSpawnPaths: priorTree?.pendingSpawnPaths ?? {},
+    });
+  }
+  let spawnDirCompatible = true;
+  if (priorTree !== null) {
+    for (const [dirKey, priorTarget] of Object.entries(priorTree.treeSpawnDir)) {
+      if (typeof priorTarget === 'string' && Object.hasOwn(liveSpawnDir, dirKey) && liveSpawnDir[dirKey] !== priorTarget) {
+        spawnDirCompatible = false;
+        break;
+      }
+    }
+  }
+
+  const canTryIncremental = _cursor !== null
+    && priorTree !== null
+    && !hasGuardianRetractions
+    && !sourceMeta.replaceSnapshot
+    && spawnDirCompatible;
+
+  const synthesizeDeltaSessionFromRootCursor = (rootCursor: Cursor): SessionRecord | null => {
+    const decoded = decodeCodexCursor(rootCursor);
+    if (decoded !== null) {
+      return {
+        kind: 'session',
+        id: unit.sessionId,
+        title: decoded.threadTitle ?? sourceMeta.indexedTitle ?? null,
+        project: projectSlugFromPath(normalizeObservedCwd(decoded.meta.cwd)),
+        started_at: decoded.startedAt,
+        ended_at: decoded.endedAt,
+        git_branch: decoded.gitBranch,
+        version: decoded.version,
+        message_count: 0,
+        countMode: 'delta',
+        jsonl_path: unit.key,
+        source: 'codex',
+      };
+    }
+    const zstMeta = decodeCodexZstMeta(rootCursor);
+    if (zstMeta?.kind === 'root') {
+      return {
+        kind: 'session',
+        id: unit.sessionId,
+        title: zstMeta.threadTitle ?? sourceMeta.indexedTitle ?? null,
+        project: zstMeta.project,
+        started_at: zstMeta.startedAt,
+        ended_at: zstMeta.endedAt,
+        git_branch: zstMeta.gitBranch,
+        version: zstMeta.version,
+        message_count: 0,
+        countMode: 'delta',
+        jsonl_path: unit.key,
+        source: 'codex',
+      };
+    }
+    return null;
+  };
+
+  if (canTryIncremental && priorTree !== null) {
+    const priorRootDecoded = decodeCodexCursor(_cursor);
+    const priorRootMessageCount = priorRootDecoded?.messageCount ?? 0;
+
+    // Direct streaming fast path for single-file root sessions (0 live or cached descendants):
+    // yields records live to persist() without intermediate array buffering so mid-stream mutations
+    // trigger parseSingleCodexFile's post-emit stat check and roll back the transaction.
+    if (members.length === 1 && Object.keys(priorTree.treeMembers).length === 0) {
+      const rootMember = members[0]!;
+      const pendingPaths = new Map<string, CodexPendingSpawnPath>(Object.entries(priorTree.pendingSpawnPaths));
+      const memberMetrics = createCodexParseMetrics();
+      const singleRootUnit: IndexUnit = {
+        key: rootMember.path,
+        sessionId: unit.sessionId,
+        meta: {
+          source: 'codex',
+          guardian: false,
+          threadRawId: rootMember.threadRawId,
+          parentThreadId: null,
+          parentAgentId: null,
+          rootScope,
+          readMode,
+          spawnDirectory: liveSpawnDir,
+          protectedThreadIds: sourceMeta.protectedThreadIds,
+          indexedTitle: sourceMeta.indexedTitle,
+          indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
+          sessionIndexChanged: sourceMeta.sessionIndexChanged,
+          ...(rootMember.verifiedDeviceShift ? {
+            verifiedDeviceShift: true,
+            verifiedContinuity: rootMember.verifiedContinuity,
+          } : {}),
+          ...(rootMember.identityOnly ? {
+            identityOnly: true,
+            identityStat: rootMember.identityStat,
+          } : {}),
+          onPendingSpawnPath: (dirKey: string, entry: CodexPendingSpawnPath) => {
+            if (pendingPaths.size < CODEX_MAX_OPEN_CALLS) {
+              pendingPaths.set(dirKey, entry);
+            }
+          },
+        },
+      };
+      const gen = parseSingleCodexFile(singleRootUnit, _cursor, memberMetrics, testHooks);
+      let rootSessionRec: SessionRecord | null = null;
+      const subagentsById = new Map<string, SubagentRecord>();
+      let step: IteratorResult<TranscriptRecord, Cursor>;
+      try {
+        step = gen.next();
+        while (!step.done) {
+          const rec = step.value;
+          if (rec.kind === 'session') {
+            rootSessionRec = rec;
+          } else if (rec.kind === 'subagent') {
+            subagentsById.set(rec.agent_id, mergeCodexSubagentRecord(subagentsById.get(rec.agent_id), rec));
+          } else {
+            if (metrics) metrics.emittedRecords++;
+            yield rec;
+          }
+          step = gen.next();
+        }
+      } finally {
+        if (metrics) {
+          metrics.sourceBytesRead += memberMetrics.sourceBytesRead;
+          metrics.suffixBytesRead += memberMetrics.suffixBytesRead;
+          metrics.jsonLinesParsed += memberMetrics.jsonLinesParsed;
+          metrics.plan = memberMetrics.plan;
+        }
+      }
+      for (const subRec of subagentsById.values()) {
+        if (metrics) metrics.emittedRecords++;
+        yield subRec;
+      }
+      if (rootSessionRec !== null) {
+        const isAppendPlan = memberMetrics.plan === 'cooperative-append' || memberMetrics.plan === 'verified-append';
+        if (metrics) metrics.emittedRecords++;
+        if (isAppendPlan) {
+          const deltaCount = Math.max(0, rootSessionRec.message_count - priorRootMessageCount);
+          yield { ...rootSessionRec, message_count: deltaCount, countMode: 'delta' };
+        } else {
+          yield rootSessionRec;
+        }
+      }
+      const nextCur = step.value;
+      if (nextCur === null || nextCur === _cursor) return nextCur;
+      return attachCodexTreeStateToRootCursor(nextCur, {
+        rootTreeV1: true,
+        treeMembers: {},
+        treeSpawnDir: liveSpawnDir,
+        pendingSpawnPaths: Object.fromEntries(pendingPaths),
+      });
+    }
+
+    const incMetrics = createCodexParseMetrics();
+    const stagedRecords: TranscriptRecord[] = [];
+    const subagentsById = new Map<string, SubagentRecord>();
+    const parsedMemberStats = new Map<string, { stat: CodexStats; continuity?: CodexVerifiedContinuityToken }>();
+    let rootSessionRec: SessionRecord | null = null;
+    let nextRootCursor: Cursor = _cursor;
+    const nextTreeMembers: Record<string, string> = {};
+    const pendingPaths = new Map<string, CodexPendingSpawnPath>(Object.entries(priorTree.pendingSpawnPaths));
+    let fallbackToSnapshot = false;
+    let anyMemberCursorChanged = false;
+    let sawCoopPlan = false;
+    let sawVerifiedPlan = false;
+    let sawNewMemberSnapshot = false;
+
+    const liveMemberNormPaths = new Set<string>(members.map((m) => normalize(m.path)));
+
+    // Preserve offline ENOENT descendants' cached member cursors during non-force incremental appends.
+    for (const [mp, mCur] of Object.entries(priorTree.treeMembers)) {
+      const normMp = normalize(mp);
+      const altMp = isCodexCompressedPath(normMp) ? normMp.slice(0, -'.zst'.length) : `${normMp}.zst`;
+      if (!liveMemberNormPaths.has(normMp) && !liveMemberNormPaths.has(altMp)) {
+        if (inspectCodexPath(mp, { noFollow: true }).status === 'missing'
+          && inspectCodexPath(altMp, { noFollow: true }).status === 'missing') {
+          nextTreeMembers[normMp] = mCur;
+        } else {
+          // Present on disk under another status or replaced without matching tree membership: full snapshot!
+          fallbackToSnapshot = true;
+          break;
+        }
+      }
+    }
+
+    // Resolve any previously pending task_name spawn_agent links whose late child rollout has now appeared!
+    if (!fallbackToSnapshot) {
+      for (const [dirKey, pending] of [...pendingPaths.entries()]) {
+        const targetRawId = Object.hasOwn(liveSpawnDir, dirKey) ? liveSpawnDir[dirKey] : undefined;
+        if (typeof targetRawId === 'string' && targetRawId.length > 0) {
+          pendingPaths.delete(dirKey);
+          const childDbId = codexDbId(targetRawId, rootScope);
+          if (childDbId && !sourceMeta.protectedThreadIds?.has(childDbId)) {
+            const linkRec: SubagentRecord = {
+              kind: 'subagent',
+              agent_id: childDbId,
+              session_id: unit.sessionId,
+              parent_tool_use_id: pending.toolId,
+              ...(pending.agentType ? { agent_type: pending.agentType } : {}),
+              ...(pending.description ? { description: pending.description } : {}),
+            };
+            subagentsById.set(childDbId, mergeCodexSubagentRecord(subagentsById.get(childDbId), linkRec));
+            anyMemberCursorChanged = true;
+          }
+        } else if (targetRawId === null) {
+          pendingPaths.delete(dirKey);
+        }
+      }
+    }
+
+    for (let idx = 0; !fallbackToSnapshot && idx < members.length; idx++) {
+      const member = members[idx]!;
+      const isRoot = idx === 0;
+      const normMemberPath = normalize(member.path);
+      const rawPriorMemberCur = isRoot
+        ? _cursor
+        : (priorTree.treeMembers[normMemberPath] ?? priorTree.treeMembers[member.path] ?? null);
+      const priorMemberCur = rawPriorMemberCur !== null
+        ? withInheritedStoreSuffix(rawPriorMemberCur, _cursor)
+        : null;
+
+      // Fast O(1) unchanged member skip (including compressed .jsonl.zst children: 0 bytes read / 0 Zstd decompressions!).
+      const canSkipUnchangedMember = priorMemberCur !== null
+        && !member.identityOnly
+        && !(isRoot && sourceMeta.sessionIndexChanged)
+        && !codexCursorSignatureDiffers(priorMemberCur, member.path, rootScope)
+        && (
+          readMode === 'normal'
+          || isCodexCompressedPath(member.path)
+          || decodeCodexCursor(priorMemberCur)?.verifiedPrefix === true
+        );
+
+      if (canSkipUnchangedMember) {
+        if (!isRoot) {
+          nextTreeMembers[normMemberPath] = stripCodexStoreSuffix(priorMemberCur!);
+        }
+        continue;
+      }
+
+      // A settled .jsonl.zst archive already verified across a device shift only needs its
+      // outer dev leg refreshed (0 bytes decompressed, no destructive root snapshot).
+      if (
+        priorMemberCur !== null
+        && member.verifiedDeviceShift === true
+        && isCodexCompressedPath(member.path)
+        && !member.identityOnly
+        && !(isRoot && sourceMeta.sessionIndexChanged)
+        && !member.verifiedContinuity?.archiveStat
+        && parseCodexZstMeta(priorMemberCur).status === 'valid'
+      ) {
+        if (member.verifiedContinuity !== undefined) {
+          assertCodexContinuityToken(member.path, member.verifiedContinuity, { revalidateFull: false });
+        }
+        const liveZstStat = codexStatSync(member.path);
+        parsedMemberStats.set(member.path, { stat: liveZstStat, continuity: member.verifiedContinuity });
+        const withoutStore = stripCodexStoreSuffix(priorMemberCur);
+        const [zstBase, zstMetaTail] = withoutStore.split(CODEX_ZST_META_CURSOR_TAG);
+        const zstParts = zstBase!.split(':');
+        if (zstParts[5] === CODEX_ZST_CURSOR_TAG && zstParts.length >= 7) {
+          zstParts[6] = liveZstStat.devExact;
+          const healedZstCur = `${zstParts.join(':')}${CODEX_ZST_META_CURSOR_TAG}${zstMetaTail!}`;
+          anyMemberCursorChanged = true;
+          if (isRoot) {
+            nextRootCursor = withInheritedStoreSuffix(healedZstCur, _cursor);
+          } else {
+            nextTreeMembers[normMemberPath] = healedZstCur;
+          }
+          continue;
+        }
+      }
+
+      const beforeMemberStat = codexStatSync(member.path);
+      parsedMemberStats.set(member.path, { stat: beforeMemberStat, continuity: member.verifiedContinuity });
+      const memberMetrics = createCodexParseMetrics();
+      const memberUnit: IndexUnit = {
+        key: member.path,
+        sessionId: unit.sessionId,
+        meta: {
+          source: 'codex',
+          guardian: false,
+          threadRawId: member.threadRawId,
+          parentThreadId: member.parentThreadId,
+          parentAgentId: member.parentAgentId,
+          rootScope,
+          readMode,
+          spawnDirectory: liveSpawnDir,
+          protectedThreadIds: sourceMeta.protectedThreadIds,
+          ...(isRoot ? {
+            indexedTitle: sourceMeta.indexedTitle,
+            indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
+            sessionIndexChanged: sourceMeta.sessionIndexChanged,
+          } : {}),
+          ...(member.verifiedDeviceShift ? {
+            verifiedDeviceShift: true,
+            verifiedContinuity: member.verifiedContinuity,
+          } : {}),
+          ...(member.identityOnly ? {
+            identityOnly: true,
+            identityStat: member.identityStat,
+          } : {}),
+          onPendingSpawnPath: (dirKey: string, entry: CodexPendingSpawnPath) => {
+            if (pendingPaths.size < CODEX_MAX_OPEN_CALLS) {
+              pendingPaths.set(dirKey, entry);
+            }
+          },
+        },
+      };
+
+      const gen = parseSingleCodexFile(memberUnit, priorMemberCur, memberMetrics, isRoot ? testHooks : undefined);
+      const memberRecs: TranscriptRecord[] = [];
+      let step = gen.next();
+      while (!step.done) {
+        memberRecs.push(step.value);
+        step = gen.next();
+      }
+      const memberNextCur = step.value;
+      incMetrics.sourceBytesRead += memberMetrics.sourceBytesRead;
+      incMetrics.suffixBytesRead += memberMetrics.suffixBytesRead;
+      incMetrics.jsonLinesParsed += memberMetrics.jsonLinesParsed;
+
+      if (memberNextCur === null) {
+        fallbackToSnapshot = true;
+        break;
+      }
+      // If a shifted .jsonl member has an unterminated torn append and kept its old cursor,
+      // defer healing the entire family so file dev legs and the store suffix never split.
+      if (
+        priorMemberCur !== null
+        && member.verifiedDeviceShift === true
+        && !isCodexCompressedPath(member.path)
+        && stripCodexStoreSuffix(memberNextCur) === stripCodexStoreSuffix(priorMemberCur)
+      ) {
+        if (metrics) {
+          metrics.sourceBytesRead += incMetrics.sourceBytesRead;
+          metrics.suffixBytesRead += incMetrics.suffixBytesRead;
+          metrics.jsonLinesParsed += incMetrics.jsonLinesParsed;
+        }
+        return _cursor;
+      }
+      // If a previously-indexed member had to fall back to a full-file snapshot
+      // (truncation, in-place rewrite, cross-boundary Bloom collision, or pre-v7 member cursor),
+      // switch the entire tree to an atomic full-tree snapshot so obsolete rows are retracted cleanly.
+      if (priorMemberCur !== null && memberMetrics.plan === 'snapshot' && !member.identityOnly) {
+        fallbackToSnapshot = true;
+        break;
+      }
+
+      if (memberMetrics.plan === 'cooperative-append') sawCoopPlan = true;
+      else if (memberMetrics.plan === 'verified-append') sawVerifiedPlan = true;
+      else if (priorMemberCur === null && memberMetrics.plan === 'snapshot') sawNewMemberSnapshot = true;
+
+      if (isRoot) {
+        if (stripCodexStoreSuffix(memberNextCur) !== stripCodexStoreSuffix(_cursor!)) {
+          anyMemberCursorChanged = true;
+        }
+        nextRootCursor = memberNextCur;
+      } else {
+        const strippedNext = stripCodexStoreSuffix(memberNextCur);
+        const strippedPrior = priorMemberCur ? stripCodexStoreSuffix(priorMemberCur) : null;
+        if (strippedNext !== strippedPrior) {
+          anyMemberCursorChanged = true;
+        }
+        nextTreeMembers[normMemberPath] = strippedNext;
+      }
+
+      for (const rec of memberRecs) {
+        if (rec.kind === 'session') {
+          rootSessionRec = rec;
+        } else if (rec.kind === 'subagent') {
+          subagentsById.set(rec.agent_id, mergeCodexSubagentRecord(subagentsById.get(rec.agent_id), rec));
+        } else {
+          stagedRecords.push(rec);
+        }
+      }
+    }
+
+    if (!fallbackToSnapshot && nextRootCursor !== null) {
+      if (metrics) {
+        metrics.sourceBytesRead += incMetrics.sourceBytesRead;
+        metrics.suffixBytesRead += incMetrics.suffixBytesRead;
+        metrics.jsonLinesParsed += incMetrics.jsonLinesParsed;
+        metrics.plan = sawVerifiedPlan
+          ? 'verified-append'
+          : sawCoopPlan
+            ? 'cooperative-append'
+            : sawNewMemberSnapshot
+              ? (readMode === 'strict' ? 'verified-append' : 'cooperative-append')
+              : 'noop';
+      }
+
+      const hasAnyOutput = stagedRecords.length > 0 || subagentsById.size > 0 || rootSessionRec !== null;
+      if (!hasAnyOutput && !anyMemberCursorChanged) {
+        return _cursor;
+      }
+
+      for (const rec of stagedRecords) {
+        if (metrics) metrics.emittedRecords++;
+        yield rec;
+      }
+      for (const subRec of subagentsById.values()) {
+        if (metrics) metrics.emittedRecords++;
+        yield subRec;
+      }
+      if (rootSessionRec !== null) {
+        const deltaCount = Math.max(0, rootSessionRec.message_count - priorRootMessageCount);
+        if (metrics) metrics.emittedRecords++;
+        yield { ...rootSessionRec, message_count: deltaCount, countMode: 'delta' };
+      } else if (hasAnyOutput) {
+        const synthSession = synthesizeDeltaSessionFromRootCursor(nextRootCursor);
+        if (synthSession !== null) {
+          if (metrics) metrics.emittedRecords++;
+          yield synthSession;
+        }
+      }
+
+      for (const [mPath, { stat: beforeStat, continuity }] of parsedMemberStats) {
+        let afterStat: CodexStats;
+        try {
+          afterStat = codexStatSync(mPath);
+        } catch {
+          if (continuity !== undefined) assertCodexContinuityToken(mPath, continuity, { revalidateFull: true });
+          throw new RetryableSourceReadError(mPath, 'Codex rollout disappeared during streaming emit');
+        }
+        if (!sameStat(beforeStat, afterStat)) {
+          if (continuity !== undefined) assertCodexContinuityToken(mPath, continuity, { revalidateFull: true });
+          throw new RetryableSourceReadError(mPath, 'Codex rollout changed during streaming emit');
+        }
+      }
+
+      if (!anyMemberCursorChanged && nextRootCursor === _cursor) {
+        return _cursor;
+      }
+
+      return attachCodexTreeStateToRootCursor(nextRootCursor, {
+        rootTreeV1: true,
+        treeMembers: nextTreeMembers,
+        treeSpawnDir: liveSpawnDir,
+        pendingSpawnPaths: Object.fromEntries(pendingPaths),
+      });
+    }
+    // If incremental attempt detected a member requiring snapshot fallback, add the probe read bytes to metrics.
+    if (metrics) {
+      metrics.sourceBytesRead += incMetrics.sourceBytesRead;
+      metrics.suffixBytesRead += incMetrics.suffixBytesRead;
+      metrics.jsonLinesParsed += incMetrics.jsonLinesParsed;
+    }
+  }
+
+  // Full-tree snapshot path (initial cursor === null, marker backfill, guardian flip, ambiguity flip, or member rewrite).
+  if (metrics) metrics.plan = 'snapshot';
+  const shouldRetractRoot = Boolean(sourceMeta.replaceSnapshot) || _cursor !== null;
+  let emittedRootRetract = false;
+  const snapshotSubagentsById = new Map<string, SubagentRecord>();
+  const snapshotMemberStats = new Map<string, { stat: CodexStats; continuity?: CodexVerifiedContinuityToken }>();
+  let snapshotRootSession: SessionRecord | null = null;
+  let snapshotRootCursor: string | null = null;
+  const snapshotTreeMembers: Record<string, string> = {};
+  const snapshotPendingPaths = new Map<string, CodexPendingSpawnPath>();
+
+  const guardianRetractionIds: string[] = [];
+  for (const gSpec of sourceMeta.guardianRetractions ?? []) {
+    const gUnit: IndexUnit = {
+      key: gSpec.path,
+      sessionId: '',
+      meta: {
+        source: 'codex',
+        guardian: true,
+        threadRawId: gSpec.threadRawId ?? undefined,
+        rootScope,
+      },
+    };
+    const gMetrics = createCodexParseMetrics();
+    const gGen = parseSingleCodexFile(gUnit, null, gMetrics);
+    let gStep = gGen.next();
+    while (!gStep.done) {
+      if (gStep.value.kind === 'delete-session') {
+        guardianRetractionIds.push(gStep.value.sessionId);
+      }
+      gStep = gGen.next();
+    }
+    if (metrics) {
+      metrics.sourceBytesRead += gMetrics.sourceBytesRead;
+      metrics.suffixBytesRead += gMetrics.suffixBytesRead;
+      metrics.jsonLinesParsed += gMetrics.jsonLinesParsed;
+    }
+    if (typeof gStep.value === 'string') {
+      snapshotTreeMembers[normalize(gSpec.path)] = stripCodexStoreSuffix(gStep.value);
+    }
+  }
+
+  for (let idx = 0; idx < members.length; idx++) {
+    const member = members[idx]!;
+    const isRoot = idx === 0;
+    snapshotMemberStats.set(member.path, { stat: codexStatSync(member.path), continuity: member.verifiedContinuity });
+    const memberMetrics = createCodexParseMetrics();
+    const memberUnit: IndexUnit = {
+      key: member.path,
+      sessionId: unit.sessionId,
+      meta: {
+        source: 'codex',
+        guardian: false,
+        threadRawId: member.threadRawId,
+        parentThreadId: member.parentThreadId,
+        parentAgentId: member.parentAgentId,
+        rootScope,
+        readMode,
+        spawnDirectory: liveSpawnDir,
+        protectedThreadIds: sourceMeta.protectedThreadIds,
+        ...(isRoot ? {
+          indexedTitle: sourceMeta.indexedTitle,
+          indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
+          sessionIndexChanged: sourceMeta.sessionIndexChanged,
+        } : {}),
+        ...(member.verifiedDeviceShift ? {
+          verifiedDeviceShift: true,
+          verifiedContinuity: member.verifiedContinuity,
+        } : {}),
+        ...(member.identityOnly ? {
+          identityOnly: true,
+          identityStat: member.identityStat,
+        } : {}),
+        onPendingSpawnPath: (dirKey: string, entry: CodexPendingSpawnPath) => {
+          if (snapshotPendingPaths.size < CODEX_MAX_OPEN_CALLS) {
+            snapshotPendingPaths.set(dirKey, entry);
+          }
+        },
+      },
+    };
+    const gen = parseSingleCodexFile(memberUnit, null, memberMetrics, isRoot ? testHooks : undefined);
+    let step: IteratorResult<TranscriptRecord, Cursor>;
+    try {
+      step = gen.next();
+      while (!step.done) {
+        const rec = step.value;
+        if (rec.kind === 'session') {
+          snapshotRootSession = rec;
+        } else if (rec.kind === 'subagent') {
+          snapshotSubagentsById.set(rec.agent_id, mergeCodexSubagentRecord(snapshotSubagentsById.get(rec.agent_id), rec));
+        } else if (rec.kind !== 'delete-session') {
+          if (!emittedRootRetract) {
+            emittedRootRetract = true;
+            if (shouldRetractRoot) {
+              if (metrics) metrics.emittedRecords++;
+              yield { kind: 'delete-session', sessionId: unit.sessionId };
+            }
+            for (const gId of guardianRetractionIds) {
+              if (metrics) metrics.emittedRecords++;
+              yield { kind: 'delete-session', sessionId: gId };
+            }
+          }
+          if (metrics) metrics.emittedRecords++;
+          yield rec;
+        }
+        step = gen.next();
+      }
+    } finally {
+      if (metrics) {
+        metrics.sourceBytesRead += memberMetrics.sourceBytesRead;
+        metrics.suffixBytesRead += memberMetrics.suffixBytesRead;
+        metrics.jsonLinesParsed += memberMetrics.jsonLinesParsed;
+      }
+    }
+    if (step.value === null) return _cursor;
+    if (isRoot) {
+      snapshotRootCursor = step.value;
+    } else {
+      snapshotTreeMembers[normalize(member.path)] = stripCodexStoreSuffix(step.value);
+    }
+  }
+
+  if (snapshotRootCursor === null) return _cursor;
+
+  if (!emittedRootRetract && snapshotRootSession !== null) {
+    if (shouldRetractRoot) {
+      if (metrics) metrics.emittedRecords++;
+      yield { kind: 'delete-session', sessionId: unit.sessionId };
+    }
+    for (const gId of guardianRetractionIds) {
+      if (metrics) metrics.emittedRecords++;
+      yield { kind: 'delete-session', sessionId: gId };
+    }
+  }
+  for (const subRec of snapshotSubagentsById.values()) {
+    if (metrics) metrics.emittedRecords++;
+    yield subRec;
+  }
+  if (snapshotRootSession !== null) {
+    if (metrics) metrics.emittedRecords++;
+    yield { ...snapshotRootSession, countMode: 'total' };
+  }
+
+  for (const [mPath, { stat: beforeStat, continuity }] of snapshotMemberStats) {
+    let afterStat: CodexStats;
+    try {
+      afterStat = codexStatSync(mPath);
+    } catch {
+      if (continuity !== undefined) assertCodexContinuityToken(mPath, continuity, { revalidateFull: true });
+      throw new RetryableSourceReadError(mPath, 'Codex rollout disappeared during streaming emit');
+    }
+    if (!sameStat(beforeStat, afterStat)) {
+      if (continuity !== undefined) assertCodexContinuityToken(mPath, continuity, { revalidateFull: true });
+      throw new RetryableSourceReadError(mPath, 'Codex rollout changed during streaming emit');
+    }
+  }
+
+  return attachCodexTreeStateToRootCursor(snapshotRootCursor, {
+    rootTreeV1: true,
+    treeMembers: snapshotTreeMembers,
+    treeSpawnDir: liveSpawnDir,
+    pendingSpawnPaths: Object.fromEntries(snapshotPendingPaths),
+  });
+}
+
+function* parseSingleCodexFile(
   unit: IndexUnit,
   _cursor: Cursor,
   metrics?: CodexParseMetrics,
@@ -3251,7 +5055,7 @@ export function* parse(
               if (collectAppendedResponses) appendedEventMessageKeys.add(key);
             }
           } else if (timeline !== null && payload.type === 'collab_agent_spawn_end' && payload.call_id && payload.new_thread_id) {
-            if (!scannedResponseToolCallIds.has(String(payload.call_id))) {
+            if (typeof payload.call_id !== 'string' || !scannedResponseToolCallIds.has(payload.call_id)) {
               pushTimeline({ kind: 'event-fallback', line: scannedLineNum });
             }
           } else if (timeline !== null && payload.type === 'turn_aborted') {
@@ -3301,7 +5105,7 @@ export function* parse(
           pushTimeline({ kind: 'silent-reasoning', line: scannedLineNum });
         }
       } else if (obj.type === 'response_item' && CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
-        scannedResponseToolCallIds.add(String(payload.call_id));
+        if (typeof payload.call_id === 'string') scannedResponseToolCallIds.add(payload.call_id);
         if (timeline !== null && !inheritedChildLine) {
           pushTimeline({ kind: 'tool-call', line: scannedLineNum });
         }
@@ -3620,10 +5424,17 @@ export function* parse(
     scanTokenTimeline.length = 0;
   }
 
-  const sessionId = codexDbId(parentRawId || threadRawId, rootScope) as string;
-  const agentId = (parentRawId ? codexDbId(threadRawId, rootScope) : null) as string | null;
+  const standaloneAgentSession = sourceMeta?.standaloneAgentSession === true;
+  const sessionId = standaloneAgentSession
+    ? (codexDbId(threadRawId, rootScope) as string)
+    : (unit.sessionId || (codexDbId(parentRawId || threadRawId, rootScope) as string));
+  const agentId = (!standaloneAgentSession && parentRawId ? codexDbId(threadRawId, rootScope) : null) as string | null;
   const isSubagentRollout = parentRawId !== null;
   const isSidechain: 0 | 1 = agentId ? 1 : 0;
+  const immediateParentDbId = parentRawId ? codexDbId(parentRawId, rootScope) : null;
+  const parentAgentId = typeof sourceMeta?.parentAgentId === 'string'
+    ? sourceMeta.parentAgentId
+    : (agentId && immediateParentDbId && immediateParentDbId !== sessionId ? immediateParentDbId : null);
   const project = projectSlugFromPath(normalizeObservedCwd(meta.cwd));
   const lineUuid = (n: number): string => codexLineUuid(threadRawId, n, rootScope) as string;
   const callMessageUuids = new Map(Object.entries(previous?.openCallMessageUuids ?? {}));
@@ -4187,10 +5998,23 @@ export function* parse(
                 kind: 'subagent',
                 agent_id: childDbId,
                 session_id: sessionId,
+                ...(agentId ? { parent_agent_id: agentId } : {}),
                 parent_tool_use_id: toolId,
                 ...(resolved.agentType ? { agent_type: resolved.agentType } : {}),
                 ...(resolved.description ? { description: resolved.description } : {}),
               };
+            }
+          }
+        } else if (typeof sourceMeta?.onPendingSpawnPath === 'function') {
+          const pending = extractPendingCodexSpawnPath(rawToolOutput, spawnCall);
+          if (pending !== null) {
+            const dirKey = `${threadRawId}\0${pending.rawTaskPath}`;
+            if (!sourceMeta.spawnDirectory || !Object.hasOwn(sourceMeta.spawnDirectory, dirKey)) {
+              (sourceMeta.onPendingSpawnPath as (k: string, v: CodexPendingSpawnPath) => void)(dirKey, {
+                toolId,
+                agentType: pending.agentType,
+                description: pending.description,
+              });
             }
           }
         }
@@ -4301,6 +6125,7 @@ export function* parse(
     if (metrics) metrics.emittedRecords++;
     yield {
       kind: 'subagent', agent_id: agentId, session_id: sessionId,
+      ...(parentAgentId ? { parent_agent_id: parentAgentId } : {}),
       agent_type: codexAgentRole(meta), description: codexAgentNickname(meta),
       duration_ms: started !== null && ended !== null && Number.isFinite(started) && Number.isFinite(ended)
         ? Math.max(0, ended - started)
@@ -4313,7 +6138,18 @@ export function* parse(
       kind: 'session', id: sessionId, title: sm.threadTitle ?? indexedMeta?.indexedTitle ?? null, project,
       started_at: sm.started_at, ended_at: sm.ended_at, git_branch: sm.git_branch, version: sm.version,
       message_count: sm.n, countMode: 'total', jsonl_path: unit.key, source: 'codex',
+      ...(standaloneAgentSession ? { started_by: 'agent' as const } : {}),
     };
+    if (standaloneAgentSession && immediateParentDbId) {
+      if (metrics) metrics.emittedRecords++;
+      yield {
+        kind: 'subagent',
+        agent_id: sessionId,
+        session_id: immediateParentDbId,
+        agent_type: codexAgentRole(meta),
+        description: codexAgentNickname(meta),
+      };
+    }
   }
 
   const checkpointSize = completeLineOffset;
@@ -4344,6 +6180,7 @@ export function* parse(
           gitBranch: sm.git_branch,
           version: sm.version,
           threadTitle: sm.threadTitle,
+          ...(!standaloneAgentSession ? { rootTreeV1: true as const } : {}),
         },
     )
     : encodeCodexCursor(stat, completeLineCount, checkpointSize, {
@@ -4402,6 +6239,7 @@ export function* parse(
         messageCount: sm.n,
         totalInputTokens: sm.totalInputTokens,
         totalOutputTokens: sm.totalOutputTokens,
+        ...(!parentRawId && !standaloneAgentSession ? { rootTreeV1: true as const } : {}),
       });
   return outCursor;
 }
@@ -4537,6 +6375,48 @@ function readVerifiedCodexRawLines(
   if (!sameStat(before, after)) throw new Error('Codex raw source changed during verification');
 }
 
+function codexThreadBelongsToRootSession(
+  leafThreadRawId: string,
+  immediateParentRawId: string | null,
+  expectedSessionId: unknown,
+  rootScope: string | null,
+  derivedRoot: string | null,
+  rootTree: CodexTreeCursorState | null,
+): boolean {
+  if (!immediateParentRawId || typeof expectedSessionId !== 'string' || expectedSessionId.length === 0) return false;
+  const cachedParentsByRawId = new Map<string, string | null>();
+  if (rootTree !== null) {
+    for (const [mp, mCur] of Object.entries(rootTree.treeMembers)) {
+      const info = extractCachedCodexMemberInfo(mp, mCur);
+      if (info?.rawId && !info.empty && !info.guardian) {
+        cachedParentsByRawId.set(info.rawId, info.parentRawId);
+      }
+    }
+  }
+  const visited = new Set<string>([leafThreadRawId]);
+  let currentParent: string | null = immediateParentRawId;
+  while (currentParent !== null) {
+    if (codexDbId(currentParent, rootScope) === expectedSessionId) return true;
+    if (visited.has(currentParent)) return false;
+    visited.add(currentParent);
+    if (cachedParentsByRawId.has(currentParent)) {
+      currentParent = cachedParentsByRawId.get(currentParent) ?? null;
+      continue;
+    }
+    if (derivedRoot === null) return false;
+    const ancestorPath = findCodexFile(derivedRoot, currentParent);
+    if (ancestorPath === null) return false;
+    try {
+      const info = readCodexRolloutInfo(ancestorPath);
+      if (info.guardian !== null || !info.meta || codexRawId(info.meta.id) !== currentParent) return false;
+      currentParent = codexParentThreadId(info.meta);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function rawCodex(
   rootEntries: readonly CodexRootEntry[],
   input: RawLookup,
@@ -4546,10 +6426,25 @@ function rawCodex(
   const sessionPath = typeof input.session?.jsonl_path === 'string' ? input.session.jsonl_path : null;
   const derivedRoot = sessionPath === null ? null : deriveCodexRootFromSessionPath(sessionPath);
   const physicalRoot = derivedRoot === null ? null : tryRealpath(derivedRoot);
-  const resolvedPath = input.agentId === null && sessionPath !== null
-    ? existingCodexRepresentation(sessionPath)
-    : (derivedRoot === null ? rootEntries.filter(entry => entry.rootScope === parsed.rootScope).map(entry => entry.rootDir) : [derivedRoot])
-      .map(root => findCodexFile(root, parsed.threadRawId)).find(path => path !== null) ?? null;
+  const rootTree = extractCodexTreeState(input.cursor ?? null);
+  let resolvedPath: string | null = null;
+  if (input.agentId === null && sessionPath !== null) {
+    resolvedPath = existingCodexRepresentation(sessionPath);
+  } else {
+    if (rootTree !== null) {
+      for (const [mp, mCur] of Object.entries(rootTree.treeMembers)) {
+        const info = extractCachedCodexMemberInfo(mp, mCur);
+        if (info?.rawId === parsed.threadRawId) {
+          resolvedPath = existingCodexRepresentation(mp);
+          if (resolvedPath !== null) break;
+        }
+      }
+    }
+    if (resolvedPath === null) {
+      resolvedPath = (derivedRoot === null ? rootEntries.filter(entry => entry.rootScope === parsed.rootScope).map(entry => entry.rootDir) : [derivedRoot])
+        .map(root => findCodexFile(root, parsed.threadRawId)).find(path => path !== null) ?? null;
+    }
+  }
   if (resolvedPath === null) return null;
   const verifySource = input.cursorForPath !== undefined || input.cursor != null || derivedRoot !== physicalRoot;
   let readPath = resolvedPath;
@@ -4557,6 +6452,7 @@ function rawCodex(
   let sourceIdentity: CodexFileIdentity | null = null;
   let verifiedPrefix: DecodedCodexCursor | null = null;
   let allowRawDeviceRenumber = false;
+  let verifiedCompressedDeviceShift = false;
   let sourceStatBefore: CodexStats | null = null;
   if (verifySource) {
     if (derivedRoot === null || physicalRoot === null) return null;
@@ -4572,9 +6468,28 @@ function rawCodex(
     const store = parentStoreParsed.status === 'valid' ? parentStoreParsed.store : null;
     const parentStoreContinuity = store === null ? null : codexDirectoryContinuity(store, liveRootStat);
     if (parentStoreContinuity === 'mismatch') return null;
-    sourceCursor = input.agentId === null
-      ? input.cursor ?? null
-      : input.cursorForPath?.(resolvedPath) ?? null;
+    const embeddedMemberCursor = rootTree !== null
+      ? (rootTree.treeMembers[normalize(resolvedPath)]
+        ?? rootTree.treeMembers[resolvedPath]
+        ?? rootTree.treeMembers[normalize(physicalPath)]
+        ?? null)
+      : null;
+    if (input.agentId === null) {
+      sourceCursor = input.cursor ?? null;
+    } else if (embeddedMemberCursor !== null) {
+      sourceCursor = withInheritedStoreSuffix(embeddedMemberCursor, input.cursor ?? null);
+    } else {
+      const fromPath = input.cursorForPath?.(resolvedPath) ?? null;
+      if (fromPath !== null) {
+        sourceCursor = fromPath;
+      } else {
+        const directDecoded = decodeCodexCursor(input.cursor ?? null);
+        const directZst = decodeCodexZstMeta(input.cursor ?? null);
+        const directMatchesThread = directDecoded?.threadRawId === parsed.threadRawId
+          || ((directZst?.kind === 'child' || directZst?.kind === 'root') && directZst.threadRawId === parsed.threadRawId);
+        sourceCursor = directMatchesThread ? (input.cursor ?? null) : null;
+      }
+    }
     const sourceStoreParsed = parseCodexStore(sourceCursor);
     if (sourceStoreParsed.status === 'invalid') return null;
     const sourceStore = sourceStoreParsed.status === 'valid' ? sourceStoreParsed.store : null;
@@ -4593,24 +6508,52 @@ function rawCodex(
     const metadataMatches = (sourceStoreContinuity ?? parentStoreContinuity) !== 'device-shifted'
       && cursorIdentifiesCodexFile(sourceCursor, physicalPath, { metadataOnly: true });
     if (!metadataMatches) {
-      if (isCodexCompressedPath(physicalPath)) return null;
-      const checkpoint = decodeCodexCursor(sourceCursor);
-      const verifiedSize = checkpoint?.verifiedSourceSize ?? (checkpoint?.verifiedPrefix ? checkpoint.sourceSize : 0);
-      const verifiedOffset = checkpoint?.verifiedCompleteLineOffset
-        ?? (checkpoint?.verifiedPrefix ? checkpoint.completeLineOffset : 0);
-      if (checkpoint === null || checkpoint.threadRawId !== parsed.threadRawId || !verifiedSize || !verifiedOffset) return null;
-      const usableCursorDev = checkpoint.sourceIdentityEncoding === 'uint64-decimal-v1'
-        || safeLegacyIdentity(checkpoint.dev ?? '');
-      if (!devMatches && usableCursorDev) {
-        if (!trustedCursorIdentity(checkpoint)) return null;
-        if (sourceStore !== null) {
-          if (sourceStoreContinuity !== 'device-shifted') return null;
-        } else if (parentStoreContinuity === 'exact') {
+      if (isCodexCompressedPath(physicalPath)) {
+        const zstMeta = sourceIdentity?.zstMeta;
+        const zstThreadMatches = zstMeta != null
+          && (zstMeta.kind === 'root' || zstMeta.kind === 'child')
+          && zstMeta.threadRawId === parsed.threadRawId
+          && (input.agentId === null ? zstMeta.kind === 'root' : zstMeta.kind === 'child');
+        if (
+          devMatches
+          || sourceStore === null
+          || sourceStoreContinuity !== 'device-shifted'
+          || sourceIdentity === null
+          || !sourceIdentity.exact
+          || !sourceIdentity.compressed
+          || !usableSourceIdentity(sourceStatBefore)
+          || sourceStatBefore.nlink !== 1
+          || !cursorIntegerMatches(sourceIdentity.inode, sourceStatBefore.inoExact)
+          || sourceIdentity.size === undefined
+          || sourceStatBefore.size !== sourceIdentity.size
+          || sourceStatBefore.ctimeMs !== sourceIdentity.ctime
+          || sourceStatBefore.mtimeMs !== sourceIdentity.mtime
+          || (sourceStatBefore.birthtimeMs > 0 && sourceStatBefore.birthtimeMs > sourceIdentity.ctime)
+          || (sourceIdentity.rootScope ?? null) !== parsed.rootScope
+          || !zstThreadMatches
+        ) {
           return null;
         }
-        allowRawDeviceRenumber = true;
+        verifiedCompressedDeviceShift = true;
+      } else {
+        const checkpoint = decodeCodexCursor(sourceCursor);
+        const verifiedSize = checkpoint?.verifiedSourceSize ?? (checkpoint?.verifiedPrefix ? checkpoint.sourceSize : 0);
+        const verifiedOffset = checkpoint?.verifiedCompleteLineOffset
+          ?? (checkpoint?.verifiedPrefix ? checkpoint.completeLineOffset : 0);
+        if (checkpoint === null || checkpoint.threadRawId !== parsed.threadRawId || !verifiedSize || !verifiedOffset) return null;
+        const usableCursorDev = checkpoint.sourceIdentityEncoding === 'uint64-decimal-v1'
+          || safeLegacyIdentity(checkpoint.dev ?? '');
+        if (!devMatches && usableCursorDev) {
+          if (!trustedCursorIdentity(checkpoint)) return null;
+          if (sourceStore !== null) {
+            if (sourceStoreContinuity !== 'device-shifted') return null;
+          } else if (parentStoreContinuity === 'exact') {
+            return null;
+          }
+          allowRawDeviceRenumber = true;
+        }
+        verifiedPrefix = checkpoint;
       }
-      verifiedPrefix = checkpoint;
     }
     readPath = physicalPath;
   }
@@ -4624,8 +6567,19 @@ function rawCodex(
         const record = JSON.parse(line);
         if (record?.type === 'session_meta') {
           const parent = codexParentThreadId(record.payload);
+          const expectedZstParent = verifiedCompressedDeviceShift && sourceIdentity?.zstMeta?.kind === 'child'
+            ? sourceIdentity.zstMeta.parentThreadId
+            : undefined;
           if (codexRawId(record.payload?.id) !== parsed.threadRawId
-            || (input.agentId !== null && codexDbId(parent, parsed.rootScope) !== input.session?.id)) return false;
+            || (expectedZstParent !== undefined && parent !== expectedZstParent)
+            || (input.agentId !== null && !codexThreadBelongsToRootSession(
+              parsed.threadRawId,
+              parent,
+              input.session?.id,
+              parsed.rootScope,
+              derivedRoot,
+              rootTree,
+            ))) return false;
           verifiedThread = true;
         }
       } catch { /* malformed source line */ }
@@ -4641,7 +6595,7 @@ function rawCodex(
       let sourceStatAfter: CodexStats;
       try { sourceStatAfter = codexStatSync(readPath); } catch { return null; }
       if (sourceStatBefore === null || !sameStat(sourceStatBefore, sourceStatAfter)
-        || !cursorIdentifiesCodexFile(sourceCursor, readPath, { metadataOnly: true })) return null;
+        || (!verifiedCompressedDeviceShift && !cursorIdentifiesCodexFile(sourceCursor, readPath, { metadataOnly: true }))) return null;
     }
   } else {
     try {
@@ -4671,7 +6625,14 @@ function rawCodex(
     : { text: raw, totalLength: raw.length, offset: 0, limit: raw.length, hasMore: false, messageText };
 }
 
-function buildStandaloneCodexUnit(filePath: string): IndexUnit | null {
+interface StandaloneCodexFileEntry {
+  readonly path: string;
+  readonly rawId: string;
+  readonly parentId: string | null;
+  readonly agentPath: string | null;
+}
+
+function readStandaloneCodexEntry(filePath: string): StandaloneCodexFileEntry | null {
   const normPath = normalize(filePath);
   const lower = normPath.toLowerCase();
   if (!lower.endsWith('.jsonl') && !lower.endsWith('.jsonl.zst')) return null;
@@ -4687,22 +6648,61 @@ function buildStandaloneCodexUnit(filePath: string): IndexUnit | null {
   if (info.meta === null || info.guardian !== null) return null;
   const rawId = codexRawId(info.meta.id);
   if (rawId === null) return null;
-  const parentId = codexParentThreadId(info.meta);
-  const sessionId = codexDbId(parentId || rawId, null);
-  if (!sessionId) return null;
-
   return {
-    key: normPath,
+    path: normPath,
+    rawId,
+    parentId: codexParentThreadId(info.meta),
+    agentPath: codexAgentPath(info.meta),
+  };
+}
+
+function buildStandaloneChildUnit(entry: StandaloneCodexFileEntry): IndexUnit | null {
+  const sessionId = codexDbId(entry.rawId, null);
+  if (!sessionId) return null;
+  return {
+    key: entry.path,
     sessionId,
     meta: {
       source: 'codex',
       guardian: false,
-      parentThreadId: parentId,
-      threadRawId: rawId,
+      standaloneAgentSession: true,
+      parentThreadId: entry.parentId,
+      threadRawId: entry.rawId,
+      agentPath: entry.agentPath,
       rootScope: null,
       legacyGuardian: undefined,
       sessionIndexChanged: false,
       guardChildProjection: false,
+    },
+  };
+}
+
+function buildStandaloneRootTreeUnit(
+  rootEntry: StandaloneCodexFileEntry,
+  memberSpecs: readonly CodexTreeMemberSpec[],
+): IndexUnit | null {
+  const sessionId = codexDbId(rootEntry.rawId, null);
+  if (!sessionId) return null;
+  const rootNorm = normalize(rootEntry.path);
+  const ordered = [
+    memberSpecs.find((m) => normalize(m.path) === rootNorm)!,
+    ...memberSpecs
+      .filter((m) => normalize(m.path) !== rootNorm)
+      .sort((a, b) => a.depth - b.depth || a.threadRawId.localeCompare(b.threadRawId) || a.path.localeCompare(b.path)),
+  ];
+  return {
+    key: rootEntry.path,
+    sessionId,
+    meta: {
+      kind: 'codex-root-tree',
+      source: 'codex',
+      guardian: false,
+      parentThreadId: null,
+      threadRawId: rootEntry.rawId,
+      rootScope: null,
+      sessionIndexChanged: false,
+      members: ordered,
+      spawnDirectory: buildCodexTreeSpawnDirectory(ordered),
     },
   };
 }
@@ -4713,39 +6713,109 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
   if (inspected.status !== 'ok') return null;
 
   if (inspected.stat.isFile()) {
-    const unit = buildStandaloneCodexUnit(resolved);
-    return unit === null ? null : [unit];
+    const entry = readStandaloneCodexEntry(resolved);
+    if (entry === null) return null;
+    if (entry.parentId !== null) {
+      const childUnit = buildStandaloneChildUnit(entry);
+      return childUnit === null ? null : [childUnit];
+    }
+    const rootUnit = buildStandaloneRootTreeUnit(entry, [{
+      path: entry.path,
+      threadRawId: entry.rawId,
+      parentThreadId: null,
+      parentAgentId: null,
+      depth: 0,
+      agentPath: null,
+      guardian: false,
+    }]);
+    return rootUnit === null ? null : [rootUnit];
   }
   if (!inspected.stat.isDirectory()) return null;
 
-  const units: IndexUnit[] = [];
+  const entries: StandaloneCodexFileEntry[] = [];
   const stack = [resolved];
   while (stack.length > 0) {
     const cur = stack.pop()!;
-    let entries;
+    let dirEntries;
     try {
-      entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      dirEntries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch {
       continue;
     }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const full = join(cur, entry.name);
-      if (entry.isDirectory()) {
+    for (const dirEntry of dirEntries) {
+      if (dirEntry.isSymbolicLink()) continue;
+      const full = join(cur, dirEntry.name);
+      if (dirEntry.isDirectory()) {
         stack.push(full);
-      } else if (entry.isFile()) {
-        const u = buildStandaloneCodexUnit(full);
-        if (u !== null) units.push(u);
+      } else if (dirEntry.isFile()) {
+        const parsed = readStandaloneCodexEntry(full);
+        if (parsed !== null) entries.push(parsed);
       }
     }
   }
-  if (units.length === 0) return null;
-  units.sort((a, b) => {
-    const aChild = (a.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
-    const bChild = (b.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
-    return aChild - bChild || a.key.localeCompare(b.key);
-  });
-  return units;
+  if (entries.length === 0) return null;
+
+  const parentByRawId = new Map<string, string | null>();
+  const rootsByRawId = new Map<string, StandaloneCodexFileEntry>();
+  for (const entry of entries) {
+    if (entry.parentId === null) {
+      parentByRawId.set(entry.rawId, null);
+      if (!rootsByRawId.has(entry.rawId)) rootsByRawId.set(entry.rawId, entry);
+    } else if (!parentByRawId.has(entry.rawId)) {
+      parentByRawId.set(entry.rawId, entry.parentId);
+    }
+  }
+
+  const membersByRootRawId = new Map<string, CodexTreeMemberSpec[]>();
+  const standaloneOrphans: StandaloneCodexFileEntry[] = [];
+  for (const entry of entries) {
+    if (entry.parentId === null) {
+      const list = membersByRootRawId.get(entry.rawId) ?? [];
+      list.push({
+        path: entry.path,
+        threadRawId: entry.rawId,
+        parentThreadId: null,
+        parentAgentId: null,
+        depth: 0,
+        agentPath: null,
+        guardian: false,
+      });
+      membersByRootRawId.set(entry.rawId, list);
+      continue;
+    }
+    const ancestry = resolveCodexAncestry(entry.rawId, parentByRawId);
+    if (ancestry.cyclic) continue;
+    if (rootsByRawId.has(ancestry.rootRawId)) {
+      const list = membersByRootRawId.get(ancestry.rootRawId) ?? [];
+      list.push({
+        path: entry.path,
+        threadRawId: entry.rawId,
+        parentThreadId: entry.parentId,
+        parentAgentId: ancestry.calculatedDepth >= 2 ? codexDbId(entry.parentId, null) : null,
+        depth: ancestry.calculatedDepth,
+        agentPath: entry.agentPath,
+        guardian: false,
+      });
+      membersByRootRawId.set(ancestry.rootRawId, list);
+    } else {
+      standaloneOrphans.push(entry);
+    }
+  }
+
+  const units: IndexUnit[] = [];
+  const sortedRoots = [...rootsByRawId.values()].sort((a, b) => a.path.localeCompare(b.path));
+  for (const rootEntry of sortedRoots) {
+    const specs = membersByRootRawId.get(rootEntry.rawId) ?? [];
+    const u = buildStandaloneRootTreeUnit(rootEntry, specs);
+    if (u !== null) units.push(u);
+  }
+  if (units.length === 0 && standaloneOrphans.length > 0) {
+    for (const orphan of standaloneOrphans.sort((a, b) => a.path.localeCompare(b.path))) {
+      const u = buildStandaloneChildUnit(orphan);
+      if (u !== null) units.push(u);
+    }
+  }
+  return units.length === 0 ? null : units;
 }
 
 export function createCodexProvider({
@@ -4795,10 +6865,63 @@ export function createCodexProvider({
     return [...grouped.values()];
   };
 
+  const lastTreeStateByRootKey = new Map<string, CodexTreeCursorState>();
+  const rememberRootTreeCursor = (unitKey: string, nextCursor: Cursor): void => {
+    const treeState = extractCodexTreeState(nextCursor);
+    if (treeState !== null) {
+      if (lastTreeStateByRootKey.size >= 1024) {
+        const oldest = lastTreeStateByRootKey.keys().next().value;
+        if (oldest !== undefined) lastTreeStateByRootKey.delete(oldest);
+      }
+      lastTreeStateByRootKey.set(normalize(unitKey), treeState);
+    }
+  };
+  const ownsUnitKey = (unitKey: string): boolean => {
+    const normKey = normalize(unitKey);
+    if (lastTreeStateByRootKey.has(normKey)) return true;
+    const derived = deriveCodexRootFromSessionPath(normKey);
+    if (derived === null) return false;
+    const entries = resolvedRootEntries();
+    const dk = codexPathKey(derived);
+    const dck = codexPathKey(canonicalCodexRoot(derived));
+    return entries.some((entry) => {
+      const ek = codexPathKey(entry.rootDir);
+      return ek === dk || ek === dck || entry.aliases.some((alias) => codexPathKey(alias) === dk);
+    });
+  };
+
   return {
     name,
     descriptor: { id: name, name: 'Codex', vendor: 'OpenAI', defaultRoot: descriptorRoot, color: '#10a37f' },
     indexVersionMarker: CODEX_CANONICAL_TRANSCRIPT_MARKER,
+    watchHints: (unitKey: string, cursor?: Cursor): readonly string[] => {
+      if (!ownsUnitKey(unitKey)) return [];
+      const treeState = extractCodexTreeState(cursor ?? null)
+        ?? lastTreeStateByRootKey.get(normalize(unitKey))
+        ?? null;
+      if (treeState === null) return [];
+      const hints: string[] = [];
+      if (!isCodexCompressedPath(unitKey) && existsSync(unitKey)) {
+        hints.push(unitKey);
+      }
+      const activeChildren: { path: string; mtimeMs: number }[] = [];
+      for (const memberPath of Object.keys(treeState.treeMembers)) {
+        if (isCodexCompressedPath(memberPath)) continue;
+        try {
+          const st = statSync(memberPath);
+          if (st.isFile()) {
+            activeChildren.push({ path: memberPath, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          /* ignore deleted or offline child rollouts */
+        }
+      }
+      activeChildren.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
+      for (const child of activeChildren) {
+        hints.push(child.path);
+      }
+      return hints;
+    },
     watchTargets: (configuredRoot) => (
       usesRootSet && sameCodexRootPath(configuredRoot, descriptorRoot) ? sourceRoots : [configuredRoot]
     ).flatMap((root) => [
@@ -5319,16 +7442,28 @@ export function createCodexProvider({
         if (retained.size === 0) return units;
         const members = new Map(prior.map(({ session }) => [session.sessionId, session.memberSessionIds]));
         const claimants = new Map<string, string[]>();
-        const threadId = (unit: IndexUnit): string | null => {
-          const meta = unit.meta as { threadRawId?: string; rootScope?: string | null };
-          return codexDbId(meta.threadRawId, meta.rootScope);
+        const unitThreadIds = (unit: IndexUnit): string[] => {
+          const meta = unit.meta as {
+            threadRawId?: string;
+            guardianThreadRawId?: string;
+            rootScope?: string | null;
+            members?: readonly CodexTreeMemberSpec[];
+          };
+          if (Array.isArray(meta.members) && meta.members.length > 0) {
+            return meta.members
+              .map((m) => codexDbId(m.threadRawId, meta.rootScope))
+              .filter((id): id is string => id !== null);
+          }
+          const single = codexDbId(meta.guardianThreadRawId ?? meta.threadRawId, meta.rootScope);
+          return single ? [single] : [];
         };
         for (const unit of units) {
-          const id = threadId(unit);
-          if (!unit.sessionId || !id) continue;
-          const owners = claimants.get(id) ?? [];
-          owners.push(unit.sessionId);
-          claimants.set(id, owners);
+          if (!unit.sessionId) continue;
+          for (const id of unitThreadIds(unit)) {
+            const owners = claimants.get(id) ?? [];
+            owners.push(unit.sessionId);
+            claimants.set(id, owners);
+          }
         }
         const protectedIds = new Set<string>();
         // Set iteration also visits newly retained owners. Withhold the
@@ -5341,7 +7476,7 @@ export function createCodexProvider({
             }
           }
         }
-        return units.filter(unit => unit.sessionId !== '' || !protectedIds.has(threadId(unit) ?? ''))
+        return units.filter(unit => unit.sessionId !== '' || !unitThreadIds(unit).some(id => protectedIds.has(id)))
           .map(unit => ({ ...unit, meta: { ...(unit.meta as object), protectedThreadIds: protectedIds } }));
       };
       // A scope migration can retract an old sessionId (e.g. bare `codex:<id>`)
@@ -5426,7 +7561,11 @@ export function createCodexProvider({
         storeSuffix?: string; storeOnly?: boolean; rootScope?: string | null; legacyGuardian?: { sessionId: string; mtime: number };
       } | undefined;
       const storeSuffix = sourceMeta?.storeSuffix;
-      if (storeSuffix === undefined) return yield* parse(unit, cursor, metrics, testHooks);
+      if (storeSuffix === undefined) {
+        const directRes = yield* parse(unit, cursor, metrics, testHooks);
+        rememberRootTreeCursor(unit.key, directRes);
+        return directRes;
+      }
       const storeParsed = parseCodexStore(storeSuffix);
       if (storeParsed.status === 'invalid') {
         throw new RetryableSourceReadError(unit.key, 'Codex store checkpoint is invalid');
@@ -5449,8 +7588,19 @@ export function createCodexProvider({
       if (legacyGuardian !== undefined && !matchesLegacyGuardian(unit.key, legacyGuardian.sessionId, legacyGuardian.mtime)) {
         throw new RetryableSourceReadError(unit.key, 'Codex guardian changed before its previous rows could be retracted');
       }
-      if (sourceMeta?.storeOnly && (cursor === null || codexCursorSignatureDiffers(cursor, unit.key, sourceMeta.rootScope))) {
-        throw new RetryableSourceReadError(unit.key, 'Codex rollout changed before its store checkpoint could be recorded');
+      if (sourceMeta?.storeOnly) {
+        if (cursor === null || codexCursorSignatureDiffers(cursor, unit.key, sourceMeta.rootScope)) {
+          throw new RetryableSourceReadError(unit.key, 'Codex rollout changed before its store checkpoint could be recorded');
+        }
+        const treeState = extractCodexTreeState(cursor);
+        if (treeState !== null) {
+          for (const [mp, mc] of Object.entries(treeState.treeMembers)) {
+            if (inspectCodexPath(mp, { noFollow: true }).status === 'ok'
+              && codexCursorSignatureDiffers(mc, mp, sourceMeta.rootScope)) {
+              throw new RetryableSourceReadError(mp, 'Codex rollout changed before its store checkpoint could be recorded');
+            }
+          }
+        }
       }
       const result = sourceMeta?.storeOnly ? cursor : yield* parse(unit, cursor, metrics, testHooks);
       requireStore();
@@ -5466,7 +7616,9 @@ export function createCodexProvider({
           return result;
         }
       }
-      return result.split(CODEX_STORE_CURSOR_TAG)[0] + storeSuffix;
+      const withStore = result.split(CODEX_STORE_CURSOR_TAG)[0] + storeSuffix;
+      rememberRootTreeCursor(unit.key, withStore);
+      return withStore;
     },
     raw: (input) => rawCodex(resolvedRootEntries(), input),
   };

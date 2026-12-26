@@ -1211,7 +1211,7 @@ test('codex parse() recovers response_item reasoning summaries, cached & reasoni
       messages: dbParentOnly.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid').all(parentSessionId),
       toolCalls: dbParentOnly.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(parentSessionId),
       toolResults: dbParentOnly.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(parentSessionId),
-      subagents: [],
+      subagents: dbParentOnly.prepare('SELECT * FROM subagents WHERE session_id = ? ORDER BY rowid').all(parentSessionId),
       workflows: [],
       summaries: [],
     }),
@@ -1233,7 +1233,7 @@ test('codex parse() recovers response_item reasoning summaries, cached & reasoni
     }
     incCursor = persist(dbInc, incUnit, parse(incUnit, incCursor));
   }
-  const fullDirectParentMsgs = directParent.filter(r => r.kind === 'message');
+  const fullDirectParentMsgs = directParent.filter(r => r.kind === 'message' && !r.agent_id);
   assert.deepEqual(
     fullDirectParentMsgs.map(m => incDirectMsgs.get(m.uuid)),
     fullDirectParentMsgs,
@@ -1241,7 +1241,7 @@ test('codex parse() recovers response_item reasoning summaries, cached & reasoni
   );
   assert.deepEqual(
     dbInc.prepare('SELECT uuid, content_type, text, input_tokens, output_tokens FROM messages ORDER BY rowid').all(),
-    dbParentOnly.prepare('SELECT uuid, content_type, text, input_tokens, output_tokens FROM messages ORDER BY rowid').all(),
+    dbParentOnly.prepare('SELECT uuid, content_type, text, input_tokens, output_tokens FROM messages WHERE agent_id IS NULL ORDER BY rowid').all(),
   );
 
   // 5. Backfill from literal __codex_canonical_transcript_v5__ repairs stale rows and converges
@@ -1895,12 +1895,15 @@ test('codex parse() hides inherited parent history in forked subagents, ignores 
   assert.equal(parentHits.length, 1, 'inherited hidden copy in subagent must not duplicate search hits');
   assert.equal(parentHits[0].message.uuid, `codex:${parentId}:000004`);
   const newTaskMsg = visibleChild[0];
-  const childCursor = dbFull.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(childPath).cursor;
+  const rootTreeCursor = dbFull.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(parentPath).cursor;
+  const childCursor = JSON.parse(
+    Buffer.from(rootTreeCursor.split(':codex-store-v1:')[0].split(':')[5], 'base64url').toString('utf8'),
+  ).treeMembers[childPath];
   const rawAgentMsg = provider.raw({
     messageUuid: newTaskMsg.uuid,
     agentId: `codex:${childId}`,
     session: { id: `codex:${parentId}`, jsonl_path: parentPath },
-    cursor: childCursor,
+    cursor: rootTreeCursor,
     cursorForPath: p => dbFull.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(p)?.cursor ?? null,
   });
   assert.match(rawAgentMsg?.messageText ?? '', /^Message Type: NEW_TASK/);
@@ -1917,7 +1920,7 @@ test('codex parse() hides inherited parent history in forked subagents, ignores 
       messages: dbParentOnly.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
       toolCalls: dbParentOnly.prepare('SELECT * FROM tool_calls WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
       toolResults: dbParentOnly.prepare('SELECT * FROM tool_results WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
-      subagents: [],
+      subagents: dbParentOnly.prepare('SELECT * FROM subagents WHERE session_id = ? ORDER BY rowid').all(`codex:${parentId}`),
       workflows: [],
       summaries: [],
     }),
@@ -2081,7 +2084,7 @@ test('codex parse() hides inherited parent history in forked subagents, ignores 
     timestamp: '2026-06-21T02:19:47.000Z',
     payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Appended after v6 cursor.' }] },
   }) + '\n');
-  const childUnit = units.find(u => u.key === childPath);
+  const childUnit = { key: childPath, sessionId: `codex:${parentId}`, meta: { source: 'codex', guardian: false, parentThreadId: parentId, threadRawId: childId } };
   const v6UpgradeMetrics = createCodexParseMetrics();
   const v6Upgraded = drain(parse(childUnit, v6Cursor, v6UpgradeMetrics));
   assert.equal(v6UpgradeMetrics.plan, 'snapshot', 'v6 cursor without forkedSubagentV1 must fall back to full snapshot on append');

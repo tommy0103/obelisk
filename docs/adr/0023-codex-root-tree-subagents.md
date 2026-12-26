@@ -1,6 +1,6 @@
 # Codex provider: root-tree subagent units, dual-format `spawn_agent` linking, and multi-turn task boundaries
 
-**Status: proposed.**
+**Status: accepted.**
 
 Builds on [ADR-0011](0011-deepseek-root-tree-units.md),
 [ADR-0013](0013-codex-cooperative-offset-read-plans.md), and
