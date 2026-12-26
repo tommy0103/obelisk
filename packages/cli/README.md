@@ -188,6 +188,24 @@ retains cached sessions during ordinary refresh and publishes only the
 configured roots on a deliberate `--build` rebuild; an unavailable previously
 indexed root that remains configured blocks destructive rebuilds.
 
+### Archived Codex pages
+
+For a single configured Codex root, the repository utility can materialize the
+history selected in `state_5.sqlite` from overlapping, compressed rollout pages.
+Supply an existing destination directory outside the Codex root:
+
+```sh
+node --experimental-strip-types scripts/project-codex-pages.mjs <codex-root> <thread-id> <projection-directory> > projection-entry.json
+```
+
+Install the resulting entry as `codex-page-projection.json` next to `settings.json`.
+To configure several threads, place the entries in a `projections` array inside
+a JSON object. Run `obelisk --build` to reindex the selected histories.
+The native archives remain read-only. If Codex changes the selected head or
+one of the validated files changes, rebuild reports the conflict and retains
+the last published index. The projection directory must remain available for
+raw lookup and future rebuilds.
+
 ### Index access errors
 
 Search and query read from SQLite, but their pre-query refresh also needs write
