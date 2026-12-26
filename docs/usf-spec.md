@@ -139,7 +139,7 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 - `{ type: 'reasoning', text: string }`：模型思维链 / 推理块。
 - `{ type: 'tool_call', id: string, name: string, input: unknown, raw?: true, file?: string, skill?: true, result?: { at?: string, content: UsfContent, error?: true }, runs?: UsfRun[] }`：
   - **工具入参单射保真：** 当原始 `input_json` 是合法 JSON 时，`input` 存放解析后的 JSON 值（允许有限浮点数）并省略 `raw`；当流式生成中断留下半截未闭合 JSON 文本时，写 `input: "<原始未闭合文本>", raw: true`，杜绝解析崩溃与往返二次转义。
-  - **配对结果与子执行内联：** 配对工具结果内联在 `result`（成功时省略 `error`，失败时写 `error: true`）；该次工具调用派生的 1..N 个并行子 Agent 或 Workflow 按顺序挂入 `runs`。
+  - **配对结果与子执行内联：** 配对工具结果内联在 `result`（成功时省略 `error`，失败时写 `error: true`）；`result.at` 优先使用提供方给出的结果事件时间，提供方显式标记结果时间未知时省略，不用调用消息的时间代替；未提供独立结果时间字段的记录仍沿用其承载消息的时间；该次工具调用派生的 1..N 个并行子 Agent 或 Workflow 按顺序挂入 `runs`。
 
 #### B. 三类非因果结构条目
 

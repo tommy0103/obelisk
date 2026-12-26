@@ -28,7 +28,7 @@ export interface SessionDetailMessage {
   turn_duration_ms: number | null;
 }
 
-export type SessionDetailToolResult = WithoutKind<ToolResultRecord>;
+export type SessionDetailToolResult = Omit<ToolResultRecord, 'kind' | 'timestamp'>;
 
 export interface SessionDetailWorkflowAgent {
   agent_id: string;
@@ -182,8 +182,8 @@ export interface SessionDetailRows {
   summaries?: SessionSummaryRow[];
 }
 
-function withoutKind<T extends { kind: string }>(record: T): WithoutKind<T> {
-  const { kind: _kind, ...value } = record;
+function detailToolResult(record: ToolResultRecord): SessionDetailToolResult {
+  const { kind: _kind, timestamp: _timestamp, ...value } = record;
   return value;
 }
 
@@ -215,7 +215,7 @@ function assembleMessages(
   );
   const resultsByCallId = new Map<string, SessionDetailToolResult>();
   for (const result of visibleToolResults) {
-    resultsByCallId.set(result.tool_use_id, withoutKind(result));
+    resultsByCallId.set(result.tool_use_id, detailToolResult(result));
   }
 
   const subagentsByCallId = new Map<string, Extract<TranscriptRecord, { kind: 'subagent' }>>();
