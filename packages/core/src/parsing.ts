@@ -749,6 +749,16 @@ function codexAgentRole(meta: JsonRecord): string | null {
     || null;
 }
 
+function codexAgentPath(meta: JsonRecord): string | null {
+  const path = meta?.agent_path ?? meta?.source?.subagent?.thread_spawn?.agent_path;
+  return typeof path === 'string' && path.length > 0 ? path : null;
+}
+
+function codexSpawnDepth(meta: JsonRecord): number | null {
+  const depth = meta?.source?.subagent?.thread_spawn?.depth;
+  return typeof depth === 'number' && Number.isSafeInteger(depth) && depth >= 0 ? depth : null;
+}
+
 function parseCodexJsonInput(value: JsonValue): JsonValue {
   if (value === null || value === undefined || value === '') return {};
   if (typeof value !== 'string') return value;
@@ -951,6 +961,6 @@ export {
   normalizeObservedCwd, projectSlugFromPath, inferProjectPath,
   discoverJsonlFiles, discoverCodexJsonlFiles, sourceInventoryIssue, normalizeTranscriptTimestamp,
   codexDbId, codexRawId, codexLineUuid, codexCallId, codexParentThreadId, codexIsGuardianThread,
-  readCodexRolloutInfo, codexAgentNickname, codexAgentRole,
+  readCodexRolloutInfo, codexAgentNickname, codexAgentRole, codexAgentPath, codexSpawnDepth,
   codexUsage, codexReasoningText, codexEventText, codexMessagePayloadText, codexVisibleMessageKey, codexToolInput, codexToolOutput,
 };

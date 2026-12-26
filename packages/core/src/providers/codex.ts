@@ -20,7 +20,7 @@ import {
   TRANSCRIPT_FILE_FILTER, trunc, truncJson, readLines, readLinesIter, tryRealpath, extractHarnessKind,
   discoverCodexJsonlFiles, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue,
   codexRawId, codexDbId, codexCallId, codexLineUuid, codexParentThreadId,
-  codexIsGuardianThread, codexAgentNickname, codexAgentRole, codexUsage, codexReasoningText,
+  codexIsGuardianThread, codexAgentNickname, codexAgentRole, codexAgentPath, codexSpawnDepth, codexUsage, codexReasoningText,
   codexEventText, codexMessagePayloadText, codexVisibleMessageKey,
   codexToolInput, codexToolOutput,
   isSkillInstructions,
@@ -211,7 +211,13 @@ const CODEX_STORE_CURSOR_TAG = ':codex-store-v1:';
 type CodexZstCursorMeta =
   | { kind: 'empty' }
   | { kind: 'guardian' }
-  | { kind: 'child'; threadRawId: string; parentThreadId: string }
+  | {
+    kind: 'child';
+    threadRawId: string;
+    parentThreadId: string;
+    agentPath?: string | null;
+    depth?: number | null;
+  }
   | {
     kind: 'root';
     threadRawId: string;
@@ -320,14 +326,25 @@ function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
     const keys = Object.keys(value);
     if (value.kind === 'empty' && keys.length === 1) return { status: 'valid', meta: { kind: 'empty' } };
     if (value.kind === 'guardian' && keys.length === 1) return { status: 'valid', meta: { kind: 'guardian' } };
-    if (value.kind === 'child' && keys.length === 3) {
-      if (typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
-        || typeof value.parentThreadId !== 'string' || value.parentThreadId.length === 0) {
+    if (value.kind === 'child') {
+      const allowedChildKeys = new Set(['kind', 'threadRawId', 'parentThreadId', 'agentPath', 'depth']);
+      if (!keys.every((key) => allowedChildKeys.has(key))
+        || typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
+        || typeof value.parentThreadId !== 'string' || value.parentThreadId.length === 0
+        || (value.agentPath !== undefined && !nullableString(value.agentPath))
+        || (value.depth !== undefined && value.depth !== null
+          && (!Number.isSafeInteger(value.depth) || (value.depth as number) < 0))) {
         return { status: 'invalid' };
       }
       return {
         status: 'valid',
-        meta: { kind: 'child', threadRawId: value.threadRawId, parentThreadId: value.parentThreadId },
+        meta: {
+          kind: 'child',
+          threadRawId: value.threadRawId,
+          parentThreadId: value.parentThreadId,
+          ...(value.agentPath !== undefined ? { agentPath: value.agentPath as string | null } : {}),
+          ...(value.depth !== undefined ? { depth: value.depth as number | null } : {}),
+        },
       };
     }
     if (value.kind === 'root' && (keys.length === 8 || keys.length === 9)) {
@@ -2230,6 +2247,11 @@ interface CodexPendingSilentReasoning {
   timestamp: string | null;
 }
 
+interface CodexOpenSpawnCall {
+  agentType: string | null;
+  description: string | null;
+}
+
 type CodexStepUsage = ReturnType<typeof codexUsage>;
 
 interface CodexCursorState {
@@ -2258,6 +2280,7 @@ interface CodexCursorState {
   eventMessageBloom: string;
   responseMessageBloom: string;
   openCallMessageUuids: Record<string, string>;
+  openSpawnCalls?: Record<string, CodexOpenSpawnCall>;
   terminated: boolean;
   currentCwd: string | null;
   currentModel: string | null;
@@ -2265,6 +2288,9 @@ interface CodexCursorState {
   lastTextAssistant: MessageRecord | null;
   tokenStepV1?: true;
   forkedSubagentV1?: true;
+  subagentTaskV1?: true;
+  subagentInitialPromptSeen?: boolean;
+  subagentTurnSettled?: boolean;
   stepTextAnchor?: MessageRecord | null;
   stepFallbackAnchor?: MessageRecord | null;
   activeTokenAnchor?: MessageRecord | null;
@@ -2324,6 +2350,7 @@ function checkpointMeta(meta: Record<string, any>): Record<string, any> {
   const source = isRecord(meta.source) ? meta.source : null;
   const subagent = source && isRecord(source.subagent) ? source.subagent : null;
   const threadSpawn = subagent && isRecord(subagent.thread_spawn) ? subagent.thread_spawn : null;
+  const spawnDepth = codexSpawnDepth(meta);
   return {
     id: boundedString(meta.id),
     cwd: boundedString(meta.cwd),
@@ -2333,6 +2360,7 @@ function checkpointMeta(meta: Record<string, any>): Record<string, any> {
     forked_from_id: boundedString(meta.forked_from_id),
     agent_nickname: boundedString(meta.agent_nickname),
     agent_role: boundedString(meta.agent_role),
+    ...(typeof meta.agent_path === 'string' ? { agent_path: boundedString(meta.agent_path) } : {}),
     git: isRecord(meta.git) ? { branch: boundedString(meta.git.branch) } : null,
     source: subagent ? {
       subagent: {
@@ -2342,6 +2370,8 @@ function checkpointMeta(meta: Record<string, any>): Record<string, any> {
           parent_thread_id: boundedString(threadSpawn.parent_thread_id),
           agent_nickname: boundedString(threadSpawn.agent_nickname),
           agent_role: boundedString(threadSpawn.agent_role),
+          agent_path: boundedString(threadSpawn.agent_path),
+          ...(spawnDepth !== null ? { depth: spawnDepth } : {}),
         } : null,
       },
     } : null,
@@ -2414,6 +2444,12 @@ function isCheckpointMessage(value: unknown): value is MessageRecord {
     && typeof value.source === 'string';
 }
 
+function isOpenSpawnCall(value: unknown): value is CodexOpenSpawnCall {
+  return isRecord(value)
+    && nullableString(value.agentType)
+    && nullableString(value.description);
+}
+
 function isPendingSilentReasoning(value: unknown): value is CodexPendingSilentReasoning {
   return isRecord(value)
     && Number.isSafeInteger(value.line)
@@ -2464,6 +2500,9 @@ function decodeCodexCursor(cursor: Cursor): DecodedCodexCursor | null {
       || !isRecord(value.openCallMessageUuids)
       || Object.keys(value.openCallMessageUuids).length > CODEX_MAX_OPEN_CALLS
       || !Object.values(value.openCallMessageUuids).every(item => typeof item === 'string')
+      || (value.openSpawnCalls !== undefined && (!isRecord(value.openSpawnCalls)
+        || Object.keys(value.openSpawnCalls).length > CODEX_MAX_OPEN_CALLS
+        || !Object.values(value.openSpawnCalls).every(isOpenSpawnCall)))
       || typeof value.terminated !== 'boolean'
       || !nullableString(value.currentCwd)
       || !nullableString(value.currentModel)
@@ -2471,6 +2510,9 @@ function decodeCodexCursor(cursor: Cursor): DecodedCodexCursor | null {
       || (value.lastTextAssistant !== null && !isCheckpointMessage(value.lastTextAssistant))
       || (value.tokenStepV1 !== undefined && value.tokenStepV1 !== true)
       || (value.forkedSubagentV1 !== undefined && value.forkedSubagentV1 !== true)
+      || (value.subagentTaskV1 !== undefined && value.subagentTaskV1 !== true)
+      || (value.subagentInitialPromptSeen !== undefined && typeof value.subagentInitialPromptSeen !== 'boolean')
+      || (value.subagentTurnSettled !== undefined && typeof value.subagentTurnSettled !== 'boolean')
       || (value.stepTextAnchor !== undefined && value.stepTextAnchor !== null && !isCheckpointMessage(value.stepTextAnchor))
       || (value.stepFallbackAnchor !== undefined && value.stepFallbackAnchor !== null && !isCheckpointMessage(value.stepFallbackAnchor))
       || (value.activeTokenAnchor !== undefined && value.activeTokenAnchor !== null && !isCheckpointMessage(value.activeTokenAnchor))
@@ -2559,15 +2601,69 @@ function isProjectedResponseMessage(payload: { type?: unknown; role?: unknown })
   return payload.type === 'message' && payload.role !== 'developer';
 }
 
-function codexAgentMessageHarnessKind(text: string | null): HarnessKind {
-  if (typeof text === 'string') {
-    const headerEnd = text.search(/^Payload:/m);
-    const header = headerEnd >= 0 ? text.slice(0, headerEnd) : text.split('\n', 1)[0] ?? '';
-    const match = /^Message Type:\s*(\S+)/m.exec(header);
-    if (match?.[1] === 'NEW_TASK') return 'task';
-    if (match?.[1] === 'FINAL_ANSWER') return 'result';
+const SUBAGENT_NON_TASK_USER_ENVELOPE_RE = /^\s*<(?:turn_aborted|subagent_notification|permissions\b|collaboration_mode\b|model_switch\b)/;
+
+function codexAgentMessageType(text: string | null): 'NEW_TASK' | 'FINAL_ANSWER' | 'MESSAGE' | null {
+  if (typeof text !== 'string') return null;
+  const headerEnd = text.search(/^Payload:/m);
+  const header = headerEnd >= 0 ? text.slice(0, headerEnd) : text.split('\n', 1)[0] ?? '';
+  const match = /^Message Type:\s*(\S+)/m.exec(header);
+  if (match?.[1] === 'NEW_TASK') return 'NEW_TASK';
+  if (match?.[1] === 'FINAL_ANSWER') return 'FINAL_ANSWER';
+  if (match?.[1] === 'MESSAGE') return 'MESSAGE';
+  return null;
+}
+
+function extractCodexSpawnCallMeta(rawInput: unknown): CodexOpenSpawnCall {
+  if (!isRecord(rawInput)) return { agentType: null, description: null };
+  return {
+    agentType: boundedString(rawInput.agent_type ?? rawInput.subagent_type ?? rawInput.role, 256),
+    description: boundedString(rawInput.nickname ?? rawInput.task_name ?? rawInput.description, 256),
+  };
+}
+
+function resolveCodexSpawnOutputTarget(
+  rawOutput: string | null,
+  parentThreadRawId: string,
+  spawnCall: CodexOpenSpawnCall,
+  spawnDirectory: Readonly<Record<string, string | null>> | undefined,
+): { childRawId: string; agentType: string | null; description: string | null } | null {
+  if (typeof rawOutput !== 'string' || rawOutput.length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawOutput);
+  } catch {
+    return null;
   }
-  return 'notification';
+  if (!isRecord(parsed)) return null;
+  const nickname = boundedString(parsed.nickname, 256);
+  if (typeof parsed.agent_id === 'string' && parsed.agent_id.trim().length > 0) {
+    const childRawId = codexRawId(parsed.agent_id.trim());
+    if (!childRawId) return null;
+    return {
+      childRawId,
+      agentType: spawnCall.agentType,
+      description: nickname ?? spawnCall.description,
+    };
+  }
+  const rawTaskPath = typeof parsed.task_name === 'string' && parsed.task_name.trim().length > 0
+    ? parsed.task_name.trim()
+    : typeof parsed.agent_path === 'string' && parsed.agent_path.trim().length > 0
+      ? parsed.agent_path.trim()
+      : null;
+  if (rawTaskPath !== null && spawnDirectory !== undefined) {
+    const dirKey = `${parentThreadRawId}\0${rawTaskPath}`;
+    const mapped = Object.hasOwn(spawnDirectory, dirKey) ? spawnDirectory[dirKey] : undefined;
+    if (typeof mapped === 'string' && mapped.length > 0) {
+      const slug = rawTaskPath.split('/').filter(Boolean).pop() ?? null;
+      return {
+        childRawId: mapped,
+        agentType: spawnCall.agentType,
+        description: nickname ?? spawnCall.description ?? slug,
+      };
+    }
+  }
+  return null;
 }
 
 function visibleMessageDigest(role: unknown, text: unknown): string {
@@ -2681,6 +2777,7 @@ export function* parse(
     verifiedDeviceShift?: boolean;
     verifiedContinuity?: CodexVerifiedContinuityToken;
     protectedThreadIds?: ReadonlySet<string>;
+    spawnDirectory?: Readonly<Record<string, string | null>>;
     historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
     duplicateEvidence?: { paths: string[]; digest: string; stats: CodexStats[] };
     duplicateRoot?: boolean;
@@ -2965,6 +3062,7 @@ export function* parse(
   const cooperativeAppend = !compressed && cooperativeCandidate
     && prior.tokenStepV1 === true
     && prior.forkedSubagentV1 === true
+    && (!codexParentThreadId(prior.meta) || prior.subagentTaskV1 === true)
     && stat.size > prior.size;
   const allowParseDeviceShift = sourceMeta?.verifiedDeviceShift === true || verifiedContinuity !== undefined;
   const verifiedBirthOrMetadataCompatible = prior === null
@@ -2989,6 +3087,7 @@ export function* parse(
     && prior.stateComplete !== false
     && prior.tokenStepV1 === true
     && prior.forkedSubagentV1 === true
+    && (!codexParentThreadId(prior.meta) || prior.subagentTaskV1 === true)
     && prior.completeLineOffset !== undefined
     && prior.completeLineOffset === prior.size;
   // If the snapshot has already been selected, hash the bytes as the scan reads
@@ -3026,6 +3125,7 @@ export function* parse(
     assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true });
   }
   const eventMessageKeys = new Set<string>();
+  const scannedResponseToolCallIds = new Set<string>();
   const appendedEventMessageKeys = new Set<string>();
   const appendedUserPromptKeys = new Set<string>();
   const appendedResponseMessageKeys = new Set<string>();
@@ -3151,7 +3251,9 @@ export function* parse(
               if (collectAppendedResponses) appendedEventMessageKeys.add(key);
             }
           } else if (timeline !== null && payload.type === 'collab_agent_spawn_end' && payload.call_id && payload.new_thread_id) {
-            pushTimeline({ kind: 'event-fallback', line: scannedLineNum });
+            if (!scannedResponseToolCallIds.has(String(payload.call_id))) {
+              pushTimeline({ kind: 'event-fallback', line: scannedLineNum });
+            }
           } else if (timeline !== null && payload.type === 'turn_aborted') {
             pushTimeline({ kind: 'turn-aborted' });
           } else if (timeline !== null && payload.type === 'task_complete') {
@@ -3198,8 +3300,11 @@ export function* parse(
         } else if (timeline !== null && !inheritedChildLine) {
           pushTimeline({ kind: 'silent-reasoning', line: scannedLineNum });
         }
-      } else if (timeline !== null && !inheritedChildLine && obj.type === 'response_item' && CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
-        pushTimeline({ kind: 'tool-call', line: scannedLineNum });
+      } else if (obj.type === 'response_item' && CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
+        scannedResponseToolCallIds.add(String(payload.call_id));
+        if (timeline !== null && !inheritedChildLine) {
+          pushTimeline({ kind: 'tool-call', line: scannedLineNum });
+        }
       }
       if (stagedSnapshot === null || !isRecord(obj)) return;
       const resultType = obj.type === 'response_item' ? CODEX_TOOL_RESULT_TYPES.find(type => type === payload.type) : undefined;
@@ -3375,6 +3480,7 @@ export function* parse(
     : 'snapshot';
   if (appendCandidate && !fast) {
     eventMessageKeys.clear();
+    scannedResponseToolCallIds.clear();
     metaRecord = null;
     sawAutoReviewModel = false;
     sawUserMessageEvent = false;
@@ -3516,11 +3622,14 @@ export function* parse(
 
   const sessionId = codexDbId(parentRawId || threadRawId, rootScope) as string;
   const agentId = (parentRawId ? codexDbId(threadRawId, rootScope) : null) as string | null;
+  const isSubagentRollout = parentRawId !== null;
   const isSidechain: 0 | 1 = agentId ? 1 : 0;
   const project = projectSlugFromPath(normalizeObservedCwd(meta.cwd));
   const lineUuid = (n: number): string => codexLineUuid(threadRawId, n, rootScope) as string;
   const callMessageUuids = new Map(Object.entries(previous?.openCallMessageUuids ?? {}));
   const openCallMessageUuids = new Map(callMessageUuids);
+  const openSpawnCalls = new Map<string, CodexOpenSpawnCall>(Object.entries(previous?.openSpawnCalls ?? {}));
+  const emittedSubagentToolLinks = new Set<string>();
   // A full snapshot can reconstruct open calls from the whole source even if
   // the previous cooperative checkpoint deliberately marked its state partial.
   let stateComplete = appendCandidate ? previous?.stateComplete !== false : true;
@@ -3530,6 +3639,16 @@ export function* parse(
     if (openCallMessageUuids.size > CODEX_MAX_OPEN_CALLS) {
       stateComplete = false;
       openCallMessageUuids.clear();
+      openSpawnCalls.clear();
+    }
+  };
+  const rememberOpenSpawnCall = (toolId: string, spawnMeta: CodexOpenSpawnCall): void => {
+    if (!stateComplete) return;
+    openSpawnCalls.set(toolId, spawnMeta);
+    if (openSpawnCalls.size > CODEX_MAX_OPEN_CALLS) {
+      stateComplete = false;
+      openCallMessageUuids.clear();
+      openSpawnCalls.clear();
     }
   };
 
@@ -3584,6 +3703,8 @@ export function* parse(
       : { ...previous.pendingSilentReasoning };
   let lastTotalSignature: string | null = previous?.lastTotalSignature ?? null;
   let sawTurnAborted: boolean = previous?.sawTurnAborted === true;
+  let subagentInitialPromptSeen: boolean = previous?.subagentInitialPromptSeen === true;
+  let subagentTurnSettled: boolean = previous?.subagentTurnSettled === true;
   let pendingTokenUpdate: MessageRecord | null = null;
   const countDuringProcess = !compressed;
 
@@ -3718,11 +3839,21 @@ export function* parse(
     }
     if (obj.type === 'event_msg') {
       const payload = obj.payload || {};
-      const inheritedEvent = agentId !== null && obj.metadata?.inherited_user_message === true;
+      const inheritedEvent = isSubagentRollout && obj.metadata?.inherited_user_message === true;
       if (payload.type === 'user_message' || payload.type === 'agent_message' || payload.type === 'agent_reasoning') {
         const text = codexEventText(payload);
         if (text === null) return;
         const isReasoning = payload.type === 'agent_reasoning';
+        if (isSubagentRollout && !inheritedEvent) {
+          if (payload.type === 'user_message') {
+            subagentInitialPromptSeen = true;
+            subagentTurnSettled = false;
+          } else if (payload.type === 'agent_message') {
+            subagentTurnSettled = payload.phase === 'final_answer';
+          } else {
+            subagentTurnSettled = false;
+          }
+        }
         yield* insertMessage({
           lineNumForTokens: currentLine,
           uuid: lineUuid(currentLine),
@@ -3734,33 +3865,43 @@ export function* parse(
         return;
       }
       if (payload.type === 'collab_agent_spawn_end' && payload.call_id && payload.new_thread_id) {
-        const rec = yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
-        const uuid = rec.uuid;
+        if (isSubagentRollout && !inheritedEvent) subagentTurnSettled = false;
         const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
         const description = payload.new_agent_nickname || payload.new_agent_role || 'Agent';
-        const input = {
-          description, subagent_type: payload.new_agent_role || 'Agent', prompt: payload.prompt || '',
-          new_thread_id: payload.new_thread_id, model: payload.model || null, reasoning_effort: payload.reasoning_effort || null,
-        };
-        if (metrics && countDuringProcess) metrics.emittedRecords++;
-        yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name: 'Agent', presentation: 'default', input_json: truncJson(input) as string, file_path: null };
-        callMessageUuids.set(toolId, uuid);
-        rememberOpenCall(toolId, uuid);
+        const hasRealFunctionCall = callMessageUuids.has(toolId)
+          || (!fast && scannedResponseToolCallIds.has(String(payload.call_id)));
+        if (!hasRealFunctionCall) {
+          const rec = yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts });
+          const uuid = rec.uuid;
+          const input = {
+            description, subagent_type: payload.new_agent_role || 'Agent', prompt: payload.prompt || '',
+            new_thread_id: payload.new_thread_id, model: payload.model || null, reasoning_effort: payload.reasoning_effort || null,
+          };
+          if (metrics && countDuringProcess) metrics.emittedRecords++;
+          yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name: 'Agent', presentation: 'default', input_json: truncJson(input) as string, file_path: null };
+          callMessageUuids.set(toolId, uuid);
+          rememberOpenCall(toolId, uuid);
+        }
         // The tool call belongs to this transcript, but its derived link
         // must not transfer a retained child's ownership to another parent.
         const childId = codexDbId(payload.new_thread_id, rootScope) as string;
         if (sourceMeta?.protectedThreadIds?.has(childId)) return;
+        const linkKey = `${childId}\0${toolId}`;
+        if (emittedSubagentToolLinks.has(linkKey)) return;
+        emittedSubagentToolLinks.add(linkKey);
         if (metrics && countDuringProcess) metrics.emittedRecords++;
         yield { kind: 'subagent', agent_id: childId, session_id: sessionId, parent_tool_use_id: toolId, agent_type: payload.new_agent_role || null, description };
         return;
       }
       if (payload.type === 'turn_aborted') {
         sawTurnAborted = true;
+        if (isSubagentRollout && !inheritedEvent) subagentTurnSettled = true;
         updateBounds(ts);
         return;
       }
       if (payload.type === 'task_complete') {
         pendingSilentReasoning = null;
+        if (isSubagentRollout && !inheritedEvent) subagentTurnSettled = true;
         if (pendingTokenUpdate !== null) {
           if (metrics && countDuringProcess) metrics.emittedRecords++;
           yield pendingTokenUpdate;
@@ -3865,8 +4006,9 @@ export function* parse(
     }
     if (obj.type !== 'response_item') return;
     const payload = obj.payload || {};
-    const inherited = agentId !== null && obj.metadata?.inherited_user_message === true;
+    const inherited = isSubagentRollout && obj.metadata?.inherited_user_message === true;
     if (payload.type === 'reasoning') {
+      if (isSubagentRollout && !inherited) subagentTurnSettled = false;
       const text = stagedReasoning !== undefined ? stagedReasoning.text : codexReasoningText(payload);
       if (text !== null) {
         const key = stagedReasoning !== undefined && stagedReasoning.digest !== null
@@ -3906,6 +4048,20 @@ export function* parse(
     }
     if (payload.type === 'agent_message') {
       const text = codexMessagePayloadText(payload);
+      const msgType = codexAgentMessageType(text);
+      let explicitHarnessKind: HarnessKind = 'notification';
+      if (msgType === 'NEW_TASK') {
+        explicitHarnessKind = 'task';
+        if (isSubagentRollout && !inherited) {
+          subagentInitialPromptSeen = true;
+          subagentTurnSettled = false;
+        }
+      } else if (msgType === 'FINAL_ANSWER') {
+        explicitHarnessKind = 'result';
+      } else if (msgType === 'MESSAGE' && isSubagentRollout && !inherited && subagentTurnSettled) {
+        explicitHarnessKind = 'task';
+        subagentTurnSettled = false;
+      }
       yield* insertMessage({
         lineNumForTokens: currentLine,
         uuid: lineUuid(currentLine),
@@ -3915,7 +4071,7 @@ export function* parse(
         contentType: text === null ? 'unknown' : 'text',
         timestamp: ts,
         isMeta: 1,
-        explicitHarnessKind: codexAgentMessageHarnessKind(text),
+        explicitHarnessKind,
         inherited,
       });
       return;
@@ -3923,13 +4079,17 @@ export function* parse(
     if (isProjectedResponseMessage(payload)) {
       const text = codexMessagePayloadText(payload);
       const role = payload.role || 'assistant';
+      if (isSubagentRollout && !inherited && role !== 'user') {
+        subagentTurnSettled = payload.phase === 'final_answer';
+      }
       const key = text === null ? null : visibleMessageDigest(role, text);
       if (text !== null && key !== null && (inherited || !eventMessageKeys.has(key))) {
         // Codex records each prompt the person typed as a `user_message` event
         // with a user-role response item beside it. In a thread that has such
         // events, a user-role item without one was put there by Codex itself
-        // (session preamble, the notice left by an aborted turn). A thread with
-        // no such event at all keeps its prompts only as response items.
+        // (session preamble, the notice left by an aborted turn, or subagent
+        // `send_input`). A thread with no such event at all keeps its prompts
+        // only as response items.
         // UserMessageItem::message in Codex concatenates text inputs without
         // separators. Keep our existing stored text/identity representation,
         // but do not infer harness authorship from that formatting difference.
@@ -3937,8 +4097,44 @@ export function* parse(
         const promptKey = promptText === null ? null : visibleMessageDigest('user', promptText);
         const possibleHumanPrompt = promptKey !== null && (eventMessageKeys.has(promptKey)
           || (fast && bloomMightContain(priorEventBloom, promptKey)));
-        const injected = !inherited && role === 'user' && userMessageEvents && !possibleHumanPrompt;
-        yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: role === 'user' ? 'user' : 'assistant', role, text, contentType: 'text', timestamp: ts, isMeta: injected ? 1 : 0, inherited });
+        let injected = !inherited && role === 'user' && userMessageEvents && !possibleHumanPrompt;
+        let explicitHarnessKind: HarnessKind | null | undefined;
+        if (isSubagentRollout && !inherited && role === 'user') {
+          const isExcludedSubagentNotice =
+            messageVisibility('user', text) === 'hidden'
+            || isSkillInstructions(text)
+            || extractHarnessKind({}, text) !== null
+            || SUBAGENT_NON_TASK_USER_ENVELOPE_RE.test(text);
+          if (possibleHumanPrompt) {
+            subagentInitialPromptSeen = true;
+            subagentTurnSettled = false;
+          } else if (subagentInitialPromptSeen) {
+            injected = true;
+            if (!isExcludedSubagentNotice) {
+              explicitHarnessKind = 'task';
+              subagentTurnSettled = false;
+            }
+          } else if (!userMessageEvents) {
+            if (isExcludedSubagentNotice) {
+              injected = true;
+            } else {
+              subagentInitialPromptSeen = true;
+              subagentTurnSettled = false;
+            }
+          }
+        }
+        yield* insertMessage({
+          lineNumForTokens: currentLine,
+          uuid: lineUuid(currentLine),
+          type: role === 'user' ? 'user' : 'assistant',
+          role,
+          text,
+          contentType: 'text',
+          timestamp: ts,
+          isMeta: injected ? 1 : 0,
+          ...(explicitHarnessKind !== undefined ? { explicitHarnessKind } : {}),
+          inherited,
+        });
         if (!inherited) {
           bloomAdd(responseMessageBloom, key);
           if (promptText !== null && promptText !== text) {
@@ -3949,25 +4145,56 @@ export function* parse(
       return;
     }
     if (CODEX_TOOL_CALL_TYPES.includes(payload.type) && payload.call_id) {
-      const rec = yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts, inherited });
-      const uuid = rec.uuid;
+      if (isSubagentRollout && !inherited) subagentTurnSettled = false;
       const name = payload.name || payload.tool || payload.type.replace(/_call$/, '');
       const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
-      if (metrics && countDuringProcess) metrics.emittedRecords++;
-      yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name, presentation: name === 'Skill' ? 'skill' : 'default', input_json: truncJson(codexToolInput(payload)) as string, file_path: null };
-      callMessageUuids.set(toolId, uuid);
-      rememberOpenCall(toolId, uuid);
+      const parsedInput = codexToolInput(payload);
+      if (name === 'spawn_agent' && !inherited) {
+        rememberOpenSpawnCall(toolId, extractCodexSpawnCallMeta(parsedInput));
+      }
+      if (!callMessageUuids.has(toolId)) {
+        const rec = yield* insertMessage({ lineNumForTokens: currentLine, uuid: lineUuid(currentLine), type: 'assistant', role: 'assistant', text: null, contentType: 'tool_use', timestamp: ts, inherited });
+        const uuid = rec.uuid;
+        if (metrics && countDuringProcess) metrics.emittedRecords++;
+        yield { kind: 'tool_call', id: toolId, message_uuid: uuid, session_id: sessionId, name, presentation: name === 'Skill' ? 'skill' : 'default', input_json: truncJson(parsedInput) as string, file_path: null };
+        callMessageUuids.set(toolId, uuid);
+        rememberOpenCall(toolId, uuid);
+      }
       return;
     }
     if (CODEX_TOOL_RESULT_TYPES.includes(payload.type) && payload.call_id) {
       const toolId = codexCallId(threadRawId, payload.call_id, rootScope) as string;
       const messageUuid = callMessageUuids.get(toolId) || '';
+      const rawToolOutput = codexToolOutput(payload);
       // Preserve the source result even when malformed input has no matching
       // call. An empty anchor is explicit evidence of the missing association;
       // silently dropping the source record would create a timeline hole.
       if (metrics && countDuringProcess) metrics.emittedRecords++;
-      yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(codexToolOutput(payload) || ''), file_path: null, is_error: payload.is_error ? 1 : 0 };
+      yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(rawToolOutput || ''), file_path: null, is_error: payload.is_error ? 1 : 0 };
       openCallMessageUuids.delete(toolId);
+      const spawnCall = openSpawnCalls.get(toolId);
+      openSpawnCalls.delete(toolId);
+      if (spawnCall !== undefined && !payload.is_error && !inherited) {
+        const resolved = resolveCodexSpawnOutputTarget(rawToolOutput, threadRawId, spawnCall, sourceMeta?.spawnDirectory);
+        if (resolved !== null) {
+          const childDbId = codexDbId(resolved.childRawId, rootScope);
+          if (childDbId && !sourceMeta?.protectedThreadIds?.has(childDbId)) {
+            const linkKey = `${childDbId}\0${toolId}`;
+            if (!emittedSubagentToolLinks.has(linkKey)) {
+              emittedSubagentToolLinks.add(linkKey);
+              if (metrics && countDuringProcess) metrics.emittedRecords++;
+              yield {
+                kind: 'subagent',
+                agent_id: childDbId,
+                session_id: sessionId,
+                parent_tool_use_id: toolId,
+                ...(resolved.agentType ? { agent_type: resolved.agentType } : {}),
+                ...(resolved.description ? { description: resolved.description } : {}),
+              };
+            }
+          }
+        }
+      }
     }
   }
 
@@ -4093,13 +4320,21 @@ export function* parse(
   const isVerifiedCursor = checkpointFingerprint.complete
     && !cooperativeAppend
     && (scanFingerprint !== null || checkpointFingerprint.prefixMatches);
+  const childAgentPath = codexAgentPath(meta);
+  const childSpawnDepth = codexSpawnDepth(meta);
   const outCursor = compressed
     ? encodeCodexZstCursor(
       stat,
       completeLineCount,
       rootScope,
       parentRawId
-        ? { kind: 'child', threadRawId, parentThreadId: parentRawId }
+        ? {
+          kind: 'child',
+          threadRawId,
+          parentThreadId: parentRawId,
+          ...(childAgentPath !== null ? { agentPath: childAgentPath } : {}),
+          ...(childSpawnDepth !== null ? { depth: childSpawnDepth } : {}),
+        }
         : {
           kind: 'root',
           threadRawId,
@@ -4143,6 +4378,7 @@ export function* parse(
         eventMessageBloom: eventMessageBloom.toString('base64url'),
         responseMessageBloom: responseMessageBloom.toString('base64url'),
         openCallMessageUuids: Object.fromEntries(openCallMessageUuids),
+        ...(openSpawnCalls.size > 0 ? { openSpawnCalls: Object.fromEntries(openSpawnCalls) } : {}),
         terminated,
         currentCwd,
         currentModel,
@@ -4150,6 +4386,8 @@ export function* parse(
         lastTextAssistant,
         tokenStepV1: true,
         forkedSubagentV1: true,
+        subagentTaskV1: true,
+        ...(isSubagentRollout ? { subagentInitialPromptSeen, subagentTurnSettled } : {}),
         stepTextAnchor,
         stepFallbackAnchor,
         activeTokenAnchor,
