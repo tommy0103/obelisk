@@ -141,6 +141,28 @@ obelisk --build
   session is retained across incremental refreshes and `obelisk --build`.
 - Switching back to `external` leaves existing `self-contained` sessions intact.
 
+### Local database compaction (`obelisk compact`)
+
+Fresh 1.0 databases initialize SQLite with `auto_vacuum = INCREMENTAL` and reclaim
+freed pages automatically in bounded idle slices. Existing `0.x` databases keep
+`auto_vacuum = NONE` across automatic index upgrades so startup never requires
+temporary disk space; run `obelisk compact` once on demand (requiring at least
+`2x` DB size + `256 MiB` free disk space when the database and system temp
+directory share a volume, or `1x` + `256 MiB` on each volume when `SQLITE_TMPDIR`
+points to a separate disk) to defragment cold B-tree pages, reclaim
+historical freelist pages, and permanently enable incremental auto-vacuum:
+
+```bash
+# Full defragmentation + one-time upgrade to auto_vacuum=INCREMENTAL
+obelisk compact
+
+# Zero-copy online freelist reclamation on an already-incremental database
+obelisk compact --incremental
+```
+
+- `obelisk compact` always targets the local host database (ignoring `remote.json`)
+  and refuses to run while Desktop `Obelisk.app` owns index writes.
+
 ### Trace interoperability & standalone raw ingestion (`obelisk trace`)
 
 `obelisk trace` exports, converts, imports, and shows lossless sessions across **USF v1**

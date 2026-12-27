@@ -4,12 +4,24 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import type { buildIndex as buildIndexInWorker } from './indexer.ts';
+import type {
+  buildIndex as buildIndexInWorker,
+  runMaintenanceSlice as runMaintenanceSliceInWorker,
+} from './indexer.ts';
 import type { RawLookup } from '../../../packages/core/src/providers/types.ts';
 
 type BuildIndexArgs = NonNullable<Parameters<typeof buildIndexInWorker>[0]>;
 type BuildIndexResult = ReturnType<typeof buildIndexInWorker>;
-type WorkerOperation = 'buildIndex' | 'readZcodeMessageText' | 'readHermesMessageText' | 'readKiroMessageText' | 'readOpencodeMessageText' | 'readDevinMessageText';
+type MaintenanceSliceArgs = NonNullable<Parameters<typeof runMaintenanceSliceInWorker>[0]>;
+type MaintenanceSliceResult = ReturnType<typeof runMaintenanceSliceInWorker>;
+type WorkerOperation =
+  | 'buildIndex'
+  | 'runMaintenanceSlice'
+  | 'readZcodeMessageText'
+  | 'readHermesMessageText'
+  | 'readKiroMessageText'
+  | 'readOpencodeMessageText'
+  | 'readDevinMessageText';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -77,6 +89,8 @@ function createWorkerBuildIndex({
     ensureWorker().postMessage({ id, operation, args });
   });
   const buildIndex = (args: BuildIndexArgs = {}) => request<BuildIndexResult>('buildIndex', args);
+  const runMaintenanceSlice = (args: MaintenanceSliceArgs = {}) =>
+    request<MaintenanceSliceResult>('runMaintenanceSlice', args);
   const readZcodeMessageText = (args: RawLookup) => request<string | null>('readZcodeMessageText', args);
   const readHermesMessageText = (args: RawLookup) => request<string | null>('readHermesMessageText', args);
   const readKiroMessageText = (args: RawLookup & { rootDir?: string }) => request<string | null>('readKiroMessageText', args);
@@ -91,7 +105,16 @@ function createWorkerBuildIndex({
     return termination;
   };
 
-  return { buildIndex, readZcodeMessageText, readHermesMessageText, readKiroMessageText, readOpencodeMessageText, readDevinMessageText, stop };
+  return {
+    buildIndex,
+    runMaintenanceSlice,
+    readZcodeMessageText,
+    readHermesMessageText,
+    readKiroMessageText,
+    readOpencodeMessageText,
+    readDevinMessageText,
+    stop,
+  };
 }
 
 export { createWorkerBuildIndex };

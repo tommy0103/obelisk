@@ -606,6 +606,9 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
             ? { USERPROFILE: tryRealpath(process.env['USERPROFILE']) }
             : {}),
           ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+          ...(process.env['TMPDIR'] ? { TMPDIR: process.env['TMPDIR'] } : {}),
+          ...(process.env['TMP'] ? { TMP: process.env['TMP'] } : {}),
+          ...(process.env['TEMP'] ? { TEMP: process.env['TEMP'] } : {}),
           ...forwardedProviderEnv,
         },
         windowsHide: true,

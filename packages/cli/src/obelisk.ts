@@ -48,6 +48,7 @@ import { checkStaticTarget, exportStaticViewer, serveViewer, tracePreload } from
 import { ensureLazyServeDaemonAlive, ensureLazySyncDaemonAlive } from './autostart.ts';
 import { runDaemonServe, runServeCommand } from './serve-cli.ts';
 import { runDaemonSync, runRemoteCommand } from './remote-cli.ts';
+import { runCompactCommand } from './compact-cli.ts';
 import {
   CONFIG_HELP,
   CONFIG_SESSION_STORAGE_MODE_HELP,
@@ -641,6 +642,16 @@ async function main() {
         cliEntryPath: CLI_ENTRY_PATH,
         version: readCliVersion(),
       });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args[0] === 'compact') {
+    try {
+      runCompactCommand(args.slice(1));
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       process.stderr.write(`Error: ${msg}\n`);
