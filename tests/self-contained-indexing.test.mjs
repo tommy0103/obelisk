@@ -3,18 +3,21 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { buildIndex as buildDesktopIndex } from '../app/src/main/indexer.ts';
 import { installSchema } from '../packages/core/src/db.ts';
 import { getSessionStorageMode } from '../packages/core/src/persist-usf.ts';
 import {
   createProviderIndexPlan,
   indexProviderPlan,
   indexProviderPlanStrict,
+  writeProviderIndexMarkers,
 } from '../packages/core/src/provider-indexing.ts';
 import { createClaudeProvider } from '../packages/core/src/providers/claude.ts';
+import { createCodexProvider } from '../packages/core/src/providers/codex.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { prepareRetainedSnapshot } from '../packages/core/src/snapshot.ts';
@@ -1021,5 +1024,581 @@ test('root-tree incremental delta routes straddled child ToolResultRecord onto c
   } finally {
     incDb.close();
     fullDb.close();
+  }
+});
+
+test('ADR-0024 Codex self-contained retention: deleted Format-A/B subagents, depth-2 grandchildren under live children, and unlinked runs survive marker replay, obelisk --build, and Desktop preserveDbPath while external mode drops deleted files', () => {
+  const home = makeTempDir('sc-adr0024-codex-');
+  const codexRoot = join(home, '.codex');
+  const sessDir = join(codexRoot, 'sessions', '2026', '06', '27');
+  mkdirSync(sessDir, { recursive: true });
+
+  const R = '019f6000-0000-7000-8000-000000000100';
+  const C1 = '019f6000-0000-7000-8000-000000000101'; // Format-B task_name child (spawns G1)
+  const C2 = '019f6000-0000-7000-8000-000000000102'; // Format-A agent_id UUID child (emits 0-item stub when missing!)
+  const G1 = '019f6000-0000-7000-8000-000000000103'; // Depth-2 grandchild under C1
+  const C3 = '019f6000-0000-7000-8000-000000000104'; // Unlinked depth-1 child
+
+  const c1LongReply = 'CODEX_C1_ARCHIVED_' + 'X'.repeat(16_000) + '_C1_END';
+  const c2LongReply = 'CODEX_C2_ARCHIVED_' + 'Y'.repeat(16_000) + '_C2_END';
+  const g1Reply = 'CODEX_G1_DEPTH2_SURVIVOR';
+  const c3Reply = 'CODEX_C3_UNLINKED_SURVIVOR';
+
+  const rPath = join(sessDir, `rollout-2026-06-27T10-00-00-${R}.jsonl`);
+  const c1Path = join(sessDir, `rollout-2026-06-27T10-00-05-${C1}.jsonl`);
+  const c2Path = join(sessDir, `rollout-2026-06-27T10-00-06-${C2}.jsonl`);
+  const g1Path = join(sessDir, `rollout-2026-06-27T10-00-08-${G1}.jsonl`);
+  const c3Path = join(sessDir, `rollout-2026-06-27T10-00-10-${C3}.jsonl`);
+
+  writeFileSync(
+    rPath,
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-06-27T10:00:00.000Z', payload: { id: R, timestamp: '2026-06-27T10:00:00.000Z', cwd: '/work/cdx-sc', cli_version: '0.179.0' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-27T10:00:01.000Z', payload: { type: 'user_message', message: 'Delegate to subagents' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:02.000Z', payload: { type: 'function_call', call_id: 'sp_c1', name: 'spawn_agent', arguments: '{"task_name":"worker_b","agent_type":"worker"}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:03.000Z', payload: { type: 'function_call_output', call_id: 'sp_c1', output: '{"task_name":"/root/worker_b"}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:04.000Z', payload: { type: 'function_call', call_id: 'sp_c2', name: 'spawn_agent', arguments: '{"agent_type":"explorer"}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:04.500Z', payload: { type: 'function_call_output', call_id: 'sp_c2', output: JSON.stringify({ agent_id: C2, nickname: ' Ada ' }) } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:15.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Root turn completed.' }] } }),
+    ].join('\n') + '\n',
+  );
+
+  writeFileSync(
+    c1Path,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-27T10:00:05.000Z',
+        payload: {
+          id: C1,
+          timestamp: '2026-06-27T10:00:05.000Z',
+          cwd: '/work/cdx-sc',
+          agent_path: '/root/worker_b',
+          agent_role: 'worker',
+          agent_nickname: 'WorkerB',
+          source: { subagent: { thread_spawn: { parent_thread_id: R, depth: 1, agent_path: '/root/worker_b', agent_role: 'worker', agent_nickname: 'WorkerB' } } },
+        },
+      }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-27T10:00:05.100Z', payload: { type: 'user_message', message: 'Run C1 and spawn G1' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:07.000Z', payload: { type: 'function_call', call_id: 'sp_g1', name: 'spawn_agent', arguments: '{"task_name":"grand_g1","agent_type":"explorer"}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:07.500Z', payload: { type: 'function_call_output', call_id: 'sp_g1', output: '{"task_name":"/root/worker_b/grand_g1"}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:12.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: c1LongReply }] } }),
+    ].join('\n') + '\n',
+  );
+
+  writeFileSync(
+    c2Path,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-27T10:00:06.000Z',
+        payload: {
+          id: C2,
+          timestamp: '2026-06-27T10:00:06.000Z',
+          cwd: '/work/cdx-sc',
+          agent_role: 'explorer',
+          agent_nickname: 'Ada',
+          source: { subagent: { thread_spawn: { parent_thread_id: R, depth: 1 } } },
+        },
+      }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-27T10:00:06.100Z', payload: { type: 'user_message', message: 'Format-A task' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:11.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: c2LongReply }] } }),
+    ].join('\n') + '\n',
+  );
+
+  writeFileSync(
+    g1Path,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-27T10:00:08.000Z',
+        payload: {
+          id: G1,
+          timestamp: '2026-06-27T10:00:08.000Z',
+          cwd: '/work/cdx-sc',
+          agent_path: '/root/worker_b/grand_g1',
+          agent_role: 'explorer',
+          agent_nickname: 'GrandG1',
+          source: { subagent: { thread_spawn: { parent_thread_id: C1, depth: 2, agent_path: '/root/worker_b/grand_g1', agent_role: 'explorer', agent_nickname: 'GrandG1' } } },
+        },
+      }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-27T10:00:08.100Z', payload: { type: 'user_message', message: 'Inspect leaf module' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:09.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: g1Reply }] } }),
+    ].join('\n') + '\n',
+  );
+
+  writeFileSync(
+    c3Path,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-27T10:00:10.000Z',
+        payload: {
+          id: C3,
+          timestamp: '2026-06-27T10:00:10.000Z',
+          cwd: '/work/cdx-sc',
+          agent_role: 'worker',
+          agent_nickname: 'UnlinkedC3',
+          source: { subagent: { thread_spawn: { parent_thread_id: R, depth: 1 } } },
+        },
+      }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-27T10:00:10.100Z', payload: { type: 'user_message', message: 'Background helper' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T10:00:10.500Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: c3Reply }] } }),
+    ].join('\n') + '\n',
+  );
+
+  assert.equal(runCli(['config', 'session-storage-mode', 'self-contained'], { home }).status, 0);
+  assert.equal(runCli(['--build'], { home }).status, 0);
+
+  const dbPath = join(home, '.obelisk', 'obelisk.sqlite');
+  const codex = createCodexProvider({ rootDir: codexRoot, homeDir: home });
+  const registry = createProviderRegistry([codex]);
+
+  const assertFullTreePresent = (targetDbPath, label) => {
+    const ro = new DatabaseSync(targetDbPath, { readOnly: true });
+    try {
+      const subIds = ro
+        .prepare('SELECT agent_id FROM subagents WHERE session_id = ? ORDER BY agent_id')
+        .all(`codex:${R}`)
+        .map((r) => r.agent_id);
+      assert.deepEqual(
+        subIds,
+        [`codex:${C1}`, `codex:${C2}`, `codex:${G1}`, `codex:${C3}`],
+        `${label}: all 4 subagents (C1, Format-A C2, depth-2 G1, unlinked C3) must remain in subagents`,
+      );
+      const api = createQueryApi(ro, { providerRegistry: registry });
+      const c1Msg = ro.prepare("SELECT uuid FROM messages WHERE agent_id = ? AND role = 'assistant' AND content_type = 'text'").get(`codex:${C1}`);
+      const c2Msg = ro.prepare("SELECT uuid FROM messages WHERE agent_id = ? AND role = 'assistant' AND content_type = 'text'").get(`codex:${C2}`);
+      assert.ok(c1Msg && api.raw(c1Msg.uuid, { limit: 30_000 })?.text.includes('_C1_END'), `${label}: C1 >14KB raw() must survive`);
+      assert.ok(c2Msg && api.raw(c2Msg.uuid, { limit: 30_000 })?.text.includes('_C2_END'), `${label}: Format-A C2 >14KB raw() must survive instead of degrading to 0-item stub`);
+      const g1Msg = ro.prepare("SELECT text FROM messages WHERE agent_id = ? AND role = 'assistant'").get(`codex:${G1}`);
+      const c3Msg = ro.prepare("SELECT text FROM messages WHERE agent_id = ? AND role = 'assistant'").get(`codex:${C3}`);
+      assert.equal(g1Msg?.text, g1Reply, `${label}: depth-2 grandchild G1 message must survive`);
+      assert.equal(c3Msg?.text, c3Reply, `${label}: unlinked C3 message must survive`);
+
+      const [env] = exportIndexedSessionsAsUsf(ro, selectIndexedSessions(ro, { sessionIds: [`codex:${R}`] }), { providerRegistry: registry });
+      const turn0 = env.session.turns[0];
+      const findCallRun = (items, callId) => {
+        for (const it of items) {
+          if (it.type === 'assistant' && Array.isArray(it.content)) {
+            for (const p of it.content) {
+              if (p.type === 'tool_call' && p.id.endsWith(callId)) return p.runs?.[0] ?? null;
+            }
+          }
+        }
+        return null;
+      };
+      const c1Run = findCallRun(turn0.items, 'sp_c1');
+      assert.ok(c1Run && c1Run.items.length >= 2, `${label}: C1 UsfAgentRun must be attached to sp_c1`);
+      const g1Run = findCallRun(c1Run.items, 'sp_g1');
+      assert.ok(g1Run && g1Run.items.some((it) => it.type === 'assistant' && it.content === g1Reply), `${label}: G1 UsfAgentRun must stay nested inside C1's sp_g1`);
+      const c2Run = findCallRun(turn0.items, 'sp_c2');
+      assert.ok(c2Run && c2Run.items.length >= 2, `${label}: C2 UsfAgentRun must retain its items on sp_c2`);
+      assert.ok(
+        turn0.items.some((it) => it.type === 'run' && it.run.id === `codex:${C3}` && it.run.items.length >= 2),
+        `${label}: unlinked C3 UsfRunItem must remain in turn0.items`,
+      );
+    } finally {
+      ro.close();
+    }
+  };
+
+  assertFullTreePresent(dbPath, 'initial self-contained build');
+
+  // 1. Delete Format-A child C2, depth-2 grandchild G1 (while parent C1 stays LIVE on disk!), and unlinked C3.
+  unlinkSync(c2Path);
+  unlinkSync(g1Path);
+  unlinkSync(c3Path);
+
+  // Trigger a non-force `cursor = null` version-marker replay while R.jsonl and C1.jsonl are still live on disk!
+  {
+    const rw = new DatabaseSync(dbPath);
+    configureConnection(rw, { busyTimeoutMs: 250 });
+    rw.prepare("DELETE FROM index_state WHERE jsonl_path LIKE '__codex_canonical_transcript_v%'").run();
+    const tx = nodeSqliteTransactionAdapter(rw);
+    const plan = createProviderIndexPlan(rw, registry, { sessionStorageMode: 'self-contained' });
+    const res = indexProviderPlan({
+      db: rw,
+      plan,
+      runTransaction: (label, work) => runWriteTransaction(tx, work, { label }),
+      onError: (err) => { throw err; },
+    });
+    writeProviderIndexMarkers(rw, plan, res);
+    rw.close();
+  }
+  assertFullTreePresent(dbPath, 'after non-force cursor=null marker replay with deleted C2, G1 (under live C1), and C3');
+
+  // 2. Now delete C1.jsonl too (ONLY root R.jsonl remains on disk!) and run real CLI `obelisk --build` (`force: true`)!
+  unlinkSync(c1Path);
+  const cliRebuild = runCli(['--build'], { home });
+  assert.equal(cliRebuild.status, 0, cliRebuild.stderr || cliRebuild.stdout);
+  assertFullTreePresent(dbPath, 'after CLI obelisk --build with only root R.jsonl left on disk');
+
+  // 3. Run Desktop replacement rebuild (`preserveDbPath` -> fresh DB) when `retainedSessions` is empty (only live R exists)!
+  const desktopDbPath = join(home, '.obelisk', 'desktop-replacement.sqlite');
+  const desktopRes = buildDesktopIndex({
+    force: true,
+    dbPath: desktopDbPath,
+    preserveDbPath: dbPath,
+    providerRegistry: registry,
+    sessionStorageMode: 'self-contained',
+  });
+  assert.equal(desktopRes.complete, true);
+  assertFullTreePresent(desktopDbPath, 'after Desktop preserveDbPath force replacement');
+
+  // 4. Verify external mode remains a pure derived cache of current on-disk files (deleted children are NOT retained)
+  const extDb = new DatabaseSync(':memory:');
+  installSchema(extDb);
+  try {
+    const pExt = createProviderIndexPlan(extDb, registry, { force: true, sessionStorageMode: 'external' });
+    indexProviderPlanStrict({ db: extDb, plan: pExt });
+    // Only C2 has a pending Format-A parent link stub (`messages` for C1/C2/G1/C3 are 0 because files are gone)
+    assert.equal(
+      extDb.prepare('SELECT COUNT(*) AS c FROM messages WHERE agent_id IS NOT NULL').get().c,
+      0,
+      'external mode must reflect only on-disk files',
+    );
+  } finally {
+    extDb.close();
+  }
+});
+
+test('ADR-0024 Claude self-contained retention: deleted subagent and workflow directories survive obelisk --build and Desktop preserveDbPath while root .jsonl stays on disk', () => {
+  const home = makeTempDir('sc-adr0024-claude-');
+  const claudeRoot = join(home, '.claude');
+  const projDir = join(claudeRoot, 'projects', '-work-claude-sc');
+  const sid = 'claude-partial-del';
+  const subDir = join(projDir, sid, 'subagents');
+  const wfDir = join(projDir, sid, 'workflows');
+  const wfAgentDir = join(subDir, 'workflows', 'run-wf-1');
+  mkdirSync(wfDir, { recursive: true });
+  mkdirSync(wfAgentDir, { recursive: true });
+
+  const longSubReply = 'CLAUDE_SUB1_ARCHIVED_' + 'S'.repeat(16_000) + '_SUB1_END';
+  const wfAgentReply = 'CLAUDE_WF_AGENT7_REVIEW_VERDICT';
+
+  const mainPath = join(projDir, `${sid}.jsonl`);
+  writeFileSync(
+    mainPath,
+    [
+      {
+        type: 'user',
+        uuid: 'u-root-1',
+        parentUuid: null,
+        sessionId: sid,
+        timestamp: '2026-06-27T11:00:00.000Z',
+        cwd: '/work/claude-sc',
+        message: { role: 'user', content: 'Run subagent and workflow' },
+      },
+      {
+        type: 'assistant',
+        uuid: 'a-root-1',
+        parentUuid: 'u-root-1',
+        sessionId: sid,
+        timestamp: '2026-06-27T11:00:01.000Z',
+        cwd: '/work/claude-sc',
+        message: {
+          id: 'msg_root_1',
+          role: 'assistant',
+          model: 'claude-opus-4-6',
+          content: [
+            { type: 'tool_use', id: 'toolu_sub_1', name: 'Agent', input: { description: 'Audit code', prompt: 'Check core' } },
+            { type: 'tool_use', id: 'toolu_wf_1', name: 'Workflow', input: { script: 'review()' } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        uuid: 'u-root-res',
+        parentUuid: 'a-root-1',
+        sessionId: sid,
+        timestamp: '2026-06-27T11:00:05.000Z',
+        cwd: '/work/claude-sc',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_sub_1', content: 'Subagent done' },
+            { type: 'tool_result', tool_use_id: 'toolu_wf_1', content: 'run-wf-1 complete' },
+          ],
+        },
+      },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+  );
+
+  writeFileSync(
+    join(subDir, 'agent-sub1.meta.json'),
+    JSON.stringify({ agentId: 'agent-sub1', agentType: 'Explore', description: 'Core auditor', toolUseId: 'toolu_sub_1' }),
+  );
+  writeFileSync(
+    join(subDir, 'agent-sub1.jsonl'),
+    [
+      { type: 'user', uuid: 's1-u1', parentUuid: null, sessionId: sid, agentId: 'agent-sub1', isSidechain: true, timestamp: '2026-06-27T11:00:02.000Z', cwd: '/work/claude-sc', message: { role: 'user', content: 'Check core' } },
+      { type: 'assistant', uuid: 's1-a1', parentUuid: 's1-u1', sessionId: sid, agentId: 'agent-sub1', isSidechain: true, timestamp: '2026-06-27T11:00:03.000Z', cwd: '/work/claude-sc', message: { id: 'm_s1', role: 'assistant', model: 'claude-haiku-4-5', content: [{ type: 'text', text: longSubReply }] } },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+  );
+
+  writeFileSync(
+    join(wfDir, 'run-wf-1.json'),
+    JSON.stringify({
+      runId: 'run-wf-1',
+      workflowName: 'SpecReview',
+      status: 'complete',
+      timestamp: '2026-06-27T11:00:02.500Z',
+      workflowProgress: [{ type: 'workflow_agent', agentId: '7', phaseTitle: 'audit', label: 'Reviewer7', state: 'completed' }],
+    }),
+  );
+  writeFileSync(
+    join(wfAgentDir, 'agent-7.meta.json'),
+    JSON.stringify({ agentType: 'reviewer', description: 'Workflow reviewer 7' }),
+  );
+  const wfAgentJsonl = join(wfAgentDir, 'agent-7.jsonl');
+  writeFileSync(
+    wfAgentJsonl,
+    [
+      { type: 'user', uuid: 'wf7-u1', parentUuid: null, sessionId: sid, timestamp: '2026-06-27T11:00:02.600Z', cwd: '/work/claude-sc', message: { role: 'user', content: 'Review diff' } },
+      { type: 'assistant', uuid: 'wf7-a1', parentUuid: 'wf7-u1', sessionId: sid, timestamp: '2026-06-27T11:00:04.000Z', cwd: '/work/claude-sc', message: { id: 'm_wf7', role: 'assistant', model: 'claude-sonnet-4-6', content: [{ type: 'text', text: wfAgentReply }] } },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+  );
+
+  assert.equal(runCli(['config', 'session-storage-mode', 'self-contained'], { home }).status, 0);
+  assert.equal(runCli(['--build'], { home }).status, 0);
+
+  const dbPath = join(home, '.obelisk', 'obelisk.sqlite');
+  const claude = createClaudeProvider({ rootDir: claudeRoot });
+  const registry = createProviderRegistry([claude]);
+
+  const assertClaudeRunsPresent = (targetDbPath, label) => {
+    const ro = new DatabaseSync(targetDbPath, { readOnly: true });
+    try {
+      assert.equal(ro.prepare('SELECT COUNT(*) AS c FROM subagents WHERE session_id = ?').get(sid).c, 1, `${label}: subagent row`);
+      assert.equal(ro.prepare('SELECT COUNT(*) AS c FROM workflows WHERE session_id = ?').get(sid).c, 1, `${label}: workflow row`);
+      assert.equal(ro.prepare('SELECT COUNT(*) AS c FROM workflow_agents WHERE session_id = ?').get(sid).c, 1, `${label}: workflow_agent row`);
+
+      const api = createQueryApi(ro, { providerRegistry: registry });
+      const subMsg = ro.prepare("SELECT uuid FROM messages WHERE session_id = ? AND agent_id LIKE '%agent-sub1' AND role = 'assistant'").get(sid);
+      assert.ok(subMsg && api.raw(subMsg.uuid, { limit: 30_000 })?.text.includes('_SUB1_END'), `${label}: subagent >14KB raw()`);
+
+      const wfMsg = ro.prepare("SELECT text FROM messages WHERE session_id = ? AND agent_id LIKE '%agent-7' AND role = 'assistant'").get(sid);
+      assert.equal(wfMsg?.text, wfAgentReply, `${label}: workflow agent-7 assistant message`);
+
+      const [env] = exportIndexedSessionsAsUsf(ro, selectIndexedSessions(ro, { sessionIds: [sid] }), { providerRegistry: registry });
+      const parts = env.session.turns[0].items.find((it) => it.type === 'assistant').content;
+      const subCall = parts.find((p) => p.type === 'tool_call' && p.id.endsWith('toolu_sub_1'));
+      const wfCall = parts.find((p) => p.type === 'tool_call' && p.id.endsWith('toolu_wf_1'));
+      assert.equal(subCall?.runs?.[0]?.kind, 'agent', `${label}: subCall has UsfAgentRun`);
+      assert.equal(subCall?.runs?.[0]?.items.length, 2, `${label}: subCall UsfAgentRun has 2 items`);
+      assert.equal(wfCall?.runs?.[0]?.kind, 'workflow', `${label}: wfCall has UsfWorkflowRun`);
+      assert.equal(wfCall?.runs?.[0]?.agents?.[0]?.items.length, 2, `${label}: wfCall UsfWorkflowRun agent-7 has 2 items`);
+    } finally {
+      ro.close();
+    }
+  };
+
+  assertClaudeRunsPresent(dbPath, 'initial Claude self-contained build');
+
+  // 1. Delete ONLY `agent-7.jsonl` while `run-wf-1.json` and `main.jsonl` remain on disk, then run `--build`!
+  unlinkSync(wfAgentJsonl);
+  assert.equal(runCli(['--build'], { home }).status, 0);
+  assertClaudeRunsPresent(dbPath, 'after deleting workflow agent-7.jsonl while run-wf-1.json stays on disk');
+
+  // 2. Delete the entire `<sid>/subagents` and `<sid>/workflows` directories while `<sid>.jsonl` remains on disk!
+  rmSync(join(projDir, sid), { recursive: true, force: true });
+  assert.equal(runCli(['--build'], { home }).status, 0);
+  assertClaudeRunsPresent(dbPath, 'after deleting entire subagents/ and workflows/ directories and running obelisk --build');
+
+  // 3. Also verify Desktop replacement rebuild (`preserveDbPath`)
+  const desktopDbPath = join(home, '.obelisk', 'claude-desktop-replace.sqlite');
+  const desktopRes = buildDesktopIndex({
+    force: true,
+    dbPath: desktopDbPath,
+    preserveDbPath: dbPath,
+    providerRegistry: registry,
+    sessionStorageMode: 'self-contained',
+  });
+  assert.equal(desktopRes.complete, true);
+  assertClaudeRunsPresent(desktopDbPath, 'after Desktop preserveDbPath force replacement');
+});
+
+test('ADR-0024 invariants: live-source precedence on replay, guardian retraction in incremental and --build passes, and non-resurrection on parent rewind', () => {
+  const home = makeTempDir('sc-adr0024-invariants-');
+  const codexRoot = join(home, '.codex');
+  const sessDir = join(codexRoot, 'sessions', '2026', '06', '27');
+  mkdirSync(sessDir, { recursive: true });
+
+  const R = '019f6000-0000-7000-8000-000000000200';
+  const C_LIVE = '019f6000-0000-7000-8000-000000000201';
+  const C_GUARD_INC = '019f6000-0000-7000-8000-000000000202';
+  const C_GUARD_FORCE = '019f6000-0000-7000-8000-000000000203';
+  const C_REWIND_LINKED = '019f6000-0000-7000-8000-000000000204';
+  const C_REWIND_UNLINKED = '019f6000-0000-7000-8000-000000000205';
+  const C_SURVIVOR = '019f6000-0000-7000-8000-000000000206';
+
+  const rPath = join(sessDir, `rollout-2026-06-27T12-00-00-${R}.jsonl`);
+  const cLivePath = join(sessDir, `rollout-2026-06-27T12-00-02-${C_LIVE}.jsonl`);
+  const cGuardIncPath = join(sessDir, `rollout-2026-06-27T12-00-03-${C_GUARD_INC}.jsonl`);
+  const cGuardForcePath = join(sessDir, `rollout-2026-06-27T12-00-04-${C_GUARD_FORCE}.jsonl`);
+  const cRewindLinkedPath = join(sessDir, `rollout-2026-06-27T12-00-05-${C_REWIND_LINKED}.jsonl`);
+  const cRewindUnlinkedPath = join(sessDir, `rollout-2026-06-27T12-01-05-${C_REWIND_UNLINKED}.jsonl`);
+  const cSurvivorPath = join(sessDir, `rollout-2026-06-27T12-00-06-${C_SURVIVOR}.jsonl`);
+
+  const makeRootLines = ({ includeTurn1AndRewindCall }) => {
+    const lines = [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-06-27T12:00:00.000Z', payload: { id: R, timestamp: '2026-06-27T12:00:00.000Z', cwd: '/work/inv', cli_version: '0.179.0' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-27T12:00:01.000Z', payload: { type: 'user_message', message: 'Turn 0 prompt' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.200Z', payload: { type: 'function_call', call_id: 'sp_live', name: 'spawn_agent', arguments: '{}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.300Z', payload: { type: 'function_call_output', call_id: 'sp_live', output: JSON.stringify({ agent_id: C_LIVE }) } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.350Z', payload: { type: 'function_call', call_id: 'sp_survivor', name: 'spawn_agent', arguments: '{}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.380Z', payload: { type: 'function_call_output', call_id: 'sp_survivor', output: JSON.stringify({ agent_id: C_SURVIVOR }) } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.400Z', payload: { type: 'function_call', call_id: 'sp_guard_inc', name: 'spawn_agent', arguments: '{}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.500Z', payload: { type: 'function_call_output', call_id: 'sp_guard_inc', output: JSON.stringify({ agent_id: C_GUARD_INC }) } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.600Z', payload: { type: 'function_call', call_id: 'sp_guard_force', name: 'spawn_agent', arguments: '{}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.700Z', payload: { type: 'function_call_output', call_id: 'sp_guard_force', output: JSON.stringify({ agent_id: C_GUARD_FORCE }) } }),
+    ];
+    if (includeTurn1AndRewindCall) {
+      lines.push(
+        JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.800Z', payload: { type: 'function_call', call_id: 'sp_rewind', name: 'spawn_agent', arguments: '{}' } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:01.900Z', payload: { type: 'function_call_output', call_id: 'sp_rewind', output: JSON.stringify({ agent_id: C_REWIND_LINKED }) } }),
+      );
+    }
+    lines.push(
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:00:10.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Turn 0 reply' }] } }),
+    );
+    if (includeTurn1AndRewindCall) {
+      lines.push(
+        JSON.stringify({ type: 'event_msg', timestamp: '2026-06-27T12:01:00.000Z', payload: { type: 'user_message', message: 'Turn 1 rewound later' } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T12:01:10.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Turn 1 reply' }] } }),
+      );
+    }
+    return lines.join('\n') + '\n';
+  };
+
+  const makeChildLines = (id, ts, text) =>
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: ts, payload: { id, timestamp: ts, cwd: '/work/inv', source: { subagent: { thread_spawn: { parent_thread_id: R, depth: 1 } } } } }),
+      JSON.stringify({ type: 'event_msg', timestamp: ts, payload: { type: 'user_message', message: `Task for ${id}` } }),
+      JSON.stringify({ type: 'response_item', timestamp: ts, payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text }] } }),
+    ].join('\n') + '\n';
+
+  writeFileSync(rPath, makeRootLines({ includeTurn1AndRewindCall: true }));
+  writeFileSync(cLivePath, makeChildLines(C_LIVE, '2026-06-27T12:00:02.000Z', 'LIVE_V1_OLD_TEXT'));
+  writeFileSync(cGuardIncPath, makeChildLines(C_GUARD_INC, '2026-06-27T12:00:03.000Z', 'GUARD_INC_SHOULD_VANISH'));
+  writeFileSync(cGuardForcePath, makeChildLines(C_GUARD_FORCE, '2026-06-27T12:00:04.000Z', 'GUARD_FORCE_SHOULD_VANISH'));
+  writeFileSync(cRewindLinkedPath, makeChildLines(C_REWIND_LINKED, '2026-06-27T12:00:05.000Z', 'REWIND_LINKED_SHOULD_VANISH'));
+  writeFileSync(cRewindUnlinkedPath, makeChildLines(C_REWIND_UNLINKED, '2026-06-27T12:01-05.000Z'.replace('01-05', '01:05'), 'REWIND_UNLINKED_SHOULD_VANISH'));
+  writeFileSync(cSurvivorPath, makeChildLines(C_SURVIVOR, '2026-06-27T12:00:06.000Z', 'SURVIVOR_ANCHORED_MUST_STAY'));
+
+  const db = new DatabaseSync(':memory:');
+  installSchema(db);
+  try {
+    const codex = createCodexProvider({ rootDir: codexRoot, homeDir: home });
+    const registry = createProviderRegistry([codex]);
+    const tx = nodeSqliteTransactionAdapter(db);
+
+    const runIncremental = () => {
+      const plan = createProviderIndexPlan(db, registry, { sessionStorageMode: 'self-contained' });
+      const res = indexProviderPlan({
+        db,
+        plan,
+        runTransaction: (label, work) => runWriteTransaction(tx, work, { label }),
+        onError: (err) => { throw err; },
+      });
+      writeProviderIndexMarkers(db, plan, res);
+    };
+    const runForce = () => {
+      const plan = createProviderIndexPlan(db, registry, { force: true, sessionStorageMode: 'self-contained' });
+      const snap = prepareRetainedSnapshot(db, plan.retainedSessions);
+      try {
+        runWriteTransaction(tx, () => {
+          snap.reset();
+          const res = indexProviderPlanStrict({ db, plan });
+          writeProviderIndexMarkers(db, plan, res);
+        });
+      } finally {
+        snap.close();
+      }
+      // Verify all temp.obelisk_prior_usf_* staging tables are cleaned up on snapshot.close()
+      assert.equal(
+        db.prepare("SELECT COUNT(*) AS c FROM temp.sqlite_master WHERE type='table' AND name LIKE 'obelisk_prior_usf_%'").get().c,
+        0,
+        'snapshot.close() must drop all temp.obelisk_prior_usf_* staging tables',
+      );
+    };
+
+    runIncremental();
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM subagents WHERE session_id = ?').get(`codex:${R}`).c, 6);
+
+    // 1. Incremental guardian reclassification: C_GUARD_INC flips to guardian while R.jsonl is unchanged!
+    writeFileSync(
+      cGuardIncPath,
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-27T12:02:00.000Z',
+        payload: { id: C_GUARD_INC, timestamp: '2026-06-27T12:02:00.000Z', cwd: '/work/inv', source: { subagent: { other: 'guardian' } } },
+      }) + '\n',
+    );
+    runIncremental();
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS c FROM messages WHERE agent_id = ?').get(`codex:${C_GUARD_INC}`).c,
+      0,
+      'incremental guardian reclassification must delete C_GUARD_INC messages',
+    );
+    {
+      const [envAfterIncGuard] = exportIndexedSessionsAsUsf(db, selectIndexedSessions(db, { sessionIds: [`codex:${R}`] }));
+      const serialized = JSON.stringify(envAfterIncGuard);
+      assert.equal(
+        serialized.includes('GUARD_INC_SHOULD_VANISH'),
+        false,
+        'incremental guardian reclassification must also strip C_GUARD_INC from stored usf_turns BLOBs',
+      );
+    }
+
+    // 2. Live-source precedence + force-build standalone guardian retraction + parent rewind non-resurrection:
+    //    - Update live C_LIVE on disk to LIVE_V2_FRESH_TEXT (must win over stored LIVE_V1_OLD_TEXT!)
+    //    - Flip C_GUARD_FORCE to guardian (runs as standalone `unit.sessionId === ''` control unit on force:true!)
+    //    - Delete C_REWIND_LINKED and C_REWIND_UNLINKED on disk AND rewind R.jsonl so `sp_rewind` and Turn 1 are gone!
+    writeFileSync(cLivePath, makeChildLines(C_LIVE, '2026-06-27T12:00:02.000Z', 'LIVE_V2_FRESH_TEXT'));
+    writeFileSync(
+      cGuardForcePath,
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-06-27T12:03:00.000Z',
+        payload: { id: C_GUARD_FORCE, timestamp: '2026-06-27T12:03:00.000Z', cwd: '/work/inv', source: { subagent: { other: 'guardian' } } },
+      }) + '\n',
+    );
+    unlinkSync(cSurvivorPath);
+    unlinkSync(cRewindLinkedPath);
+    unlinkSync(cRewindUnlinkedPath);
+    writeFileSync(rPath, makeRootLines({ includeTurn1AndRewindCall: false }));
+
+    runForce();
+
+    assert.deepEqual(
+      db.prepare("SELECT text FROM messages WHERE agent_id = ? AND role = 'assistant'").all(`codex:${C_SURVIVOR}`).map((r) => r.text),
+      ['SURVIVOR_ANCHORED_MUST_STAY'],
+      'deleted child whose parent spawn_agent anchor remains live must survive force rebuild',
+    );
+    assert.deepEqual(
+      db.prepare("SELECT text FROM messages WHERE agent_id = ? AND role = 'assistant'").all(`codex:${C_LIVE}`).map((r) => r.text),
+      ['LIVE_V2_FRESH_TEXT'],
+      'live child file on disk must take precedence over stale stored UsfAgentRun on rebuild',
+    );
+    for (const removedId of [C_GUARD_INC, C_GUARD_FORCE, C_REWIND_LINKED, C_REWIND_UNLINKED]) {
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS c FROM messages WHERE agent_id = ?').get(`codex:${removedId}`).c,
+        0,
+        `${removedId} messages must not survive or resurrect after guardian retraction or parent rewind`,
+      );
+    }
+    const [finalEnv] = exportIndexedSessionsAsUsf(db, selectIndexedSessions(db, { sessionIds: [`codex:${R}`] }));
+    const finalJson = JSON.stringify(finalEnv);
+    assert.equal(finalJson.includes('SURVIVOR_ANCHORED_MUST_STAY'), true);
+    assert.equal(finalJson.includes('LIVE_V2_FRESH_TEXT'), true);
+    assert.equal(finalJson.includes('LIVE_V1_OLD_TEXT'), false);
+    assert.equal(finalJson.includes('GUARD_INC_SHOULD_VANISH'), false);
+    assert.equal(finalJson.includes('GUARD_FORCE_SHOULD_VANISH'), false);
+    assert.equal(finalJson.includes('REWIND_LINKED_SHOULD_VANISH'), false);
+    assert.equal(finalJson.includes('REWIND_UNLINKED_SHOULD_VANISH'), false);
+  } finally {
+    db.close();
   }
 });

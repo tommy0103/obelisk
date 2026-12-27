@@ -537,7 +537,8 @@ function buildIndex({
       };
 
       if (force) {
-        const previousDb = providerPlan.retainedSessions.length > 0 && preserveDbPath && path.resolve(preserveDbPath) !== path.resolve(dbPath)
+        const hasPriorSelfContained = (providerPlan.preExistingSelfContainedIds?.size ?? 0) > 0;
+        const previousDb = (providerPlan.retainedSessions.length > 0 || hasPriorSelfContained) && preserveDbPath && path.resolve(preserveDbPath) !== path.resolve(dbPath)
           ? new DatabaseImpl(preserveDbPath, { readonly: true, fileMustExist: true })
           : undefined;
         let snapshot: ReturnType<typeof prepareRetainedSnapshot> | undefined;
