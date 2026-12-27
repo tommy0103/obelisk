@@ -162,7 +162,7 @@ project conventions, abandoned alternatives, repeated failure causes, workflow
 patterns, and conclusions synthesized across multiple raw evidence points. Do
 not propose memory for one-off lookups, uncertain findings, or duplicate
 coverage. The offer is only a proposal: write the markdown file and run
-`--attune` only after user approval.
+`attune` only after user approval.
 
 Memory updates are archive-plus-write, not in-place edits: run `forget()` on the
 old record and `remember()` the replacement markdown file under the same user

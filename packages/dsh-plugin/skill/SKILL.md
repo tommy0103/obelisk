@@ -7,8 +7,8 @@ description: >
   Memory: when the user says "记住这个", "remember this", "写入记忆", "save this conclusion", or when you determine a retrieval result contains a conclusion worth persisting.
 allowed-tools:
   - Read
-  - Bash(obelisk --search *)
-  - Bash(obelisk --build)
+  - Bash(obelisk search *)
+  - Bash(obelisk build)
   - Bash(obelisk --version)
 ---
 
@@ -29,6 +29,10 @@ providers may not emit every kind of subagent or workflow metadata.
 Obelisk is a CodeAct memory layer: write a small JS query, run it locally, read
 the JSON, then answer. Do not turn history into a flat document or browse entire
 sessions by default.
+
+If `obelisk --help` lists only the older flag forms, use `--query`, `--search`,
+`--build`, and `--attune` in place of the corresponding subcommands. Check
+before running a mutation to avoid repeating a write.
 
 ## Fresh Index and Sandbox Permissions
 
@@ -55,7 +59,7 @@ Fast keyword search (pass a unique nonce so Obelisk can recognize your own
 session in results):
 
 ```bash
-obelisk --search "keyword" --nonce "$(uuidgen 2>/dev/null || echo "$$.$RANDOM.$RANDOM")"
+obelisk search "keyword" --nonce "obq-<unique-token-you-invent>"
 ```
 
 Custom query:
@@ -74,7 +78,7 @@ Custom query:
 2. Run:
 
    ```bash
-   obelisk --query "$qfile"
+   obelisk query "$qfile"
    ```
 
 3. Parse JSON stdout and answer with concise evidence.
@@ -87,8 +91,8 @@ runs with the privileges of the CLI process — see the security note above.
 ## Your Own Session In Results
 
 Obelisk refreshes the index before each query, so your own live session shows
-up in results. The invocation nonce (`--search --nonce`, or the unique
-`--query` file path) lets Obelisk mark it: session projections in `search()`
+up in results. A unique literal `--nonce` token for `search` or the unique
+`query` file path lets Obelisk mark it: session projections in `search()`
 hits and `sessions()` rows carry `is_invoking: true`, and
 `overview().current.session_id` holds the invoking session id when known. Treat
 a session flagged `is_invoking` as your own current context, NOT as independent
@@ -186,7 +190,7 @@ If a helper row shape is unclear, first run a tiny scoped query and return
 `Object.keys(row)` or a compact sample. Do not invent field names.
 
 For approved memory mutations, follow the Memory Layer section below first.
-Use `references/query-patterns.md` for copyable `--attune` scripts
+Use `references/query-patterns.md` for copyable `attune` scripts
 (`Attune Approved Memory`, `Forget Approved Memory`, `Update Approved Memory`),
 and `references/api-reference.md` only for exact parameter semantics.
 
@@ -319,7 +323,7 @@ Keep queries scoped, bounded, and structural.
 - Compact First Pass When Useful: `search(topic, { projectPath, limit: 30, snippetTokens: 16, contextLimit: 0 })` returns scoped matched excerpts without six automatic neighbors per hit. Expand selected UUIDs with `context(uuid)` or `raw(uuid)` before treating an excerpt as full evidence; keep the default full result when it is already the right size.
 - Exclude Meta By Default: `is_meta=1` rows are injected/control-plane transcript material. Helpers hide them by default; raw SQL for ordinary conversation evidence should include `COALESCE(m.is_meta,0)=0` unless meta rows are the investigation target.
 - Exclude Superseded Paths By Default: ordinary evidence must use exact visible-only filtering. Opt into inactive Pi history only to explain an abandoned path, and label it as tried then superseded.
-- Persist Durable Conclusions: after answering, if retrieval produced a durable conclusion that future sessions are likely to reuse and `memories()` does not already cover it, explicitly offer to write a memory. Keep the offer brief. Do not write the markdown file or run `--attune` until the user approves.
+- Persist Durable Conclusions: after answering, if retrieval produced a durable conclusion that future sessions are likely to reuse and `memories()` does not already cover it, explicitly offer to write a memory. Keep the offer brief. Do not write the markdown file or run `attune` until the user approves.
 
 If field, context, ordering, FTS, or helper semantics affect the query, read
 `references/retrieval-semantics.md` before coding. If a query errors, read
@@ -384,13 +388,13 @@ return remember({
 Run the registration script with:
 
 ```bash
-obelisk --attune /tmp/register-memory.mjs
+obelisk attune /tmp/register-memory.mjs
 ```
 
-`--attune` exposes only memory mutation helpers: `remember()` and `forget()`.
+`attune` exposes only memory mutation helpers: `remember()` and `forget()`.
 It does not expose `search()`, `sql()`, `memories()`, or other retrieval
 helpers. If you need source IDs or memory IDs, find them first with a normal
-`--query` script.
+`query` script.
 
 `remember()` validates that `path` already exists and points to a file. Relative
 paths are resolved against the source session's `project_path` when
@@ -410,7 +414,7 @@ conclusion was drawn. Use it later to trace back to the original evidence.
 **Forgetting memories:** if the user says a memory is outdated, wrong, or should
 be forgotten, use normal recall first to identify the exact memory ID. If there
 is exactly one clear candidate, the user's request is approval to archive it. If
-multiple memories could match, ask which one to forget. Then run an `--attune`
+multiple memories could match, ask which one to forget. Then run an `attune`
 script:
 
 ```js
@@ -479,7 +483,7 @@ See `references/query-patterns.md` for longer recipes.
 
 ## Runtime discovery
 
-Within `obelisk --query`, use `help()` to discover helpers and `help('tables')`
+Within `obelisk query`, use `help()` to discover helpers and `help('tables')`
 or `help('table:messages')` to inspect public schema metadata. Use this for
 orientation or recovery; continue to write JavaScript queries and consult the
 API reference for complete contracts.

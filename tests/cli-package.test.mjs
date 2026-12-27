@@ -186,7 +186,7 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
       hits:hits.map(hit => hit.message.text),
       raw:assistant ? raw(assistant.message.uuid,{limit:1000}) : null};
   `);
-  const indexed = spawnSync(installedBin, ['--query', query], {
+  const runQuery = command => spawnSync(installedBin, [command, query], {
     cwd: repoRoot,
     encoding: 'utf8',
     shell: process.platform === 'win32',
@@ -198,7 +198,11 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
       CODEX_HOME: join(home, '.codex'), CODEXHOST_DATA_DIR: hostRoot, DSH_HOME: join(home, '.dsh'), HERMES_HOME: join(home, '.hermes'),
     },
   });
+  const indexed = runQuery('--query');
   assert.equal(indexed.status, 0, indexed.stderr || indexed.stdout);
+  const current = runQuery('query');
+  assert.equal(current.status, 0, current.stderr || current.stdout);
+  assert.equal(current.stdout, indexed.stdout);
   const evidence = JSON.parse(indexed.stdout);
   assert.deepEqual(evidence.sessions, [{source:'codexhost-antigravity',project_path:home,message_count:4}]);
   assert.deepEqual(evidence.hits.toSorted(), ['redacted assistant response', 'redacted user request']);

@@ -11,10 +11,12 @@ export const SHORT_USAGE = `Usage:
   obelisk install [skills options]
   obelisk config session-storage-mode [external | self-contained]
   obelisk trace <export | convert | import | view> [options]
-  obelisk --build
-  obelisk --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]
-  obelisk --query <file.js>
-  obelisk --attune <file.js>
+  obelisk build
+  obelisk search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]
+  obelisk query <file.js>
+  obelisk attune <file.js>
+
+Compatibility aliases: --build, --search <text>, --query <file.js>, --attune <file.js>
 `;
 
 export const TOP_LEVEL_HELP = `Obelisk CLI — local coding-agent session index, retrieval runtime, and trace tools.
@@ -31,8 +33,8 @@ Commands & Options:
                            Run "obelisk trace --help" or "obelisk trace <subcommand> --help"
 
 Retrieval & Index Runtime:
-  --build                  Force a full index rebuild of ~/.obelisk/obelisk.sqlite
-  --search <text>          Full-text search across indexed messages (emits JSON array)
+  build                    Force a full index rebuild of ~/.obelisk/obelisk.sqlite
+  search <text>            Full-text search across indexed messages (emits JSON array)
     --limit <n>            Maximum search hits
     --project-path <path>  Filter by project path
     --session-id <id>      Filter by session ID
@@ -43,8 +45,10 @@ Retrieval & Index Runtime:
     --source <id>          Filter by provider ID (e.g. claude, codex, pi)
     --nonce <token>        Invocation nonce for self-session detection
     -- <text...>           Treat remaining tokens as literal search text
-  --query <file.js>        Execute a read-only Obelisk query script (emits JSON)
-  --attune <file.js>       Execute a memory mutation script (remember / forget; emits JSON)
+                           Use "obelisk search -- --help" to search for "--help"
+  query <file.js>          Run a JavaScript query and print its return value as JSON
+                           Use "return help()" in the script to list read helpers
+  attune <file.js>         Execute a memory mutation script (remember / forget; emits JSON)
 `;
 
 export const TRACE_HELP = `Usage:
@@ -118,7 +122,7 @@ export const TRACE_IMPORT_HELP = `Usage:
 Import external traces (USF v1, Harbor ATIF 1.8, Hugging Face STS-Format) or
 standalone raw provider transcripts (files, session directories, .jsonl.zst /
 .jsonl.zstd archives, or "-" for stdin) into obelisk.sqlite as self-contained
-sessions (queryable via sql(), --search, --query, and raw()). Respects Desktop
+sessions (queryable via sql(), search, query, and raw()). Respects Desktop
 daemon heartbeat ownership and writer lease locking.
 
 Multi-session SQLite store providers (opencode, hermes, devin, zcode) must be
@@ -177,7 +181,7 @@ Inspect or update how local indexing persists session transcripts in settings.js
                   provider JSONL transcripts are cleaned up on disk.
 
 Switching to self-contained applies to new and newly modified sessions immediately;
-run "obelisk --build" to upgrade readable historical external sessions in bulk.
+run "obelisk build" to upgrade readable historical external sessions in bulk.
 Switching back to external keeps existing self-contained sessions intact.
 
 Options:

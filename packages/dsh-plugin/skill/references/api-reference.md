@@ -1,7 +1,7 @@
 # Obelisk -- Helper API Reference
 
-Detailed reference for globals available inside `obelisk --query` and
-`obelisk --attune` scripts.
+Detailed reference for globals available inside `obelisk query` and
+`obelisk attune` scripts.
 
 - Use `references/schema.md` for raw SQL table/field/join checks.
 - Use `references/query-patterns.md` for copyable retrieval plans.
@@ -9,20 +9,20 @@ Detailed reference for globals available inside `obelisk --query` and
 - Use `references/pitfalls.md` after runtime errors or confusing row shapes.
 
 Query scripts run inside an async IIFE with a 30-second timeout. Use `return` to
-emit JSON. The `--query` helper API is read-only, but the script itself runs
+emit JSON. The `query` helper API is read-only, but the script itself runs
 with the privileges of the CLI process — see the security note in `SKILL.md`.
-`--attune` scripts expose only memory mutation helpers.
+`attune` scripts expose only memory mutation helpers.
 
 ## Invocation Identity
 
 Obelisk refreshes the index before each query, so the invoking agent's own live
 session appears in results. The CLI carries an invocation nonce to identify it:
 
-- `obelisk --search "text" --nonce <token>` — type a unique literal token,
+- `obelisk search "text" --nonce <token>` — type a unique literal token,
   for example `--nonce "obq-<unique-token-you-invent>"`. Shell substitutions
   are recorded as typed in the transcript, so their expanded values cannot
   identify the invocation. The nonce is never part of the FTS search text.
-- `obelisk --query <file>` — the nonce is the query file path as typed, so use
+- `obelisk query <file>` — the nonce is the query file path as typed, so use
   unique temp names such as
   `qdir=$(mktemp -d /tmp/obq.XXXXXX 2>/dev/null || { d="/tmp/obq.$$.$RANDOM"; mkdir "$d"; echo "$d"; }) && qfile="$qdir/query.mjs"`
   (a unique directory per query; the `mktemp` template always ends in the `X` run).
@@ -79,7 +79,7 @@ rows. The CLI may refresh the index before running the script. The full contract
 below remain authoritative; discovery does not replace JavaScript queries.
 
 The default retrieval surface in CLI 0.3.0+ is available only in
-`obelisk --query` scripts:
+`obelisk query` scripts:
 
 ```js
 overview, sessions, search, messages, memories, summaries, sql
@@ -125,19 +125,19 @@ whose message names the helper and the offending value.
 
 ### Mutation Helpers
 
-These globals are available only in `obelisk --attune` scripts:
+These globals are available only in `obelisk attune` scripts:
 
 ```js
 remember, forget
 ```
 
-`--attune` does not expose `search()`, `sql()`, `memories()`, or other read
-helpers. If you need IDs, discover them first with a normal `--query` script.
+`attune` does not expose `search()`, `sql()`, `memories()`, or other read
+helpers. If you need IDs, discover them first with a normal `query` script.
 
-Memory writes are independent of index writes: `--attune` does not refresh the
+Memory writes are independent of index writes: `attune` does not refresh the
 index, does not read provider settings, and works while the app daemon owns
 index writes. It requires an already-initialized index (run any query or
-`obelisk --build` once first) and fails honestly otherwise.
+`obelisk build` once first) and fails honestly otherwise.
 
 ---
 
@@ -193,10 +193,13 @@ session ID. When `snippetTokens` is set, `message.text` is a matched excerpt and
 returned. Expand selected UUIDs with `context(uuid)` or `raw(uuid)`; do not treat
 the excerpt as complete evidence. The CLI exposes the same controls as
 `--project-path`, `--limit`, `--snippet-tokens`, and `--context-limit`.
-The first argument after `--search` is search text, even when it begins with
-`--`; options follow that argument. A standalone `--` ends option parsing and
-treats everything after it as text: `obelisk --search -- --limit` searches for
-the literal flag name, and `obelisk --search needle -- --help` searches both terms.
+Put search text before options. `obelisk search --help` and `obelisk search -h`
+show help. Other option-like first arguments such as `--limit` are search text.
+A standalone `--` makes the remaining arguments literal text. For example,
+`obelisk search -- --help` searches for the flag name and
+`obelisk search needle -- --help` searches both terms.
+The compatibility alias `obelisk --search` still treats a leading `--help` or
+`-h` as search text.
 
 Valid FTS5 syntax in `text` is honored. Input that FTS5 would reject as
 malformed (for example a hyphenated term like `foo-bar`) does not error: it
@@ -311,7 +314,7 @@ Read-only SQL helper with positional `?` bindings.
 Returns `Array<object>`.
 
 Write statements are rejected. Use `references/schema.md` before non-trivial SQL
-joins, and use `--attune` with `remember()` / `forget()` for memory mutation.
+joins, and use `attune` with `remember()` / `forget()` for memory mutation.
 
 ---
 
@@ -665,7 +668,7 @@ not a counting primitive.
 #### `remember(record)`
 
 Register a human-approved markdown memory file. Available only in
-`obelisk --attune` scripts.
+`obelisk attune` scripts.
 
 | Param | Type | Description |
 | --- | --- | --- |
@@ -691,7 +694,7 @@ Returns:
 #### `forget(record)`
 
 Archive a human-approved memory record. Available only in
-`obelisk --attune` scripts.
+`obelisk attune` scripts.
 
 | Param | Type | Description |
 | --- | --- | --- |

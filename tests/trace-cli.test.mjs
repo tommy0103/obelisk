@@ -424,6 +424,11 @@ test('obelisk --help and obelisk trace [subcommand] --help document options on s
   const cases = [
     { args: ['--help'], tokens: ['Usage:', 'obelisk trace', '--build', '--search', '--query', '--attune'] },
     { args: ['-h'], tokens: ['Usage:', 'obelisk trace'] },
+    { args: ['build', '--help'], tokens: ['obelisk build'] },
+    { args: ['search', '--help'], tokens: ['obelisk search', '--limit', '--nonce'] },
+    { args: ['search', '-h'], tokens: ['obelisk search -- --help'] },
+    { args: ['query', '--help'], tokens: ['obelisk query', 'return help()'] },
+    { args: ['attune', '--help'], tokens: ['obelisk attune'] },
     { args: ['--build', '--help'], tokens: ['Usage:', '--build'] },
     { args: ['--query', '--help'], tokens: ['Usage:', '--query'] },
     { args: ['--attune', '--help'], tokens: ['Usage:', '--attune'] },
@@ -436,7 +441,7 @@ test('obelisk --help and obelisk trace [subcommand] --help document options on s
     { args: ['trace', 'import', '--help'], tokens: ['obelisk trace import', '--from', '--machine-id', '--machine-name', 'claude', 'opencode'] },
     { args: ['trace', 'import', '-h'], tokens: ['obelisk trace import', '--machine-id'] },
     { args: ['config', '--help'], tokens: ['obelisk config', 'session-storage-mode'] },
-    { args: ['config', 'session-storage-mode', '--help'], tokens: ['external', 'self-contained', 'obelisk --build'] },
+    { args: ['config', 'session-storage-mode', '--help'], tokens: ['external', 'self-contained', 'obelisk build'] },
   ];
 
   for (const { args, tokens } of cases) {

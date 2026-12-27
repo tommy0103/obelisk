@@ -133,7 +133,7 @@ type SandboxApi = Record<string, unknown>;
 
 interface InvocationOptions {
   // One nonce, or candidates tried in order (first match wins). The CLI passes
-  // the as-typed --query path first and the script content second: transcripts
+  // the as-typed query path first and the script content second: transcripts
   // record the content verbatim (Write input, heredoc command text) even when
   // the path sits behind a shell variable and never reaches the transcript.
   // A strict candidate (used for script content, which is not unique by
@@ -248,7 +248,7 @@ interface InvocationResolveOptions {
 }
 
 // Resolve the session that invoked this query via a unique nonce observed in
-// the transcript (the --nonce token for --search; for --query the as-typed
+// the transcript (the --nonce token for search; for query the as-typed
 // file path, falling back to the script content, which heredoc/Write tool-call
 // records carry verbatim even when the path hides behind a shell variable).
 // Every provider writes the tool-call record before the tool
@@ -349,7 +349,7 @@ function resolveSingleInvocationNonce(
     // queries recur across sessions), so newest-wins is not enough. Resolve
     // only when exactly one recent session matches AND that session itself
     // holds a recent CLI invocation record — the invoker's transcript always
-    // contains both the file write and the `obelisk --query` call, while a
+    // contains both the file write and the `obelisk query` call, while a
     // stranger who merely wrote or quoted the same content does not invoke.
     // Zero or multiple eligible sessions are honest null, never a guess.
     const invokers = recentCliInvokerSessions(db, cutoff, indexedTables);
@@ -365,20 +365,26 @@ function resolveSingleInvocationNonce(
   return ranked[0].sessionId;
 }
 
+// Keep the legacy flag match. For bare verbs, require a command boundary
+// so prose such as "an Obelisk query script" cannot identify an invoker.
+// Tool inputs contain JSON-escaped newlines as well as quoted commands.
+const legacyInvocation = /obelisk(?:\.js)? --/i;
+const retrievalInvocation = /(?:^|\\n|[\r\n;&|("'/\\])[ \t]*(?:node[ \t]+)?obelisk(?:\.js)? +(?:query|search)[ \t]+\S/;
+
 // `DISTINCT session_id` makes an index ordered by session_id look attractive,
 // so the planner picks idx_messages_session and scans every row of `messages`
 // — a cost proportional to total history rather than to the recency window
-// (#220: ~37s per `--query` call on a 4.7GB index). Callers collect into a
+// (#220: ~37s per `query` call on a 4.7GB index). Callers collect into a
 // Set, so deduplicating in SQL buys nothing; without it the planner drives
 // from idx_messages_time and the scan stays bounded by the window. The
 // tool_calls leg avoids the same trap with CROSS JOIN.
 export const RECENT_CLI_INVOKER_MESSAGES_SQL = `
-      SELECT session_id FROM messages
+      SELECT session_id, text FROM messages
       WHERE timestamp >= ? AND (text LIKE ? OR text LIKE ?)
     `;
 
 // Sessions holding a recent record of an actual CLI invocation (`obelisk
-// --query ...` / `obelisk --search ...` in a tool-call command line or message
+// query ...` / `obelisk search ...` in a tool-call command line or message
 // text). Bounded to the same recency window as the nonce legs.
 function recentCliInvokerSessions(
   db: SqliteDb,
@@ -386,23 +392,25 @@ function recentCliInvokerSessions(
   indexedTables: Set<string>,
 ): Set<string> {
   const invokers = new Set<string>();
-  const patterns = ['%obelisk --%', '%obelisk.js --%'];
+  const collect = (sql: string): void => {
+    const statement = db.prepare(sql);
+    const args = [cutoff, '%obelisk %', '%obelisk.js %'];
+    const rows = statement.iterate?.(...args) ?? statement.all(...args);
+    for (const { session_id, text } of rows) {
+      if (typeof session_id === 'string' && typeof text === 'string'
+        && (legacyInvocation.test(text) || retrievalInvocation.test(text))) {
+        invokers.add(session_id);
+      }
+    }
+  };
   if (indexedTables.has('tool_calls') && indexedTables.has('messages')) {
-    const rows = db.prepare(`
-      SELECT DISTINCT tc.session_id AS session_id
+    collect(`
+      SELECT tc.session_id AS session_id, tc.input_json AS text
       FROM messages m CROSS JOIN tool_calls tc ON tc.message_uuid = m.uuid
       WHERE m.timestamp >= ? AND (tc.input_json LIKE ? OR tc.input_json LIKE ?)
-    `).all(cutoff, ...patterns);
-    for (const row of rows) {
-      if (typeof row.session_id === 'string') invokers.add(row.session_id);
-    }
+    `);
   }
-  if (indexedTables.has('messages')) {
-    const rows = db.prepare(RECENT_CLI_INVOKER_MESSAGES_SQL).all(cutoff, ...patterns);
-    for (const row of rows) {
-      if (typeof row.session_id === 'string') invokers.add(row.session_id);
-    }
-  }
+  if (indexedTables.has('messages')) collect(RECENT_CLI_INVOKER_MESSAGES_SQL);
   return invokers;
 }
 

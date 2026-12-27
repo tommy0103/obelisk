@@ -177,7 +177,7 @@ function readTracesToView(
   if (envelopes.length === 0) {
     throw new Error(skipped > 0
       ? `None of the ${skipped} matching sessions can be read; widen the filters`
-      : 'No indexed session matches; run "obelisk --build" or widen the filters');
+      : 'No indexed session matches; run "obelisk build" or widen the filters');
   }
   return { envelopes, filename: envelopes.length === 1 ? `${envelopes[0].session.id}.usf.json` : 'recent.usf.jsonl', format: 'usf' };
 }
@@ -441,8 +441,11 @@ function runConfigCommand(subArgs: readonly string[]): void {
 
 async function main() {
   const args = process.argv.slice(2);
+  // Only the four original runtime verbs have flag aliases. Leave operands intact.
+  const command = ['--build', '--search', '--query', '--attune'].includes(args[0])
+    ? args[0].slice(2) : args[0];
   const fail = (value: unknown): void => {
-    const error = value instanceof Error || (args[0] === '--query' && utilTypes.isNativeError(value))
+    const error = value instanceof Error || (command === 'query' && utilTypes.isNativeError(value))
       ? value : new Error(String(value));
     process.stdout.write(JSON.stringify({ error: error.message, stack: error.stack }) + '\n');
     process.exitCode = 1;
@@ -451,18 +454,18 @@ async function main() {
     process.stdout.write(JSON.stringify(value, null, 2) + '\n');
   };
 
-  if (isHelpFlag(args[0])) {
+  if (isHelpFlag(command)) {
     process.stdout.write(TOP_LEVEL_HELP);
     return;
   }
-  if (args[0] === '--version' || args[0] === '-v') {
+  if (command === '--version' || command === '-v') {
     const packageJson = JSON.parse(
       readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
     ) as { version: string };
     process.stdout.write(`${packageJson.version}\n`);
     return;
   }
-  if (args[0] === '--build') {
+  if (command === 'build') {
     if (args.slice(1).some(isHelpFlag)) {
       process.stdout.write(TOP_LEVEL_HELP);
       return;
@@ -498,7 +501,12 @@ async function main() {
     } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === '--search' && args[1]) {
+  if (command === 'search' && args[1]) {
+    // Legacy --search treats even --help as positional search text.
+    if (args[0] === 'search' && isHelpFlag(args[1])) {
+      process.stdout.write(TOP_LEVEL_HELP);
+      return;
+    }
     try {
       // --nonce <token> marks this invocation in the transcript so the query
       // layer can identify the invoking session; it is not part of the FTS text.
@@ -528,15 +536,15 @@ async function main() {
             if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`${arg} requires a non-negative integer`);
             searchOpts[valueFlags[arg]] = parsed;
           } else searchOpts[valueFlags[arg]] = value;
-        } else if (arg.startsWith('--')) throw new Error(`Unknown --search option: ${arg}`);
+        } else if (arg.startsWith('--')) throw new Error(`Unknown ${args[0]} option: ${arg}`);
         else textParts.push(arg);
       }
-      if (!textParts.length) throw new Error('--search requires text');
+      if (!textParts.length) throw new Error(`${args[0]} requires text`);
       emit(searchText(textParts.join(' '), searchOpts, { invocationNonce: nonce }));
     } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === '--query' && args[1]) {
+  if (command === 'query' && args[1]) {
     if (isHelpFlag(args[1])) {
       process.stdout.write(TOP_LEVEL_HELP);
       return;
@@ -560,7 +568,7 @@ async function main() {
     } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === '--attune' && args[1]) {
+  if (command === 'attune' && args[1]) {
     if (isHelpFlag(args[1])) {
       process.stdout.write(TOP_LEVEL_HELP);
       return;
@@ -568,7 +576,7 @@ async function main() {
     try { emit(await executeAttune(readFileSync(resolve(args[1]), 'utf8'))); } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === 'config') {
+  if (command === 'config') {
     try {
       runConfigCommand(args.slice(1));
     } catch (error) {
@@ -578,7 +586,7 @@ async function main() {
     }
     return;
   }
-  if (args[0] === 'trace') {
+  if (command === 'trace') {
     try {
       await runTraceCommand(args.slice(1));
     } catch (error) {
@@ -588,7 +596,7 @@ async function main() {
     }
     return;
   }
-  if (args[0] === 'install') {
+  if (command === 'install') {
     const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx';
     const child = spawnSync(
       npx,

@@ -52,6 +52,32 @@ function populatedSearchHome() {
   return { home, projectPath, fullText };
 }
 
+test('runtime subcommands and flag aliases produce the same JSON for the same inputs', () => {
+  const { home, projectPath } = populatedSearchHome();
+  const script = join(home, 'helpers.mjs');
+  writeFileSync(script, 'return { search: typeof search, remember: typeof remember };');
+  for (const args of [
+    ['build'],
+    ['search', 'needle', '--project-path', projectPath, '--limit', '1'],
+    ['search', '--', '--help'],
+    ['query', script],
+    ['attune', script],
+  ]) {
+    const current = runRuntime(args, { home });
+    const legacy = runRuntime([`--${args[0]}`, ...args.slice(1)], { home });
+    assert.equal(current.status, 0, current.stderr || current.stdout);
+    assert.equal(legacy.status, 0, legacy.stderr || legacy.stdout);
+    assert.equal(current.stdout, legacy.stdout, args.join(' '));
+  }
+
+  writeFileSync(script, "throw new Error('query failed');");
+  const failed = runRuntime(['query', script], { home });
+  assert.equal(failed.status, 1);
+  const payload = JSON.parse(failed.stdout);
+  assert.equal(payload.error, 'query failed');
+  assert.equal(typeof payload.stack, 'string');
+});
+
 test('--build emits { ok: true, db } pointing at the resolved db path', () => {
   const home = tempHome();
   const result = runRuntime(['--build'], { home });

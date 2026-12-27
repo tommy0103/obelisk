@@ -3,7 +3,7 @@
 Use this after a query error, suspicious empty result, over-large output, or
 unclear helper row shape. For query design, read `retrieval-semantics.md` first.
 
-## Empty `--query` After `mktemp`
+## Empty `query` After `mktemp`
 
 If stderr starts with `mktemp: mkstemp failed on /tmp/obq.XXXXXX.mjs: File exists`
 and then Obelisk prints usage, the query never started. BSD `mktemp` created the

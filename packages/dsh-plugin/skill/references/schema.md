@@ -327,7 +327,7 @@ Common indexed filters:
 
 - Start with helpers. Use raw `sql()` for exact joins, grouping, aggregation, or
   fields helpers do not expose.
-- `sql()` accepts only read-only `SELECT`/`WITH`; use `--attune` for memory
+- `sql()` accepts only read-only `SELECT`/`WITH`; use `attune` for memory
   mutation.
 - `tool_calls` and `tool_results` do not have timestamps. Join `messages`.
 - For normal user/assistant evidence, filter `COALESCE(m.is_meta, 0) = 0`.

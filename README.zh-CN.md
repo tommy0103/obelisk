@@ -119,7 +119,7 @@ in {
   ↓
 agent 针对 SQLite 索引写一段 JS 查询
   ↓
-通过 obelisk --query <script> 执行
+通过 obelisk query <script> 执行
   ↓
 读 JSON 结果，用人话回答
 ```
@@ -132,7 +132,7 @@ agent 针对 SQLite 索引写一段 JS 查询
 ### 记忆层
 
 如果一次检索得出了值得留下的结论，agent 会提议写一个 markdown 记忆文件；
-你确认后，它用 `obelisk --attune <script>` 注册进去，以后的会话里
+你确认后，它用 `obelisk attune <script>` 注册进去，以后的会话里
 `memories()` 就能召回。它是结论的缓存，不替代原始记录。
 
 ### Recap

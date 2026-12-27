@@ -18,8 +18,16 @@ the desktop app separately runs on Electron's embedded Node 24 and uses
 npm install --global @obelisk-apps/cli
 obelisk --version
 obelisk install
-obelisk --query /tmp/query.mjs
+obelisk search "auth fix" --limit 5
+obelisk query /tmp/query.mjs
 ```
+
+Use `obelisk build` for a full rebuild and `obelisk attune <file.js>` for
+approved memory changes. Existing scripts can keep using `--build`, `--search`,
+`--query`, and `--attune` with the same JSON output and exit codes.
+`obelisk search --help` shows help. To search for the literal flag, use
+`obelisk search -- --help`. The legacy `obelisk --search --help` still searches
+for that text.
 
 ### Multiple Claude Code roots
 
@@ -37,10 +45,10 @@ to a non-empty array of absolute or `~`-prefixed paths:
 
 An explicit array replaces the default `~/.claude` root; include `"~/.claude"`
 in the array if you want both indexed. A missing or unreadable root that was
-previously indexed aborts destructive full rebuilds (`obelisk --build`) to
+previously indexed aborts destructive full rebuilds (`obelisk build`) to
 preserve cached history. A root deliberately removed from `providerRoots.claude`
 retains its cached sessions on ordinary incremental refreshes and is dropped
-on a full rebuild (`obelisk --build`).
+on a full rebuild (`obelisk build`).
 
 ### Unreadable provider settings
 
@@ -61,7 +69,7 @@ changed automatically.
 Set `"retiredProviders": ["hermes"]` (or any list of built-in provider IDs) in
 the same `settings.json` to stop indexing and watching those providers' source
 directories. Already indexed sessions for retired providers remain searchable,
-including after `obelisk --build` or a desktop rebuild. Messages that were never
+including after `obelisk build` or a desktop rebuild. Messages that were never
 indexed are not preserved, and `raw()` cannot read a source that has been
 removed. Remove a provider ID from `retiredProviders` (or set it to `[]` or
 remove the key) to resume indexing and missing-source diagnostics. Start a new
@@ -89,14 +97,14 @@ obelisk config session-storage-mode
 obelisk config session-storage-mode self-contained
 
 # Optional: upgrade readable historical external sessions in bulk
-obelisk --build
+obelisk build
 ```
 
 - Switching to `self-contained` applies immediately to new and newly appended
   sessions using cursor-preserving incremental USF turn folding; while a
   watched transcript still exists on disk, live edits and rewinds continue to
   sync, and once the raw transcript is removed on disk, the self-contained
-  session is retained across incremental refreshes and `obelisk --build`.
+  session is retained across incremental refreshes and `obelisk build`.
 - Switching back to `external` leaves existing `self-contained` sessions intact.
 
 ### Trace interoperability & standalone raw ingestion (`obelisk trace`)
@@ -106,8 +114,8 @@ obelisk --build
 **Hugging Face `STS-Format`** (`.sts.jsonl`), and **standalone raw provider
 transcripts** (relocated `.jsonl` / `.json` files, multi-file session
 directories, `.jsonl.zst` / `.jsonl.zstd` compressed archives, or `-` for
-`stdin`) without altering the four-verb agent retrieval contract (`--build`,
-`--search`, `--query`, `--attune`):
+`stdin`) without altering the four-verb agent retrieval contract (`build`,
+`search`, `query`, `attune`):
 
 ```bash
 # Export indexed sessions (defaults to --profile published, stripping host paths & inactive branches)
@@ -154,7 +162,7 @@ obelisk trace view --session-id <id> --export-static ./site
   `--machine-id` is supplied). Importing a relocated backup of an already
   indexed local `'external'` session upgrades it in-place to `'self-contained'`
   without creating a duplicate row. Imported sessions are immediately queryable
-  via `sql()`, `--search`, `--query`, `raw()`, and the Desktop app.
+  via `sql()`, `obelisk search`, `obelisk query`, `raw()`, and the Desktop app.
 - `view` serves the bundled viewer on `127.0.0.1` until Ctrl+C and opens the
   browser (`--no-open` only prints the address, `--port <n>` fixes the port).
   While it runs, any user of this computer can open the address. It takes a
@@ -185,7 +193,7 @@ string or a non-empty array of absolute or `~`-prefixed root paths as the
 complete set of Codex roots (include `~/.codex` explicitly if you want it
 indexed alongside additional roots). Removing a root from `providerRoots.codex`
 retains cached sessions during ordinary refresh and publishes only the
-configured roots on a deliberate `--build` rebuild; an unavailable previously
+configured roots when you run `obelisk build`. An unavailable previously
 indexed root that remains configured blocks destructive rebuilds.
 
 ### Index access errors
