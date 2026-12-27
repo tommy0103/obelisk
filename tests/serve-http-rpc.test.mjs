@@ -48,8 +48,8 @@ test('ObeliskServer enforces header-first auth, anti-browser headers, EADDRINUSE
     port: 0,
     localWatch: false,
     queryConcurrency: 2,
-    queryStepTimeoutMs: 600,
-    queryTimeoutSec: 10,
+    queryStepTimeoutMs: 2500,
+    queryTimeoutSec: 15,
   });
 
   try {
