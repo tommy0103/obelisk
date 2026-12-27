@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { installSchema } from '../packages/core/src/db.ts';
 import { buildQueryWorkerPermissionArgs, createQueryPool } from '../packages/core/src/query-pool.ts';
 import { createQuickJsWasmScriptRunner } from '../packages/core/src/quickjs-runner.ts';
+import { formatQueryTimeoutDuration } from '../packages/core/src/script-runner.ts';
 import { registerRemoteMachine, remoteAttune, remoteQuery } from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
@@ -824,6 +825,16 @@ test('Live-Test Fix 4: QueryPool retains 1 warm resident query-worker across idl
 });
 
 test('Issue #464: --query-timeout < 30s clamps stepTimeoutMs down to totalTimeoutMs across QuickJS runner, QueryPool, and serve HTTP', async () => {
+  // 0. Duration formatter preserves whole-second labels (1s/2s/30s/120s) and never rounds sub-second values to 0s.
+  assert.equal(formatQueryTimeoutDuration(50), '50ms');
+  assert.equal(formatQueryTimeoutDuration(200), '200ms');
+  assert.equal(formatQueryTimeoutDuration(999), '999ms');
+  assert.equal(formatQueryTimeoutDuration(1_000), '1s');
+  assert.equal(formatQueryTimeoutDuration(1_500), '1500ms');
+  assert.equal(formatQueryTimeoutDuration(2_000), '2s');
+  assert.equal(formatQueryTimeoutDuration(30_000), '30s');
+  assert.equal(formatQueryTimeoutDuration(120_000), '120s');
+
   // 1. Direct QuickJS runner: totalTimeoutMs < stepTimeoutMs must honor totalTimeoutMs, not inflate to stepTimeoutMs.
   const runner = createQuickJsWasmScriptRunner();
   const runnerStart = performance.now();
@@ -835,13 +846,45 @@ test('Issue #464: --query-timeout < 30s clamps stepTimeoutMs down to totalTimeou
         stepTimeoutMs: 30_000,
         totalTimeoutMs: 400,
       }),
-    /timed out|stalled|interrupted/i,
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.doesNotMatch(err.message, /\b0s\b/);
+      assert.match(err.message, /400ms/);
+      return true;
+    },
   );
   const runnerElapsed = performance.now() - runnerStart;
   assert.ok(
     runnerElapsed < 3_000,
     `Expected QuickJS runner to honor totalTimeoutMs=400ms (< 3000ms), took ${runnerElapsed.toFixed(1)}ms`,
   );
+
+  // 1b. Sub-second totalTimeoutMs (50ms) in QuickJS runner reports exact milliseconds (never "0s")
+  //     across both synchronous interrupt handler and async timer deadline checks.
+  for (const [label, script] of [
+    ['sync spin', 'while (true) {}'],
+    ['async timer', 'await new Promise((r) => setTimeout(r, 5_000)); return 1;'],
+  ]) {
+    await assert.rejects(
+      () =>
+        runner.runScript({
+          api: {},
+          script,
+          stepTimeoutMs: 30_000,
+          totalTimeoutMs: 50,
+        }),
+      (err) => {
+        assert.ok(err instanceof Error, `Expected Error for ${label}`);
+        assert.doesNotMatch(err.message, /\b0s\b/, `${label} must not report 0s: ${err.message}`);
+        assert.match(
+          err.message,
+          /timed out after 50ms total execution limit/,
+          `${label} should report exact 50ms timeout, got: ${err.message}`,
+        );
+        return true;
+      },
+    );
+  }
 
   // 2. QueryPool with default 30s stepTimeoutMs and totalTimeoutMs=1000ms must time out in ~1s, not 30s.
   const tmp = makeTempDir('obelisk-464-timeout-pool-');
@@ -876,6 +919,37 @@ test('Issue #464: --query-timeout < 30s clamps stepTimeoutMs down to totalTimeou
     );
   } finally {
     await pool.close();
+  }
+
+  // 2b. QueryPool with sub-second totalTimeoutMs (200ms) reports exact milliseconds (never "0s").
+  const subSecondPool = createQueryPool({
+    dbPath,
+    settingsPath,
+    concurrency: 1,
+    totalTimeoutMs: 200,
+  });
+  try {
+    const subStart = performance.now();
+    await assert.rejects(
+      () => subSecondPool.runQuery({ script: 'while (true) {}' }),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.doesNotMatch(err.message, /\b0s\b/, `QueryPool must not report 0s: ${err.message}`);
+        assert.match(
+          err.message,
+          /timed out after 200ms total execution limit/,
+          `Expected QueryPool to report 200ms timeout, got: ${err.message}`,
+        );
+        return true;
+      },
+    );
+    const subElapsed = performance.now() - subStart;
+    assert.ok(
+      subElapsed < 3_000,
+      `Expected QueryPool totalTimeoutMs=200ms to fail quickly (< 3000ms), took ${subElapsed.toFixed(1)}ms`,
+    );
+  } finally {
+    await subSecondPool.close();
   }
 
   // 3. Full `startObeliskServer({ queryTimeoutSec: 2 })` + `/v1/rpc/query` honors 2s timeout end-to-end.

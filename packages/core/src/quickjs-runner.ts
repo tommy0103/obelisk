@@ -26,7 +26,11 @@ import type {
 } from 'quickjs-emscripten-core';
 
 import { QUERY_CONTRACT } from './query-contract.ts';
-import { MAX_QUERY_RESPONSE_BYTES, type ScriptRunner } from './script-runner.ts';
+import {
+  formatQueryTimeoutDuration,
+  MAX_QUERY_RESPONSE_BYTES,
+  type ScriptRunner,
+} from './script-runner.ts';
 
 /** 256 * 64 KiB = 16 MiB (minimum initial pages declared by QuickJS-NG WASM memory import). */
 const QUICKJS_WASM_INITIAL_PAGES = 256;
@@ -796,10 +800,12 @@ export function createQuickJsWasmScriptRunner(
     let jsStepDeadline = Date.now() + effectiveStepMs;
     let trippedReason: string | undefined;
 
+    const totalTimeoutLabel = formatQueryTimeoutDuration(effectiveTotalMs);
+
     rt.setInterruptHandler(() => {
       const now = Date.now();
       if (now >= totalDeadline) {
-        trippedReason ??= `Query script timed out after ${Math.round(effectiveTotalMs / 1000)}s total execution limit`;
+        trippedReason ??= `Query script timed out after ${totalTimeoutLabel} total execution limit`;
         return true;
       }
       if (now >= jsStepDeadline) {
@@ -1047,7 +1053,7 @@ export function createQuickJsWasmScriptRunner(
           const now = Date.now();
           if (earliestDue > totalDeadline) {
             throw new Error(
-              `Query script timed out after ${Math.round(effectiveTotalMs / 1000)}s total execution limit`,
+              `Query script timed out after ${totalTimeoutLabel} total execution limit`,
             );
           }
           const waitMs = Math.max(0, earliestDue - now);
@@ -1056,7 +1062,7 @@ export function createQuickJsWasmScriptRunner(
           }
           if (Date.now() >= totalDeadline) {
             throw new Error(
-              `Query script timed out after ${Math.round(effectiveTotalMs / 1000)}s total execution limit`,
+              `Query script timed out after ${totalTimeoutLabel} total execution limit`,
             );
           }
 

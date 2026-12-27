@@ -27,7 +27,10 @@ import type {
   QueryWorkerJobMessage,
   QueryWorkerOutboundFrame,
 } from './query-worker.ts';
-import { MAX_QUERY_RESPONSE_BYTES } from './script-runner.ts';
+import {
+  formatQueryTimeoutDuration,
+  MAX_QUERY_RESPONSE_BYTES,
+} from './script-runner.ts';
 
 export const DEFAULT_QUERY_CONCURRENCY = 4;
 const DEFAULT_QUERY_STEP_TIMEOUT_MS = 30_000;
@@ -700,7 +703,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
       destroyWorker(
         worker,
         new QueryExecutionError(
-          `Query script timed out after ${Math.round(totalTimeoutMs / 1000)}s total execution limit`,
+          `Query script timed out after ${formatQueryTimeoutDuration(totalTimeoutMs)} total execution limit`,
         ),
       );
     }, totalTimeoutMs);
