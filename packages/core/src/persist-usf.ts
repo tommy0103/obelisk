@@ -786,6 +786,7 @@ function combineUsfState(
           agent_id: scopedAgentId,
           session_id: storedSessionId,
           parent_tool_use_id: parentToolId,
+          ...(agentId !== null ? { parent_agent_id: agentId } : {}),
           agent_type: run.name ?? null,
           description: run.description ?? null,
           duration_ms: run.duration_ms ?? null,

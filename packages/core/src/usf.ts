@@ -44,6 +44,7 @@ import {
   type UsfEnvelope,
   type UsfItem,
   type UsfOrigin,
+  type UsfOriginParent,
   type UsfOrphanToolResultItem,
   type UsfProfile,
   type UsfRun,
@@ -85,6 +86,7 @@ export {
   type UsfEnvelope,
   type UsfItem,
   type UsfOrigin,
+  type UsfOriginParent,
   type UsfOrphanToolResultItem,
   type UsfProfile,
   type UsfRun,
@@ -130,6 +132,7 @@ export interface AssembledUsfSession {
   readonly session: UsfSession;
   readonly workspace?: UsfWorkspace;
   readonly source_ref?: string;
+  readonly parent?: UsfOriginParent;
   readonly stats: UsfAssemblyStats;
   readonly joined: string[];
   readonly detached: boolean;
@@ -218,6 +221,7 @@ interface SessionRecords {
   durations: Map<string, number>;
   child: boolean;
   parent: string | null;
+  parentToolCallId: string | null;
 }
 
 const SEP = '\u0000';
@@ -370,7 +374,7 @@ function groupRecords(records: Iterable<TranscriptRecord>) {
       const own = lists.get(agentKey(sessionId, note.agent_id));
       const asSession = own ? undefined : lists.get(sessionKey(note.agent_id));
       out.push({ agentId: note.agent_id, records: own ?? asSession ?? [], note });
-      if (!own && ids.has(note.agent_id) && !seen.has(note.agent_id)) {
+      if (ids.has(note.agent_id) && !seen.has(note.agent_id)) {
         seen.add(note.agent_id);
         out.push(...agentsOf(note.agent_id, seen));
       }
@@ -429,8 +433,14 @@ function groupRecords(records: Iterable<TranscriptRecord>) {
   };
 
   const parents = new Map<string, string>();
+  const parentToolCalls = new Map<string, string>();
   for (const note of notes.values()) {
-    if (note.agent_id !== note.session_id) parents.set(note.agent_id, note.session_id);
+    if (note.agent_id !== note.session_id) {
+      parents.set(note.agent_id, note.session_id);
+      if (typeof note.parent_tool_use_id === 'string' && note.parent_tool_use_id.length > 0) {
+        parentToolCalls.set(note.agent_id, note.parent_tool_use_id);
+      }
+    }
   }
 
   const sessions: SessionRecords[] = [...ids].map((id) => ({
@@ -442,6 +452,7 @@ function groupRecords(records: Iterable<TranscriptRecord>) {
     durations: durationsBySession.get(id) ?? new Map<string, number>(),
     child: parents.has(id),
     parent: parents.get(id) ?? null,
+    parentToolCallId: parentToolCalls.get(id) ?? null,
   }));
   return { sessions, duplicateMessages, notCarried };
 }
@@ -1126,6 +1137,22 @@ function assembleSession(input: SessionRecords): {
   const placedWorkflows = new Set<string>();
   const agentStarted = input.record?.started_by === 'agent' || input.child;
   const mainUuidToItemId = new Map<string, string>();
+  const knownAgentIds = new Set(input.agents.map((a) => a.agentId));
+  const agentOwner = (agent: AgentRecords): string => {
+    const parentAgentId = agent.note?.parent_agent_id;
+    if (parentAgentId && parentAgentId !== agent.agentId && knownAgentIds.has(parentAgentId)) {
+      return parentAgentId;
+    }
+    const noteSessionId = agent.note?.session_id;
+    if (
+      noteSessionId
+      && noteSessionId !== agent.agentId
+      && (noteSessionId === input.sessionId || knownAgentIds.has(noteSessionId))
+    ) {
+      return noteSessionId;
+    }
+    return input.sessionId;
+  };
 
   const buildAgentRun = (agent: AgentRecords): UsfAgentRun => ({
     kind: 'agent',
@@ -1227,9 +1254,7 @@ function assembleSession(input: SessionRecords): {
     });
     const items = built.items;
 
-    for (const agent of input.agents) {
-      if (placed.has(agent.agentId)) continue;
-      if ((agent.note?.session_id ?? input.sessionId) !== owner) continue;
+    const placeUnlinkedAgent = (agent: AgentRecords) => {
       placed.add(agent.agentId);
       stats.runsWithoutCall++;
       const run = buildAgentRun(agent);
@@ -1241,9 +1266,19 @@ function assembleSession(input: SessionRecords): {
         run,
       };
       placeUsfItemByTime(items, runItem);
+    };
+
+    for (const agent of input.agents) {
+      if (placed.has(agent.agentId)) continue;
+      if (agentOwner(agent) !== owner) continue;
+      placeUnlinkedAgent(agent);
     }
 
     if (top) {
+      for (const agent of input.agents) {
+        if (placed.has(agent.agentId)) continue;
+        placeUnlinkedAgent(agent);
+      }
       for (const wfEntry of input.workflows) {
         if (placedWorkflows.has(wfEntry.workflow.run_id)) continue;
         placedWorkflows.add(wfEntry.workflow.run_id);
@@ -1298,8 +1333,16 @@ function assembleSession(input: SessionRecords): {
 
   const source = input.record?.source
     ?? input.main.find((record): record is MessageRecord => record.kind === 'message')?.source
+    ?? input.agents.flatMap((a) => a.records).find((record): record is MessageRecord => record.kind === 'message')?.source
+    ?? input.workflows.flatMap((w) => w.agents.flatMap((a) => a.records)).find((record): record is MessageRecord => record.kind === 'message')?.source
     ?? 'unknown';
   const title = input.record?.title;
+  const parent: UsfOriginParent | undefined = input.parent !== null
+    ? {
+        session_id: input.parent,
+        ...(input.parentToolCallId ? { tool_call_id: input.parentToolCallId } : {}),
+      }
+    : undefined;
 
   return {
     assembled: {
@@ -1316,6 +1359,7 @@ function assembleSession(input: SessionRecords): {
       },
       ...(workspace ? { workspace } : {}),
       ...(source_ref ? { source_ref } : {}),
+      ...(parent ? { parent } : {}),
       stats,
       joined,
       detached: false,

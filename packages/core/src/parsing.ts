@@ -664,10 +664,13 @@ function tryRealpath(path: string): string | null {
 
 function codexParentThreadId(meta: JsonRecord): string | null {
   const subagent = meta?.source?.subagent;
-  return subagent?.thread_spawn?.parent_thread_id
-    || meta?.forked_from_id
-    || subagent?.parent_thread_id
-    || null;
+  const rawParent = subagent?.thread_spawn?.parent_thread_id
+    ?? meta?.forked_from_id
+    ?? subagent?.parent_thread_id
+    ?? null;
+  return typeof rawParent === 'string' && rawParent.trim().length > 0
+    ? codexRawId(rawParent.trim())
+    : null;
 }
 
 // Legacy guardian threads surface as records from the internal auto-review
@@ -747,6 +750,16 @@ function codexAgentRole(meta: JsonRecord): string | null {
   return meta?.agent_role
     || meta?.source?.subagent?.thread_spawn?.agent_role
     || null;
+}
+
+function codexAgentPath(meta: JsonRecord): string | null {
+  const path = meta?.agent_path ?? meta?.source?.subagent?.thread_spawn?.agent_path;
+  return typeof path === 'string' && path.length > 0 ? path : null;
+}
+
+function codexSpawnDepth(meta: JsonRecord): number | null {
+  const depth = meta?.source?.subagent?.thread_spawn?.depth;
+  return typeof depth === 'number' && Number.isSafeInteger(depth) && depth >= 0 ? depth : null;
 }
 
 function parseCodexJsonInput(value: JsonValue): JsonValue {
@@ -951,6 +964,6 @@ export {
   normalizeObservedCwd, projectSlugFromPath, inferProjectPath,
   discoverJsonlFiles, discoverCodexJsonlFiles, sourceInventoryIssue, normalizeTranscriptTimestamp,
   codexDbId, codexRawId, codexLineUuid, codexCallId, codexParentThreadId, codexIsGuardianThread,
-  readCodexRolloutInfo, codexAgentNickname, codexAgentRole,
+  readCodexRolloutInfo, codexAgentNickname, codexAgentRole, codexAgentPath, codexSpawnDepth,
   codexUsage, codexReasoningText, codexEventText, codexMessagePayloadText, codexVisibleMessageKey, codexToolInput, codexToolOutput,
 };
