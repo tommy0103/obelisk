@@ -1015,3 +1015,66 @@ test('Issue #464: direct ESM import of quickjs-runner exits cleanly without circ
     );
   }
 });
+
+test('Issue #464: non-finite or non-positive stepTimeoutMs / totalTimeoutMs fall back to default timeouts in QuickJS runner and QueryPool', async () => {
+  const runner = createQuickJsWasmScriptRunner();
+  for (const [stepTimeoutMs, totalTimeoutMs] of [
+    [Number.NaN, Number.NaN],
+    [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
+    [Number.NEGATIVE_INFINITY, 0],
+    [-50, -100],
+    [Number.NaN, 2_000],
+    [500, Number.NaN],
+  ]) {
+    const out = await runner.runScript({
+      api: {},
+      script: 'await new Promise((r) => setTimeout(r, 30)); return 42;',
+      stepTimeoutMs,
+      totalTimeoutMs,
+    });
+    assert.equal(
+      out,
+      42,
+      `Expected runner to fall back to defaults for stepTimeoutMs=${String(stepTimeoutMs)}, totalTimeoutMs=${String(totalTimeoutMs)}`,
+    );
+  }
+
+  const tmp = makeTempDir('obelisk-464-nan-timeout-pool-');
+  const dataDir = join(tmp, '.obelisk');
+  mkdirSync(dataDir, { recursive: true });
+  const dbPath = join(dataDir, 'obelisk.sqlite');
+  const settingsPath = join(dataDir, 'settings.json');
+  writeFileSync(settingsPath, '{}\n', 'utf8');
+  const db = new DatabaseSync(dbPath);
+  try {
+    installSchema(db);
+  } finally {
+    db.close();
+  }
+
+  for (const [stepTimeoutMs, totalTimeoutMs] of [
+    [Number.NaN, Number.NaN],
+    [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
+    [0, -1],
+  ]) {
+    const pool = createQueryPool({
+      dbPath,
+      settingsPath,
+      concurrency: 1,
+      stepTimeoutMs,
+      totalTimeoutMs,
+    });
+    try {
+      const result = await pool.runQuery({
+        script: 'await new Promise((r) => setTimeout(r, 30)); return sessions().length + 7;',
+      });
+      assert.equal(
+        result,
+        7,
+        `Expected QueryPool to fall back to defaults for stepTimeoutMs=${String(stepTimeoutMs)}, totalTimeoutMs=${String(totalTimeoutMs)}`,
+      );
+    } finally {
+      await pool.close();
+    }
+  }
+});

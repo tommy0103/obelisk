@@ -28,13 +28,14 @@ import type {
   QueryWorkerOutboundFrame,
 } from './query-worker.ts';
 import {
+  DEFAULT_QUERY_TOTAL_TIMEOUT_SEC,
   formatQueryTimeoutDuration,
   MAX_QUERY_RESPONSE_BYTES,
+  normalizeQueryTimeouts,
 } from './script-runner.ts';
 
 export const DEFAULT_QUERY_CONCURRENCY = 4;
-const DEFAULT_QUERY_STEP_TIMEOUT_MS = 30_000;
-export const DEFAULT_QUERY_TOTAL_TIMEOUT_SEC = 120;
+export { DEFAULT_QUERY_TOTAL_TIMEOUT_SEC };
 const DEFAULT_QUERY_IDLE_REAP_MS = 60_000;
 
 export function parseQueryConcurrency(value: string | number | undefined): number {
@@ -426,14 +427,11 @@ function encodeStdinReplyFrame(reply: AttuneOpReplyFrame): Buffer {
 
 export function createQueryPool(options: QueryPoolOptions): QueryPool {
   const concurrency = parseQueryConcurrency(options.concurrency);
-  const totalTimeoutMs = Math.max(
-    100,
-    options.totalTimeoutMs ?? DEFAULT_QUERY_TOTAL_TIMEOUT_SEC * 1000,
-  );
-  const stepTimeoutMs = Math.min(
-    Math.max(100, options.stepTimeoutMs ?? DEFAULT_QUERY_STEP_TIMEOUT_MS),
-    totalTimeoutMs,
-  );
+  const { stepTimeoutMs, totalTimeoutMs } = normalizeQueryTimeouts({
+    stepTimeoutMs: options.stepTimeoutMs,
+    totalTimeoutMs: options.totalTimeoutMs,
+    minTimeoutMs: 100,
+  });
   const idleReapMs = Math.max(50, options.idleReapMs ?? DEFAULT_QUERY_IDLE_REAP_MS);
   const minIdleWorkers = Math.min(concurrency, Math.max(0, Math.trunc(options.minIdleWorkers ?? 1)));
   const workerSpec = resolveQueryWorkerPath();

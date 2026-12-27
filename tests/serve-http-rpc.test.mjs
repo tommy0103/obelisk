@@ -502,3 +502,131 @@ test('Issue #464: POST /v1/sync/push and decodeSyncPushBody return HTTP 400 on m
     await srv.close();
   }
 });
+
+test('Issue #464: decodeSyncPushBody classifies only known client format/corruption errors as 400 and preserves 500 for Z_MEM_ERROR / ZSTD_error_memory_allocation / internal errors', async (t) => {
+  let inflateErrorToThrow = null;
+  let zstdErrorToThrow = null;
+
+  t.mock.module('node:zlib', {
+    namedExports: {
+      ...zlib,
+      inflateSync: (input, options) => {
+        if (inflateErrorToThrow) throw inflateErrorToThrow;
+        return zlib.inflateSync(input, options);
+      },
+      zstdDecompressSync: (input, options) => {
+        if (zstdErrorToThrow) throw zstdErrorToThrow;
+        return zlib.zstdDecompressSync(input, options);
+      },
+    },
+  });
+
+  const { decodeSyncPushBody: mockedDecode } = await import(
+    `../packages/core/src/sync-protocol.ts?issue464-err-class=${Date.now()}`
+  );
+
+  const sampleAb = () => {
+    const buf = Buffer.from('payload', 'utf8');
+    const ab = new ArrayBuffer(buf.byteLength);
+    new Uint8Array(ab).set(buf);
+    return ab;
+  };
+
+  // 1. Server-side memory / internal errors MUST NOT be downgraded to 400 (no statusCode -> HTTP 500).
+  inflateErrorToThrow = Object.assign(new Error('insufficient memory'), { code: 'Z_MEM_ERROR' });
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'deflate'),
+    (err) => err instanceof Error && err.code === 'Z_MEM_ERROR' && err.statusCode === undefined,
+  );
+
+  inflateErrorToThrow = Object.assign(new Error('out of memory'), { code: 'ERR_OUT_OF_MEMORY' });
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'deflate'),
+    (err) => err instanceof Error && err.code === 'ERR_OUT_OF_MEMORY' && err.statusCode === undefined,
+  );
+
+  inflateErrorToThrow = new Error('unexpected internal zlib failure');
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'deflate'),
+    (err) => err instanceof Error && err.statusCode === undefined,
+  );
+  inflateErrorToThrow = null;
+
+  zstdErrorToThrow = Object.assign(new Error('Allocation error : not enough memory'), {
+    code: 'ZSTD_error_memory_allocation',
+  });
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'zstd'),
+    (err) =>
+      err instanceof Error
+      && err.code === 'ZSTD_error_memory_allocation'
+      && err.statusCode === undefined,
+  );
+
+  zstdErrorToThrow = new Error('unexpected internal zstd failure');
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'zstd'),
+    (err) => err instanceof Error && err.statusCode === undefined,
+  );
+
+  // 2. Oversized decompressed outputs stay 413 for both deflate and zstd.
+  inflateErrorToThrow = Object.assign(new RangeError('Cannot create a Buffer larger than limit'), {
+    code: 'ERR_BUFFER_TOO_LARGE',
+  });
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'deflate'),
+    (err) => err instanceof Error && err.statusCode === 413,
+  );
+  inflateErrorToThrow = null;
+
+  zstdErrorToThrow = Object.assign(new RangeError('Cannot create a Buffer larger than limit'), {
+    code: 'ERR_BUFFER_TOO_LARGE',
+  });
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'zstd'),
+    (err) => err instanceof Error && err.statusCode === 413,
+  );
+  zstdErrorToThrow = null;
+
+  // 3. Known client format/corruption error codes map to 400.
+  for (const code of ['Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_NEED_DICT', 'Z_STREAM_ERROR']) {
+    inflateErrorToThrow = Object.assign(new Error(`bad deflate (${code})`), { code });
+    assert.throws(
+      () => mockedDecode(sampleAb(), 'deflate'),
+      (err) => err instanceof Error && err.statusCode === 400,
+      `Expected ${code} to map to statusCode 400`,
+    );
+  }
+  inflateErrorToThrow = null;
+
+  for (const code of [
+    'ZSTD_error_prefix_unknown',
+    'ZSTD_error_corruption_detected',
+    'ZSTD_error_checksum_wrong',
+    'ZSTD_error_srcSize_wrong',
+    'ZSTD_error_frameParameter_unsupported',
+    'ZSTD_error_frameParameter_windowTooLarge',
+    'ZSTD_error_dictionary_corrupted',
+    'ZSTD_error_dictionary_wrong',
+    'ZSTD_error_parameter_unsupported',
+    'ZSTD_error_dstSize_tooSmall',
+  ]) {
+    zstdErrorToThrow = Object.assign(new Error(`bad zstd (${code})`), { code });
+    assert.throws(
+      () => mockedDecode(sampleAb(), 'zstd'),
+      (err) => err instanceof Error && err.statusCode === 400,
+      `Expected ${code} to map to statusCode 400`,
+    );
+  }
+  zstdErrorToThrow = null;
+
+  // 4. Malformed JSON maps to 400 (SyntaxError) and unsupported encoding stays 415.
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'identity'),
+    (err) => err instanceof SyntaxError && err.statusCode === 400,
+  );
+  assert.throws(
+    () => mockedDecode(sampleAb(), /** @type {any} */ ('br')),
+    (err) => err instanceof Error && err.statusCode === 415,
+  );
+});

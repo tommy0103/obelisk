@@ -29,6 +29,7 @@ import { QUERY_CONTRACT } from './query-contract.ts';
 import {
   formatQueryTimeoutDuration,
   MAX_QUERY_RESPONSE_BYTES,
+  normalizeQueryTimeouts,
   type ScriptRunner,
 } from './script-runner.ts';
 
@@ -786,8 +787,12 @@ export function createQuickJsWasmScriptRunner(
     totalTimeoutMs,
     onScriptStart,
   }) => {
-    const effectiveTotalMs = Math.max(20, totalTimeoutMs);
-    const effectiveStepMs = Math.min(Math.max(20, stepTimeoutMs), effectiveTotalMs);
+    const { stepTimeoutMs: effectiveStepMs, totalTimeoutMs: effectiveTotalMs } =
+      normalizeQueryTimeouts({
+        stepTimeoutMs,
+        totalTimeoutMs,
+        minTimeoutMs: 20,
+      });
 
     const engine = await loadEngine();
     const { qjs } = await instantiateIsolatedQuickJsModule(engine);

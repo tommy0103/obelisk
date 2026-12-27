@@ -5,6 +5,30 @@
 // so none of them form a circular ESM import graph.
 
 export const MAX_QUERY_RESPONSE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_QUERY_STEP_TIMEOUT_MS = 30_000;
+export const DEFAULT_QUERY_TOTAL_TIMEOUT_SEC = 120;
+
+export function normalizeQueryTimeouts(params: {
+  readonly stepTimeoutMs?: number | undefined;
+  readonly totalTimeoutMs?: number | undefined;
+  readonly minTimeoutMs: number;
+}): { readonly stepTimeoutMs: number; readonly totalTimeoutMs: number } {
+  const rawTotalMs =
+    typeof params.totalTimeoutMs === 'number'
+    && Number.isFinite(params.totalTimeoutMs)
+    && params.totalTimeoutMs > 0
+      ? params.totalTimeoutMs
+      : DEFAULT_QUERY_TOTAL_TIMEOUT_SEC * 1000;
+  const rawStepMs =
+    typeof params.stepTimeoutMs === 'number'
+    && Number.isFinite(params.stepTimeoutMs)
+    && params.stepTimeoutMs > 0
+      ? params.stepTimeoutMs
+      : DEFAULT_QUERY_STEP_TIMEOUT_MS;
+  const totalTimeoutMs = Math.max(params.minTimeoutMs, rawTotalMs);
+  const stepTimeoutMs = Math.min(Math.max(params.minTimeoutMs, rawStepMs), totalTimeoutMs);
+  return { stepTimeoutMs, totalTimeoutMs };
+}
 
 export function formatQueryTimeoutDuration(ms: number): string {
   const roundedMs = Math.max(1, Math.round(ms));
