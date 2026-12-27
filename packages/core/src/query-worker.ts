@@ -219,6 +219,7 @@ interface ResidentReadDbPoolOptions {
   readonly platform?: NodeJS.Platform;
   readonly winIdleCloseMs?: number;
   readonly totalMemBytes?: number;
+  readonly statFile?: typeof exactStatSync;
 }
 
 interface ResidentReadDbPool {
@@ -265,6 +266,7 @@ export function createResidentReadDbPool(
 ): ResidentReadDbPool {
   const platform = options.platform ?? process.platform;
   const winIdleCloseMs = Math.max(10, options.winIdleCloseMs ?? DEFAULT_WIN32_IDLE_CLOSE_MS);
+  const statFile = options.statFile ?? exactStatSync;
 
   let cached: {
     readonly dbPath: string;
@@ -299,7 +301,7 @@ export function createResidentReadDbPool(
     const resolvedPath = resolve(rawDbPath);
     let disk;
     try {
-      disk = exactStatSync(resolvedPath);
+      disk = statFile(resolvedPath);
     } catch (err) {
       closeCached();
       throw err;

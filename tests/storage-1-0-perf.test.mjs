@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { compactDatabase } from '../packages/core/src/compact.ts';
 import { installSchema as installCoreSchema } from '../packages/core/src/db.ts';
+import { exactStatSync } from '../packages/core/src/providers/exact-stat.ts';
 import { createQueryPool } from '../packages/core/src/query-pool.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { createResidentReadDbPool } from '../packages/core/src/query-worker.ts';
@@ -39,6 +40,14 @@ function runNodeEval(moduleCode, { home }) {
         OBELISK_HOME: join(home, '.obelisk'),
       },
     },
+  );
+}
+
+function hasSqliteStat4Table(db) {
+  return Boolean(
+    db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat4'")
+      .get(),
   );
 }
 
@@ -459,12 +468,20 @@ test('runIdleMaintenanceSlice progressively finishes pending indexes, seeds sqli
     if (!s.hasMore && s.kind === 'noop') break;
   }
   assert.ok(sliceKinds.includes('analyze_tier1'), `expected analyze_tier1 in ${sliceKinds.join(',')}`);
-  const stat4Proj = Number(
+  const stat1Proj = Number(
     db
-      .prepare("SELECT COUNT(*) AS c FROM sqlite_stat4 WHERE idx = 'idx_sessions_project_start'")
+      .prepare("SELECT COUNT(*) AS c FROM sqlite_stat1 WHERE idx = 'idx_sessions_project_start'")
       .get()?.c ?? 0,
   );
-  assert.ok(stat4Proj > 0, 'expected sqlite_stat4 skew samples for idx_sessions_project_start');
+  assert.equal(stat1Proj, 1, 'expected sqlite_stat1 entry for idx_sessions_project_start');
+  if (hasSqliteStat4Table(db)) {
+    const stat4Proj = Number(
+      db
+        .prepare("SELECT COUNT(*) AS c FROM sqlite_stat4 WHERE idx = 'idx_sessions_project_start'")
+        .get()?.c ?? 0,
+    );
+    assert.ok(stat4Proj > 0, 'expected sqlite_stat4 skew samples for idx_sessions_project_start');
+  }
   assert.equal(db.prepare('PRAGMA analysis_limit').get()?.analysis_limit, 0);
 
   // Phase 4: create > 64 freelist pages on an INCREMENTAL auto_vacuum DB and verify incremental_vacuum(500)
@@ -609,8 +626,15 @@ test('createResidentReadDbPool reuses POSIX handles, rotates on (dev, ino) atomi
   w1.prepare('INSERT INTO sessions (id, title) VALUES (?, ?)').run('s-v1', 'Version 1');
   w1.close();
 
-  // 1. POSIX pool keeps the exact same DatabaseSync instance across queries and rotates on atomic rename
-  const posixPool = createResidentReadDbPool({ platform: 'linux' });
+  // 1. POSIX pool keeps the exact same DatabaseSync instance across queries and rotates on (dev, ino) change
+  let simulatedWinIno = null;
+  const posixPool = createResidentReadDbPool({
+    platform: 'linux',
+    statFile: (p) => {
+      const st = exactStatSync(p);
+      return simulatedWinIno === null ? st : { ...st, ino: simulatedWinIno };
+    },
+  });
   let handle1;
   posixPool.withReadDb(dbPath, (db) => {
     handle1 = db;
@@ -620,14 +644,25 @@ test('createResidentReadDbPool reuses POSIX handles, rotates on (dev, ino) atomi
     assert.equal(db, handle1, 'expected POSIX resident pool to reuse identical DatabaseSync handle');
   });
 
-  // Atomically replace obelisk.sqlite with a new inode
-  const replacementPath = join(dir, 'obelisk.sqlite.next');
-  const w2 = new DatabaseSync(replacementPath);
-  configureConnection(w2, { busyTimeoutMs: 250 });
-  w2.exec(SCHEMA_SQL);
-  w2.prepare('INSERT INTO sessions (id, title) VALUES (?, ?)').run('s-v2', 'Version 2');
-  w2.close();
-  renameSync(replacementPath, dbPath);
+  if (process.platform !== 'win32') {
+    // Atomically replace obelisk.sqlite with a new inode while handle1 is still open
+    const replacementPath = join(dir, 'obelisk.sqlite.next');
+    const w2 = new DatabaseSync(replacementPath);
+    configureConnection(w2, { busyTimeoutMs: 250 });
+    w2.exec(SCHEMA_SQL);
+    w2.prepare('INSERT INTO sessions (id, title) VALUES (?, ?)').run('s-v2', 'Version 2');
+    w2.close();
+    renameSync(replacementPath, dbPath);
+  } else {
+    // Windows NTFS forbids MoveFileEx overwrite while handle1 is open; mutate via WAL
+    // and simulate an inode change via statFile to test the exact POSIX rotation branch.
+    const w2 = new DatabaseSync(dbPath);
+    configureConnection(w2, { busyTimeoutMs: 250 });
+    w2.exec('DELETE FROM sessions');
+    w2.prepare('INSERT INTO sessions (id, title) VALUES (?, ?)').run('s-v2', 'Version 2');
+    w2.close();
+    simulatedWinIno = `${exactStatSync(dbPath).ino}-rotated`;
+  }
 
   posixPool.withReadDb(dbPath, (db) => {
     assert.notEqual(db, handle1, 'expected resident pool to rotate DatabaseSync on (dev, ino) change');
@@ -706,7 +741,30 @@ test('QueryPool child query-worker reuses resident read-only DB across queries a
       '-proj-swap',
     );
     w2.close();
-    renameSync(nextPath, dbPath);
+    if (process.platform === 'win32') {
+      // Wait past the 1,500ms win32 burst-idle window so the warm query-worker releases
+      // its Win32 SQLite file handle (!FILE_SHARE_DELETE) before atomic swap (ADR-0022 §4).
+      await new Promise((r) => setTimeout(r, 1750));
+      let swapped = false;
+      let lastSwapErr = null;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        try {
+          renameSync(nextPath, dbPath);
+          swapped = true;
+          break;
+        } catch (err) {
+          lastSwapErr = err;
+          if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!swapped) throw lastSwapErr;
+    } else {
+      renameSync(nextPath, dbPath);
+    }
 
     const r2 = await pool.runQuery({
       script: "return sql('SELECT id, title FROM sessions');",
@@ -819,8 +877,16 @@ test('compactDatabase and CLI "obelisk compact" upgrade legacy auto_vacuum=NONE 
       .all().length,
     1,
   );
-  const stat4Count = Number(verifyDb.prepare('SELECT COUNT(*) AS c FROM sqlite_stat4').get()?.c ?? 0);
-  assert.ok(stat4Count > 0, 'expected sqlite_stat4 populated after full compact');
+  const stat1AfterCompact = Number(
+    verifyDb.prepare('SELECT COUNT(*) AS c FROM sqlite_stat1').get()?.c ?? 0,
+  );
+  assert.ok(stat1AfterCompact > 0, 'expected sqlite_stat1 populated after full compact');
+  if (hasSqliteStat4Table(verifyDb)) {
+    const stat4Count = Number(
+      verifyDb.prepare('SELECT COUNT(*) AS c FROM sqlite_stat4').get()?.c ?? 0,
+    );
+    assert.ok(stat4Count > 0, 'expected sqlite_stat4 populated after full compact');
+  }
 
   // 6. Generate new freelist pages on the now-INCREMENTAL DB and run `obelisk compact --incremental --json`
   verifyDb.exec('BEGIN');
@@ -976,18 +1042,32 @@ test('branch review regressions: main_timeline covering upgrade, Desktop idle co
   const winSetup = new DatabaseSync(winPath);
   winSetup.exec(SCHEMA_SQL);
   winSetup.close();
-  const winPool = createResidentReadDbPool({ platform: 'win32', winIdleCloseMs: 5000 });
+  let failWinStat = false;
+  const winPool = createResidentReadDbPool({
+    platform: 'win32',
+    winIdleCloseMs: 5000,
+    statFile: (p) => {
+      if (failWinStat) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${p}'`), {
+          code: 'ENOENT',
+        });
+      }
+      return exactStatSync(p);
+    },
+  });
   winPool.withReadDb(winPath, (rdb) => {
     rdb.prepare('SELECT COUNT(*) FROM sessions').get();
   });
   assert.equal(winPool.hasOpenHandle(), true);
-  unlinkSync(winPath);
+  failWinStat = true;
   assert.throws(() => winPool.withReadDb(winPath, () => {}), /ENOENT/);
   assert.equal(
     winPool.hasOpenHandle(),
     false,
     'expected win32 pool to close cached handle when stat fails on missing DB path',
   );
+  // Proves real OS file-handle closure even on Windows NTFS (!FILE_SHARE_DELETE)
+  unlinkSync(winPath);
 
   // Finding #7: installCoreSchema on a populated legacy DB missing `sessions.repo` adds columns
   // BEFORE running schema DDL (no `no such column: repo`) and defers all 1.0 covering index rebuilds
