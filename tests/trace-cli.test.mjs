@@ -137,12 +137,14 @@ test('USF output preserves a large single turn across stdout, atomic files and J
 
 test('USF JSONL conversion accepts deeply nested tool input without recursing through generators', () => {
   const home = makeTempDir('obelisk-trace-deep-');
-  const input = JSON.parse('['.repeat(2500) + '1' + ']'.repeat(2500));
-  const items = [{ type: 'assistant', id: 'm', content: [{ type: 'tool_call', id: 't', name: 'T', input }] }];
-  const turns = [{ id: computeUsfTurnId({ items }), items }];
-  const batch = ['x', 'y'].map((id) => JSON.stringify({
-    session: { usf: 1, id, harness: { name: 'codex' }, turns },
-  }) + '\n').join('');
+  // Native JSON.stringify overflows on this depth on Windows before the CLI runs.
+  const input = '['.repeat(2500) + '1' + ']'.repeat(2500);
+  const items = `[{"type":"assistant","id":"m","content":[{"type":"tool_call","id":"t","name":"T","input":${input}}]}]`;
+  const turnId = computeUsfTurnId({ items: JSON.parse(items) });
+  const turn = `{"id":"${turnId}","items":${items}}`;
+  const batch = ['x', 'y'].map((id) =>
+    `{"session":{"usf":1,"id":"${id}","harness":{"name":"codex"},"turns":[${turn}]}}\n`,
+  ).join('');
   const out = runCli(['trace', 'convert', '-', '--from', 'usf', '--to', 'usf', '--profile', 'local'], { home, input: batch });
   assert.equal(out.status, 0, out.stderr);
   assert.equal(out.stdout, batch);
