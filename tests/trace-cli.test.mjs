@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { sanitizeTraceFilenameBase, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
+import { computeUsfTurnId } from '../packages/core/src/usf-hash.ts';
 import { runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -93,6 +94,58 @@ test('obelisk trace export: lossless >25k external re-parse, strict fail-closed 
   assert.equal(failClosed.stdout, '');
   assert.match(failClosed.stderr, /Cannot export session "trace-s1" losslessly/);
   assert.equal(existsSync(missingOut), false, 'failed export must not leave partial output file');
+});
+
+test('USF output preserves a large single turn across stdout, atomic files and JSONL batches', () => {
+  const home = makeTempDir('obelisk-trace-large-turn-');
+  // Exercise the V8 string limit without a 512 MiB allocation in every CI job.
+  const preload = join(home, 'limit.cjs');
+  writeFileSync(preload, `
+    const stringify = JSON.stringify;
+    JSON.stringify = (...args) => {
+      const text = stringify(...args);
+      if (text?.length > 128 * 1024) throw new RangeError('Invalid string length');
+      return text;
+    };
+  `);
+  const items = Array.from({ length: 64 }, (_, i) => ({
+    type: 'assistant', id: `a${i}`, content: `${i}:` + '🧭\n"\\'.repeat(400),
+  }));
+  const turn = { id: computeUsfTurnId({ items }), items };
+  const session = { usf: 1, id: 'large', harness: { name: 'codex' }, turns: [turn] };
+  const env = { NODE_OPTIONS: `--require="${preload.replaceAll('\\', '/')}"` };
+  const args = ['trace', 'convert', '-', '--from', 'usf', '--to', 'usf', '--profile', 'local'];
+  const input = JSON.stringify({ session });
+  const pretty = JSON.stringify({ session }, null, 2) + '\n';
+  const stdout = runCli(args, { home, env, input });
+  assert.equal(stdout.status, 0, stdout.stderr);
+  assert.equal(stdout.stdout, pretty);
+
+  const batch = `${input}\n${JSON.stringify({ session: { ...session, id: 'other' } })}\n`;
+  const path = join(home, 'batch.jsonl');
+  writeFileSync(path, 'previous');
+  const file = runCli([...args, '--out', path], { home, env, input: batch });
+  assert.equal(file.status, 0, file.stderr);
+  assert.equal(file.stdout, '');
+  assert.equal(readFileSync(path, 'utf8'), batch);
+
+  const dir = join(home, 'traces');
+  const split = runCli([...args, '--out-dir', dir], { home, env, input: batch });
+  assert.equal(split.status, 0, split.stderr);
+  assert.equal(readFileSync(join(dir, 'large.usf.json'), 'utf8'), pretty);
+});
+
+test('USF JSONL conversion accepts deeply nested tool input without recursing through generators', () => {
+  const home = makeTempDir('obelisk-trace-deep-');
+  const input = JSON.parse('['.repeat(2500) + '1' + ']'.repeat(2500));
+  const items = [{ type: 'assistant', id: 'm', content: [{ type: 'tool_call', id: 't', name: 'T', input }] }];
+  const turns = [{ id: computeUsfTurnId({ items }), items }];
+  const batch = ['x', 'y'].map((id) => JSON.stringify({
+    session: { usf: 1, id, harness: { name: 'codex' }, turns },
+  }) + '\n').join('');
+  const out = runCli(['trace', 'convert', '-', '--from', 'usf', '--to', 'usf', '--profile', 'local'], { home, input: batch });
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(out.stdout, batch);
 });
 
 test('obelisk trace convert: file and stdin (-) conversion across usf, atif, and sts', () => {

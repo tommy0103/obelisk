@@ -1589,14 +1589,21 @@ export function traceFileExtensionForFormat(format: UsfTraceFormat): string {
   return '.usf.json';
 }
 
-/** Write UTF-8 text atomically via a temporary sibling file so failed runs never corrupt outputs. */
-export function writeTextFileAtomic(targetPath: string, content: string): void {
+/** Write atomically via a temporary sibling. Each chunk must be independently UTF-8 encodable. */
+export function writeTextFileAtomic(targetPath: string, content: string | Iterable<string>): void {
   const abs = resolve(targetPath);
   const dir = dirname(abs);
   mkdirSync(dir, { recursive: true });
   const tmp = join(dir, `.obelisk-trace-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`);
   try {
-    writeFileSync(tmp, content, 'utf8');
+    const fd = openSync(tmp, 'w');
+    try {
+      for (const chunk of typeof content === 'string' ? [content] : content) {
+        writeFileSync(fd, chunk, 'utf8');
+      }
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, abs);
   } catch (err) {
     try {
