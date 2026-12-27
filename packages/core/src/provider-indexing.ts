@@ -928,16 +928,20 @@ export function indexProviderPlan({
             purgePreExistingCodexTreeDescendantRows(db, item.unit, retainedSessionIdSet);
           }
           const preExistingSc = plan.preExistingSelfContainedIds;
+          const hasAnySelfContainedContext =
+            plan.sessionStorageMode === 'self-contained'
+            || (preExistingSc !== undefined && preExistingSc.size > 0);
           const useSelfContained =
-            item.unit.sessionId !== ''
-            && (
-              plan.sessionStorageMode === 'self-contained'
-              || (preExistingSc?.has(item.unit.sessionId) ?? false)
-              || getSessionStorageMode(db, item.unit.sessionId) === 'self-contained'
-              || (item.unit.retractSessionIds?.some(
-                (id) => (preExistingSc?.has(id) ?? false) || getSessionStorageMode(db, id) === 'self-contained',
-              ) ?? false)
-            );
+            item.unit.sessionId === ''
+              ? hasAnySelfContainedContext
+              : (
+                  plan.sessionStorageMode === 'self-contained'
+                  || (preExistingSc?.has(item.unit.sessionId) ?? false)
+                  || getSessionStorageMode(db, item.unit.sessionId) === 'self-contained'
+                  || (item.unit.retractSessionIds?.some(
+                    (id) => (preExistingSc?.has(id) ?? false) || getSessionStorageMode(db, id) === 'self-contained',
+                  ) ?? false)
+                );
           const nextCursor = useSelfContained
             ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor)
             : persist(db, item.unit, item.provider.parse(item.unit, item.cursor));
