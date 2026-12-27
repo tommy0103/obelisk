@@ -795,7 +795,7 @@ function collectToolCallIdsInStoredUsfTurns(db: SqliteDb, sessionId: string): Se
     const turnRow = getTurnStmt.get(sessionId, String(rawTurnId));
     if (!turnRow) continue;
     try {
-      const turn = decodeUsfTurnPayload(turnRow.payload as Uint8Array, String(turnRow.codec) as UsfCompressionCodec);
+      const turn = decodeStoredUsfTurnRow(db, String(turnRow.codec), turnRow.payload as Uint8Array);
       visitItems(turn.items);
     } catch {
       // Ignore corrupt turn BLOBs during optional tool_call_id unprefixing; export validation handles errors on parent export.

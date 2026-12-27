@@ -255,9 +255,10 @@ function decodePriorStagedTurn(db: SqliteDb, sessionId: string, turnId: string):
     .prepare('SELECT codec, payload FROM temp.obelisk_prior_usf_turns WHERE session_id = ? AND turn_id = ?')
     .get(sessionId, turnId);
   if (!row) return null;
-  return decodeUsfTurnPayload(
+  return decodeStoredUsfTurnRow(
+    db,
+    String(row.codec),
     row.payload as Uint8Array,
-    String(row.codec) as UsfCompressionCodec,
   );
 }
 

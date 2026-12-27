@@ -260,5 +260,19 @@ test('hosted cross-machine memories isolate by <machine_id>/<project_slug>/<memo
     visibility: 'inactive',
   });
 
+  // Pathological delimiter runs must sanitize in linear O(N) time (no polynomial regex backtracking).
+  const evilSlug = `a${'-'.repeat(40_000)}b`;
+  const t0 = performance.now();
+  const pathEvil = writeHostedMemoryMarkdown({
+    dataDir,
+    machineId: machineA,
+    projectSlug: evilSlug,
+    memoryId: `---mem-${'-'.repeat(40_000)}end.md`,
+    content: mdA,
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 50, `expected linear O(N) sanitization (< 50ms), took ${elapsedMs.toFixed(1)}ms`);
+  assert.equal(readFileSync(pathEvil, 'utf8'), mdA);
+
   db.close();
 });

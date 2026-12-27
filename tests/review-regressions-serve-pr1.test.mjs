@@ -2102,21 +2102,31 @@ test('Live-Test Fix 1: Codex rollouts exceeding maxFingerprintBytes recover acro
       );
       assert.match(guardianCur, /codex-basic-v2/, 'Expected guardian rollout to store a codex-basic-v2 cursor');
 
-      // Shift `dev` to `99999999` on all 3 cursors in `index_state`.
-      for (const p of [parentPlain, childPlain, guardianPlain]) {
-        const row = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(p);
-        const [mainPart, storePart] = String(row.cursor).split(':codex-store-v1:');
+      // Shift `dev` to `99999999` on root-tree `parentPlain` (including embedded `treeMembers`)
+      // and standalone `guardianPlain` in `index_state`.
+      const shiftMainCursorDev = (mainPart) => {
         const segs = mainPart.split(':');
         if (segs[5] === 'codex-basic-v2') {
           segs[6] = '99999999';
         } else {
           const st = JSON.parse(Buffer.from(segs[5], 'base64url').toString('utf8'));
           st.dev = '99999999';
+          if (st.treeMembers && typeof st.treeMembers === 'object') {
+            for (const [mPath, mCur] of Object.entries(st.treeMembers)) {
+              st.treeMembers[mPath] = shiftMainCursorDev(String(mCur));
+            }
+          }
           segs[5] = Buffer.from(JSON.stringify(st), 'utf8').toString('base64url');
         }
+        return segs.join(':');
+      };
+      for (const p of [parentPlain, guardianPlain]) {
+        const row = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(p);
+        const [mainPart, storePart] = String(row.cursor).split(':codex-store-v1:');
+        const shiftedMain = shiftMainCursorDev(mainPart);
         const storeObj = JSON.parse(Buffer.from(storePart, 'base64url').toString('utf8'));
         storeObj.identity = String(storeObj.identity).replace(/^\d+:/, '99999999:');
-        const nextCur = `${segs.join(':')}:codex-store-v1:${Buffer.from(JSON.stringify(storeObj), 'utf8').toString('base64url')}`;
+        const nextCur = `${shiftedMain}:codex-store-v1:${Buffer.from(JSON.stringify(storeObj), 'utf8').toString('base64url')}`;
         db.prepare('UPDATE index_state SET cursor = ? WHERE jsonl_path = ?').run(nextCur, p);
       }
 

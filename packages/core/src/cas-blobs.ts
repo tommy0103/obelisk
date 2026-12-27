@@ -346,12 +346,44 @@ export function decodeStoredUsfTurnRow(
   return decodeUsfTurnPayload(payload, codec);
 }
 
+function isAllowedHostedSegmentChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) // 0-9
+    || (code >= 65 && code <= 90) // A-Z
+    || (code >= 97 && code <= 122) // a-z
+    || code === 46 // .
+    || code === 95 // _
+    || code === 45 // -
+  );
+}
+
+function isTrimmedHostedDelimiter(code: number): boolean {
+  return code === 46 || code === 95 || code === 45;
+}
+
 function sanitizeHostedSegment(raw: string, fallback: string): string {
-  const cleaned = raw
-    .trim()
-    .replace(/[^A-Za-z0-9._-]+/g, '_')
-    .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, 80);
+  const trimmed = raw.trim();
+  const normalized: string[] = [];
+  let prevUnderscore = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (isAllowedHostedSegmentChar(code)) {
+      normalized.push(trimmed[i]!);
+      prevUnderscore = false;
+    } else if (!prevUnderscore) {
+      normalized.push('_');
+      prevUnderscore = true;
+    }
+  }
+  let start = 0;
+  let end = normalized.length;
+  while (start < end && isTrimmedHostedDelimiter(normalized[start]!.charCodeAt(0))) {
+    start++;
+  }
+  while (end > start && isTrimmedHostedDelimiter(normalized[end - 1]!.charCodeAt(0))) {
+    end--;
+  }
+  const cleaned = normalized.slice(start, Math.min(end, start + 80)).join('');
   if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
   return cleaned;
 }
@@ -378,7 +410,10 @@ export function writeHostedMemoryMarkdown({
   const memoriesRoot = resolve(dataDir, 'memories');
   const safeMachine = sanitizeHostedSegment(machineId, 'unknown-machine');
   const safeProject = sanitizeHostedSegment(projectSlug || 'default', 'default');
-  const safeMemId = sanitizeHostedSegment(memoryId.replace(/\.md$/i, ''), 'memory');
+  const strippedMemId = memoryId.toLowerCase().endsWith('.md')
+    ? memoryId.slice(0, -3)
+    : memoryId;
+  const safeMemId = sanitizeHostedSegment(strippedMemId, 'memory');
   const targetDir = join(memoriesRoot, safeMachine, safeProject);
   const targetPath = resolve(targetDir, `${safeMemId}.md`);
   const rel = relative(memoriesRoot, targetPath);
