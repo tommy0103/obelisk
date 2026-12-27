@@ -34,13 +34,13 @@ export const MAX_SYNC_INFLIGHT_COMPRESSED_BYTES = 16 * 1024 * 1024;
 const DEFAULT_ACTIVE_SESSION_HEADS_CAPACITY = 512;
 
 // Explicit client payload format/corruption error codes that map to HTTP 400.
-// Memory/runtime/internal failures (e.g. Z_MEM_ERROR, ZSTD_error_memory_allocation,
+// Memory/decoder-state/internal failures (e.g. Z_MEM_ERROR, Z_STREAM_ERROR,
+// ZSTD_error_memory_allocation, ZSTD_error_parameter_unsupported,
 // ERR_OUT_OF_MEMORY) are intentionally excluded so they propagate as HTTP 500.
 const DEFLATE_CLIENT_ERROR_CODES = new Set<string>([
   'Z_DATA_ERROR',
   'Z_BUF_ERROR',
   'Z_NEED_DICT',
-  'Z_STREAM_ERROR',
 ]);
 
 const ZSTD_CLIENT_ERROR_CODES = new Set<string>([
@@ -53,8 +53,6 @@ const ZSTD_CLIENT_ERROR_CODES = new Set<string>([
   'ZSTD_error_literals_headerWrong',
   'ZSTD_error_dictionary_corrupted',
   'ZSTD_error_dictionary_wrong',
-  'ZSTD_error_parameter_unsupported',
-  'ZSTD_error_dstSize_tooSmall',
   'ZSTD_error_srcSize_wrong',
 ]);
 

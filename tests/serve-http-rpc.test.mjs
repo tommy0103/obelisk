@@ -532,18 +532,15 @@ test('Issue #464: decodeSyncPushBody classifies only known client format/corrupt
     return ab;
   };
 
-  // 1. Server-side memory / internal errors MUST NOT be downgraded to 400 (no statusCode -> HTTP 500).
-  inflateErrorToThrow = Object.assign(new Error('insufficient memory'), { code: 'Z_MEM_ERROR' });
-  assert.throws(
-    () => mockedDecode(sampleAb(), 'deflate'),
-    (err) => err instanceof Error && err.code === 'Z_MEM_ERROR' && err.statusCode === undefined,
-  );
-
-  inflateErrorToThrow = Object.assign(new Error('out of memory'), { code: 'ERR_OUT_OF_MEMORY' });
-  assert.throws(
-    () => mockedDecode(sampleAb(), 'deflate'),
-    (err) => err instanceof Error && err.code === 'ERR_OUT_OF_MEMORY' && err.statusCode === undefined,
-  );
+  // 1. Server-side memory / decoder-state / internal errors MUST NOT be downgraded to 400 (no statusCode -> HTTP 500).
+  for (const code of ['Z_MEM_ERROR', 'ERR_OUT_OF_MEMORY', 'Z_STREAM_ERROR']) {
+    inflateErrorToThrow = Object.assign(new Error(`server deflate error (${code})`), { code });
+    assert.throws(
+      () => mockedDecode(sampleAb(), 'deflate'),
+      (err) => err instanceof Error && err.code === code && err.statusCode === undefined,
+      `Expected ${code} to remain unmapped (HTTP 500)`,
+    );
+  }
 
   inflateErrorToThrow = new Error('unexpected internal zlib failure');
   assert.throws(
@@ -552,22 +549,25 @@ test('Issue #464: decodeSyncPushBody classifies only known client format/corrupt
   );
   inflateErrorToThrow = null;
 
-  zstdErrorToThrow = Object.assign(new Error('Allocation error : not enough memory'), {
-    code: 'ZSTD_error_memory_allocation',
-  });
-  assert.throws(
-    () => mockedDecode(sampleAb(), 'zstd'),
-    (err) =>
-      err instanceof Error
-      && err.code === 'ZSTD_error_memory_allocation'
-      && err.statusCode === undefined,
-  );
+  for (const code of [
+    'ZSTD_error_memory_allocation',
+    'ZSTD_error_parameter_unsupported',
+    'ZSTD_error_dstSize_tooSmall',
+  ]) {
+    zstdErrorToThrow = Object.assign(new Error(`server zstd error (${code})`), { code });
+    assert.throws(
+      () => mockedDecode(sampleAb(), 'zstd'),
+      (err) => err instanceof Error && err.code === code && err.statusCode === undefined,
+      `Expected ${code} to remain unmapped (HTTP 500)`,
+    );
+  }
 
   zstdErrorToThrow = new Error('unexpected internal zstd failure');
   assert.throws(
     () => mockedDecode(sampleAb(), 'zstd'),
     (err) => err instanceof Error && err.statusCode === undefined,
   );
+  zstdErrorToThrow = null;
 
   // 2. Oversized decompressed outputs stay 413 for both deflate and zstd.
   inflateErrorToThrow = Object.assign(new RangeError('Cannot create a Buffer larger than limit'), {
@@ -588,8 +588,8 @@ test('Issue #464: decodeSyncPushBody classifies only known client format/corrupt
   );
   zstdErrorToThrow = null;
 
-  // 3. Known client format/corruption error codes map to 400.
-  for (const code of ['Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_NEED_DICT', 'Z_STREAM_ERROR']) {
+  // 3. Strictly client payload format/corruption error codes map to 400.
+  for (const code of ['Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_NEED_DICT']) {
     inflateErrorToThrow = Object.assign(new Error(`bad deflate (${code})`), { code });
     assert.throws(
       () => mockedDecode(sampleAb(), 'deflate'),
@@ -601,15 +601,15 @@ test('Issue #464: decodeSyncPushBody classifies only known client format/corrupt
 
   for (const code of [
     'ZSTD_error_prefix_unknown',
+    'ZSTD_error_version_unsupported',
     'ZSTD_error_corruption_detected',
     'ZSTD_error_checksum_wrong',
+    'ZSTD_error_literals_headerWrong',
     'ZSTD_error_srcSize_wrong',
     'ZSTD_error_frameParameter_unsupported',
     'ZSTD_error_frameParameter_windowTooLarge',
     'ZSTD_error_dictionary_corrupted',
     'ZSTD_error_dictionary_wrong',
-    'ZSTD_error_parameter_unsupported',
-    'ZSTD_error_dstSize_tooSmall',
   ]) {
     zstdErrorToThrow = Object.assign(new Error(`bad zstd (${code})`), { code });
     assert.throws(
