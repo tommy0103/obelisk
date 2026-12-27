@@ -7,13 +7,17 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import * as zlib from 'node:zlib';
 
 import { parseQueryConcurrency } from '../packages/core/src/query-pool.ts';
 import {
   ObeliskServerAlreadyRunningError,
   startObeliskServer,
 } from '../packages/core/src/serve-http.ts';
-import { encodeSyncPushBody } from '../packages/core/src/sync-protocol.ts';
+import {
+  decodeSyncPushBody,
+  encodeSyncPushBody,
+} from '../packages/core/src/sync-protocol.ts';
 import { encodeUsfTurnPayload, preferredUsfCodec } from '../packages/core/src/usf-codec.ts';
 import { computeUsfTurnId } from '../packages/core/src/usf.ts';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -386,6 +390,114 @@ test('ObeliskServer enforces header-first auth, anti-browser headers, EADDRINUSE
     const importJson = await importRes.json();
     assert.equal(importJson.ok, true);
     assert.deepEqual(importJson.importedSessions, ['ext-trace-1']);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Issue #464: POST /v1/sync/push and decodeSyncPushBody return HTTP 400 on malformed JSON or corrupt compressed payloads while preserving 413 on >32 MiB overflow', async () => {
+  const toArrayBuffer = (buf) => {
+    const ab = new ArrayBuffer(buf.byteLength);
+    new Uint8Array(ab).set(buf);
+    return ab;
+  };
+
+  // 1. Direct `decodeSyncPushBody` contract assertions.
+  assert.throws(
+    () => decodeSyncPushBody(toArrayBuffer(Buffer.from('{corrupt json', 'utf8')), 'identity'),
+    (err) => err instanceof Error && err.statusCode === 400,
+  );
+  assert.throws(
+    () => decodeSyncPushBody(toArrayBuffer(Buffer.from('not-valid-deflate-stream', 'utf8')), 'deflate'),
+    (err) => err instanceof Error && err.statusCode === 400,
+  );
+  if (typeof zlib.zstdDecompressSync === 'function') {
+    assert.throws(
+      () => decodeSyncPushBody(toArrayBuffer(Buffer.from('not-valid-zstd-stream', 'utf8')), 'zstd'),
+      (err) => err instanceof Error && err.statusCode === 400,
+    );
+  }
+  // > 32 MiB decompressed zip-bomb MUST still return statusCode 413 (not downgraded to 400).
+  const zipBomb = zlib.deflateSync(
+    Buffer.from(JSON.stringify({ patches: [], pad: 'A'.repeat(33 * 1024 * 1024) }), 'utf8'),
+  );
+  assert.throws(
+    () => decodeSyncPushBody(toArrayBuffer(zipBomb), 'deflate'),
+    (err) => err instanceof Error && err.statusCode === 413,
+  );
+
+  // 2. HTTP end-to-end against `startObeliskServer` (`POST /v1/sync/push`).
+  const dataDir = makeTempDir('obelisk-464-push-400-');
+  const srv = await startObeliskServer({
+    dataDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  try {
+    const machine = {
+      machine_id: 'm_46446446446446446446446446446446',
+      machine_secret: 'machine_464_high_entropy_secret_value_0123456789abcdef',
+      machine_name: 'Push-400-Peer',
+    };
+    const regRes = await fetch(`${srv.baseUrl}/v1/machines/register`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${srv.issuedToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(machine),
+    });
+    assert.equal(regRes.status, 200);
+
+    const machineHeaders = {
+      authorization: `Bearer ${srv.issuedToken}`,
+      'x-obelisk-machine-id': machine.machine_id,
+      'x-obelisk-machine-secret': machine.machine_secret,
+      'content-type': 'application/json',
+    };
+
+    const badJsonRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: { ...machineHeaders, 'content-encoding': 'identity' },
+      body: '{corrupt json',
+    });
+    assert.equal(badJsonRes.status, 400, `Expected 400 for malformed JSON, got ${badJsonRes.status}`);
+
+    const badDeflateRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: { ...machineHeaders, 'content-encoding': 'deflate' },
+      body: Buffer.from('not-valid-deflate-stream', 'utf8'),
+    });
+    assert.equal(
+      badDeflateRes.status,
+      400,
+      `Expected 400 for corrupt deflate payload, got ${badDeflateRes.status}`,
+    );
+
+    if (typeof zlib.zstdDecompressSync === 'function') {
+      const badZstdRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+        method: 'POST',
+        headers: { ...machineHeaders, 'content-encoding': 'zstd' },
+        body: Buffer.from('not-valid-zstd-stream', 'utf8'),
+      });
+      assert.equal(
+        badZstdRes.status,
+        400,
+        `Expected 400 for corrupt zstd payload, got ${badZstdRes.status}`,
+      );
+    }
+
+    const zipBombRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: { ...machineHeaders, 'content-encoding': 'deflate' },
+      body: zipBomb,
+    });
+    assert.equal(
+      zipBombRes.status,
+      413,
+      `Expected 413 for >32 MiB zip-bomb payload, got ${zipBombRes.status}`,
+    );
   } finally {
     await srv.close();
   }

@@ -268,3 +268,92 @@ test('CLI E2E: obelisk serve start|status|revoke|stop and obelisk remote set|sta
   });
   assert.equal(JSON.parse(srvAfterStop.stdout).running, false);
 });
+
+test('Issue #464: remote-primary obelisk --build on an empty peer (0 local sessions) fails closed when revoked or server is stopped', async () => {
+  const serverHome = makeTempDir('obelisk-464-build-srv-');
+  const serverEnv = makeIsolatedEnv(serverHome);
+  const revokedPeerHome = makeTempDir('obelisk-464-build-revoked-');
+  const revokedPeerEnv = makeIsolatedEnv(revokedPeerHome);
+  const offlinePeerHome = makeTempDir('obelisk-464-build-offline-');
+  const offlinePeerEnv = makeIsolatedEnv(offlinePeerHome);
+
+  try {
+    const startSrv = await runCliAsync(
+      ['serve', 'start', '--host', '127.0.0.1', '--port', '0', '--no-local-watch'],
+      { home: serverHome, env: serverEnv },
+    );
+    assert.equal(startSrv.status, 0, startSrv.stderr || startSrv.stdout);
+    const onboardingMatch = /obelisk remote set (http:\/\/127\.0\.0\.1:\d+) --token (obk_[A-Za-z0-9_-]+)/.exec(
+      startSrv.stdout,
+    );
+    assert.ok(onboardingMatch, `Expected onboarding command in serve start output:\n${startSrv.stdout}\n${startSrv.stderr}`);
+    const [, serverUrl, serverToken] = onboardingMatch;
+
+    // Configure two empty peers (0 local transcripts on disk) without background autostart.
+    for (const [peerHome, peerEnv, name] of [
+      [revokedPeerHome, revokedPeerEnv, 'Empty-Revoked-Peer'],
+      [offlinePeerHome, offlinePeerEnv, 'Empty-Offline-Peer'],
+    ]) {
+      const setRes = await runCliAsync(
+        ['remote', 'set', serverUrl, '--token', serverToken, '--name', name, '--no-autostart'],
+        { home: peerHome, env: peerEnv },
+      );
+      assert.equal(setRes.status, 0, setRes.stderr || setRes.stdout);
+
+      // While server is up and peer is active, `obelisk --build` succeeds with 0 sessions synced.
+      const okBuild = await runCliAsync(['--build'], { home: peerHome, env: peerEnv });
+      assert.equal(okBuild.status, 0, okBuild.stderr || okBuild.stdout);
+      const okJson = JSON.parse(okBuild.stdout);
+      assert.equal(okJson.ok, true);
+      assert.equal(okJson.sessionsSynced, 0);
+    }
+
+    // 1. Revoke the first empty peer and verify `obelisk --build` fails closed with exit 1.
+    const revokedStatus = await runCliAsync(['remote', 'status', '--json'], {
+      home: revokedPeerHome,
+      env: revokedPeerEnv,
+    });
+    assert.equal(revokedStatus.status, 0, revokedStatus.stderr || revokedStatus.stdout);
+    const revokedMachineId = JSON.parse(revokedStatus.stdout).machine_id;
+
+    const revokeRes = await runCliAsync(['serve', 'revoke', revokedMachineId], {
+      home: serverHome,
+      env: serverEnv,
+    });
+    assert.equal(revokeRes.status, 0, revokeRes.stderr || revokeRes.stdout);
+
+    const buildWhenRevoked = await runCliAsync(['--build'], {
+      home: revokedPeerHome,
+      env: revokedPeerEnv,
+    });
+    assert.equal(
+      buildWhenRevoked.status,
+      1,
+      `Expected revoked empty peer obelisk --build to exit 1, got ${buildWhenRevoked.status}: ${buildWhenRevoked.stdout} ${buildWhenRevoked.stderr}`,
+    );
+    assert.match(buildWhenRevoked.stdout + buildWhenRevoked.stderr, /revoked/i);
+
+    // 2. Stop the server and verify the active empty peer's `obelisk --build` fails closed with exit 1.
+    const stopRes = await runCliAsync(['serve', 'stop'], {
+      home: serverHome,
+      env: serverEnv,
+    });
+    assert.equal(stopRes.status, 0, stopRes.stderr || stopRes.stdout);
+
+    const buildWhenStopped = await runCliAsync(['--build'], {
+      home: offlinePeerHome,
+      env: offlinePeerEnv,
+    });
+    assert.equal(
+      buildWhenStopped.status,
+      1,
+      `Expected offline empty peer obelisk --build to exit 1, got ${buildWhenStopped.status}: ${buildWhenStopped.stdout} ${buildWhenStopped.stderr}`,
+    );
+    assert.match(
+      buildWhenStopped.stdout + buildWhenStopped.stderr,
+      /remote|connect|fetch|unreachable|ECONNREFUSED/i,
+    );
+  } finally {
+    await runCliAsync(['serve', 'stop'], { home: serverHome, env: serverEnv });
+  }
+});

@@ -26,7 +26,7 @@ import type {
 } from 'quickjs-emscripten-core';
 
 import { QUERY_CONTRACT } from './query-contract.ts';
-import { MAX_QUERY_RESPONSE_BYTES, type ScriptRunner } from './query-worker.ts';
+import { MAX_QUERY_RESPONSE_BYTES, type ScriptRunner } from './script-runner.ts';
 
 /** 256 * 64 KiB = 16 MiB (minimum initial pages declared by QuickJS-NG WASM memory import). */
 const QUICKJS_WASM_INITIAL_PAGES = 256;
@@ -782,8 +782,8 @@ export function createQuickJsWasmScriptRunner(
     totalTimeoutMs,
     onScriptStart,
   }) => {
-    const effectiveStepMs = Math.max(20, stepTimeoutMs);
-    const effectiveTotalMs = Math.max(effectiveStepMs, totalTimeoutMs);
+    const effectiveTotalMs = Math.max(20, totalTimeoutMs);
+    const effectiveStepMs = Math.min(Math.max(20, stepTimeoutMs), effectiveTotalMs);
 
     const engine = await loadEngine();
     const { qjs } = await instantiateIsolatedQuickJsModule(engine);

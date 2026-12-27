@@ -206,7 +206,12 @@ export function decodeSyncPushBody(
           { statusCode: 413, cause: err },
         );
       }
-      throw err;
+      throw Object.assign(
+        new Error(
+          `Invalid deflate sync push payload: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+        { statusCode: 400, cause: err },
+      );
     }
   } else if (encoding === 'zstd') {
     const decompress = (zlib as Record<string, unknown>).zstdDecompressSync as
@@ -229,7 +234,12 @@ export function decodeSyncPushBody(
           { statusCode: 413, cause: err },
         );
       }
-      throw err;
+      throw Object.assign(
+        new Error(
+          `Invalid zstd sync push payload: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+        { statusCode: 400, cause: err },
+      );
     }
   } else {
     throw Object.assign(new Error(`Unsupported sync push encoding "${String(encoding)}"`), {
@@ -244,7 +254,17 @@ export function decodeSyncPushBody(
     );
   }
 
-  const parsed = JSON.parse(inflated.toString('utf8')) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(inflated.toString('utf8')) as unknown;
+  } catch (err) {
+    throw Object.assign(
+      new SyntaxError(
+        `Invalid JSON in sync push payload: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+      { statusCode: 400, cause: err },
+    );
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw Object.assign(new Error('Sync push payload must be a JSON object'), { statusCode: 400 });
   }

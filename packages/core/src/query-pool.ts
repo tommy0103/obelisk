@@ -22,12 +22,12 @@ import {
   resolveCodexConfiguredRoots,
   resolveConfiguredClaudeRoots,
 } from './provider-settings.ts';
-import {
-  MAX_QUERY_RESPONSE_BYTES,
-  type AttuneOpReplyFrame,
-  type QueryWorkerJobMessage,
-  type QueryWorkerOutboundFrame,
+import type {
+  AttuneOpReplyFrame,
+  QueryWorkerJobMessage,
+  QueryWorkerOutboundFrame,
 } from './query-worker.ts';
+import { MAX_QUERY_RESPONSE_BYTES } from './script-runner.ts';
 
 export const DEFAULT_QUERY_CONCURRENCY = 4;
 const DEFAULT_QUERY_STEP_TIMEOUT_MS = 30_000;
@@ -423,10 +423,13 @@ function encodeStdinReplyFrame(reply: AttuneOpReplyFrame): Buffer {
 
 export function createQueryPool(options: QueryPoolOptions): QueryPool {
   const concurrency = parseQueryConcurrency(options.concurrency);
-  const stepTimeoutMs = Math.max(100, options.stepTimeoutMs ?? DEFAULT_QUERY_STEP_TIMEOUT_MS);
   const totalTimeoutMs = Math.max(
-    stepTimeoutMs,
+    100,
     options.totalTimeoutMs ?? DEFAULT_QUERY_TOTAL_TIMEOUT_SEC * 1000,
+  );
+  const stepTimeoutMs = Math.min(
+    Math.max(100, options.stepTimeoutMs ?? DEFAULT_QUERY_STEP_TIMEOUT_MS),
+    totalTimeoutMs,
   );
   const idleReapMs = Math.max(50, options.idleReapMs ?? DEFAULT_QUERY_IDLE_REAP_MS);
   const minIdleWorkers = Math.min(concurrency, Math.max(0, Math.trunc(options.minIdleWorkers ?? 1)));

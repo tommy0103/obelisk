@@ -4,8 +4,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import { installSchema } from '../packages/core/src/db.ts';
@@ -820,4 +821,123 @@ test('Live-Test Fix 4: QueryPool retains 1 warm resident query-worker across idl
   }
 
   assert.deepEqual(pool.workerPids(), []);
+});
+
+test('Issue #464: --query-timeout < 30s clamps stepTimeoutMs down to totalTimeoutMs across QuickJS runner, QueryPool, and serve HTTP', async () => {
+  // 1. Direct QuickJS runner: totalTimeoutMs < stepTimeoutMs must honor totalTimeoutMs, not inflate to stepTimeoutMs.
+  const runner = createQuickJsWasmScriptRunner();
+  const runnerStart = performance.now();
+  await assert.rejects(
+    () =>
+      runner.runScript({
+        api: {},
+        script: 'while (true) {}',
+        stepTimeoutMs: 30_000,
+        totalTimeoutMs: 400,
+      }),
+    /timed out|stalled|interrupted/i,
+  );
+  const runnerElapsed = performance.now() - runnerStart;
+  assert.ok(
+    runnerElapsed < 3_000,
+    `Expected QuickJS runner to honor totalTimeoutMs=400ms (< 3000ms), took ${runnerElapsed.toFixed(1)}ms`,
+  );
+
+  // 2. QueryPool with default 30s stepTimeoutMs and totalTimeoutMs=1000ms must time out in ~1s, not 30s.
+  const tmp = makeTempDir('obelisk-464-timeout-pool-');
+  const dataDir = join(tmp, '.obelisk');
+  mkdirSync(dataDir, { recursive: true });
+  const dbPath = join(dataDir, 'obelisk.sqlite');
+  const settingsPath = join(dataDir, 'settings.json');
+  writeFileSync(settingsPath, '{}\n', 'utf8');
+  const db = new DatabaseSync(dbPath);
+  try {
+    installSchema(db);
+  } finally {
+    db.close();
+  }
+
+  const pool = createQueryPool({
+    dbPath,
+    settingsPath,
+    concurrency: 1,
+    totalTimeoutMs: 1_000,
+  });
+  try {
+    const poolStart = performance.now();
+    await assert.rejects(
+      () => pool.runQuery({ script: 'while (true) {}' }),
+      /timed out after 1s|stalled|interrupted/i,
+    );
+    const poolElapsed = performance.now() - poolStart;
+    assert.ok(
+      poolElapsed < 5_000,
+      `Expected QueryPool totalTimeoutMs=1000ms to interrupt well under 5000ms, took ${poolElapsed.toFixed(1)}ms`,
+    );
+  } finally {
+    await pool.close();
+  }
+
+  // 3. Full `startObeliskServer({ queryTimeoutSec: 2 })` + `/v1/rpc/query` honors 2s timeout end-to-end.
+  const srvDir = makeTempDir('obelisk-464-timeout-srv-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+    queryTimeoutSec: 2,
+  });
+  const cliDataDir = makeTempDir('obelisk-464-timeout-cli-');
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: false,
+  };
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Timeout-Peer' });
+    const httpStart = performance.now();
+    await assert.rejects(
+      () => remoteQuery({ target, dataDir: cliDataDir, script: 'while (true) {}' }),
+      /timed out after 2s|stalled|interrupted/i,
+    );
+    const httpElapsed = performance.now() - httpStart;
+    assert.ok(
+      httpElapsed < 6_000,
+      `Expected queryTimeoutSec=2 HTTP query to fail well under 6000ms, took ${httpElapsed.toFixed(1)}ms`,
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Issue #464: direct ESM import of quickjs-runner exits cleanly without circular TDZ ReferenceError', () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const targets = [
+    { path: join(repoRoot, 'packages', 'core', 'src', 'quickjs-runner.ts'), required: true, stripTypes: true },
+    { path: join(repoRoot, 'packages', 'cli', 'dist', 'core', 'src', 'quickjs-runner.js'), required: true, stripTypes: false },
+    { path: join(repoRoot, 'packages', 'core', 'dist', 'quickjs-runner.js'), required: false, stripTypes: false },
+  ];
+
+  for (const target of targets) {
+    if (!target.required && !existsSync(target.path)) continue;
+    assert.ok(existsSync(target.path), `Expected runner module to exist at ${target.path}`);
+    const url = pathToFileURL(target.path).href;
+    const nodeArgs = [
+      ...(target.stripTypes ? ['--experimental-strip-types'] : []),
+      '--disable-warning=ExperimentalWarning',
+      '-e',
+      `import(${JSON.stringify(url)}).then((m) => { if (typeof m.createQuickJsWasmScriptRunner !== 'function') process.exit(2); })`,
+    ];
+    const res = spawnSync(process.execPath, nodeArgs, {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    assert.equal(
+      res.status,
+      0,
+      `Direct ESM import of ${target.path} failed (status=${res.status}):\n${res.stderr || res.stdout}`,
+    );
+  }
 });

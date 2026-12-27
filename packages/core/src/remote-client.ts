@@ -452,7 +452,7 @@ export async function collectClientAttuneFiles(
       console: { log: noop, info: noop, warn: noop, error: noop, debug: noop },
     };
     const ctx = createContext(probeSandbox);
-    await runInNewContext(`(async()=>{${script}})()`, ctx, { timeout: 1000 });
+    await runInNewContext(`(async()=>{\n${script}\n})()`, ctx, { timeout: 1000 });
     dryRunCompleted = true;
   } catch {
     // Only when the dry-run probe aborted early (e.g. control flow depended on real server state),
