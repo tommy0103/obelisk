@@ -27,7 +27,7 @@ test('root SKILL.md bootstraps the CLI before installing the official skill', ()
   assert.match(source, /ask whether .*should be\s+installed/is);
   assert.match(source, /obelisk install --global/);
   assert.match(source, /Do not silently choose the current-project default/);
-  assert.doesNotMatch(source, /obelisk --query/);
+  assert.doesNotMatch(source, /obelisk (?:--)?query/);
 });
 
 test('README presents agent-led installation before manual npm setup', () => {

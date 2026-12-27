@@ -73,7 +73,7 @@ const ATTUNE_MEMORY_TRIGGERS = Object.freeze(
 
 function openAttuneDb(): NodeSqliteDb {
   if (!existsSync(DB_PATH)) {
-    throw new Error('Obelisk index is not initialized; run an index build (obelisk --build) before writing memories');
+    throw new Error('Obelisk index is not initialized; run an index build (obelisk build) before writing memories');
   }
   const db = new DatabaseSync(DB_PATH);
   // Kept short on purpose: lock waiting is owned by the retry layer in
@@ -92,7 +92,7 @@ function openAttuneDb(): NodeSqliteDb {
     && pkColumns.length === 1 && pkColumns[0] === 'id';
   if (!columnsOk) {
     db.close();
-    throw new Error('Obelisk index predates the memory layer; run an index build (obelisk --build) before writing memories');
+    throw new Error('Obelisk index predates the memory layer; run an index build (obelisk build) before writing memories');
   }
   return db;
 }
@@ -108,7 +108,7 @@ function openAttuneDb(): NodeSqliteDb {
 // churn either. Id and tokens are random per probe: fixed values could match
 // a legitimate memory and produce a false "incomplete layer" verdict.
 function probeAttuneMemoryLayer(db: SqliteDb): void {
-  const layerError = new Error('Obelisk index predates the memory layer; run an index build (obelisk --build) before writing memories');
+  const layerError = new Error('Obelisk index predates the memory layer; run an index build (obelisk build) before writing memories');
   const probeId = `__attune_probe_${randomUUID()}`;
   const insertToken = `pins${randomUUID().replaceAll('-', '')}`;
   const updateToken = `pupd${randomUUID().replaceAll('-', '')}`;

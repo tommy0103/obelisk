@@ -7,8 +7,8 @@ description: >
   Memory: when the user says "记住这个", "remember this", "写入记忆", "save this conclusion", or when you determine a retrieval result contains a conclusion worth persisting.
 allowed-tools:
   - Read
-  - Bash(obelisk --search *)
-  - Bash(obelisk --build)
+  - Bash(obelisk search *)
+  - Bash(obelisk build)
   - Bash(obelisk --version)
 ---
 
@@ -16,6 +16,10 @@ allowed-tools:
 
 Retrieve local coding-agent history through the installed `obelisk` CLI.
 Write a bounded JS query, read its JSON result, then answer from evidence.
+
+If `obelisk --help` lists only the older flag forms, use `--query`, `--search`,
+`--build`, and `--attune` in place of the corresponding subcommands. Check
+before running a mutation to avoid repeating a write.
 
 ## Retrieval workflow
 
@@ -53,11 +57,11 @@ return hits.map(h => ({
   snippet: h.message.text?.slice(0, 240),
 }));
 JS
-obelisk --query "$qfile"
+obelisk query "$qfile"
 ```
 
 The CLI runs the file in an async wrapper; `return` emits JSON. The helper
-API is read-only, but `--query` evaluates JavaScript with the privileges of
+API is read-only, but `query` evaluates JavaScript with the privileges of
 the CLI process — it is not an isolated sandbox. Only run trusted scripts. For broad
 history, adapt the first-pass recipe in query patterns instead of this tiny
 keyword example.
@@ -65,7 +69,7 @@ keyword example.
 For a quick keyword lookup:
 
 ```bash
-obelisk --search "keyword" --nonce "obq-<unique-token-you-invent>"
+obelisk search "keyword" --nonce "obq-<unique-token-you-invent>"
 ```
 
 Type a unique literal nonce: shell substitutions cannot identify the invocation in the transcript.
@@ -128,5 +132,5 @@ Route to recap only when the first word after `/obelisk` is `recap`; ordinary
 weekly/monthly summaries do not select that workflow.
 
 Approved memory changes run locally through a separate mutation entry point:
-`obelisk --attune /tmp/register-memory.mjs`. Retrieve the necessary IDs first
-with `--query`; `--attune` exposes only `remember()` and `forget()`.
+`obelisk attune /tmp/register-memory.mjs`. Retrieve the necessary IDs first
+with `query`; `attune` exposes only `remember()` and `forget()`.

@@ -277,7 +277,7 @@ For multiple statements passed to `sql()`, compare these message bodies
 - **The heartbeat decides who may write.** While a daemon is fresh, the CLI side
   is read-only: no write connection, no schema migration, no PRAGMA change, no
   checkpoint, no indexing. Two narrow carve-outs, both recorded in ADR 0006:
-  the invocation-nonce freshness build, and memory mutations (`--attune`),
+  the invocation-nonce freshness build, and memory mutations (`attune`),
   which write only the memory layer (`memories` + `memories_fts` via triggers)
   and never migrate or configure the index. Guarded by
   `tests/daemon-arbitration.test.mjs` and `tests/app-writer-lease.test.mjs`.

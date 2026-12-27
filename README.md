@@ -136,7 +136,7 @@ You ask a question
   ↓
 Agent writes a JS query against the SQLite index
   ↓
-Runs it via obelisk --query <script>
+Runs it via obelisk query <script>
   ↓
 Reads the JSON result, answers in natural language
 ```
@@ -151,7 +151,7 @@ Signatures, options, and query patterns live in the
 
 When a retrieval produces a conclusion worth keeping, the agent proposes a
 markdown memory file. After your approval, it registers the file with
-`obelisk --attune <script>`. Memories are recalled via `memories()` in future
+`obelisk attune <script>`. Memories are recalled via `memories()` in future
 sessions — a synthesis cache, not a replacement for raw evidence.
 
 ### Recap
@@ -272,7 +272,7 @@ separate `CLAUDE_CONFIG_DIR` profiles), set `providerRoots.claude` in
 When an array is configured, it is the complete set of Claude Code roots (the
 default `~/.claude` directory is included only if listed). Ordinary refreshes
 retain cached history if a root is removed from the list; a full rebuild
-(`obelisk --build` or **Rebuild index** in **Settings**) publishes only the
+(`obelisk build` or **Rebuild index** in **Settings**) publishes only the
 currently configured set. Existing Settings actions preserve the configured
 array rather than replacing it with a single folder.
 

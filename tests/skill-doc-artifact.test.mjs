@@ -27,11 +27,17 @@ test('build:skill produces a docs-only skill that delegates execution to the CLI
 
   const skill = readFileSync(join(artifact, 'SKILL.md'), 'utf8');
   const schema = readFileSync(join(artifact, 'references', 'schema.md'), 'utf8');
-  assert.match(skill, /Bash\(obelisk --search \*\)/);
-  assert.doesNotMatch(skill, /Bash\(obelisk:\*\)/, 'skill must not grant broad Bash(obelisk:*) permission');
-  assert.doesNotMatch(skill, /^\s*-\s*Write$/m, 'skill must not pre-approve Write');
-  assert.match(skill, /obelisk --query "\$qfile"/);
-  assert.match(skill, /obelisk --attune \/tmp\/register-memory\.mjs/);
+  const pluginSkill = readFileSync(join(repoRoot, 'packages/dsh-plugin/skill/SKILL.md'), 'utf8');
+  for (const guide of [skill, pluginSkill]) {
+    assert.match(guide, /obelisk search "keyword" --nonce/);
+    assert.match(guide, /Bash\(obelisk build\)/);
+    assert.doesNotMatch(guide, /Bash\(obelisk (?:--)?(?:query|attune)\b/);
+    assert.match(guide, /Bash\(obelisk search \*\)/);
+    assert.doesNotMatch(guide, /Bash\(obelisk:\*\)/, 'skill must not grant broad Bash(obelisk:*) permission');
+    assert.doesNotMatch(guide, /^\s*-\s*Write$/m, 'skill must not pre-approve Write');
+    assert.match(guide, /obelisk query "\$qfile"/);
+    assert.match(guide, /obelisk attune \/tmp\/register-memory\.mjs/);
+  }
   assert.match(skill, /sandbox_permissions: "require_escalated"/);
   assert.match(skill, /Never\s+degrade to a stale, read-only index/);
   assert.doesNotMatch(skill, /\$SKILL_DIR\/scripts\/runtime\.js/);

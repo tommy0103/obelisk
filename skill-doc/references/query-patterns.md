@@ -1,7 +1,7 @@
 # Obelisk Query Patterns
 
-These are copyable CodeAct patterns for `obelisk --query` scripts plus
-`--attune` memory mutation patterns. They are not new APIs. Adapt them to the
+These are copyable CodeAct patterns for `obelisk query` scripts plus
+`attune` memory mutation patterns. They are not new APIs. Adapt them to the
 user's scope and return compact evidence. Before persistent memory changes,
 read the [memory workflow](memory-workflow.md).
 
@@ -194,7 +194,7 @@ Use this only after the user approves writing memory and the markdown file
 already exists. `remember()` validates the file and stores a normalized absolute
 path, so keep the script small and return the registered record.
 
-Run this script with `obelisk --attune <script>`. The `--attune` runtime
+Run this script with `obelisk attune <script>`. The `attune` runtime
 exposes only `remember()` and `forget()`, not retrieval helpers.
 
 ```js
@@ -215,11 +215,11 @@ return remember({
 ## Forget Approved Memory
 
 Use this only after the user asks to archive an outdated or wrong memory. Identify
-the exact memory ID in a normal `--query` script first. If one candidate clearly
+the exact memory ID in a normal `query` script first. If one candidate clearly
 matches the user's request, that request is approval to archive it; if several
 candidates match, ask which one to forget.
 
-Run the mutation with `obelisk --attune <script>`:
+Run the mutation with `obelisk attune <script>`:
 
 ```js
 return forget({
@@ -236,7 +236,7 @@ and the markdown file at `path` is left in place.
 Use this when the user explicitly corrects an existing memory, or after the
 agent proposes a replacement and the user approves. An update is one combined
 operation: archive the old record and register the replacement markdown file.
-The new markdown file must already exist before running `--attune`.
+The new markdown file must already exist before running `attune`.
 
 ```js
 const archived = forget({

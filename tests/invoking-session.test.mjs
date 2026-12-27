@@ -230,13 +230,36 @@ test('strict candidate resolves when the matching session invoked the CLI', () =
   db.close();
 });
 
+test('strict script matches in messages require a CLI invocation, including the JS entry point', () => {
+  const db = invokingDb();
+  const script = "return search('another needle', { limit: 2 });";
+  const candidate = [{ value: script, strict: true }];
+  db.prepare('INSERT INTO messages (uuid, session_id, type, role, text, timestamp) VALUES (?,?,?,?,?,?)')
+    .run('msg-script', 'sid-history', 'assistant', 'assistant', script, '2026-08-11T10:00:04Z');
+  const update = db.prepare("UPDATE messages SET text = ? WHERE uuid = 'msg-script'");
+  for (const [command, expected] of [
+    ['obelisk queryable', null],
+    ['This Obelisk query script is an example.', null],
+    ['An obelisk search example appears above.', null],
+    ['myobelisk query "$qfile"', null],
+    ['cd /tmp && obelisk query "$qfile"', 'sid-history'],
+    ['obelisk search "needle"', 'sid-history'],
+    ['obelisk query "$qfile"', 'sid-history'],
+    ['node /path/obelisk.js query "$qfile"', 'sid-history'],
+  ]) {
+    update.run(`${script}\n${command}`);
+    assert.equal(resolveInvokingSessionId(db, candidate, { nowMs: FIXTURE_NOW_MS }), expected, command);
+  }
+  db.close();
+});
+
 test('strict candidate rejects a matching session that never invoked the CLI', () => {
   // A stranger who merely wrote or quoted the same content has no CLI
   // invocation record: honest null instead of mis-marking their session.
   const db = invokingDb();
   const script = "const hits = search('strict needle', { limit: 3 });\nreturn hits.length;\n";
   db.prepare('INSERT INTO tool_calls (id, message_uuid, session_id, name, input_json) VALUES (?,?,?,?,?)')
-    .run('call-quote', 'msg-history', 'sid-history', 'Write', JSON.stringify({ file_path: '/tmp/obq.quote/query.mjs', content: script }));
+    .run('call-quote', 'msg-history', 'sid-history', 'Write', JSON.stringify({ file_path: '/tmp/obq.quote/query.mjs', content: `An obelisk query script follows.\n${script}` }));
   // msg-history sits at 2026-08-01, outside the window; give the quote a fresh message.
   db.prepare('INSERT INTO messages (uuid, session_id, type, role, text, timestamp) VALUES (?,?,?,?,?,?)')
     .run('msg-quote', 'sid-history', 'assistant', 'assistant', null, '2026-08-11T10:00:05Z');
@@ -281,7 +304,7 @@ test('strict invoker lookup stays bounded by the recency window, not total histo
   db.exec(SCHEMA);
   const plan = db
     .prepare(`EXPLAIN QUERY PLAN ${RECENT_CLI_INVOKER_MESSAGES_SQL}`)
-    .all('2026-08-11T09:45:10Z', '%obelisk --%', '%obelisk.js --%')
+    .all('2026-08-11T09:45:10Z', '%obelisk %', '%obelisk.js %')
     .map(step => step.detail)
     .join('\n');
 
@@ -394,38 +417,40 @@ test('cli --search --nonce marks the invoking session end to end', () => {
   assert.equal(plainHits[0].session.is_invoking, undefined);
 });
 
-test('cli --query marks the invoking session via script content when the path is hidden', () => {
-  // The documented mktemp flow: the path sits behind a shell variable, so only
-  // the heredoc body reaches the transcript. The content candidate must still
-  // identify the invoking session.
-  const home = tempHome('obelisk-invoking-content-');
-  const projectDir = join(home, '.claude', 'projects', '-tmp-content');
-  mkdirSync(projectDir, { recursive: true });
-  const script = [
-    "const hits = search('content nonce needle', { limit: 5 });",
-    'return hits.map(h => ({ id: h.session.id, invoking: h.session.is_invoking === true }));',
-  ].join('\n') + '\n';
-  const now = new Date().toISOString();
-  const lines = [
-    {
-      uuid: 'content-user', type: 'user', timestamp: now, cwd: '/tmp/content',
-      message: { role: 'user', content: 'find the content nonce needle evidence' },
-    },
-    {
-      uuid: 'content-call', type: 'assistant', timestamp: now, cwd: '/tmp/content',
-      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_content', name: 'Bash', input: { command: `qfile=$(mktemp /tmp/obq.XXXXXX)\ncat > "$qfile" <<'QUERY_EOF'\n${script}QUERY_EOF\nobelisk --query "$qfile"` } }] },
-    },
-  ];
-  writeFileSync(join(projectDir, 'content-invoking-session.jsonl'), lines.map(l => JSON.stringify(l)).join('\n') + '\n');
+for (const command of ['query', '--query']) {
+  test(`cli ${command} marks the invoking session via script content when the path is hidden`, () => {
+    // The documented mktemp flow: the path sits behind a shell variable, so only
+    // the heredoc body reaches the transcript. The content candidate must still
+    // identify the invoking session.
+    const home = tempHome('obelisk-invoking-content-');
+    const projectDir = join(home, '.claude', 'projects', '-tmp-content');
+    mkdirSync(projectDir, { recursive: true });
+    const script = [
+      "const hits = search('content nonce needle', { limit: 5 });",
+      'return hits.map(h => ({ id: h.session.id, invoking: h.session.is_invoking === true }));',
+    ].join('\n') + '\n';
+    const now = new Date().toISOString();
+    const lines = [
+      {
+        uuid: 'content-user', type: 'user', timestamp: now, cwd: '/tmp/content',
+        message: { role: 'user', content: 'find the content nonce needle evidence' },
+      },
+      {
+        uuid: 'content-call', type: 'assistant', timestamp: now, cwd: '/tmp/content',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_content', name: 'Bash', input: { command: `qfile=$(mktemp /tmp/obq.XXXXXX)\ncat > "$qfile" <<'QUERY_EOF'\n${script}QUERY_EOF\nobelisk ${command} "$qfile"` } }] },
+      },
+    ];
+    writeFileSync(join(projectDir, 'content-invoking-session.jsonl'), lines.map(l => JSON.stringify(l)).join('\n') + '\n');
 
-  const queryFile = join(makeTempDir('obelisk-content-query-'), 'query.mjs');
-  writeFileSync(queryFile, script);
-  const result = runCli(['--query', queryFile], { home });
-  assert.equal(result.status, 0, result.stderr || result.stdout);
-  const hits = JSON.parse(result.stdout);
-  assert.ok(hits.length > 0);
-  assert.ok(hits.every(h => h.id === 'content-invoking-session' && h.invoking === true));
-});
+    const queryFile = join(makeTempDir('obelisk-content-query-'), 'query.mjs');
+    writeFileSync(queryFile, script);
+    const result = runCli([command, queryFile], { home });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const hits = JSON.parse(result.stdout);
+    assert.ok(hits.length > 0);
+    assert.ok(hits.every(h => h.id === 'content-invoking-session' && h.invoking === true));
+  });
+}
 
 test('cli --query does not treat short script content as a nonce candidate', () => {
   // `return overview().current.session_id;` is under the distinctiveness

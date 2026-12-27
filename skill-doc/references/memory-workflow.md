@@ -1,7 +1,7 @@
 # Obelisk Memory Workflow
 
 Read this when saving, archiving, or updating persistent memory. Retrieval and
-recall are read-only; persistent writes run locally through `obelisk --attune`.
+recall are read-only; persistent writes run locally through `obelisk attune`.
 
 ## Authorization
 
@@ -19,11 +19,11 @@ ask before archiving or replacing the memory.
 
 ## Save
 
-1. Use a normal `--query` script to obtain source session/message IDs and check
-   existing memories. Retrieval helpers are unavailable inside `--attune`.
+1. Use a normal `query` script to obtain source session/message IDs and check
+   existing memories. Retrieval helpers are unavailable inside `attune`.
 2. After approval, write the markdown file. Prefer a project-relative path such
    as `.obelisk/memories/design-decision.md`, paired with the source session ID.
-3. Register the existing file with `remember()` in a narrow `--attune` script.
+3. Register the existing file with `remember()` in a narrow `attune` script.
    Write its summary in English, with the decision, reasoning, alternatives,
    and constraints so recall can judge relevance without loading the file.
    Include the source message range; add anchors only for explicit recall
