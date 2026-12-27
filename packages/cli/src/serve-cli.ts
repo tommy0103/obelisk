@@ -143,6 +143,7 @@ export async function runDaemonServe(
       : {}),
     ...(flags.machineName !== undefined ? { machineName: flags.machineName } : {}),
     ...(flags.localWatch !== undefined ? { localWatch: flags.localWatch } : {}),
+    prewarmQueryPool: true,
     version,
   });
 
@@ -378,6 +379,7 @@ export async function runServeCommand(
         : {}),
       ...(flags.machineName !== undefined ? { machineName: flags.machineName } : {}),
       ...(flags.localWatch !== undefined ? { localWatch: flags.localWatch } : {}),
+      prewarmQueryPool: true,
       version,
     });
   } catch (err) {

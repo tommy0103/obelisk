@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -39,6 +39,58 @@ function rewriteAdaptiveWatcherImports(dir) {
   }
 }
 
+function vendorQuickJsWasm(targetDir) {
+  const nm = resolve(repoRoot, 'node_modules');
+  const ffiTypesOut = resolve(targetDir, 'quickjs-ffi-types');
+  const qjsCoreOut = resolve(targetDir, 'quickjs-emscripten-core');
+  const qjsWasmOut = resolve(targetDir, 'quickjs-ng-wasmfile-release-sync');
+  mkdirSync(ffiTypesOut, { recursive: true });
+  mkdirSync(qjsCoreOut, { recursive: true });
+  mkdirSync(qjsWasmOut, { recursive: true });
+
+  copyFileSync(
+    resolve(nm, '@jitl/quickjs-ffi-types/dist/index.mjs'),
+    resolve(ffiTypesOut, 'index.mjs'),
+  );
+
+  const qjsCoreSrc = resolve(nm, 'quickjs-emscripten-core/dist');
+  for (const entry of readdirSync(qjsCoreSrc)) {
+    if (!entry.endsWith('.mjs')) continue;
+    const raw = readFileSync(resolve(qjsCoreSrc, entry), 'utf8');
+    const rewritten = raw.replaceAll(
+      '@jitl/quickjs-ffi-types',
+      '../quickjs-ffi-types/index.mjs',
+    );
+    writeFileSync(resolve(qjsCoreOut, entry), rewritten);
+  }
+
+  const qjsWasmSrc = resolve(nm, '@jitl/quickjs-ng-wasmfile-release-sync/dist');
+  for (const entry of ['index.mjs', 'ffi.mjs', 'emscripten-module.mjs']) {
+    const raw = readFileSync(resolve(qjsWasmSrc, entry), 'utf8');
+    const rewritten = raw.replaceAll(
+      '@jitl/quickjs-ng-wasmfile-release-sync/emscripten-module',
+      './emscripten-module.mjs',
+    );
+    writeFileSync(resolve(qjsWasmOut, entry), rewritten);
+  }
+  copyFileSync(
+    resolve(qjsWasmSrc, 'emscripten-module.wasm'),
+    resolve(qjsWasmOut, 'emscripten-module.wasm'),
+  );
+
+  const coreLicense = readFileSync(resolve(nm, 'quickjs-emscripten-core/LICENSE'), 'utf8').trim();
+  const wasmLicense = readFileSync(
+    resolve(nm, '@jitl/quickjs-ng-wasmfile-release-sync/LICENSE'),
+    'utf8',
+  ).trim();
+  writeFileSync(
+    resolve(targetDir, 'THIRD_PARTY_LICENSES.md'),
+    `# Third-Party Licenses (QuickJS-NG WASM Sandbox)\n\n`
+      + `## quickjs-emscripten-core\n\n${coreLicense}\n\n`
+      + `## @jitl/quickjs-ng-wasmfile-release-sync (QuickJS-NG)\n\n${wasmLicense}\n`,
+  );
+}
+
 rmSync(outDir, { recursive: true, force: true });
 rmSync(stagingDir, { recursive: true, force: true });
 try {
@@ -55,6 +107,7 @@ try {
   );
   copyFileSync(resolve(coreRoot, 'src/schema.sql'), resolve(outDir, 'schema.sql'));
   rewriteAdaptiveWatcherImports(outDir);
+  vendorQuickJsWasm(resolve(outDir, '_quickjs'));
 } finally {
   rmSync(stagingDir, { recursive: true, force: true });
 }

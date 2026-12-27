@@ -1,17 +1,16 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Read-only query & attune child-process worker with pluggable `ScriptRunner`.
-// PR 1 uses the native `node:vm` ScriptRunner (strictly gated to Layer 1 private
-// binds); PR 2 swaps in the 4-layer QuickJS-NG WASM ScriptRunner behind the same
-// `ScriptRunner` seam. All output frames stream over `fd 1` (stdout), while
-// synchronous `--attune` mutations bridge through `fd 0` (stdin) so this worker
-// never opens `obelisk.sqlite` for writes and never writes to disk.
+// Read-only query & attune child-process worker executing user CodeAct scripts
+// strictly inside the 4-layer QuickJS-NG WASM ScriptRunner (per-request 32 MiB
+// linear memory ceiling, zero host V8 `node:vm` execution). All output frames
+// stream over `fd 1` (stdout), while synchronous `--attune` mutations bridge
+// through `fd 0` (stdin) so this worker never opens `obelisk.sqlite` for writes
+// and never writes to disk.
 
-import { readSync, writeSync } from 'node:fs';
+import { readSync, statSync, writeSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { types as utilTypes } from 'node:util';
-import { createContext, runInNewContext } from 'node:vm';
 
 import { resolveInvokingSessionId } from './core.ts';
 import {
@@ -23,17 +22,27 @@ import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
 import { createQueryApi } from './query.ts';
 import { QUERY_CONTRACT } from './query-contract.ts';
+import { createQuickJsWasmScriptRunner } from './quickjs-runner.ts';
 import { syncSleep } from './writer-lease.ts';
 
 export const MAX_QUERY_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 export interface ScriptRunner {
-  readonly kind: 'native-vm' | 'quickjs-wasm';
+  readonly kind: 'quickjs-wasm';
+  warmup(): Promise<void>;
+  runScriptJson(params: {
+    readonly api: Record<string, unknown>;
+    readonly script: string;
+    readonly stepTimeoutMs: number;
+    readonly totalTimeoutMs: number;
+    readonly onScriptStart?: () => void;
+  }): Promise<string>;
   runScript(params: {
     readonly api: Record<string, unknown>;
     readonly script: string;
     readonly stepTimeoutMs: number;
     readonly totalTimeoutMs: number;
+    readonly onScriptStart?: () => void;
   }): Promise<unknown>;
 }
 
@@ -124,46 +133,6 @@ function readStdinFrameSync(): AttuneOpReplyFrame {
   return JSON.parse(payload.toString('utf8')) as AttuneOpReplyFrame;
 }
 
-function createSilentConsole() {
-  const noop = () => {};
-  return { log: noop, info: noop, warn: noop, error: noop, debug: noop };
-}
-
-export function createNativeVmScriptRunner(): ScriptRunner {
-  return {
-    kind: 'native-vm',
-    async runScript({ api, script, totalTimeoutMs }) {
-      const sandbox = {
-        ...api,
-        JSON,
-        Math,
-        Array,
-        Object,
-        Set,
-        Map,
-        Date,
-        RegExp,
-        parseInt,
-        parseFloat,
-        String,
-        Number,
-        Boolean,
-        Error,
-        TypeError,
-        RangeError,
-        Promise,
-        console: createSilentConsole(),
-        setTimeout,
-        clearTimeout,
-      };
-      const ctx = createContext(sandbox);
-      return await runInNewContext(`(async()=>{${script}})()`, ctx, {
-        timeout: Math.max(50, totalTimeoutMs),
-      });
-    },
-  };
-}
-
 function enrichQueryTypoHint(scriptContent: string, error: unknown): void {
   const directCall = /^\s*(?:await\s+Promise\.resolve\(\)\s*;\s*)?return\s+([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;?\s*$/s.exec(
     scriptContent,
@@ -173,7 +142,7 @@ function enrichQueryTypoHint(scriptContent: string, error: unknown): void {
   );
   const calledName = directCall?.[1] ?? assignedCall?.[2];
   if (calledName && utilTypes.isNativeError(error) && error.name === 'ReferenceError') {
-    const missing = /^([A-Za-z_$][\w$]*) is not defined$/.exec(error.message)?.[1];
+    const missing = /^'?([A-Za-z_$][\w$]*)'? is not defined$/.exec(error.message)?.[1];
     if (missing && missing === calledName && missing.length >= 3) {
       const candidates = Object.keys(QUERY_CONTRACT).filter((name) => {
         if (Math.abs(name.length - missing.length) > 1) return false;
@@ -200,32 +169,49 @@ function enrichQueryTypoHint(scriptContent: string, error: unknown): void {
   }
 }
 
-function serializeBoundedResult(value: unknown): string {
-  const json = JSON.stringify(value === undefined ? null : value);
-  const bytes = Buffer.byteLength(json, 'utf8');
-  if (bytes > MAX_QUERY_RESPONSE_BYTES) {
-    throw new Error(
-      `Query result (${bytes} bytes) exceeds 16 MiB response limit; narrow your query with limit, messages(), or snippetTokens`,
-    );
-  }
-  return json;
-}
+const activeRunner = createQuickJsWasmScriptRunner();
 
-const activeRunner = createNativeVmScriptRunner();
+let cachedRuntime: {
+  readonly settingsKey: string;
+  readonly mtimeMs: number;
+  readonly registry: ReturnType<typeof createConfiguredBuiltinProviderRuntime>['registry'];
+} | null = null;
+
+function getCachedProviderRegistry(settingsPath?: string) {
+  const settingsKey = settingsPath ?? '';
+  let mtimeMs = -1;
+  if (settingsPath) {
+    try {
+      mtimeMs = statSync(settingsPath).mtimeMs;
+    } catch {
+      mtimeMs = -1;
+    }
+  }
+  if (
+    cachedRuntime !== null
+    && cachedRuntime.settingsKey === settingsKey
+    && cachedRuntime.mtimeMs === mtimeMs
+  ) {
+    return cachedRuntime.registry;
+  }
+  const settingsRead = readPersistedProviderSettings(settingsPath);
+  const { registry } = createConfiguredBuiltinProviderRuntime(
+    settingsRead.ok ? settingsRead.settings : {},
+    {
+      openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+      openHermesStore: openHermesStoreWithNodeSqlite,
+      openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+    },
+  );
+  cachedRuntime = { settingsKey, mtimeMs, registry };
+  return registry;
+}
 
 async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
   if (job.type === 'query') {
     let db: DatabaseSync | null = null;
     try {
-      const settingsRead = readPersistedProviderSettings(job.settingsPath);
-      const { registry } = createConfiguredBuiltinProviderRuntime(
-        settingsRead.ok ? settingsRead.settings : {},
-        {
-          openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
-          openHermesStore: openHermesStoreWithNodeSqlite,
-          openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
-        },
-      );
+      const registry = getCachedProviderRegistry(job.settingsPath);
       db = new DatabaseSync(job.dbPath, { readOnly: true });
       db.exec('PRAGMA busy_timeout=250');
       if (typeof (db as unknown as { enableDefensive?: (v: boolean) => void }).enableDefensive === 'function') {
@@ -255,21 +241,20 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
         }
       }
 
-      let value: unknown;
+      let resultJson: string;
       try {
-        writeStdoutFrame({ id: job.id, kind: 'step_end' });
-        value = await activeRunner.runScript({
+        resultJson = await activeRunner.runScriptJson({
           api: instrumentedApi,
           script: job.script,
           stepTimeoutMs: job.stepTimeoutMs,
           totalTimeoutMs: job.totalTimeoutMs,
+          onScriptStart: () => writeStdoutFrame({ id: job.id, kind: 'step_end' }),
         });
       } catch (err) {
         enrichQueryTypoHint(job.script, err);
         throw err;
       }
 
-      const resultJson = serializeBoundedResult(value);
       writeStdoutFrame({ id: job.id, kind: 'result', resultJson });
     } catch (err) {
       const errorObj =
@@ -304,15 +289,14 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
         forget: (input: unknown) => callHostAttune('forget', input),
       };
 
-      writeStdoutFrame({ id: job.id, kind: 'step_end' });
-      const value = await activeRunner.runScript({
+      const resultJson = await activeRunner.runScriptJson({
         api: attuneApi,
         script: job.script,
         stepTimeoutMs: job.stepTimeoutMs,
         totalTimeoutMs: job.totalTimeoutMs,
+        onScriptStart: () => writeStdoutFrame({ id: job.id, kind: 'step_end' }),
       });
 
-      const resultJson = serializeBoundedResult(value);
       writeStdoutFrame({ id: job.id, kind: 'result', resultJson });
     } catch (err) {
       const errorObj =
@@ -330,6 +314,7 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
 }
 
 if (typeof process.send === 'function') {
+  void activeRunner.warmup().catch(() => {});
   process.on('message', (msg: QueryWorkerJobMessage) => {
     void handleJob(msg);
   });
