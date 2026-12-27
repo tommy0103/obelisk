@@ -162,14 +162,19 @@ function codexScopeForPath(rootDir: string, defaultRoot: string): string | null 
   return codexScopedRootId(rootDir);
 }
 
+function trimHyphens(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 45) start++;
+  while (end > start && value.charCodeAt(end - 1) === 45) end--;
+  return value.slice(start, end);
+}
+
 function codexScopedRootId(rootDir: string): string {
   const norm = normalizeCodexPath(rootDir);
   const useWin32 = process.platform === 'win32' || isWindowsCodexPath(norm);
   const rawBase = useWin32 ? win32.basename(norm) : basename(norm);
-  const label = rawBase
-    .replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 24) || 'root';
+  const label = trimHyphens(rawBase.replace(/[^a-zA-Z0-9._-]+/g, '-')).slice(0, 24) || 'root';
   const hash = createHash('sha256').update(`codex-root-v1\0${norm}`).digest('hex').slice(0, 8);
   return `${label}-${hash}`;
 }
@@ -180,10 +185,7 @@ function legacyCodexRootScope(rootDir: string, homeDir: string): string | null {
   if (codexPathKey(lexicalRoot) === codexPathKey(defaultRoot)) return null;
   const useWin32 = process.platform === 'win32' || isWindowsCodexPath(lexicalRoot);
   const rawBase = useWin32 ? win32.basename(lexicalRoot) : basename(lexicalRoot);
-  const label = rawBase
-    .replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 24) || 'root';
+  const label = trimHyphens(rawBase.replace(/[^a-zA-Z0-9._-]+/g, '-')).slice(0, 24) || 'root';
   const hash = createHash('sha256').update(`codex-root-v1\0${lexicalRoot}`).digest('hex').slice(0, 8);
   return `${label}-${hash}`;
 }

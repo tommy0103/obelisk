@@ -68,6 +68,7 @@ export interface ProviderIndexPlan {
   readonly sessionStorageMode?: SessionStorageMode;
   readonly preExistingSelfContainedIds?: ReadonlySet<string>;
   readonly codexMigrationCleanup?: {
+    readonly provider: ProviderAdapter;
     readonly inventoryComplete: boolean;
     readonly configuredRoots: readonly string[];
     readonly liveSessionIds: ReadonlySet<string>;
@@ -551,6 +552,7 @@ export function createProviderIndexPlan(
   const provenance = (priorSessions ?? readProviderSessionProvenance(db))
     .filter((session) => !usfManagedIds.has(session.sessionId));
   let codexMigrationInfo: {
+    provider: ProviderAdapter;
     inventoryComplete: boolean;
     configuredRoots: string[];
   } | null = null;
@@ -636,7 +638,7 @@ export function createProviderIndexPlan(
     ) {
       pendingMarkers.set(provider.name, marker);
     }
-    if (provider.name === 'codex' && !provider.retired && (force || markerMissing)) {
+    if (provider.name === 'codex' && !provider.retired && (force || markerMissing) && hasProviderData) {
       const configuredRoots = [
         ...new Set(
           provider
@@ -645,6 +647,7 @@ export function createProviderIndexPlan(
         ),
       ];
       codexMigrationInfo = {
+        provider,
         inventoryComplete,
         configuredRoots,
       };
@@ -689,6 +692,7 @@ export function createProviderIndexPlan(
   const codexMigrationCleanup = codexMigrationInfo === null
     ? undefined
     : {
+        provider: codexMigrationInfo.provider,
         inventoryComplete: codexMigrationInfo.inventoryComplete,
         configuredRoots: codexMigrationInfo.configuredRoots,
         liveSessionIds: new Set(
@@ -959,11 +963,24 @@ export function indexProviderPlan({
     }
   }
   if (!codexCleanupCommitted && plan.codexMigrationCleanup) {
-    runTransaction('provider:codex:v8-cleanup', () => {
-      runCodexLegacyMigrationCleanup(db, plan.codexMigrationCleanup!);
-      writePendingMarkers(db, plan);
-    });
-    codexCleanupCommitted = true;
+    const cleanupItem: ProviderIndexItem = {
+      provider: plan.codexMigrationCleanup.provider,
+      unit: { key: plan.codexMigrationCleanup.provider.descriptor.defaultRoot, sessionId: '' },
+      cursor: null,
+    };
+    try {
+      runTransaction('provider:codex:v8-cleanup', () => {
+        runCodexLegacyMigrationCleanup(db, plan.codexMigrationCleanup!);
+        writePendingMarkers(db, plan);
+      });
+      codexCleanupCommitted = true;
+    } catch (error) {
+      failedProviders.add(cleanupItem.provider.name);
+      failedItems.push(cleanupItem);
+      if (onError(error, cleanupItem) === 'stop') {
+        return { committed, failedProviders, failedItems, complete: false, stopped: { item: cleanupItem, error } };
+      }
+    }
   }
   return {
     committed,
