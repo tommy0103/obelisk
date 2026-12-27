@@ -996,3 +996,78 @@ test('ADR-0023 review regressions: mid-session child .jsonl->.zst compression, t
     db.close();
   }
 });
+
+// Reduced and anonymized Desktop session_meta records from 0.179.0 (ordinary
+// fork) and 0.180.0-alpha.5.1 (attached chat and a spawned agent).
+test('ordinary Codex forks and saved side chats resolve by their own IDs after v8 replay', async () => {
+  const { installSchema } = await import('../packages/core/src/db.ts');
+  const { createProviderIndexPlan, indexProviderPlanStrict, writeProviderIndexMarkers } =
+    await import('../packages/core/src/provider-indexing.ts');
+  const { createCodexProvider } = await import('../packages/core/src/providers/codex.ts');
+  const { createProviderRegistry } = await import('../packages/core/src/providers/registry.ts');
+  const { createQueryApi } = await import('../packages/core/src/query.ts');
+  const fork = ID.slice(0, -1) + '2';
+  const chat = ID.slice(0, -1) + '3';
+  const agent = ID.slice(0, -1) + '4';
+  const ts = '2026-06-15T10:00:00Z';
+  for (const sessionStorageMode of ['external', 'self-contained']) {
+    const rootDir = makeTempDir('codex-user-forks-');
+    const dir = join(rootDir, 'sessions', '2026', '06', '15');
+    mkdirSync(dir, { recursive: true });
+    const path = id => join(dir, `rollout-2026-06-15T10-00-00-${id}.jsonl`);
+    const write = (id, extra, text) => {
+      const payload = { id, timestamp: ts, cwd: '/work', forked_from_id: ID, ...extra };
+      writeFileSync(path(id), [
+        JSON.stringify({ type: 'session_meta', timestamp: ts, payload }),
+        evt('user_message', text, '2026-06-15T10:00:01Z'),
+        evt('agent_message', 'Reply to ' + text, '2026-06-15T10:00:02Z'),
+      ].join('\n') + '\n');
+    };
+    writeFileSync(path(ID), metaLine() + '\n' + evt('user_message', 'Parent', ts) + '\n');
+    write(agent, {
+      session_id: ID, thread_source: 'subagent', parent_thread_id: ID,
+      source: { subagent: { thread_spawn: { parent_thread_id: ID, depth: 1 } } },
+    }, 'Delegated');
+    const db = new DatabaseSync(':memory:');
+    installSchema(db);
+    const registry = createProviderRegistry([createCodexProvider({ rootDir })]);
+    const plan = () => createProviderIndexPlan(db, registry, { sessionStorageMode });
+    const refresh = () => {
+      const p = plan();
+      writeProviderIndexMarkers(db, p, indexProviderPlanStrict({ db, plan: p }));
+    };
+    // Reproduce the v8 layout through the legacy fork-only fallback.
+    write(chat, {}, 'Sideprompt');
+    // A rolled-back fork can return after the marker upgrade with fewer rows.
+    appendFileSync(path(chat), [
+      { type: 'function_call', name: 'exec', call_id: 'call_old', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_old', output: 'old' },
+    ].map(payload => JSON.stringify({ type: 'response_item', timestamp: ts, payload })).join('\n') + '\n');
+    write(fork, {}, 'Forkprompt');
+    refresh();
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM subagents').get().n, 3);
+    db.exec("UPDATE index_state SET jsonl_path='__codex_canonical_transcript_v8__' WHERE jsonl_path='__codex_canonical_transcript_v9__'");
+    rmSync(path(chat));
+    write(fork, { session_id: fork, source: 'vscode', forked_from_ordinal_exclusive: 12 }, 'Forkprompt');
+    refresh();
+    write(chat, { session_id: chat, source: 'vscode', thread_source: 'user', attached_thread: true }, 'Sideprompt');
+    refresh();
+    const q = createQueryApi(db, { providerRegistry: registry });
+    for (const [id, text] of [[chat, 'Sideprompt'], [fork, 'Forkprompt']]) {
+      const sessionId = 'codex:' + id;
+      assert.equal(q.sessions({ sessionId })[0]?.id, sessionId);
+      assert.deepEqual(q.search(text).map(h => h.session.id), [sessionId, sessionId]);
+      assert.equal(q.messages({ sessionId, agentId: null }).messages.length, 2);
+    }
+    assert.deepEqual(db.prepare('SELECT agent_id FROM subagents').all().map(r => r.agent_id), ['codex:' + agent]);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM messages WHERE agent_id=?').get('codex:' + chat).n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM tool_calls').get().n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM tool_results').get().n, 0);
+    assert.equal(plan().items.length, 0);
+    db.close();
+
+    rmSync(path(ID));
+    const units = createCodexProvider({ rootDir }).discover({ force: true, lastCursor: () => null });
+    assert.deepEqual(units.map(u => u.sessionId).sort(), ['codex:' + fork, 'codex:' + chat]);
+  }
+});

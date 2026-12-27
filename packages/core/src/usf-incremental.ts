@@ -364,7 +364,7 @@ function isSessionFencedOrForeign(
   return false;
 }
 
-function retractNestedRunFromSelfContainedSessions(
+export function retractNestedRunFromSelfContainedSessions(
   db: SqliteDb,
   retractedId: string,
   providerName?: string,

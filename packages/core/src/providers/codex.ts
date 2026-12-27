@@ -57,7 +57,7 @@ export const name = 'codex';
 // attribution (including tool-only and silent encrypted-reasoning steps),
 // duplicate `total_token_usage` suppression, and subagent cumulative totals.
 // v5 normalized transcript timestamps and session bounds to canonical UTC ms.
-const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v8__';
+const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v9__';
 const CODEX_SESSIONS_DIR = 'sessions';
 const CODEX_ARCHIVED_SESSIONS_DIR = 'archived_sessions';
 
@@ -1600,6 +1600,7 @@ function discoverAtRoot(
     } = {},
   ): IndexUnit => {
     const rootMeta = rootUnit.meta as {
+      userFork?: boolean;
       threadRawId: string;
       indexedTitle?: string;
       indexedUpdatedAt?: string | null;
@@ -1733,6 +1734,7 @@ function discoverAtRoot(
         guardian: false,
         parentThreadId: null,
         threadRawId: rootMeta.threadRawId,
+        ...(rootMeta.userFork ? { userFork: true } : {}),
         rootScope,
         storeSuffix,
         indexedTitle: rootMeta.indexedTitle,
@@ -2211,6 +2213,7 @@ function discoverAtRoot(
         source: 'codex',
         guardian: guardian !== null,
         guardianThreadRawId: guardian?.threadRawId ?? rawId,
+        ...(!parentId && meta?.forked_from_id ? { userFork: true } : {}),
         parentThreadId: parentId,
         threadRawId: rawId,
         agentPath,
@@ -3156,6 +3159,10 @@ function checkpointMeta(meta: Record<string, any>): Record<string, any> {
     cli_version: boundedString(meta.cli_version),
     thread_source: boundedString(meta.thread_source),
     forked_from_id: boundedString(meta.forked_from_id),
+    ...(meta.forked_from_id ? {
+      session_id: boundedString(meta.session_id),
+      attached_thread: meta.attached_thread === true,
+    } : {}),
     agent_nickname: boundedString(meta.agent_nickname),
     agent_role: boundedString(meta.agent_role),
     ...(typeof meta.agent_path === 'string' ? { agent_path: boundedString(meta.agent_path) } : {}),
@@ -3172,7 +3179,7 @@ function checkpointMeta(meta: Record<string, any>): Record<string, any> {
           ...(spawnDepth !== null ? { depth: spawnDepth } : {}),
         } : null,
       },
-    } : null,
+    } : meta.forked_from_id && (meta.source === 'cli' || meta.source === 'vscode') ? meta.source : null,
   };
 }
 
