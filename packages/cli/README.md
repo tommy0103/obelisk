@@ -74,6 +74,48 @@ setting.
 `tommy0103/obelisk-skill`. The CLI itself remains daemon-free: each command
 refreshes the local index when write ownership is available, then exits.
 
+### Headless multi-machine server & remote sync (`obelisk serve` / `obelisk remote`)
+
+Any machine with `@obelisk-apps/cli` installed can host a shared private or
+Tailscale Obelisk store (`obelisk serve`) so laptops, desktops, and headless
+devboxes sync their transcripts and query a unified multi-machine history
+without changing the four-verb agent runtime (`--build`, `--search`, `--query`,
+`--attune`; see [ADR-0022](../../docs/adr/0022-headless-stateful-serve-and-multi-machine-sync.md)):
+
+```bash
+# On the server machine (binds Tailscale IP, loopback 127.0.0.1, or private LAN IP)
+obelisk serve start --tailscale --machine-name Studio-Hub
+obelisk serve status
+
+# On each client machine (runs the exact onboarding command printed by "serve start")
+obelisk remote set http://100.x.y.z:7432 --token obk_... --name Travel-MBP
+obelisk remote status
+
+# Existing agent commands now flush recent turns and query the remote store transparently;
+# pass --local to force local ~/.obelisk/obelisk.sqlite on a single invocation:
+obelisk --search "auth token refresh"
+obelisk --local --search "local-only check"
+
+# Manual foreground sync, machine revocation, or returning to local-only mode
+obelisk remote sync
+obelisk serve revoke m_<32-hex>
+obelisk remote clear
+obelisk serve stop
+```
+
+- Layer 1 `obelisk serve` refuses wildcard (`0.0.0.0` / `::`) and public
+  Internet binds, stores only SHA-256 credential digests in `0600`
+  `~/.obelisk/server.json`, scopes remote sessions as `<machine_id>@<session_id>`,
+  and yields write ownership when Desktop `Obelisk.app` is active on the same host.
+- `obelisk serve start` and `obelisk remote set` register zero-root user-level
+  autostart services (macOS `LaunchAgents`, Linux `systemd --user`, Windows Task
+  Scheduler `ONLOGON`), falling back to a `dataDir`-scoped detached background
+  daemon with lazy CLI self-revive in custom `OBELISK_HOME` or container
+  environments.
+- `@parcel/watcher` is installed as an optional dependency for native directory
+  watching and degrades automatically to pure-Node polling when omitted
+  (`npm install --omit=optional`).
+
 ### Local session storage mode (`sessionStorageMode`)
 
 By default (`"sessionStorageMode": "external"`), local indexing stores bounded
