@@ -2430,6 +2430,7 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
       try {
         parsed = JSON.parse(trimmed);
       } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
         throw new TraceInputError(`Invalid JSON on STS line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`, {
           cause: err,
         });
@@ -2635,13 +2636,15 @@ function parseFirstJsonObject(text: string): Record<string, unknown> {
   try {
     const parsedLine = JSON.parse(firstLine);
     if (isPlainObject(parsedLine)) return parsedLine;
-  } catch {
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
     // Multi-line formatted JSON document; parse whole text below.
   }
   let parsedDoc: unknown;
   try {
     parsedDoc = JSON.parse(trimmed);
   } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
     throw new TraceInputError(`Invalid JSON trace input: ${err instanceof Error ? err.message : String(err)}`, {
       cause: err,
     });
@@ -2770,7 +2773,8 @@ function parseUsfText(text: string): ParsedExternalTraces {
   try {
     parsedSingle = JSON.parse(trimmed);
     isSingle = true;
-  } catch {
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
     isSingle = false;
   }
 
@@ -2785,6 +2789,7 @@ function parseUsfText(text: string): ParsedExternalTraces {
       try {
         obj = JSON.parse(line);
       } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
         throw new TraceInputError(`Invalid JSON on USF JSONL line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`, {
           cause: err,
         });
@@ -2817,6 +2822,7 @@ export function parseTraceText(
     try {
       parsed = JSON.parse(text);
     } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
       throw new TraceInputError(`Invalid ATIF JSON: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
     const { envelope, report } = fromAtif(parsed);

@@ -709,6 +709,98 @@ test('POST /v1/rpc/trace-import preserves origin.parent, rejects malformed paylo
     } finally {
       RegExp.prototype.test = origTest;
     }
+
+    // 8. Review R3 #2: non-SyntaxError from JSON.parse returns HTTP 500 across auto, usf, atif, sts
+    const origJsonParse = JSON.parse;
+    JSON.parse = function patchedJsonParse(text, reviver) {
+      if (
+        typeof text === 'string'
+        && text.startsWith('{"session"')
+        && text.includes('__json_parse_boom__')
+      ) {
+        throw new Error('simulated JSON.parse internal failure');
+      }
+      return origJsonParse.call(this, text, reviver);
+    };
+    try {
+      for (const fmt of [undefined, 'usf', 'atif', 'sts']) {
+        const r = await postImport(peerA.headers, {
+          ...(fmt ? { format: fmt } : {}),
+          text: '{"session":{"usf":1,"id":"__json_parse_boom__"}}',
+        });
+        assert.equal(r.status, 500, `Expected 500 for non-SyntaxError in JSON.parse (format=${fmt ?? 'auto'})`);
+      }
+    } finally {
+      JSON.parse = origJsonParse;
+    }
+
+    // 9. Review R3 #1: child-first pending key occupied by mismatched imported or wrong-source parent stays detached, then heals
+    for (const [label, parentHeaders, parentHarness] of [
+      ['imported', localHeaders, 'opencode'],
+      ['wrong_source', peerA.headers, 'codex'],
+    ]) {
+      const pRaw = `late_arch_${label}`;
+      const cRaw = `late_child_${label}`;
+      assert.equal((await postImport(peerA.headers, {
+        envelopes: [{
+          origin: { machine_id: peerA.machineId, parent: { session_id: pRaw, tool_call_id: `tc_${label}` } },
+          session: { usf: 1, id: cRaw, harness: { name: 'opencode' }, started_by: 'agent', turns: [sharedC] },
+        }],
+      })).status, 200);
+      assert.equal((await postImport(parentHeaders, {
+        envelopes: [{
+          origin: { machine_id: label === 'imported' ? 'imported' : peerA.machineId },
+          session: { usf: 1, id: `${peerA.machineId}@${pRaw}`, harness: { name: parentHarness }, turns: [sharedP] },
+        }],
+      })).status, 200);
+
+      const pendingExpRes = await fetch(`${srv.baseUrl}/v1/rpc/trace-export`, {
+        method: 'POST',
+        headers: peerA.headers,
+        body: JSON.stringify({ filter: { sessionIds: [cRaw] } }),
+      });
+      assert.equal(pendingExpRes.status, 200);
+      const pendingExp = JSON.parse((await pendingExpRes.text()).trim());
+      assert.deepEqual(pendingExp.origin?.parent, { session_id: pRaw, tool_call_id: `tc_${label}` });
+
+      const dbMid = new DatabaseSync(join(dataDir, 'obelisk.sqlite'));
+      try {
+        assert.notEqual(
+          dbMid.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get(cRaw)?.session_id,
+          `${peerA.machineId}@${pRaw}`,
+          `${label}: pending child must detach from mismatched occupied parent`,
+        );
+      } finally {
+        dbMid.close();
+      }
+
+      const trueParentTurn = makeToolTurn(`tp-u-${label}`, `tp-a-${label}`, `tc_${label}`, '2026-12-27T07:00:00.000Z');
+      assert.equal((await postImport(peerA.headers, {
+        envelopes: [{
+          origin: { machine_id: peerA.machineId },
+          session: { usf: 1, id: pRaw, harness: { name: 'opencode' }, turns: [trueParentTurn] },
+        }],
+      })).status, 200);
+
+      const dbAfter = new DatabaseSync(join(dataDir, 'obelisk.sqlite'));
+      try {
+        assert.deepEqual(
+          { ...dbAfter.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(cRaw) },
+          { session_id: pRaw, parent_tool_use_id: `tc_${label}` },
+        );
+      } finally {
+        dbAfter.close();
+      }
+
+      const healedExpRes = await fetch(`${srv.baseUrl}/v1/rpc/trace-export`, {
+        method: 'POST',
+        headers: peerA.headers,
+        body: JSON.stringify({ filter: { sessionIds: [cRaw] } }),
+      });
+      assert.equal(healedExpRes.status, 200);
+      const healedExp = JSON.parse((await healedExpRes.text()).trim());
+      assert.deepEqual(healedExp.origin?.parent, { session_id: pRaw, tool_call_id: `tc_${label}` });
+    }
   } finally {
     await srv.close();
   }

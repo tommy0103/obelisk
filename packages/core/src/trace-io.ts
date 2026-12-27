@@ -912,8 +912,14 @@ function resolveOriginParent(
     verifiedToolCallId = rawToolCallId;
   }
 
+  const pendingPrefix = row.machine_id ? `${row.machine_id}:pending:${row.source}:` : null;
+  const exportedParentId =
+    !parentRow && pendingPrefix && parentSessionId.startsWith(pendingPrefix)
+      ? parentSessionId.slice(pendingPrefix.length)
+      : parentSessionId;
+
   return {
-    session_id: parentSessionId,
+    session_id: exportedParentId,
     ...(verifiedToolCallId ? { tool_call_id: verifiedToolCallId } : {}),
   };
 }

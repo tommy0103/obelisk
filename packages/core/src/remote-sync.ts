@@ -559,6 +559,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         && indexedSessions.length > 0;
       const discoverFull = full || providerMarkerReplay;
 
+      let inventoryIncomplete = false;
       let units: IndexUnit[];
       try {
         units = provider.discover({
@@ -571,10 +572,16 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
             ? {}
             : { changedPaths: [...options.changedPaths] }),
           indexedSessions: () => indexedSessions,
+          reportIncompleteInventory: () => {
+            inventoryIncomplete = true;
+          },
         });
       } catch {
         incompleteProviders.add(provider.name);
         continue;
+      }
+      if (inventoryIncomplete) {
+        incompleteProviders.add(provider.name);
       }
 
       if ((full || allowProviderMarkerReplay) && currentMarker !== undefined && markerChanged) {

@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -595,6 +595,42 @@ test('remote sync preserves OpenCode origin.parent across arrival orders, re-syn
       );
       const noopStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
       assert.equal(noopStats.chunksPushed, 0, 'subsequent unchanged sync must push 0 chunks');
+
+      // 2c. Review R3 #3: unavailable OpenCode source dir during upgrade must NOT commit origin_parent_marker
+      const ocMovedDir = join(peerHome, '.opencode-moved');
+      const syncStateDb2 = new DatabaseSync(join(peerDataDir, 'sync-state.sqlite'));
+      try {
+        syncStateDb2.exec('ALTER TABLE synced_sessions DROP COLUMN origin_parent_json');
+        syncStateDb2.prepare("DELETE FROM sync_meta WHERE key = 'origin_parent_marker:opencode'").run();
+      } finally {
+        syncStateDb2.close();
+      }
+      serverDb.prepare('DELETE FROM subagents WHERE agent_id = ?').run(`${machineId}@${cEarlyRawId}`);
+      renameSync(opencodeDir, ocMovedDir);
+      try {
+        const missingStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+        assert.equal(missingStats.chunksPushed, 0);
+        const checkMetaDb = new DatabaseSync(join(peerDataDir, 'sync-state.sqlite'), { readOnly: true });
+        try {
+          assert.equal(
+            checkMetaDb.prepare("SELECT value FROM sync_meta WHERE key = 'origin_parent_marker:opencode'").get(),
+            undefined,
+            'must not persist origin_parent_marker when provider inventory is incomplete',
+          );
+        } finally {
+          checkMetaDb.close();
+        }
+      } finally {
+        renameSync(ocMovedDir, opencodeDir);
+      }
+      const restoredStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      assert.ok(restoredStats.chunksPushed >= 1, 'restoring OpenCode source dir must backfill child on plain sync');
+      assert.equal(
+        serverDb.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get(`${machineId}@${cEarlyRawId}`)?.session_id,
+        `${machineId}@${pLateRawId}`,
+      );
+      const afterRestoreNoop = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      assert.equal(afterRestoreNoop.chunksPushed, 0);
 
       // 3. Clearing parent_id without changing turns triggers re-sync and clears stale subagents row
       store.db.prepare('UPDATE session_v2 SET parent_id = NULL, time_updated = 9999 WHERE id = ?').run('ses_c_early');

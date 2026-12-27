@@ -128,6 +128,8 @@ interface PreparedStatements {
   readonly clearMsg: SqliteStatement;
   readonly clearSub: SqliteStatement;
   readonly getChildSubLink: SqliteStatement;
+  readonly listMismatchedPendingSubs: SqliteStatement;
+  readonly movePendingSub: SqliteStatement;
   readonly healChildSubToolLink: SqliteStatement;
   readonly healPendingRemoteParentSub: SqliteStatement;
   readonly clearWa: SqliteStatement;
@@ -369,6 +371,17 @@ function getStatements(db: SqliteDb): PreparedStatements {
     `),
     getChildSubLink: db.prepare(
       'SELECT session_id FROM subagents WHERE agent_id = ? AND session_id != ?',
+    ),
+    listMismatchedPendingSubs: db.prepare(`
+      SELECT sa.agent_id, cs.machine_id, cs.source
+      FROM subagents sa
+      JOIN sessions cs ON cs.id = sa.agent_id
+      WHERE sa.session_id = ?
+        AND NOT EXISTS (SELECT 1 FROM sessions ps WHERE ps.id = sa.session_id)
+        AND (COALESCE(cs.machine_id, '') != COALESCE(?, '') OR COALESCE(cs.source, 'claude') != ?)
+    `),
+    movePendingSub: db.prepare(
+      'UPDATE subagents SET session_id = ? WHERE agent_id = ? AND session_id = ?',
     ),
     healChildSubToolLink: db.prepare(
       'UPDATE subagents SET parent_tool_use_id = ? WHERE session_id = ? AND parent_tool_use_id = ?',
@@ -1841,19 +1854,43 @@ export function persistUsf(
       typeof envelope.origin?.machine_id === 'string' && envelope.origin.machine_id.length > 0
         ? envelope.origin.machine_id
         : null;
+    if (prevSession === undefined) {
+      const mismatched = st.listMismatchedPendingSubs.all(
+        storedSessionId,
+        envelopeMachineId ?? '',
+        source,
+      );
+      for (const row of mismatched) {
+        const childMid = typeof row.machine_id === 'string' ? row.machine_id : '';
+        const childSrc = typeof row.source === 'string' && row.source ? row.source : 'claude';
+        if (!childMid || !storedSessionId.startsWith(`${childMid}@`)) continue;
+        const rawP = storedSessionId.slice(childMid.length + 1);
+        if (!rawP) continue;
+        let target = `${childMid}:pending:${childSrc}:${rawP}`;
+        let n = 2;
+        while (st.getSession.get(target) !== undefined) {
+          target = `${childMid}:pending:${childSrc}#${n++}:${rawP}`;
+        }
+        st.movePendingSub.run(target, String(row.agent_id), storedSessionId);
+      }
+    }
     if (
       envelopeMachineId !== null
       && storedSessionId === envelope.session.id
       && envelopeMachineId !== options.localMachine?.machineId
     ) {
-      const pendingRemoteParentId = `${envelopeMachineId}@${envelope.session.id}`;
-      if (pendingRemoteParentId !== storedSessionId) {
-        st.healPendingRemoteParentSub.run(
-          storedSessionId,
-          pendingRemoteParentId,
-          source,
-          envelopeMachineId,
-        );
+      for (const pendingParentId of [
+        `${envelopeMachineId}@${envelope.session.id}`,
+        `${envelopeMachineId}:pending:${source}:${envelope.session.id}`,
+      ]) {
+        if (pendingParentId !== storedSessionId) {
+          st.healPendingRemoteParentSub.run(
+            storedSessionId,
+            pendingParentId,
+            source,
+            envelopeMachineId,
+          );
+        }
       }
     }
     const prevTurnIdSet = new Set(prevTurnIds);
