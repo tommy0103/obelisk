@@ -2316,6 +2316,45 @@ test('persistUsf scopes remote-machine @ origin.parent, handles literal :/ @ too
       db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id = ?').get(`${machineA}@sh_c`)?.parent_tool_use_id?.endsWith('sh-tc'),
     );
     assert.equal(db.prepare("SELECT cursor FROM index_state WHERE jsonl_path = ?").get(`__pending_origin_parent__:${machineA}@sh_c`), undefined);
+
+    // 9. Full rebuild (prepareRetainedSnapshot) preserves detached __pending_origin_parent__ for retained children
+    //    and drops records for unretained/deleted children (#463 R5)
+    const rbTurn = makeChildTurn('rb', '2026-12-27T07:00:00.000Z');
+    persistUsf(db, {
+      origin: { machine_id: 'imported' },
+      session: { usf: USF_VERSION, id: `${machineA}@rb:pending:parent`, harness: { name: 'opencode' }, turns: [archParentTurn] },
+    }, { storeTurns: true });
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: 'rb:pending:parent', tool_call_id: 'tc:rb' } },
+      session: { usf: USF_VERSION, id: 'rb_kept_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [rbTurn] },
+    }, { storeTurns: true, scopeOriginParent: 'remote-machine' });
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: 'rb:pending:parent', tool_call_id: 'tc:drop' } },
+      session: { usf: USF_VERSION, id: 'rb_drop_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [rbTurn] },
+    }, { storeTurns: true, scopeOriginParent: 'remote-machine' });
+    assert.ok(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__pending_origin_parent__:rb_kept_c'));
+    assert.ok(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__pending_origin_parent__:rb_drop_c'));
+    const snap = prepareRetainedSnapshot(db, [
+      { sessionId: 'rb_kept_c', unitKey: 'rb_kept_c', checkpoint: undefined },
+    ]);
+    try {
+      snap.reset();
+    } finally {
+      snap.close();
+    }
+    assert.ok(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__pending_origin_parent__:rb_kept_c'));
+    assert.equal(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__pending_origin_parent__:rb_drop_c'), undefined);
+    const [rbExport] = exportIndexedSessionsAsUsf(db, selectIndexedSessions(db, { sessionIds: ['rb_kept_c'] }));
+    assert.deepEqual(rbExport.origin?.parent, { session_id: 'rb:pending:parent', tool_call_id: 'tc:rb' });
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: { usf: USF_VERSION, id: 'rb:pending:parent', harness: { name: 'opencode' }, turns: [makeToolTurn('rbu', 'rba', 'tc:rb', '2026-12-27T07:01:00.000Z')] },
+    }, { storeTurns: true });
+    assert.deepEqual(
+      { ...db.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get('rb_kept_c') },
+      { session_id: 'rb:pending:parent', parent_tool_use_id: 'tc:rb' },
+    );
+    assert.equal(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__pending_origin_parent__:rb_kept_c'), undefined);
   } finally {
     db.close();
   }
