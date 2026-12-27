@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { buildIndex as buildDesktopIndex } from '../app/src/main/indexer.ts';
 import { installSchema } from '../packages/core/src/db.ts';
-import { getSessionStorageMode } from '../packages/core/src/persist-usf.ts';
+import { getSessionStorageMode, persistUsf } from '../packages/core/src/persist-usf.ts';
 import {
   createProviderIndexPlan,
   indexProviderPlan,
@@ -24,6 +24,7 @@ import { prepareRetainedSnapshot } from '../packages/core/src/snapshot.ts';
 import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
 import { serializeTrace } from '../packages/core/src/usf-interop.ts';
 import { configureConnection, nodeSqliteTransactionAdapter, runWriteTransaction } from '../packages/core/src/tx.ts';
+import { computeUsfTurnId } from '../packages/core/src/usf-hash.ts';
 import { runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { upstreamMessage, upstreamSession, upstreamStore } from './opencode-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -1372,7 +1373,9 @@ test('ADR-0024 Claude self-contained retention: deleted subagent and workflow di
     try {
       assert.equal(ro.prepare('SELECT COUNT(*) AS c FROM subagents WHERE session_id = ?').get(sid).c, 1, `${label}: subagent row`);
       assert.equal(ro.prepare('SELECT COUNT(*) AS c FROM workflows WHERE session_id = ?').get(sid).c, 1, `${label}: workflow row`);
-      assert.equal(ro.prepare('SELECT COUNT(*) AS c FROM workflow_agents WHERE session_id = ?').get(sid).c, 1, `${label}: workflow_agent row`);
+      const wfAgRow = ro.prepare('SELECT agent_type, description FROM workflow_agents WHERE session_id = ?').get(sid);
+      assert.equal(wfAgRow?.agent_type, 'reviewer', `${label}: workflow_agent agent_type from .meta.json`);
+      assert.equal(wfAgRow?.description, 'Workflow reviewer 7', `${label}: workflow_agent description from .meta.json`);
 
       const api = createQueryApi(ro, { providerRegistry: registry });
       const subMsg = ro.prepare("SELECT uuid FROM messages WHERE session_id = ? AND agent_id LIKE '%agent-sub1' AND role = 'assistant'").get(sid);
@@ -1600,5 +1603,340 @@ test('ADR-0024 invariants: live-source precedence on replay, guardian retraction
     assert.equal(finalJson.includes('REWIND_UNLINKED_SHOULD_VANISH'), false);
   } finally {
     db.close();
+  }
+});
+
+test('ADR-0024 review regressions: USF fence protection on standalone control deletes, multi-turn unlinked turn pinning, Claude mid-workflow agent-before-JSON + incremental tool_calls, and late Format-A stub replacement', () => {
+  // 1. Critical #1: Standalone guardian control unit (`unit.sessionId === ''`) must NOT delete or corrupt
+  //    a fenced remote/imported USF session OR a nested subagent inside a fenced remote/imported USF session!
+  {
+    const home = makeTempDir('sc-rev-fence-');
+    const codexRoot = join(home, '.codex');
+    const sessDir = join(codexRoot, 'sessions', '2026', '06', '27');
+    mkdirSync(sessDir, { recursive: true });
+
+    const COLLIDE_ROOT = '019f8000-0000-7000-8000-000000000301';
+    const REMOTE_PARENT = '019f8000-0000-7000-8000-000000000302';
+    const COLLIDE_CHILD = '019f8000-0000-7000-8000-000000000303';
+
+    const db = new DatabaseSync(':memory:');
+    installSchema(db);
+    try {
+      // Seed fenced remote standalone session `codex:COLLIDE_ROOT`
+      const remTurn1Items = [
+        { type: 'user', id: 'rem-u1', content: 'Remote standalone question' },
+        { type: 'assistant', id: 'rem-a1', content: 'REMOTE_STANDALONE_PROTECTED' },
+      ];
+      persistUsf(
+        db,
+        {
+          origin: { machine_id: 'remote-workstation', machine_name: 'RemoteBox' },
+          session: {
+            usf: 1,
+            id: `codex:${COLLIDE_ROOT}`,
+            harness: { name: 'codex' },
+            turns: [{ id: computeUsfTurnId({ items: remTurn1Items }, 'local'), items: remTurn1Items }],
+          },
+        },
+        { storeTurns: true },
+      );
+
+      // Seed fenced remote parent session `codex:REMOTE_PARENT` containing nested subagent `codex:COLLIDE_CHILD`
+      const remParentItems = [
+        { type: 'user', id: 'rem-p-u1', content: 'Remote parent question' },
+        {
+          type: 'assistant',
+          id: 'rem-p-a1',
+          content: [
+            {
+              type: 'tool_call',
+              id: 'rem-sp-1',
+              name: 'spawn_agent',
+              input: {},
+              runs: [
+                {
+                  kind: 'agent',
+                  id: `codex:${COLLIDE_CHILD}`,
+                  name: 'explorer',
+                  items: [{ type: 'assistant', id: 'rem-c-a1', content: 'REMOTE_NESTED_CHILD_PROTECTED' }],
+                },
+              ],
+            },
+          ],
+        },
+      ];
+      persistUsf(
+        db,
+        {
+          origin: { machine_id: 'remote-workstation', machine_name: 'RemoteBox' },
+          session: {
+            usf: 1,
+            id: `codex:${REMOTE_PARENT}`,
+            harness: { name: 'codex' },
+            turns: [{ id: computeUsfTurnId({ items: remParentItems }, 'local'), items: remParentItems }],
+          },
+        },
+        { storeTurns: true },
+      );
+
+      // Local disk has two standalone Codex guardian files colliding with `COLLIDE_ROOT` and `COLLIDE_CHILD`!
+      writeFileSync(
+        join(sessDir, `rollout-2026-06-27T14-00-00-${COLLIDE_ROOT}.jsonl`),
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-06-27T14:00:00.000Z',
+          payload: { id: COLLIDE_ROOT, timestamp: '2026-06-27T14:00:00.000Z', cwd: '/work/local', source: { subagent: { other: 'guardian' } } },
+        }) + '\n',
+      );
+      writeFileSync(
+        join(sessDir, `rollout-2026-06-27T14-00-01-${COLLIDE_CHILD}.jsonl`),
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-06-27T14:00:01.000Z',
+          payload: { id: COLLIDE_CHILD, timestamp: '2026-06-27T14:00:01.000Z', cwd: '/work/local', source: { subagent: { other: 'guardian' } } },
+        }) + '\n',
+      );
+
+      const registry = createProviderRegistry([createCodexProvider({ rootDir: codexRoot, homeDir: home })]);
+      const tx = nodeSqliteTransactionAdapter(db);
+      for (const force of [false, true]) {
+        const plan = createProviderIndexPlan(db, registry, { force, sessionStorageMode: 'self-contained' });
+        if (force) {
+          const snap = prepareRetainedSnapshot(db, plan.retainedSessions);
+          try {
+            runWriteTransaction(tx, () => {
+              snap.reset();
+              indexProviderPlanStrict({ db, plan });
+            });
+          } finally {
+            snap.close();
+          }
+        } else {
+          indexProviderPlan({
+            db,
+            plan,
+            runTransaction: (label, work) => runWriteTransaction(tx, work, { label }),
+            onError: (err) => { throw err; },
+          });
+        }
+
+        // Neither fenced session may be deleted, stripped, or duplicated into `codex:codex:...`!
+        assert.deepEqual(
+          db.prepare('SELECT id, machine_id FROM sessions ORDER BY id').all().map((r) => ({ ...r })),
+          [
+            { id: `codex:${COLLIDE_ROOT}`, machine_id: 'remote-workstation' },
+            { id: `codex:${REMOTE_PARENT}`, machine_id: 'remote-workstation' },
+          ],
+          `fenced remote sessions must stay untouched and un-duplicated (force=${force})`,
+        );
+        assert.equal(
+          db.prepare('SELECT text FROM messages WHERE agent_id = ?').get(`codex:${COLLIDE_CHILD}`)?.text,
+          'REMOTE_NESTED_CHILD_PROTECTED',
+          `fenced remote nested subagent message must survive local guardian collision (force=${force})`,
+        );
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  // 2. Important #1 & Important #3:
+  //    - Timestamp-less / early-timestamp unlinked run in Turn 0 of a 2-turn session stays pinned to Turn 0 on rebuild (never jumps to Turn 1)
+  //    - Previously unlinked subagent that later acquires a Format-A 0-item stub on `sp_late` before child deletion replaces the stub in-place without duplicating
+  {
+    const home = makeTempDir('sc-rev-turnpin-stub-');
+    const codexRoot = join(home, '.codex');
+    const sessDir = join(codexRoot, 'sessions', '2026', '06', '27');
+    mkdirSync(sessDir, { recursive: true });
+
+    const R = '019f8000-0000-7000-8000-000000000401';
+    const C_EARLY_UNLINKED = '019f8000-0000-7000-8000-000000000402';
+    const C_LATE_STUB = '019f8000-0000-7000-8000-000000000403';
+
+    const rPath = join(sessDir, `rollout-2026-06-27T15-00-00-${R}.jsonl`);
+    const cEarlyPath = join(sessDir, `rollout-2026-06-27T14-59-50-${C_EARLY_UNLINKED}.jsonl`);
+    const cLatePath = join(sessDir, `rollout-2026-06-27T15-00-03-${C_LATE_STUB}.jsonl`);
+
+    const baseRootLines = [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-06-27T15:00:00.000Z', payload: { id: R, timestamp: '2026-06-27T15:00:00.000Z', cwd: '/work/pin' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-27T15:00:01.000Z', payload: { type: 'user_message', message: 'Turn 0 question' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T15:00:02.000Z', payload: { type: 'function_call', call_id: 'sp_late', name: 'spawn_agent', arguments: '{}' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T15:00:05.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Turn 0 answer' }] } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-06-27T15:01:00.000Z', payload: { type: 'user_message', message: 'Turn 1 question' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T15:01:05.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Turn 1 answer' }] } }),
+    ];
+    writeFileSync(rPath, baseRootLines.join('\n') + '\n');
+    // Unlinked run whose timestamp (14:59:59Z) precedes Turn 0's user_message (15:00:01Z)!
+    writeFileSync(
+      cEarlyPath,
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: '2026-06-27T14:59:58.000Z', payload: { id: C_EARLY_UNLINKED, timestamp: '2026-06-27T14:59:58.000Z', cwd: '/work/pin', source: { subagent: { thread_spawn: { parent_thread_id: R, depth: 1 } } } } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T14:59:59.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'EARLY_TURN0_PINNED' }] } }),
+      ].join('\n') + '\n',
+    );
+    // Initially unlinked because `sp_late`'s `function_call_output` hasn't been written to R yet!
+    writeFileSync(
+      cLatePath,
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: '2026-06-27T15:00:03.000Z', payload: { id: C_LATE_STUB, timestamp: '2026-06-27T15:00:03.000Z', cwd: '/work/pin', source: { subagent: { thread_spawn: { parent_thread_id: R, depth: 1 } } } } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T15:00:04.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'LATE_LINKED_BODY' }] } }),
+      ].join('\n') + '\n',
+    );
+
+    const db = new DatabaseSync(':memory:');
+    installSchema(db);
+    try {
+      const registry = createProviderRegistry([createCodexProvider({ rootDir: codexRoot, homeDir: home })]);
+      const tx = nodeSqliteTransactionAdapter(db);
+      const p1 = createProviderIndexPlan(db, registry, { sessionStorageMode: 'self-contained' });
+      writeProviderIndexMarkers(db, p1, indexProviderPlanStrict({ db, plan: p1 }));
+
+      const [envBefore] = exportIndexedSessionsAsUsf(db, selectIndexedSessions(db, { sessionIds: [`codex:${R}`] }));
+      assert.equal(envBefore.session.turns.length, 2);
+      assert.equal(
+        envBefore.session.turns[0].items.some((it) => it.type === 'run' && it.run.id === `codex:${C_EARLY_UNLINKED}`),
+        true,
+        'initial assembly places pre-Turn-0 unlinked run in Turn 0',
+      );
+
+      // Now R records `function_call_output` linking `sp_late` -> `C_LATE_STUB`, while BOTH child files are deleted before force rebuild!
+      unlinkSync(cEarlyPath);
+      unlinkSync(cLatePath);
+      const updatedRootLines = [
+        ...baseRootLines.slice(0, 3),
+        JSON.stringify({ type: 'response_item', timestamp: '2026-06-27T15:00:02.500Z', payload: { type: 'function_call_output', call_id: 'sp_late', output: JSON.stringify({ agent_id: C_LATE_STUB, nickname: 'Grace' }) } }),
+        ...baseRootLines.slice(3),
+      ];
+      writeFileSync(rPath, updatedRootLines.join('\n') + '\n');
+
+      const p2 = createProviderIndexPlan(db, registry, { force: true, sessionStorageMode: 'self-contained' });
+      const snap = prepareRetainedSnapshot(db, p2.retainedSessions);
+      try {
+        runWriteTransaction(tx, () => {
+          snap.reset();
+          writeProviderIndexMarkers(db, p2, indexProviderPlanStrict({ db, plan: p2 }));
+        });
+      } finally {
+        snap.close();
+      }
+
+      const [envAfter] = exportIndexedSessionsAsUsf(db, selectIndexedSessions(db, { sessionIds: [`codex:${R}`] }));
+      assert.equal(envAfter.session.turns.length, 2);
+      assert.equal(
+        envAfter.session.turns[0].items.some((it) => it.type === 'run' && it.run.id === `codex:${C_EARLY_UNLINKED}`),
+        true,
+        'unlinked run from Turn 0 must remain in Turn 0 after force rebuild, never jumping to Turn 1',
+      );
+      assert.equal(
+        envAfter.session.turns[1].items.some((it) => it.type === 'run' && it.run.id === `codex:${C_EARLY_UNLINKED}`),
+        false,
+        'Turn 1 must not acquire Turn 0 unlinked run',
+      );
+      // Verify C_LATE_STUB replaced the 0-item stub on `sp_late` in-place with NO duplicate unlinked `{ type: 'run' }`!
+      assert.equal(
+        envAfter.session.turns[0].items.some((it) => it.type === 'run' && it.run.id === `codex:${C_LATE_STUB}`),
+        false,
+        'late-linked child must not duplicate as an unlinked UsfRunItem alongside sp_late.runs',
+      );
+      const spLateCall = envAfter.session.turns[0].items
+        .filter((it) => it.type === 'assistant' && Array.isArray(it.content))
+        .flatMap((it) => it.content)
+        .find((p) => p.type === 'tool_call' && p.id.endsWith('sp_late'));
+      assert.equal(spLateCall?.runs?.length, 1);
+      assert.equal(spLateCall.runs[0].description, 'Grace');
+      assert.equal(spLateCall.runs[0].items.length, 1);
+      assert.equal(spLateCall.runs[0].items[0].content, 'LATE_LINKED_BODY');
+    } finally {
+      db.close();
+    }
+  }
+
+  // 3. Important #2: Claude workflow agent indexed mid-workflow BEFORE `workflows/<run>.json` exists
+  //    projects to `workflow_agents` (never leaking into `subagents`), preserves `agent_type`/`description`,
+  //    and updates `tool_calls` count on subsequent incremental appends after `workflows/<run>.json` lands!
+  {
+    const home = makeTempDir('sc-rev-claude-wf-');
+    const claudeRoot = join(home, '.claude');
+    const projDir = join(claudeRoot, 'projects', '-work-wf-inc');
+    const sid = 'claude-wf-inc';
+    const wfDir = join(projDir, sid, 'workflows');
+    const wfAgentDir = join(projDir, sid, 'subagents', 'workflows', 'run-mid');
+    mkdirSync(wfAgentDir, { recursive: true });
+
+    writeFileSync(
+      join(projDir, `${sid}.jsonl`),
+      [
+        { type: 'user', uuid: 'u1', parentUuid: null, sessionId: sid, timestamp: '2026-06-27T16:00:00.000Z', cwd: '/work/wf-inc', message: { role: 'user', content: 'Start workflow' } },
+        { type: 'assistant', uuid: 'a1', parentUuid: 'u1', sessionId: sid, timestamp: '2026-06-27T16:00:01.000Z', cwd: '/work/wf-inc', message: { id: 'm1', role: 'assistant', model: 'claude-opus-4-6', content: [{ type: 'tool_use', id: 'tc_wf_mid', name: 'Workflow', input: {} }] } },
+        { type: 'user', uuid: 'u1_res', parentUuid: 'a1', sessionId: sid, timestamp: '2026-06-27T16:00:09.000Z', cwd: '/work/wf-inc', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tc_wf_mid', content: 'run-mid running' }] } },
+      ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+    );
+    writeFileSync(join(wfAgentDir, 'agent-9.meta.json'), JSON.stringify({ agentType: 'auditor', description: 'Mid-workflow auditor' }));
+    const ag9Path = join(wfAgentDir, 'agent-9.jsonl');
+    writeFileSync(
+      ag9Path,
+      JSON.stringify({ type: 'user', uuid: 'ag9-u1', parentUuid: null, sessionId: sid, timestamp: '2026-06-27T16:00:02.000Z', cwd: '/work/wf-inc', message: { role: 'user', content: 'Audit step 1' } }) + '\n',
+    );
+
+    const db = new DatabaseSync(':memory:');
+    installSchema(db);
+    try {
+      const registry = createProviderRegistry([createClaudeProvider({ rootDir: claudeRoot })]);
+      const tx = nodeSqliteTransactionAdapter(db);
+      const step = () => {
+        const plan = createProviderIndexPlan(db, registry, { sessionStorageMode: 'self-contained' });
+        indexProviderPlan({
+          db,
+          plan,
+          runTransaction: (label, work) => runWriteTransaction(tx, work, { label }),
+          onError: (err) => { throw err; },
+        });
+      };
+
+      // Phase 1: `workflows/run-mid.json` does NOT exist yet!
+      step();
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM subagents WHERE session_id = ?').get(sid).c, 0, 'mid-workflow agent before workflow JSON must not leak into subagents');
+      assert.deepEqual(
+        db.prepare('SELECT agent_type, description, tool_calls FROM workflow_agents WHERE session_id = ?').all(sid).map((r) => ({ ...r })),
+        [{ agent_type: 'auditor', description: 'Mid-workflow auditor', tool_calls: 0 }],
+      );
+
+      // Phase 2: `workflows/run-mid.json` lands on disk with initial `toolCalls: 0`
+      mkdirSync(wfDir, { recursive: true });
+      writeFileSync(
+        join(wfDir, 'run-mid.json'),
+        JSON.stringify({
+          runId: 'run-mid',
+          workflowName: 'AuditFlow',
+          status: 'running',
+          timestamp: '2026-06-27T16:00:02.000Z',
+          workflowProgress: [{ type: 'workflow_agent', agentId: '9', phaseTitle: 'scan', label: 'Auditor9', toolCalls: 0 }],
+        }),
+      );
+      step();
+
+      // Phase 3: `agent-9.jsonl` appends an assistant tool_use incrementally while `run-mid.json` is unchanged -> `tool_calls` must update to 1!
+      appendFileSync(
+        ag9Path,
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'ag9-a1',
+          parentUuid: 'ag9-u1',
+          sessionId: sid,
+          timestamp: '2026-06-27T16:00:03.000Z',
+          cwd: '/work/wf-inc',
+          message: { id: 'm_ag9_1', role: 'assistant', model: 'claude-haiku-4-5', content: [{ type: 'tool_use', id: 'ag9_read_1', name: 'Read', input: { file_path: '/a.ts' } }] },
+        }) + '\n',
+      );
+      step();
+
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM subagents WHERE session_id = ?').get(sid).c, 0);
+      assert.deepEqual(
+        db.prepare('SELECT agent_type, description, label, tool_calls FROM workflow_agents WHERE session_id = ?').all(sid).map((r) => ({ ...r })),
+        [{ agent_type: 'auditor', description: 'Mid-workflow auditor', label: 'Auditor9', tool_calls: 1 }],
+      );
+    } finally {
+      db.close();
+    }
   }
 });
