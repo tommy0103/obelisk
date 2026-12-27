@@ -324,9 +324,17 @@ export function registerSessionQueryHandlers({ ipcMain, getDb, getRuntimePaths, 
              m.is_sidechain, m.agent_id, m.input_tokens, m.output_tokens, m.cwd, m.skill, m.turn_duration_ms,
              m.content_type, m.is_meta, m.visibility, m.source
       FROM messages m
-      WHERE m.agent_id = ? AND COALESCE(m.visibility, 'visible') = 'visible'
+      WHERE (
+        m.agent_id = ?
+        OR (
+          m.session_id = ?
+          AND m.agent_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ?)
+          AND EXISTS (SELECT 1 FROM subagents sa WHERE sa.agent_id = ? AND sa.session_id != sa.agent_id)
+        )
+      ) AND COALESCE(m.visibility, 'visible') = 'visible'
       ORDER BY m.timestamp, m.uuid
-    `).all(agentId);
+    `).all(agentId, agentId, agentId, agentId);
   });
 
   ipcMain.handle('db:getSubagentToolCalls', (_, agentId) => {
@@ -336,9 +344,17 @@ export function registerSessionQueryHandlers({ ipcMain, getDb, getRuntimePaths, 
     return db.prepare(`
       SELECT tc.* FROM tool_calls tc
       JOIN messages m ON m.uuid = tc.message_uuid
-      WHERE m.agent_id = ? AND COALESCE(m.visibility, 'visible') = 'visible'
+      WHERE (
+        m.agent_id = ?
+        OR (
+          m.session_id = ?
+          AND m.agent_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ?)
+          AND EXISTS (SELECT 1 FROM subagents sa WHERE sa.agent_id = ? AND sa.session_id != sa.agent_id)
+        )
+      ) AND COALESCE(m.visibility, 'visible') = 'visible'
       ORDER BY tc.rowid
-    `).all(agentId);
+    `).all(agentId, agentId, agentId, agentId);
   });
 
   ipcMain.handle('db:getSubagentToolResults', (_, agentId) => {
@@ -347,8 +363,16 @@ export function registerSessionQueryHandlers({ ipcMain, getDb, getRuntimePaths, 
     return db.prepare(`
       SELECT tr.* FROM tool_results tr
       JOIN messages m ON m.uuid = tr.message_uuid
-      WHERE m.agent_id = ? AND COALESCE(m.visibility, 'visible') = 'visible'
-    `).all(agentId);
+      WHERE (
+        m.agent_id = ?
+        OR (
+          m.session_id = ?
+          AND m.agent_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ?)
+          AND EXISTS (SELECT 1 FROM subagents sa WHERE sa.agent_id = ? AND sa.session_id != sa.agent_id)
+        )
+      ) AND COALESCE(m.visibility, 'visible') = 'visible'
+    `).all(agentId, agentId, agentId, agentId);
   });
 
   ipcMain.handle('db:getSessionSummaries', (_, sessionId) => {

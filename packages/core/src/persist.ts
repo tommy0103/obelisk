@@ -418,7 +418,11 @@ export function persist(db: SqliteDb, unit: IndexUnit, gen: Generator<Transcript
 
   if (cursor != null) {
     const [mtime, lines] = cursor.split(':');
-    st.idx.run(unit.key, Number(mtime), Number(lines), cursor);
+    const parsedMtime = Number(mtime);
+    const effectiveMtime = typeof unit.indexMtime === 'number' && Number.isFinite(unit.indexMtime)
+      ? Math.max(parsedMtime, unit.indexMtime)
+      : parsedMtime;
+    st.idx.run(unit.key, effectiveMtime, Number(lines), cursor);
   }
   return cursor;
 }

@@ -74,6 +74,9 @@ test('TRAE CLI indexes both wire formats, keeps native raw records and round tri
         const [leaf] = runs(branch.items);
         assert.equal(branch.id, messages.find(m => m.text === 'BRANCH_729').agent_id);
         assert.equal(leaf.id, messages.find(m => m.text === 'LEAF_729').agent_id);
+        const agents = direct.filter(r => r.kind === 'subagent');
+        assert.equal(agents.find(a => a.agent_id === branch.id).parent_agent_id, undefined);
+        assert.equal(agents.find(a => a.agent_id === leaf.id).parent_agent_id, branch.id);
         assert.equal(assembled.stats.runsWithoutCall, 0);
       }
     }

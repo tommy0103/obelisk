@@ -16,8 +16,10 @@ import {
 } from '../packages/core/src/provider-indexing.ts';
 import { createClaudeProvider } from '../packages/core/src/providers/claude.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
+import { createQueryApi } from '../packages/core/src/query.ts';
 import { prepareRetainedSnapshot } from '../packages/core/src/snapshot.ts';
 import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
+import { serializeTrace } from '../packages/core/src/usf-interop.ts';
 import { configureConnection, nodeSqliteTransactionAdapter, runWriteTransaction } from '../packages/core/src/tx.ts';
 import { runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { upstreamMessage, upstreamSession, upstreamStore } from './opencode-test-helpers.mjs';
@@ -778,18 +780,246 @@ test('cross-session started_by=agent subagent units (opencode) converge in disco
       { providerRegistry: registry },
     );
     const turn0Items = parentEnv.session.turns[0].items;
+    const spawnCallId = `${parentRow.id}:m:000002:msg_p_a1:c:0001:tool:call:call_sub_oc_1`;
     const nestedRun = turn0Items
       .filter((it) => it.type === 'assistant' && Array.isArray(it.content))
       .flatMap((it) => it.content)
-      .filter((p) => p.type === 'tool_call')
+      .filter((p) => p.type === 'tool_call' && p.id === spawnCallId)
       .flatMap((p) => p.runs ?? [])[0];
-    const standaloneRun = turn0Items.find((it) => it.type === 'run')?.run;
-    const agentRun = nestedRun ?? standaloneRun;
-    assert.ok(agentRun, 'Child self-contained session must be stitched into parent export');
-    assert.equal(agentRun.kind, 'agent');
-    assert.equal(agentRun.items.length, 2);
-    assert.equal(agentRun.items[1].content, 'Found 3 entrypoints in packages/core.');
+    assert.ok(nestedRun, 'Child self-contained session must nest inside parent task tool_call.runs[]');
+    assert.equal(nestedRun.kind, 'agent');
+    assert.equal(nestedRun.items.length, 2);
+    assert.equal(nestedRun.items[1].content, 'Found 3 entrypoints in packages/core.');
+
+    // Standalone child export emits origin.parent in local profile and strips origin in published profile
+    const [childEnv] = exportIndexedSessionsAsUsf(
+      rawDb,
+      selectIndexedSessions(rawDb, { sessionIds: [childRow.id] }),
+      { providerRegistry: registry },
+    );
+    assert.deepEqual(childEnv.origin?.parent, {
+      session_id: parentRow.id,
+      tool_call_id: spawnCallId,
+    });
+    const publishedChildJson = serializeTrace([childEnv], { format: 'usf', profile: 'published' });
+    assert.equal(publishedChildJson.includes(parentRow.id), false);
+    assert.equal(publishedChildJson.includes(spawnCallId), false);
+
+    // Self-contained Topology B subagent queries report accurate non-zero counts
+    const query = createQueryApi(rawDb, { providerRegistry: registry });
+    const subs = query.subagents(parentRow.id);
+    assert.equal(subs.length, 1);
+    assert.equal(subs[0].parent_tool_use_id, spawnCallId);
+    assert.equal(subs[0].messageCount, 2);
   } finally {
     rawDb.close();
+  }
+});
+
+test('self-contained root-tree countMode=delta incrementally folds multi-child and depth>=2 grandchild appends identically to a fresh cursor=null parse', async () => {
+  const { persistSelfContainedUnit } = await import('../packages/core/src/usf-incremental.ts');
+
+  const rootFile = join(makeTempDir('sc-root-tree-delta-'), 'root-rollout.jsonl');
+  writeFileSync(rootFile, '{}\n');
+  const SID = 'codex:tree-root';
+  const C1 = 'codex:tree-c1';
+  const C2 = 'codex:tree-c2';
+  const G1 = 'codex:tree-g1';
+  const G2 = 'codex:tree-g2';
+  const ts = (s) => `2026-07-03T12:00:${String(s).padStart(2, '0')}.000Z`;
+  const msg = (uuid, role, text, s, extra = {}) => ({
+    kind: 'message',
+    uuid,
+    session_id: SID,
+    type: role,
+    parent_uuid: null,
+    timestamp: ts(s),
+    role,
+    text,
+    content_type: 'text',
+    is_meta: 0,
+    visibility: 'visible',
+    model: 'gpt-5.4',
+    is_sidechain: extra.agent_id ? 1 : 0,
+    agent_id: null,
+    input_tokens: null,
+    output_tokens: null,
+    cwd: '/work/tree',
+    skill: null,
+    source: 'codex',
+    ...extra,
+  });
+
+  const step1Records = [
+    msg('r:1', 'user', 'Turn 0 user question', 1, { parent_uuid: null }),
+    msg('r:2', 'assistant', null, 2, { parent_uuid: 'r:1', content_type: 'tool_use', call_id: 'gen_r_0' }),
+    { kind: 'tool_call', id: 'call_c1', message_uuid: 'r:2', session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"c1"}', file_path: null },
+    { kind: 'tool_call', id: 'call_c2', message_uuid: 'r:2', session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"c2"}', file_path: null },
+    // Child C1 spawns linked Grandchild G1
+    { kind: 'subagent', session_id: SID, agent_id: C1, parent_tool_use_id: 'call_c1', agent_type: 'worker', description: 'C1' },
+    msg('c1:1', 'user', 'C1 task', 3, { agent_id: C1, is_meta: 1, harness_kind: 'task' }),
+    msg('c1:2', 'assistant', null, 4, { agent_id: C1, parent_uuid: 'c1:1', content_type: 'tool_use' }),
+    { kind: 'tool_call', id: 'call_g1', message_uuid: 'c1:2', session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"g1"}', file_path: null },
+    { kind: 'subagent', session_id: SID, agent_id: G1, parent_tool_use_id: 'call_g1', parent_agent_id: C1, agent_type: 'explorer', description: 'G1' },
+    msg('g1:1', 'user', 'G1 task', 5, { agent_id: G1, is_meta: 1, harness_kind: 'task' }),
+    // Child C2 + initially unlinked Grandchild G2 (spawn output not landed yet)
+    { kind: 'subagent', session_id: SID, agent_id: C2, parent_tool_use_id: 'call_c2', agent_type: 'worker', description: 'C2' },
+    msg('c2:1', 'user', 'C2 task', 6, { agent_id: C2, is_meta: 1, harness_kind: 'task' }),
+    { kind: 'subagent', session_id: SID, agent_id: G2, parent_tool_use_id: null, parent_agent_id: C2, agent_type: 'explorer', description: 'G2' },
+    msg('g2:1', 'user', 'G2 task', 7, { agent_id: G2, is_meta: 1, harness_kind: 'task' }),
+    { kind: 'session', id: SID, title: 'Tree', project: '-work-tree', started_at: ts(1), ended_at: ts(7), git_branch: 'main', version: '0.179.0', message_count: 1, countMode: 'total', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  // Step 2: Child-only root-tree delta! Main root R emits NO messages (only SessionRecord countMode='delta'),
+  // while C1, C2, G1, and G2 ALL append concurrently in one IndexUnit delta.
+  const step2Delta = [
+    msg('c1:3', 'assistant', 'C1 interim check', 8, { agent_id: C1, parent_uuid: 'c1:2' }),
+    { kind: 'subagent', session_id: SID, agent_id: C1, parent_tool_use_id: 'call_c1', agent_type: 'worker', description: 'C1' },
+    msg('g1:2', 'assistant', 'G1 finished analysis', 9, { agent_id: G1, parent_uuid: 'g1:1' }),
+    { kind: 'subagent', session_id: SID, agent_id: G1, parent_tool_use_id: 'call_g1', parent_agent_id: C1, agent_type: 'explorer', description: 'G1', duration_ms: 4000, total_tokens: 120 },
+    msg('c2:2', 'assistant', 'C2 working', 10, { agent_id: C2, parent_uuid: 'c2:1' }),
+    { kind: 'subagent', session_id: SID, agent_id: C2, parent_tool_use_id: 'call_c2', agent_type: 'worker', description: 'C2' },
+    msg('g2:2', 'assistant', 'G2 unlinked progress', 11, { agent_id: G2, parent_uuid: 'g2:1' }),
+    { kind: 'subagent', session_id: SID, agent_id: G2, parent_tool_use_id: null, parent_agent_id: C2, agent_type: 'explorer', description: 'G2' },
+    { kind: 'session', id: SID, title: 'Tree', project: '-work-tree', started_at: ts(1), ended_at: ts(11), git_branch: 'main', version: '0.179.0', message_count: 0, countMode: 'delta', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  // Step 3: Mixed main + child delta! Root R completes its split gen_r_0 assistant call and starts Turn 1,
+  // while C2 emits tool_call(call_g2) and G2 supplies parent_tool_use_id='call_g2' + final message.
+  const step3Delta = [
+    msg('r:3', 'assistant', 'Both children launched.', 12, { parent_uuid: 'r:2', call_id: 'gen_r_0' }),
+    msg('r:4', 'user', 'Turn 1 follow-up', 13, { parent_uuid: 'r:3' }),
+    msg('r:5', 'assistant', 'Turn 1 answer', 14, { parent_uuid: 'r:4' }),
+    msg('c2:3', 'assistant', null, 15, { agent_id: C2, parent_uuid: 'c2:2', content_type: 'tool_use' }),
+    { kind: 'tool_call', id: 'call_g2', message_uuid: 'c2:3', session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"g2"}', file_path: null },
+    { kind: 'subagent', session_id: SID, agent_id: C2, parent_tool_use_id: 'call_c2', agent_type: 'worker', description: 'C2' },
+    msg('g2:3', 'assistant', 'G2 linked completion', 16, { agent_id: G2, parent_uuid: 'g2:2' }),
+    { kind: 'subagent', session_id: SID, agent_id: G2, parent_tool_use_id: 'call_g2', parent_agent_id: C2, agent_type: 'explorer', description: 'G2', duration_ms: 9000, total_tokens: 200 },
+    { kind: 'session', id: SID, title: 'Tree', project: '-work-tree', started_at: ts(1), ended_at: ts(16), git_branch: 'main', version: '0.179.0', message_count: 3, countMode: 'delta', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  const fullRecords = [
+    ...step1Records.filter((r) => r.kind !== 'session'),
+    ...step2Delta.filter((r) => r.kind !== 'session'),
+    ...step3Delta.filter((r) => r.kind !== 'session'),
+    { kind: 'session', id: SID, title: 'Tree', project: '-work-tree', started_at: ts(1), ended_at: ts(16), git_branch: 'main', version: '0.179.0', message_count: 4, countMode: 'total', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  const unit = { key: rootFile, sessionId: SID };
+  const makeProvider = (byCursor) => ({
+    name: 'codex',
+    descriptor: { id: 'codex', name: 'Codex', vendor: 'OpenAI', defaultRoot: rootFile, color: '#10a37f' },
+    indexVersionMarker: '__test_tree_v1__',
+    watchTargets: () => [],
+    discover: () => [unit],
+    *parse(_u, cursor) {
+      const entry = byCursor.get(cursor ?? 'null');
+      for (const r of entry.records) yield r;
+      return entry.nextCursor;
+    },
+    raw: () => null,
+  });
+
+  const incDb = openTrackedIndexDb('sc-tree-inc-').rawDb;
+  const fullDb = openTrackedIndexDb('sc-tree-full-').rawDb;
+  try {
+    const incProvider = makeProvider(
+      new Map([
+        ['null', { records: step1Records, nextCursor: '100:10:c1' }],
+        ['100:10:c1', { records: step2Delta, nextCursor: '200:20:c2' }],
+        ['200:20:c2', { records: step3Delta, nextCursor: '300:30:c3' }],
+      ]),
+    );
+    const cur1 = persistSelfContainedUnit(incDb, incProvider, unit, null);
+    const cur2 = persistSelfContainedUnit(incDb, incProvider, unit, cur1);
+    persistSelfContainedUnit(incDb, incProvider, unit, cur2);
+
+    const fullProvider = makeProvider(new Map([['null', { records: fullRecords, nextCursor: '300:30:c3' }]]));
+    persistSelfContainedUnit(fullDb, fullProvider, unit, null);
+
+    const [incEnv] = exportIndexedSessionsAsUsf(incDb, selectIndexedSessions(incDb, { sessionIds: [SID] }));
+    const [fullEnv] = exportIndexedSessionsAsUsf(fullDb, selectIndexedSessions(fullDb, { sessionIds: [SID] }));
+    assert.deepEqual(incEnv.session, fullEnv.session, 'incremental multi-child + depth>=2 root-tree delta must match full snapshot UsfSession and lt1_ turn digests');
+  } finally {
+    incDb.close();
+    fullDb.close();
+  }
+});
+
+test('root-tree incremental delta routes straddled child ToolResultRecord onto child run instead of leaking top-level orphan tool_result', async () => {
+  const { persistSelfContainedUnit } = await import('../packages/core/src/usf-incremental.ts');
+  const SID = 'codex:root-straddled-tool';
+  const C = 'codex:child-straddled-tool';
+  const rootFile = join(makeTempDir('sc-straddled-tool-'), 'rollout-root.jsonl');
+  writeFileSync(rootFile, '{}\n');
+  const ts = (s) => `2026-06-25T11:00:${String(s).padStart(2, '0')}.000Z`;
+
+  const phase1 = [
+    { kind: 'message', uuid: `${SID}:000001`, parent_uuid: null, session_id: SID, agent_id: null, timestamp: ts(1), role: 'user', type: 'user', model: null, content_type: 'text', text: 'Run child exec', thinking: null, has_thinking: 0, input_tokens: null, output_tokens: null, cwd: '/work/tree', is_sidechain: 0, is_meta: 0, source: 'codex' },
+    { kind: 'message', uuid: `${SID}:000002`, parent_uuid: `${SID}:000001`, session_id: SID, agent_id: null, timestamp: ts(2), role: 'assistant', type: 'assistant', model: 'gpt-5', content_type: 'tool_use', text: null, thinking: null, has_thinking: 0, input_tokens: 10, output_tokens: 5, cwd: '/work/tree', is_sidechain: 0, is_meta: 0, source: 'codex' },
+    { kind: 'tool_call', id: `${SID}:spawn_1`, message_uuid: `${SID}:000002`, session_id: SID, name: 'spawn_agent', presentation: 'default', input_json: '{"task_name":"c"}', file_path: null },
+    { kind: 'tool_result', tool_use_id: `${SID}:spawn_1`, message_uuid: `${SID}:000002`, session_id: SID, content: '{"task_name":"/root/c"}', file_path: null, is_error: 0 },
+    { kind: 'message', uuid: `${C}:000001`, parent_uuid: null, session_id: SID, agent_id: C, timestamp: ts(3), role: 'user', type: 'user', model: null, content_type: 'text', text: 'Inspect files', thinking: null, has_thinking: 0, input_tokens: null, output_tokens: null, cwd: '/work/tree', is_sidechain: 1, is_meta: 0, source: 'codex' },
+    { kind: 'message', uuid: `${C}:000002`, parent_uuid: `${C}:000001`, session_id: SID, agent_id: C, timestamp: ts(4), role: 'assistant', type: 'assistant', model: 'gpt-5-mini', content_type: 'tool_use', text: null, thinking: null, has_thinking: 0, input_tokens: 12, output_tokens: 4, cwd: '/work/tree', is_sidechain: 1, is_meta: 0, source: 'codex' },
+    { kind: 'tool_call', id: `${C}:child_exec_1`, message_uuid: `${C}:000002`, session_id: SID, name: 'exec_command', presentation: 'default', input_json: '{"cmd":"ls"}', file_path: null },
+    { kind: 'subagent', agent_id: C, session_id: SID, parent_tool_use_id: `${SID}:spawn_1`, agent_type: 'explorer', description: 'Child' },
+    { kind: 'session', id: SID, title: 'Straddled', project: '-work-tree', started_at: ts(1), ended_at: ts(4), git_branch: 'main', version: '0.179.0', message_count: 2, countMode: 'total', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  // Phase 2: child finishes tool call (ToolResultRecord without Phase 1's carrier MessageRecord!) and replies
+  const phase2Delta = [
+    { kind: 'tool_result', tool_use_id: `${C}:child_exec_1`, message_uuid: `${C}:000002`, session_id: SID, content: 'README.md', file_path: null, is_error: 0 },
+    { kind: 'message', uuid: `${C}:000003`, parent_uuid: `${C}:000002`, session_id: SID, agent_id: C, timestamp: ts(5), role: 'assistant', type: 'assistant', model: 'gpt-5-mini', content_type: 'text', text: 'Found README.md', thinking: null, has_thinking: 0, input_tokens: 15, output_tokens: 6, cwd: '/work/tree', is_sidechain: 1, is_meta: 0, source: 'codex' },
+    { kind: 'subagent', agent_id: C, session_id: SID, parent_tool_use_id: `${SID}:spawn_1`, agent_type: 'explorer', description: 'Child', duration_ms: 2000, total_tokens: 37 },
+    { kind: 'session', id: SID, title: 'Straddled', project: '-work-tree', started_at: ts(1), ended_at: ts(5), git_branch: 'main', version: '0.179.0', message_count: 0, countMode: 'delta', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  const fullRecords = [
+    ...phase1.filter((r) => r.kind !== 'session' && r.kind !== 'subagent'),
+    ...phase2Delta.filter((r) => r.kind !== 'session'),
+    { kind: 'session', id: SID, title: 'Straddled', project: '-work-tree', started_at: ts(1), ended_at: ts(5), git_branch: 'main', version: '0.179.0', message_count: 2, countMode: 'total', jsonl_path: rootFile, source: 'codex' },
+  ];
+
+  const unit = { key: rootFile, sessionId: SID };
+  const makeProvider = (byCursor) => ({
+    name: 'codex',
+    descriptor: { id: 'codex', name: 'Codex', vendor: 'OpenAI', defaultRoot: rootFile, color: '#10a37f' },
+    indexVersionMarker: '__test_straddled_v1__',
+    watchTargets: () => [],
+    discover: () => [unit],
+    *parse(_u, cursor) {
+      const entry = byCursor.get(cursor ?? 'null');
+      for (const r of entry.records) yield r;
+      return entry.nextCursor;
+    },
+    raw: () => null,
+  });
+
+  const incDb = openTrackedIndexDb('sc-straddled-inc-').rawDb;
+  const fullDb = openTrackedIndexDb('sc-straddled-full-').rawDb;
+  try {
+    const incProvider = makeProvider(
+      new Map([
+        ['null', { records: phase1, nextCursor: '100:8:c1' }],
+        ['100:8:c1', { records: phase2Delta, nextCursor: '200:12:c2' }],
+      ]),
+    );
+    const c1 = persistSelfContainedUnit(incDb, incProvider, unit, null);
+    persistSelfContainedUnit(incDb, incProvider, unit, c1);
+
+    const fullProvider = makeProvider(new Map([['null', { records: fullRecords, nextCursor: '200:12:c2' }]]));
+    persistSelfContainedUnit(fullDb, fullProvider, unit, null);
+
+    const [incEnv] = exportIndexedSessionsAsUsf(incDb, selectIndexedSessions(incDb, { sessionIds: [SID] }));
+    const [fullEnv] = exportIndexedSessionsAsUsf(fullDb, selectIndexedSessions(fullDb, { sessionIds: [SID] }));
+    assert.equal(
+      incEnv.session.turns[0].items.some((it) => it.type === 'tool_result'),
+      false,
+      'straddled child tool_result must never leak as a top-level root turn item',
+    );
+    assert.deepEqual(incEnv.session, fullEnv.session, 'straddled child tool_result delta must match full snapshot lt1_ digest');
+  } finally {
+    incDb.close();
+    fullDb.close();
   }
 });

@@ -285,7 +285,7 @@ export function createTraexProvider({
         agentId: member.leaf.parent ? threadId : null,
         messageId: (line: number) => `${threadId}:${String(line).padStart(6, '0')}`,
         callId,
-        childId: id,
+        threadId: id,
         *events() {
           for (const { event } of records(member)) {
             const item = event.payload?.item;
