@@ -188,6 +188,13 @@ retains cached sessions during ordinary refresh and publishes only the
 configured roots on a deliberate `--build` rebuild; an unavailable previously
 indexed root that remains configured blocks destructive rebuilds.
 
+TRAE CLI history uses source `traex` and defaults to `~/.trae/cli`. Set
+`providerRoots.traex` to the directory containing `sessions/` and the optional
+`state_*.sqlite` database. The adapter reads both `history_mutation` append
+records and `response_item` records. It follows the current window's history
+boundaries and indexes subagents with their root session. If the active window
+is ambiguous or an ancestor is missing, it skips that tree and reports it.
+
 ### Index access errors
 
 Search and query read from SQLite, but their pre-query refresh also needs write

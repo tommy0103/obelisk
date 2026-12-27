@@ -34,6 +34,7 @@ import { nodeSqliteTransactionAdapter } from './tx.ts';
 import { runRetryableWriteTransaction } from './write-coordinator.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
+import { openTraexDatabaseWithNodeSqlite } from './providers/traex-node.ts';
 import {
   getSessionStorageMode,
   persistUsf,
@@ -177,6 +178,7 @@ function refreshQueryIndex(): { providerRegistry: ProviderRegistry; invocationWa
     openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
     openHermesStore: openHermesStoreWithNodeSqlite,
     openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+    openTraexDatabase: openTraexDatabaseWithNodeSqlite,
   }).registry;
   if (!settings.ok) {
     const schema = ensureReadableSchema();

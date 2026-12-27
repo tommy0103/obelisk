@@ -29,6 +29,7 @@ const CHECKED_IN = {
   omp: 'omp-parse.test.mjs',
   opencode: 'opencode-provider.test.mjs',
   pi: 'pi-parse.test.mjs',
+  traex: 'traex-provider.test.mjs',
   zcode: 'app-zcode-index.test.mjs',
 };
 
