@@ -26,7 +26,12 @@ import { DB_PATH, openDb, openReadDb, openWriterLeaseDb } from './db.ts';
 import { backfillSessionTitles } from './index-finalize.ts';
 import { buildIndex } from './indexer.ts';
 import { withTextLimit } from './parsing.ts';
-import { getSessionStorageMode, persistUsf } from './persist-usf.ts';
+import {
+  PENDING_ORIGIN_PARENT_KEY_PREFIX,
+  getSessionStorageMode,
+  parsePendingOriginParent,
+  persistUsf,
+} from './persist-usf.ts';
 import { readProviderSessionProvenance, storedRawCursor } from './provider-indexing.ts';
 import {
   createConfiguredBuiltinProviderRuntime,
@@ -816,6 +821,7 @@ function resolveOriginParent(
   );
   let parentSessionId: string | null = null;
   let rawToolCallId: string | null = null;
+  let fromDetachedPending = false;
 
   if (hasSubagents) {
     const subRow = db
@@ -827,6 +833,22 @@ function resolveOriginParent(
         typeof subRow.parent_tool_use_id === 'string' && subRow.parent_tool_use_id.length > 0
           ? subRow.parent_tool_use_id
           : null;
+    }
+  }
+  if (!parentSessionId) {
+    const hasIndexState = Boolean(
+      db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'index_state'").get(),
+    );
+    if (hasIndexState) {
+      const pendingRow = db
+        .prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?')
+        .get(`${PENDING_ORIGIN_PARENT_KEY_PREFIX}${row.id}`);
+      const rec = parsePendingOriginParent(pendingRow?.cursor);
+      if (rec && rec.machineId === (row.machine_id ?? '') && rec.source === row.source && rec.parentSessionId !== row.id) {
+        parentSessionId = rec.parentSessionId;
+        rawToolCallId = rec.toolCallId ?? null;
+        fromDetachedPending = true;
+      }
     }
   }
   if (!parentSessionId && fallbackSubagent && fallbackSubagent.session_id && fallbackSubagent.session_id !== row.id) {
@@ -876,7 +898,7 @@ function resolveOriginParent(
   );
 
   let verifiedToolCallId: string | undefined;
-  if (parentRow) {
+  if (!fromDetachedPending && parentRow) {
     const parentSource = typeof parentRow.source === 'string' && parentRow.source ? parentRow.source : 'claude';
     const parentMachine = typeof parentRow.machine_id === 'string' ? parentRow.machine_id : '';
     const childMachine = row.machine_id ?? '';
@@ -912,14 +934,8 @@ function resolveOriginParent(
     verifiedToolCallId = rawToolCallId;
   }
 
-  const pendingPrefix = row.machine_id ? `${row.machine_id}:pending:${row.source}:` : null;
-  const exportedParentId =
-    !parentRow && pendingPrefix && parentSessionId.startsWith(pendingPrefix)
-      ? parentSessionId.slice(pendingPrefix.length)
-      : parentSessionId;
-
   return {
-    session_id: exportedParentId,
+    session_id: parentSessionId,
     ...(verifiedToolCallId ? { tool_call_id: verifiedToolCallId } : {}),
   };
 }

@@ -2274,6 +2274,48 @@ test('persistUsf scopes remote-machine @ origin.parent, handles literal :/ @ too
       db.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get('wrong_src_c')?.session_id,
       'wrong_src_p',
     );
+
+    // 8. Scoped remote-sync parent arrival heals detached pending_origin_parent in index_state,
+    //    and re-importing the detached child without origin.parent clears its index_state record (#463 R4)
+    const detTurn = makeChildTurn('det', '2026-12-27T06:00:00.000Z');
+    persistUsf(db, {
+      origin: { machine_id: 'imported' },
+      session: { usf: USF_VERSION, id: `${machineA}@scoped_det_p`, harness: { name: 'opencode' }, turns: [archParentTurn] },
+    }, { storeTurns: true });
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: 'scoped_det_p', tool_call_id: 'det-tc' } },
+      session: { usf: USF_VERSION, id: 'det_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [detTurn] },
+    }, { storeTurns: true, scopeOriginParent: 'remote-machine' });
+    assert.ok(db.prepare("SELECT cursor FROM index_state WHERE jsonl_path = ?").get('__pending_origin_parent__:det_c'));
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: { usf: USF_VERSION, id: 'det_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [detTurn] },
+    }, { storeTurns: true, scopeOriginParent: 'remote-machine' });
+    assert.equal(db.prepare("SELECT cursor FROM index_state WHERE jsonl_path = ?").get('__pending_origin_parent__:det_c'), undefined);
+
+    // Scoped parent arrival heals detached index_state record with tool_call_id resolved
+    persistUsf(db, {
+      origin: { machine_id: 'imported' },
+      session: { usf: USF_VERSION, id: `${machineA}@scoped_heal_p`, harness: { name: 'codex' }, turns: [archParentTurn] },
+    }, { storeTurns: true });
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: 'scoped_heal_p', tool_call_id: 'sh-tc' } },
+      session: { usf: USF_VERSION, id: 'sh_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [detTurn] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    assert.ok(db.prepare("SELECT cursor FROM index_state WHERE jsonl_path = ?").get(`__pending_origin_parent__:${machineA}@sh_c`));
+    db.prepare('DELETE FROM sessions WHERE id = ?').run(`${machineA}@scoped_heal_p`);
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: { usf: USF_VERSION, id: 'scoped_heal_p', harness: { name: 'opencode' }, turns: [makeToolTurn('sh-u', 'sh-a', 'sh-tc', '2026-12-27T06:01:00.000Z')] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    assert.equal(
+      db.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get(`${machineA}@sh_c`)?.session_id,
+      `${machineA}@scoped_heal_p`,
+    );
+    assert.ok(
+      db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id = ?').get(`${machineA}@sh_c`)?.parent_tool_use_id?.endsWith('sh-tc'),
+    );
+    assert.equal(db.prepare("SELECT cursor FROM index_state WHERE jsonl_path = ?").get(`__pending_origin_parent__:${machineA}@sh_c`), undefined);
   } finally {
     db.close();
   }

@@ -74,6 +74,42 @@ export interface ProjectUsfOptions {
   readonly sessionId?: string;
 }
 
+export const PENDING_ORIGIN_PARENT_KEY_PREFIX = '__pending_origin_parent__:';
+
+interface PendingOriginParentRecord {
+  readonly machineId: string;
+  readonly source: string;
+  readonly parentSessionId: string;
+  readonly toolCallId?: string | null;
+  readonly agentType?: string | null;
+  readonly description?: string | null;
+  readonly durationMs?: number | null;
+  readonly totalTokens?: number | null;
+}
+
+export function parsePendingOriginParent(raw: unknown): PendingOriginParentRecord | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    if (typeof obj.machineId !== 'string' || typeof obj.source !== 'string' || typeof obj.parentSessionId !== 'string' || !obj.parentSessionId) {
+      return null;
+    }
+    return {
+      machineId: obj.machineId,
+      source: obj.source,
+      parentSessionId: obj.parentSessionId,
+      toolCallId: typeof obj.toolCallId === 'string' && obj.toolCallId ? obj.toolCallId : null,
+      agentType: typeof obj.agentType === 'string' ? obj.agentType : null,
+      description: typeof obj.description === 'string' ? obj.description : null,
+      durationMs: typeof obj.durationMs === 'number' ? obj.durationMs : null,
+      totalTokens: typeof obj.totalTokens === 'number' ? obj.totalTokens : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export type PersistUsfResult =
   | {
       readonly ok: true;
@@ -129,7 +165,9 @@ interface PreparedStatements {
   readonly clearSub: SqliteStatement;
   readonly getChildSubLink: SqliteStatement;
   readonly listMismatchedPendingSubs: SqliteStatement;
-  readonly movePendingSub: SqliteStatement;
+  readonly upsertPendingOriginState: SqliteStatement;
+  readonly deletePendingOriginState: SqliteStatement;
+  readonly listPendingOriginStates: SqliteStatement;
   readonly healChildSubToolLink: SqliteStatement;
   readonly healPendingRemoteParentSub: SqliteStatement;
   readonly clearWa: SqliteStatement;
@@ -373,15 +411,20 @@ function getStatements(db: SqliteDb): PreparedStatements {
       'SELECT session_id FROM subagents WHERE agent_id = ? AND session_id != ?',
     ),
     listMismatchedPendingSubs: db.prepare(`
-      SELECT sa.agent_id, cs.machine_id, cs.source
+      SELECT sa.agent_id, sa.parent_tool_use_id, sa.agent_type, sa.description, sa.duration_ms, sa.total_tokens,
+             cs.machine_id, cs.source
       FROM subagents sa
       JOIN sessions cs ON cs.id = sa.agent_id
       WHERE sa.session_id = ?
         AND NOT EXISTS (SELECT 1 FROM sessions ps WHERE ps.id = sa.session_id)
         AND (COALESCE(cs.machine_id, '') != COALESCE(?, '') OR COALESCE(cs.source, 'claude') != ?)
     `),
-    movePendingSub: db.prepare(
-      'UPDATE subagents SET session_id = ? WHERE agent_id = ? AND session_id = ?',
+    upsertPendingOriginState: db.prepare(
+      'INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed, replay_required, cursor) VALUES (?, 0, 0, 0, ?)',
+    ),
+    deletePendingOriginState: db.prepare('DELETE FROM index_state WHERE jsonl_path = ?'),
+    listPendingOriginStates: db.prepare(
+      "SELECT jsonl_path, cursor FROM index_state WHERE jsonl_path >= '__pending_origin_parent__:' AND jsonl_path < '__pending_origin_parent__;'",
     ),
     healChildSubToolLink: db.prepare(
       'UPDATE subagents SET parent_tool_use_id = ? WHERE session_id = ? AND parent_tool_use_id = ?',
@@ -1699,6 +1742,19 @@ function writeProjectedRows(st: PreparedStatements, projected: ProjectedTurnsOut
   }
 }
 
+function resolveParentToolCallId(
+  st: PreparedStatements,
+  resolvedParentId: string,
+  rawTc: string,
+): string {
+  const prefixedTc = `${resolvedParentId}:${rawTc}`;
+  const directOwner = st.tcOwner.get(rawTc);
+  if (directOwner && String(directOwner.session_id) === resolvedParentId) return rawTc;
+  const prefixedOwner = st.tcOwner.get(prefixedTc);
+  if (prefixedOwner && String(prefixedOwner.session_id) === resolvedParentId) return prefixedTc;
+  return rawTc;
+}
+
 function parentDeclaresChildAgent(
   db: SqliteDb,
   st: PreparedStatements,
@@ -1861,17 +1917,29 @@ export function persistUsf(
         source,
       );
       for (const row of mismatched) {
+        const agentId = String(row.agent_id);
         const childMid = typeof row.machine_id === 'string' ? row.machine_id : '';
         const childSrc = typeof row.source === 'string' && row.source ? row.source : 'claude';
-        if (!childMid || !storedSessionId.startsWith(`${childMid}@`)) continue;
-        const rawP = storedSessionId.slice(childMid.length + 1);
+        const rawP =
+          childMid && isValidMachineId(childMid) && storedSessionId.startsWith(`${childMid}@`)
+            ? storedSessionId.slice(childMid.length + 1)
+            : storedSessionId;
         if (!rawP) continue;
-        let target = `${childMid}:pending:${childSrc}:${rawP}`;
-        let n = 2;
-        while (st.getSession.get(target) !== undefined) {
-          target = `${childMid}:pending:${childSrc}#${n++}:${rawP}`;
-        }
-        st.movePendingSub.run(target, String(row.agent_id), storedSessionId);
+        const rec: PendingOriginParentRecord = {
+          machineId: childMid,
+          source: childSrc,
+          parentSessionId: rawP,
+          toolCallId: typeof row.parent_tool_use_id === 'string' && row.parent_tool_use_id ? row.parent_tool_use_id : null,
+          agentType: typeof row.agent_type === 'string' ? row.agent_type : null,
+          description: typeof row.description === 'string' ? row.description : null,
+          durationMs: typeof row.duration_ms === 'number' ? row.duration_ms : null,
+          totalTokens: typeof row.total_tokens === 'number' ? row.total_tokens : null,
+        };
+        st.upsertPendingOriginState.run(
+          `${PENDING_ORIGIN_PARENT_KEY_PREFIX}${agentId}`,
+          JSON.stringify(rec),
+        );
+        st.delSub.run(storedSessionId, agentId);
       }
     }
     if (
@@ -1879,18 +1947,14 @@ export function persistUsf(
       && storedSessionId === envelope.session.id
       && envelopeMachineId !== options.localMachine?.machineId
     ) {
-      for (const pendingParentId of [
-        `${envelopeMachineId}@${envelope.session.id}`,
-        `${envelopeMachineId}:pending:${source}:${envelope.session.id}`,
-      ]) {
-        if (pendingParentId !== storedSessionId) {
-          st.healPendingRemoteParentSub.run(
-            storedSessionId,
-            pendingParentId,
-            source,
-            envelopeMachineId,
-          );
-        }
+      const pendingRemoteParentId = `${envelopeMachineId}@${envelope.session.id}`;
+      if (pendingRemoteParentId !== storedSessionId) {
+        st.healPendingRemoteParentSub.run(
+          storedSessionId,
+          pendingRemoteParentId,
+          source,
+          envelopeMachineId,
+        );
       }
     }
     const prevTurnIdSet = new Set(prevTurnIds);
@@ -2441,20 +2505,10 @@ export function persistUsf(
       }
 
       if (resolvedParentId !== null && resolvedParentId !== storedSessionId) {
-        let resolvedToolId: string | null = null;
-        if (originParent.tool_call_id !== undefined) {
-          const rawTc = originParent.tool_call_id;
-          const prefixedTc = `${resolvedParentId}:${rawTc}`;
-          const directOwner = st.tcOwner.get(rawTc);
-          const prefixedOwner = st.tcOwner.get(prefixedTc);
-          if (directOwner && String(directOwner.session_id) === resolvedParentId) {
-            resolvedToolId = rawTc;
-          } else if (prefixedOwner && String(prefixedOwner.session_id) === resolvedParentId) {
-            resolvedToolId = prefixedTc;
-          } else {
-            resolvedToolId = rawTc;
-          }
-        }
+        const resolvedToolId =
+          originParent.tool_call_id !== undefined
+            ? resolveParentToolCallId(st, resolvedParentId, originParent.tool_call_id)
+            : null;
         st.upsertOriginParentSub.run(
           storedSessionId,
           resolvedParentId,
@@ -2464,28 +2518,92 @@ export function persistUsf(
           null,
           null,
         );
-      }
-    } else if (
-      options.localSourceRef === undefined
-      && prevSession !== undefined
-      && originParent === undefined
-    ) {
-      const existingLink = st.getChildSubLink.get(storedSessionId, storedSessionId);
-      if (existingLink && typeof existingLink.session_id === 'string') {
-        const linkedParentId = existingLink.session_id;
+        st.deletePendingOriginState.run(`${PENDING_ORIGIN_PARENT_KEY_PREFIX}${storedSessionId}`);
+      } else if (resolvedParentId === null && !foreignRemotePrefix) {
+        const rec: PendingOriginParentRecord = {
+          machineId: machineId ?? '',
+          source,
+          parentSessionId: rawParentId,
+          toolCallId: originParent.tool_call_id ?? null,
+          description: envelope.session.title ?? null,
+        };
+        st.upsertPendingOriginState.run(
+          `${PENDING_ORIGIN_PARENT_KEY_PREFIX}${storedSessionId}`,
+          JSON.stringify(rec),
+        );
+        const existingLink = st.getChildSubLink.get(storedSessionId, storedSessionId);
         if (
-          !parentDeclaresChildAgent(
+          existingLink
+          && typeof existingLink.session_id === 'string'
+          && !parentDeclaresChildAgent(
             db,
             st,
-            linkedParentId,
+            existingLink.session_id,
             storedSessionId,
             envelope.session.id,
             options.blobsDir,
           )
         ) {
-          st.delSub.run(linkedParentId, storedSessionId);
+          st.delSub.run(existingLink.session_id, storedSessionId);
         }
       }
+    } else if (options.localSourceRef === undefined && originParent === undefined) {
+      st.deletePendingOriginState.run(`${PENDING_ORIGIN_PARENT_KEY_PREFIX}${storedSessionId}`);
+      if (prevSession !== undefined) {
+        const existingLink = st.getChildSubLink.get(storedSessionId, storedSessionId);
+        if (existingLink && typeof existingLink.session_id === 'string') {
+          const linkedParentId = existingLink.session_id;
+          if (
+            !parentDeclaresChildAgent(
+              db,
+              st,
+              linkedParentId,
+              storedSessionId,
+              envelope.session.id,
+              options.blobsDir,
+            )
+          ) {
+            st.delSub.run(linkedParentId, storedSessionId);
+          }
+        }
+      }
+    }
+
+    // Heal any detached pending child-origin records in index_state matching this parent (unscoped or scoped).
+    const incomingRawParentId = envelope.session.id;
+    const incomingMachineKey = envelopeMachineId ?? '';
+    for (const pendingRow of st.listPendingOriginStates.all()) {
+      const key = String(pendingRow.jsonl_path);
+      const childAgentId = key.slice(PENDING_ORIGIN_PARENT_KEY_PREFIX.length);
+      const rec = parsePendingOriginParent(pendingRow.cursor);
+      if (!rec) continue;
+      if (rec.machineId !== incomingMachineKey || rec.source !== source) continue;
+      const matchesParent =
+        rec.parentSessionId === incomingRawParentId
+        || rec.parentSessionId === storedSessionId
+        || (envelopeMachineId !== null && rec.parentSessionId === `${envelopeMachineId}@${incomingRawParentId}`);
+      if (!matchesParent || childAgentId === storedSessionId) continue;
+      const childRow = st.getSession.get(childAgentId);
+      if (!childRow) {
+        st.deletePendingOriginState.run(key);
+        continue;
+      }
+      const childMid = typeof childRow.machine_id === 'string' ? childRow.machine_id : '';
+      const childSrc = typeof childRow.source === 'string' && childRow.source ? childRow.source : 'claude';
+      if (childMid !== incomingMachineKey || childSrc !== source) continue;
+      const resolvedToolId = rec.toolCallId
+        ? resolveParentToolCallId(st, storedSessionId, rec.toolCallId)
+        : null;
+      st.upsertOriginParentSub.run(
+        childAgentId,
+        storedSessionId,
+        resolvedToolId,
+        rec.agentType ?? null,
+        rec.description ?? null,
+        rec.durationMs ?? null,
+        rec.totalTokens ?? null,
+      );
+      st.deletePendingOriginState.run(key);
     }
 
     return {
@@ -2523,6 +2641,7 @@ export function retractUsfSession(
         if (!ses || ses.source !== target.source) continue;
       }
       deleteSession(db, candidate);
+      st.deletePendingOriginState.run(`${PENDING_ORIGIN_PARENT_KEY_PREFIX}${candidate}`);
       return true;
     }
     return false;
