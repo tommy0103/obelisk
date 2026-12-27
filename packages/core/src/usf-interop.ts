@@ -15,6 +15,7 @@ import {
   normalizeUsfCwd,
   publishedUsf,
   validateUsf,
+  validateUsfOriginParent,
   type UsfAgentRun,
   type UsfAssistantItem,
   type UsfAssistantPart,
@@ -336,38 +337,17 @@ function sanitizeWorkspace(value: unknown): UsfWorkspace | undefined {
   };
 }
 
-function sanitizeOriginParent(value: unknown): UsfOriginParent | undefined {
-  if (!isPlainObject(value) || typeof value.session_id !== 'string' || !value.session_id) return undefined;
-  const toolCallId = typeof value.tool_call_id === 'string' && value.tool_call_id ? value.tool_call_id : undefined;
-  return {
-    session_id: value.session_id,
-    ...(toolCallId ? { tool_call_id: toolCallId } : {}),
-  };
-}
-
 function validateStrictUsfOriginParent(value: unknown): void {
-  if (value === undefined) return;
-  if (!isPlainObject(value)) {
-    throw new Error('Invalid USF envelope.origin.parent: must be an object');
-  }
-  for (const key of Object.keys(value)) {
-    if (key !== 'session_id' && key !== 'tool_call_id') {
-      throw new Error(`Invalid USF envelope.origin.parent: unknown field "${key}"`);
-    }
-  }
-  if (typeof value.session_id !== 'string' || value.session_id.length === 0) {
-    throw new Error('Invalid USF envelope.origin.parent: "session_id" must be non-empty text');
-  }
-  if (Object.hasOwn(value, 'tool_call_id') && value.tool_call_id !== undefined) {
-    if (typeof value.tool_call_id !== 'string' || value.tool_call_id.length === 0) {
-      throw new Error('Invalid USF envelope.origin.parent: "tool_call_id" must be non-empty text');
-    }
-  }
+  validateUsfOriginParent(value, 'envelope.origin.parent');
 }
 
 function sanitizeOrigin(value: unknown): UsfOrigin | undefined {
-  if (!isPlainObject(value) || typeof value.machine_id !== 'string' || !value.machine_id) return undefined;
-  const parent = sanitizeOriginParent(value.parent);
+  if (!isPlainObject(value)) return undefined;
+  let parent: UsfOriginParent | undefined;
+  if (Object.hasOwn(value, 'parent') && value.parent !== undefined) {
+    parent = validateUsfOriginParent(value.parent, 'envelope.origin.parent');
+  }
+  if (typeof value.machine_id !== 'string' || !value.machine_id) return undefined;
   return {
     machine_id: value.machine_id,
     ...(typeof value.machine_name === 'string' && value.machine_name ? { machine_name: value.machine_name } : {}),

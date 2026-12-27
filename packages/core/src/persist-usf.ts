@@ -1,6 +1,7 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { isValidMachineId } from './machine-identity.ts';
 import {
   TEXT_LIMIT,
   normalizeTranscriptTimestamp,
@@ -40,6 +41,7 @@ import {
   type UsfUsage,
   type UsfWorkflowRun,
 } from './usf.ts';
+import { validateUsfOriginParent } from './usf-model.ts';
 import {
   encodeUsfTurnPayload,
   type UsfCompressionCodec,
@@ -58,6 +60,7 @@ export interface PersistUsfOptions {
   readonly storeTurns?: boolean;
   readonly localSourceRef?: string;
   readonly scopeSessionId?: 'collision' | 'remote-machine';
+  readonly scopeOriginParent?: 'remote-machine';
   readonly localMachine?: {
     readonly machineId: string;
     readonly machineName?: string | null;
@@ -124,7 +127,9 @@ interface PreparedStatements {
   readonly clearTc: SqliteStatement;
   readonly clearMsg: SqliteStatement;
   readonly clearSub: SqliteStatement;
+  readonly getChildSubLink: SqliteStatement;
   readonly healChildSubToolLink: SqliteStatement;
+  readonly healPendingRemoteParentSub: SqliteStatement;
   readonly clearWa: SqliteStatement;
   readonly clearWf: SqliteStatement;
   readonly clearSum: SqliteStatement;
@@ -362,9 +367,24 @@ function getStatements(db: SqliteDb): PreparedStatements {
       WHERE session_id = ?
         AND (agent_id = session_id OR NOT EXISTS (SELECT 1 FROM sessions cs WHERE cs.id = subagents.agent_id))
     `),
+    getChildSubLink: db.prepare(
+      'SELECT session_id FROM subagents WHERE agent_id = ? AND session_id != ?',
+    ),
     healChildSubToolLink: db.prepare(
       'UPDATE subagents SET parent_tool_use_id = ? WHERE session_id = ? AND parent_tool_use_id = ?',
     ),
+    healPendingRemoteParentSub: db.prepare(`
+      UPDATE subagents
+      SET session_id = ?
+      WHERE session_id = ?
+        AND NOT EXISTS (SELECT 1 FROM sessions ps WHERE ps.id = subagents.session_id)
+        AND EXISTS (
+          SELECT 1 FROM sessions cs
+          WHERE cs.id = subagents.agent_id
+            AND cs.source = ?
+            AND cs.machine_id = ?
+        )
+    `),
     clearWa: db.prepare('DELETE FROM workflow_agents WHERE session_id = ?'),
     clearWf: db.prepare('DELETE FROM workflows WHERE session_id = ?'),
     clearSum: db.prepare('DELETE FROM summaries WHERE session_id = ?'),
@@ -1224,19 +1244,7 @@ function validateEnvelopeAndTurns(envelope: UsfEnvelope): void {
     }
     assertOptionalStringFields('envelope.origin', originObj, ['machine_name', 'source_ref']);
     if (Object.hasOwn(originObj, 'parent') && originObj.parent !== undefined) {
-      if (!originObj.parent || typeof originObj.parent !== 'object' || Array.isArray(originObj.parent)) {
-        throw new Error('Invalid USF envelope.origin.parent: must be an object');
-      }
-      const parentObj = originObj.parent as Record<string, unknown>;
-      assertAllowedKeys('envelope.origin.parent', parentObj, ['session_id', 'tool_call_id']);
-      if (typeof parentObj.session_id !== 'string' || parentObj.session_id.length === 0) {
-        throw new Error('Invalid USF envelope.origin.parent: "session_id" must be non-empty text');
-      }
-      if (Object.hasOwn(parentObj, 'tool_call_id') && parentObj.tool_call_id !== undefined) {
-        if (typeof parentObj.tool_call_id !== 'string' || parentObj.tool_call_id.length === 0) {
-          throw new Error('Invalid USF envelope.origin.parent: "tool_call_id" must be non-empty text');
-        }
-      }
+      validateUsfOriginParent(originObj.parent, 'envelope.origin.parent');
     }
   }
   if (envelope.workspace !== undefined) {
@@ -1678,6 +1686,62 @@ function writeProjectedRows(st: PreparedStatements, projected: ProjectedTurnsOut
   }
 }
 
+function parentDeclaresChildAgent(
+  db: SqliteDb,
+  st: PreparedStatements,
+  parentId: string,
+  storedChildId: string,
+  rawChildId: string,
+  blobsDir?: string,
+): boolean {
+  if (!st.getSession.get(parentId)) return false;
+  const parentUsf = st.getUsfSession.get(parentId);
+  if (!parentUsf || Number(parentUsf.turns_stored) !== 1) return true;
+  const matchesRun = (run: UsfRun): boolean => {
+    if (
+      run.kind === 'agent'
+      && (run.id === storedChildId || run.id === rawChildId || `${parentId}:${run.id}` === storedChildId)
+    ) {
+      return true;
+    }
+    return matchesChildRun(
+      run.kind === 'agent' ? run.items : run.agents.flatMap((a) => a.items),
+    );
+  };
+  const matchesChildRun = (items: readonly UsfItem[]): boolean => {
+    for (const item of items) {
+      if (item.type === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'tool_call' && Array.isArray(part.runs) && part.runs.some(matchesRun)) {
+            return true;
+          }
+        }
+      } else if (item.type === 'run' && matchesRun(item.run)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  try {
+    const turnIds = JSON.parse(String(parentUsf.turn_ids_json)) as string[];
+    if (!Array.isArray(turnIds)) return true;
+    for (const turnId of turnIds) {
+      const turnRow = st.getUsfTurn.get(parentId, String(turnId));
+      if (!turnRow) return true;
+      const decoded = decodeStoredUsfTurnRow(
+        db,
+        String(turnRow.codec),
+        turnRow.payload as Uint8Array,
+        blobsDir,
+      );
+      if (matchesChildRun(decoded.items)) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export function persistUsf(
   db: SqliteDb,
   envelope: UsfEnvelope,
@@ -1773,6 +1837,25 @@ export function persistUsf(
 
     const scoper = createDbScoper(st, storedSessionId, sessionPrefixed);
     const source = envelope.session.harness.name;
+    const envelopeMachineId =
+      typeof envelope.origin?.machine_id === 'string' && envelope.origin.machine_id.length > 0
+        ? envelope.origin.machine_id
+        : null;
+    if (
+      envelopeMachineId !== null
+      && storedSessionId === envelope.session.id
+      && envelopeMachineId !== options.localMachine?.machineId
+    ) {
+      const pendingRemoteParentId = `${envelopeMachineId}@${envelope.session.id}`;
+      if (pendingRemoteParentId !== storedSessionId) {
+        st.healPendingRemoteParentSub.run(
+          storedSessionId,
+          pendingRemoteParentId,
+          source,
+          envelopeMachineId,
+        );
+      }
+    }
     const prevTurnIdSet = new Set(prevTurnIds);
     const nextTurnIdSet = new Set(nextTurnIds);
 
@@ -2227,64 +2310,114 @@ export function persistUsf(
     ) {
       const rawChildId = envelope.session.id;
       const rawParentId = originParent.session_id;
-      const machineId = envelope.origin?.machine_id ?? null;
-      const childPrefix =
-        sessionPrefixed && storedSessionId.endsWith(`:${rawChildId}`)
-          ? storedSessionId.slice(0, storedSessionId.length - rawChildId.length)
-          : '';
-      const vacancyCandidates = [
-        ...new Set([
-          rawParentId,
-          ...(machineId ? [`${machineId}:${rawParentId}`, `${machineId}:${source}:${rawParentId}`] : [`${source}:${rawParentId}`]),
-        ]),
-      ];
-      const existingParentCandidates = [
-        ...new Set([...(childPrefix ? [`${childPrefix}${rawParentId}`] : []), ...vacancyCandidates]),
-      ];
+      const machineId = envelopeMachineId;
+      const matchesTenant = (existingParent: SqliteRow): boolean => {
+        const pSource =
+          typeof existingParent.source === 'string' && existingParent.source
+            ? existingParent.source
+            : 'claude';
+        const pMachine =
+          typeof existingParent.machine_id === 'string' && existingParent.machine_id
+            ? existingParent.machine_id
+            : null;
+        return pSource === source && pMachine === machineId;
+      };
+      const atIdx = rawParentId.indexOf('@');
+      const foreignRemotePrefix =
+        atIdx > 0
+        && isValidMachineId(rawParentId.slice(0, atIdx))
+        && rawParentId.slice(0, atIdx) !== machineId;
 
       let resolvedParentId: string | null = null;
-      for (const cand of existingParentCandidates) {
-        const existingParent = st.getSession.get(cand);
-        if (!existingParent) continue;
-        const pSource = typeof existingParent.source === 'string' && existingParent.source ? existingParent.source : 'claude';
-        const pMachine = typeof existingParent.machine_id === 'string' && existingParent.machine_id ? existingParent.machine_id : null;
-        if (pSource === source && pMachine === machineId) {
-          resolvedParentId = cand;
-          break;
+      if (
+        (options.scopeSessionId === 'remote-machine' || options.scopeOriginParent === 'remote-machine')
+        && machineId !== null
+      ) {
+        if (!foreignRemotePrefix) {
+          const remotePrefix = `${machineId}@`;
+          const scopedParentId =
+            rawParentId.startsWith(remotePrefix) && rawParentId.length > remotePrefix.length
+              ? rawParentId
+              : `${remotePrefix}${rawParentId}`;
+          if (options.scopeSessionId === 'remote-machine') {
+            const existingParent = st.getSession.get(scopedParentId);
+            if (!existingParent || matchesTenant(existingParent)) {
+              resolvedParentId = scopedParentId;
+            }
+          } else {
+            const directParent = st.getSession.get(rawParentId);
+            const scopedParent = st.getSession.get(scopedParentId);
+            if (directParent && matchesTenant(directParent)) {
+              resolvedParentId = rawParentId;
+            } else if (scopedParent && matchesTenant(scopedParent)) {
+              resolvedParentId = scopedParentId;
+            } else {
+              resolvedParentId = scopedParentId;
+            }
+          }
         }
-      }
-      if (resolvedParentId === null) {
-        for (const cand of vacancyCandidates) {
-          if (st.getSession.get(cand) === undefined) {
+      } else {
+        const childPrefix =
+          sessionPrefixed
+            && (storedSessionId.endsWith(`:${rawChildId}`)
+              || storedSessionId.endsWith(`@${rawChildId}`))
+            ? storedSessionId.slice(0, storedSessionId.length - rawChildId.length)
+            : '';
+        const remoteMachineParentCandidate =
+          machineId !== null && !foreignRemotePrefix
+            ? (rawParentId.startsWith(`${machineId}@`) && rawParentId.length > machineId.length + 1
+                ? rawParentId
+                : `${machineId}@${rawParentId}`)
+            : null;
+        const vacancyCandidates = [
+          ...new Set([
+            ...(foreignRemotePrefix ? [] : [rawParentId]),
+            ...(machineId
+              ? [`${machineId}:${rawParentId}`, `${machineId}:${source}:${rawParentId}`]
+              : [`${source}:${rawParentId}`]),
+          ]),
+        ];
+        const existingParentCandidates = [
+          ...new Set([
+            ...(childPrefix ? [`${childPrefix}${rawParentId}`] : []),
+            ...(remoteMachineParentCandidate ? [remoteMachineParentCandidate] : []),
+            ...vacancyCandidates,
+          ]),
+        ];
+
+        for (const cand of existingParentCandidates) {
+          const existingParent = st.getSession.get(cand);
+          if (existingParent && matchesTenant(existingParent)) {
             resolvedParentId = cand;
             break;
           }
         }
-      }
-      if (resolvedParentId === null) {
-        let suffix = 2;
-        const fallbackBase = machineId && machineId.length > 0 ? `${machineId}:${source}` : source;
-        while (st.getSession.get(`${fallbackBase}#${suffix}:${rawParentId}`) !== undefined) suffix++;
-        resolvedParentId = `${fallbackBase}#${suffix}:${rawParentId}`;
+        if (resolvedParentId === null && !foreignRemotePrefix) {
+          for (const cand of vacancyCandidates) {
+            if (st.getSession.get(cand) === undefined) {
+              resolvedParentId = cand;
+              break;
+            }
+          }
+          if (resolvedParentId === null) {
+            let suffix = 2;
+            const fallbackBase = machineId ? `${machineId}:${source}` : source;
+            while (st.getSession.get(`${fallbackBase}#${suffix}:${rawParentId}`) !== undefined) suffix++;
+            resolvedParentId = `${fallbackBase}#${suffix}:${rawParentId}`;
+          }
+        }
       }
 
-      if (resolvedParentId !== storedSessionId) {
+      if (resolvedParentId !== null && resolvedParentId !== storedSessionId) {
         let resolvedToolId: string | null = null;
         if (originParent.tool_call_id !== undefined) {
           const rawTc = originParent.tool_call_id;
           const prefixedTc = `${resolvedParentId}:${rawTc}`;
           const directOwner = st.tcOwner.get(rawTc);
           const prefixedOwner = st.tcOwner.get(prefixedTc);
-          const parentExists = st.getSession.get(resolvedParentId) !== undefined;
-          const parentIsPrefixed = resolvedParentId !== rawParentId;
-
           if (directOwner && String(directOwner.session_id) === resolvedParentId) {
             resolvedToolId = rawTc;
           } else if (prefixedOwner && String(prefixedOwner.session_id) === resolvedParentId) {
-            resolvedToolId = prefixedTc;
-          } else if (parentIsPrefixed && !rawTc.startsWith(`${resolvedParentId}:`)) {
-            resolvedToolId = prefixedTc;
-          } else if (!parentExists && directOwner && String(directOwner.session_id) !== resolvedParentId) {
             resolvedToolId = prefixedTc;
           } else {
             resolvedToolId = rawTc;
@@ -2299,6 +2432,27 @@ export function persistUsf(
           null,
           null,
         );
+      }
+    } else if (
+      options.localSourceRef === undefined
+      && prevSession !== undefined
+      && originParent === undefined
+    ) {
+      const existingLink = st.getChildSubLink.get(storedSessionId, storedSessionId);
+      if (existingLink && typeof existingLink.session_id === 'string') {
+        const linkedParentId = existingLink.session_id;
+        if (
+          !parentDeclaresChildAgent(
+            db,
+            st,
+            linkedParentId,
+            storedSessionId,
+            envelope.session.id,
+            options.blobsDir,
+          )
+        ) {
+          st.delSub.run(linkedParentId, storedSessionId);
+        }
       }
     }
 

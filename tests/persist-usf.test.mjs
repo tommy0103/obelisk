@@ -2084,3 +2084,171 @@ test('persistUsf COALESCE preserves subagent/workflow metadata, reconstructs Usf
     try { close(); } catch { /* writeDb already closed before importExternalTraceIntoDb */ }
   }
 });
+
+test('persistUsf scopes remote-machine @ origin.parent, handles literal :/ @ tool IDs, and cleans stale child-origin links (#463)', () => {
+  const dir = makeTempDir('obelisk-463-persist-');
+  const dbPath = join(dir, 'obelisk.sqlite');
+  const db = new DatabaseSync(dbPath);
+  const machineA = `m_${'a'.repeat(32)}`;
+  const machineB = `m_${'b'.repeat(32)}`;
+
+  const makeToolTurn = (userId, asstId, tcId, at, runs) => {
+    const draft = {
+      items: [
+        { type: 'user', id: userId, at, content: 'go' },
+        {
+          type: 'assistant',
+          id: asstId,
+          parent: userId,
+          at,
+          content: [{ type: 'tool_call', id: tcId, name: 'task', input: {}, ...(runs ? { runs } : {}) }],
+        },
+      ],
+    };
+    return { id: computeUsfTurnId(draft, 'local'), items: draft.items };
+  };
+  const makeChildTurn = (idPrefix, at) => {
+    const draft = {
+      items: [
+        { type: 'assistant', id: `${idPrefix}-a`, at, content: 'done' },
+      ],
+    };
+    return { id: computeUsfTurnId(draft, 'local'), items: draft.items };
+  };
+
+  try {
+    installSchema(db);
+    configureConnection(db);
+
+    // 1. Remote-machine parent-first (prefixed colliding tool_call_id)
+    const pTurnA = makeToolTurn('pa-u', 'pa-a', 'shared_tc', '2026-12-27T01:00:00.000Z');
+    const cTurnA = makeChildTurn('ca', '2026-12-27T01:01:00.000Z');
+    const pTurnB = makeToolTurn('pb-u', 'pb-a', 'shared_tc', '2026-12-27T01:00:00.000Z');
+    const cTurnB = makeChildTurn('cb', '2026-12-27T01:01:00.000Z');
+
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: { usf: USF_VERSION, id: 'ses_p', harness: { name: 'opencode' }, turns: [pTurnA] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    persistUsf(db, {
+      origin: { machine_id: machineB },
+      session: { usf: USF_VERSION, id: 'ses_p', harness: { name: 'opencode' }, turns: [pTurnB] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: 'ses_p', tool_call_id: 'shared_tc' } },
+      session: { usf: USF_VERSION, id: 'ses_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [cTurnA] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    assert.deepEqual(
+      { ...db.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(`${machineA}@ses_c`) },
+      { session_id: `${machineA}@ses_p`, parent_tool_use_id: `${machineA}@ses_p:shared_tc` },
+    );
+
+    // 2. Remote-machine child-first (colliding tool call healed on parent arrival)
+    persistUsf(db, {
+      origin: { machine_id: machineB, parent: { session_id: 'ses_p2', tool_call_id: 'shared_tc' } },
+      session: { usf: USF_VERSION, id: 'ses_c2', harness: { name: 'opencode' }, started_by: 'agent', turns: [cTurnB] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    assert.deepEqual(
+      { ...db.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(`${machineB}@ses_c2`) },
+      { session_id: `${machineB}@ses_p2`, parent_tool_use_id: 'shared_tc' },
+    );
+    persistUsf(db, {
+      origin: { machine_id: machineB },
+      session: { usf: USF_VERSION, id: 'ses_p2', harness: { name: 'opencode' }, turns: [pTurnB] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    assert.deepEqual(
+      { ...db.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(`${machineB}@ses_c2`) },
+      { session_id: `${machineB}@ses_p2`, parent_tool_use_id: `${machineB}@ses_p2:shared_tc` },
+    );
+
+    // 3. Cross-tenant foreign prefix m_B@parent refused for m_A
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: `${machineB}@ses_p` } },
+      session: { usf: USF_VERSION, id: 'ses_cross', harness: { name: 'opencode' }, started_by: 'agent', turns: [cTurnA] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    assert.equal(
+      db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(`${machineA}@ses_cross`),
+      undefined,
+    );
+
+    // 4. Literal ':' and '@' in tool_call_id survive without blind prefix stripping
+    const literalTc = 'lit_p:task@42';
+    const litChildTurn = makeChildTurn('lc', '2026-12-27T02:01:00.000Z');
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: 'lit_p', tool_call_id: literalTc } },
+      session: { usf: USF_VERSION, id: 'lit_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [litChildTurn] },
+    }, { storeTurns: true });
+    const [litStandaloneExport] = exportIndexedSessionsAsUsf(
+      db,
+      selectIndexedSessions(db, { sessionIds: ['lit_c'] }),
+    );
+    assert.deepEqual(litStandaloneExport.origin?.parent, { session_id: 'lit_p', tool_call_id: literalTc });
+
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: {
+        usf: USF_VERSION,
+        id: 'lit_p',
+        harness: { name: 'opencode' },
+        turns: [makeToolTurn('lp-u', 'lp-a', literalTc, '2026-12-27T02:00:00.000Z')],
+      },
+    }, { storeTurns: true });
+    const [litLinkedExport] = exportIndexedSessionsAsUsf(
+      db,
+      selectIndexedSessions(db, { sessionIds: ['lit_c'] }),
+    );
+    assert.deepEqual(litLinkedExport.origin?.parent, { session_id: 'lit_p', tool_call_id: literalTc });
+
+    // 5. Re-importing child without origin.parent clears stale child-origin link
+    //    (both missing parent and existing parent without declaration)
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: { usf: USF_VERSION, id: 'ses_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [cTurnA] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    assert.equal(
+      db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(`${machineA}@ses_c`),
+      undefined,
+    );
+
+    const orphanTurn = makeChildTurn('orph', '2026-12-27T03:00:00.000Z');
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: 'missing_p' } },
+      session: { usf: USF_VERSION, id: 'orph_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [orphanTurn] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    assert.ok(db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(`${machineA}@orph_c`));
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: { usf: USF_VERSION, id: 'orph_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [orphanTurn] },
+    }, { storeTurns: true, scopeSessionId: 'remote-machine' });
+    assert.equal(db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(`${machineA}@orph_c`), undefined);
+
+    // 6. Parent-declared empty-items agent run MUST survive child re-import without origin.parent
+    const declChildTurn = makeChildTurn('dc', '2026-12-27T04:01:00.000Z');
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: {
+        usf: USF_VERSION,
+        id: 'decl_p',
+        harness: { name: 'opencode' },
+        turns: [makeToolTurn('dp-u', 'dp-a', 'dp-tc', '2026-12-27T04:00:00.000Z', [
+          { kind: 'agent', id: 'decl_c', name: 'explore', items: [] },
+        ])],
+      },
+    }, { storeTurns: true });
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: { usf: USF_VERSION, id: 'decl_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [declChildTurn] },
+    }, { storeTurns: true });
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: { usf: USF_VERSION, id: 'decl_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [declChildTurn] },
+    }, { storeTurns: true });
+    assert.equal(
+      db.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get('decl_c')?.session_id,
+      'decl_p',
+    );
+  } finally {
+    db.close();
+  }
+});

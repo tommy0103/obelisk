@@ -886,7 +886,15 @@ function resolveOriginParent(
     }
   } else if (rawToolCallId) {
     const ownedElsewhere = hasToolCalls
-      ? db.prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id != ?').get(rawToolCallId, parentSessionId)
+      ? (sessionColumns.has('machine_id')
+          ? db
+              .prepare(
+                "SELECT 1 FROM tool_calls tc JOIN sessions ps ON ps.id = tc.session_id WHERE tc.id = ? AND tc.session_id != ? AND COALESCE(ps.machine_id, '') = ?",
+              )
+              .get(rawToolCallId, parentSessionId, row.machine_id ?? '')
+          : db
+              .prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id != ?')
+              .get(rawToolCallId, parentSessionId))
       : undefined;
     if (!ownedElsewhere) verifiedToolCallId = rawToolCallId;
   }

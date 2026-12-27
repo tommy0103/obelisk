@@ -54,7 +54,11 @@ import {
   type UsfCompressionCodec,
 } from './usf-codec.ts';
 import { isProviderTombstoneUnit } from './usf-incremental.ts';
-import type { UsfTurn } from './usf-model.ts';
+import {
+  validateUsfOriginParent,
+  type UsfOriginParent,
+  type UsfTurn,
+} from './usf-model.ts';
 import { createWatchRunner, type WatchRunner } from './watch-runner.ts';
 
 export const FAST_LANE_MAX_BYTES = 512 * 1024;
@@ -88,6 +92,7 @@ CREATE TABLE IF NOT EXISTS synced_sessions (
   turn_ids_json TEXT NOT NULL,
   hot_turns_blob BLOB,
   hot_codec TEXT,
+  origin_parent_json TEXT,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sync_cursors_provider ON sync_cursors(provider);
@@ -135,6 +140,10 @@ function openSyncStateDb(
   const cursorCols = db.prepare('PRAGMA table_info(sync_cursors)').all();
   if (!cursorCols.some((col) => col.name === 'file_size')) {
     db.exec('ALTER TABLE sync_cursors ADD COLUMN file_size INTEGER NOT NULL DEFAULT -1');
+  }
+  const sessionCols = db.prepare('PRAGMA table_info(synced_sessions)').all();
+  if (!sessionCols.some((col) => col.name === 'origin_parent_json')) {
+    db.exec('ALTER TABLE synced_sessions ADD COLUMN origin_parent_json TEXT');
   }
 
   const prevUrl = db.prepare("SELECT value FROM sync_meta WHERE key = 'remote_url'").get()?.value;
@@ -425,12 +434,12 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
     );
     const deleteCursorStmt = syncDb.prepare('DELETE FROM sync_cursors WHERE unit_key = ?');
     const readSyncedSessionStmt = syncDb.prepare(
-      'SELECT session_id, head_id, turn_ids_json, jsonl_path FROM synced_sessions WHERE session_id = ?',
+      'SELECT session_id, head_id, turn_ids_json, jsonl_path, origin_parent_json FROM synced_sessions WHERE session_id = ?',
     );
     const upsertSyncedSessionStmt = syncDb.prepare(`
       INSERT OR REPLACE INTO synced_sessions (
-        session_id, provider, unit_key, jsonl_path, head_id, turn_ids_json, hot_turns_blob, hot_codec, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        session_id, provider, unit_key, jsonl_path, head_id, turn_ids_json, hot_turns_blob, hot_codec, origin_parent_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const deleteSyncedSessionStmt = syncDb.prepare('DELETE FROM synced_sessions WHERE session_id = ?');
     const listProviderSessionsStmt = syncDb.prepare(
@@ -744,7 +753,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       const nextHeadId = computeUsfHeadId(nextTurnIds);
 
       const prevRow = readSyncedSessionStmt.get(work.sessionId) as
-        | { head_id?: unknown; turn_ids_json?: unknown; jsonl_path?: unknown }
+        | { head_id?: unknown; turn_ids_json?: unknown; jsonl_path?: unknown; origin_parent_json?: unknown }
         | undefined;
       const prevHeadId =
         typeof prevRow?.head_id === 'string' && prevRow.head_id ? prevRow.head_id : null;
@@ -752,10 +761,37 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         prevRow && typeof prevRow.turn_ids_json === 'string'
           ? (JSON.parse(prevRow.turn_ids_json) as string[])
           : [];
+      const prevOriginParentJson =
+        typeof prevRow?.origin_parent_json === 'string' && prevRow.origin_parent_json.length > 0
+          ? prevRow.origin_parent_json
+          : null;
+
+      let validatedParent: UsfOriginParent | undefined;
+      if (hit.parent !== undefined) {
+        try {
+          validatedParent = validateUsfOriginParent(hit.parent, 'origin.parent');
+        } catch {
+          // Omit malformed provider-emitted parent provenance rather than aborting session sync.
+          validatedParent = undefined;
+        }
+      }
+      const nextOriginParentJson = validatedParent
+        ? JSON.stringify({
+            session_id: validatedParent.session_id,
+            ...(validatedParent.tool_call_id !== undefined
+              ? { tool_call_id: validatedParent.tool_call_id }
+              : {}),
+          })
+        : null;
 
       const sourceRef = hit.source_ref ?? primaryUnitKey;
 
-      if (!full && prevRow !== undefined && prevHeadId === nextHeadId) {
+      if (
+        !full
+        && prevRow !== undefined
+        && prevHeadId === nextHeadId
+        && prevOriginParentJson === nextOriginParentJson
+      ) {
         const now = Date.now();
         for (const [uKey, uCur] of unitCursors) {
           recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now, sourceRef);
@@ -803,6 +839,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         origin: {
           machine_name: identity.machine_name,
           ...(sourceRef ? { source_ref: sourceRef } : {}),
+          ...(validatedParent ? { parent: validatedParent } : {}),
         },
         ...(hit.workspace ? { workspace: hit.workspace } : {}),
         harness: hit.session.harness,
@@ -885,6 +922,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
             JSON.stringify(prefixTurnIds),
             null,
             null,
+            nextOriginParentJson,
             Date.now(),
           );
           continue;
@@ -947,6 +985,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
               JSON.stringify(nextTurnIds),
               null,
               null,
+              nextOriginParentJson,
               Date.now(),
             );
             break;
