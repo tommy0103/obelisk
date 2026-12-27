@@ -9,6 +9,7 @@
 
 import { canonicalizeUsfJson, computeUsfTurnId, sha256Hex } from './usf-hash.ts';
 import {
+  TraceInputError,
   USF_SYSTEM_KINDS,
   USF_VERSION,
   isUsfTime,
@@ -1269,13 +1270,13 @@ function parseAtifTrajectoryItems(
     for (let sIdx = 0; sIdx < traj.subagent_trajectories.length; sIdx++) {
       const sub = traj.subagent_trajectories[sIdx];
       if (!isPlainObject(sub)) {
-        throw new Error(`Invalid ATIF subagent_trajectories[${sIdx}]: expected JSON object`);
+        throw new TraceInputError(`Invalid ATIF subagent_trajectories[${sIdx}]: expected JSON object`);
       }
       if (!isPlainObject(sub.agent) || typeof sub.agent.name !== 'string' || !sub.agent.name.trim()) {
-        throw new Error(`Invalid ATIF subagent_trajectories[${sIdx}]: "agent.name" must be a non-empty string`);
+        throw new TraceInputError(`Invalid ATIF subagent_trajectories[${sIdx}]: "agent.name" must be a non-empty string`);
       }
       if (!Array.isArray(sub.steps) || sub.steps.length === 0) {
-        throw new Error(`Invalid ATIF subagent_trajectories[${sIdx}]: "steps" must be a non-empty array`);
+        throw new TraceInputError(`Invalid ATIF subagent_trajectories[${sIdx}]: "steps" must be a non-empty array`);
       }
       const subId = typeof sub.trajectory_id === 'string' && sub.trajectory_id
         ? sub.trajectory_id
@@ -1416,7 +1417,7 @@ function parseAtifTrajectoryItems(
   for (let idx = 0; idx < steps.length; idx++) {
     const rawStep = steps[idx];
     if (!isPlainObject(rawStep)) {
-      throw new Error(`Invalid ATIF step at index ${idx}: expected object`);
+      throw new TraceInputError(`Invalid ATIF step at index ${idx}: expected object`);
     }
     for (const k of Object.keys(rawStep)) {
       if (!KNOWN_ATIF_STEP_KEYS.has(k)) dropped.add(`steps[].${k}`);
@@ -1748,7 +1749,7 @@ function parseAtifTrajectoryItems(
       };
       pushItem(asstItem);
     } else {
-      throw new Error(`Unsupported ATIF step source ${JSON.stringify(source)} at step_id=${String(stepNum)}`);
+      throw new TraceInputError(`Unsupported ATIF step source ${JSON.stringify(source)} at step_id=${String(stepNum)}`);
     }
   }
 
@@ -1778,20 +1779,20 @@ function parseAtifTrajectoryItems(
 /** Import a Harbor `ATIF-v1.x` JSON object into a validated local `UsfEnvelope`. */
 export function fromAtif(doc: unknown): { readonly envelope: UsfEnvelope; readonly report: TraceImportReport } {
   if (!isPlainObject(doc)) {
-    throw new Error('Invalid ATIF document: root must be a JSON object');
+    throw new TraceInputError('Invalid ATIF document: root must be a JSON object');
   }
   const schemaVersion = doc.schema_version;
   if (typeof schemaVersion !== 'string' || !/^ATIF-v1\./.test(schemaVersion)) {
-    throw new Error(`Unsupported ATIF schema_version ${JSON.stringify(schemaVersion)}; expected ATIF-v1.x`);
+    throw new TraceInputError(`Unsupported ATIF schema_version ${JSON.stringify(schemaVersion)}; expected ATIF-v1.x`);
   }
   if (typeof doc.session_id !== 'string' || doc.session_id.trim().length === 0) {
-    throw new Error('Invalid ATIF document: "session_id" must be a non-empty string');
+    throw new TraceInputError('Invalid ATIF document: "session_id" must be a non-empty string');
   }
   if (!isPlainObject(doc.agent) || typeof doc.agent.name !== 'string' || doc.agent.name.trim().length === 0) {
-    throw new Error('Invalid ATIF document: "agent.name" must be a non-empty string');
+    throw new TraceInputError('Invalid ATIF document: "agent.name" must be a non-empty string');
   }
   if (!Array.isArray(doc.steps) || doc.steps.length === 0) {
-    throw new Error('Invalid ATIF document: "steps" must be a non-empty array');
+    throw new TraceInputError('Invalid ATIF document: "steps" must be a non-empty array');
   }
 
   const warnings: string[] = [];
@@ -1826,7 +1827,7 @@ export function fromAtif(doc: unknown): { readonly envelope: UsfEnvelope; readon
 
   const problems = validateUsf(session, { profile: 'local', verifyTurnIds: true });
   if (problems.length > 0) {
-    throw new Error(`ATIF conversion produced invalid USF v1: ${problems[0]}`);
+    throw new TraceInputError(`ATIF conversion produced invalid USF v1: ${problems[0]}`);
   }
 
   return {
@@ -2429,12 +2430,12 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
       try {
         parsed = JSON.parse(trimmed);
       } catch (err) {
-        throw new Error(`Invalid JSON on STS line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`, {
+        throw new TraceInputError(`Invalid JSON on STS line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`, {
           cause: err,
         });
       }
       if (!isPlainObject(parsed)) {
-        throw new Error(`Invalid STS entry on line ${i + 1}: expected JSON object`);
+        throw new TraceInputError(`Invalid STS entry on line ${i + 1}: expected JSON object`);
       }
       rawObjects.push(parsed);
     }
@@ -2442,14 +2443,14 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
     for (let i = 0; i < textOrLines.length; i++) {
       const entry = textOrLines[i];
       if (!isPlainObject(entry)) {
-        throw new Error(`Invalid STS entry at index ${i}: expected JSON object`);
+        throw new TraceInputError(`Invalid STS entry at index ${i}: expected JSON object`);
       }
       rawObjects.push(entry);
     }
   }
 
   if (rawObjects.length === 0) {
-    throw new Error('Cannot import empty Hugging Face STS trace');
+    throw new TraceInputError('Cannot import empty Hugging Face STS trace');
   }
 
   const warnings: string[] = [];
@@ -2539,7 +2540,7 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
 
     const problems = validateUsf(session, { profile: 'local', verifyTurnIds: true });
     if (problems.length > 0) {
-      throw new Error(`HF STS conversion produced invalid USF v1: ${problems[0]}`);
+      throw new TraceInputError(`HF STS conversion produced invalid USF v1: ${problems[0]}`);
     }
 
     return {
@@ -2589,7 +2590,7 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
       );
     } else if (obj.type === 'session') {
       if (typeof obj.harness !== 'string') {
-        throw new Error(
+        throw new TraceInputError(
           'Detected native Pi/OMP raw session transcript (type="session" without "harness"); external STS-Format requires "harness" on session headers',
         );
       }
@@ -2607,7 +2608,7 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
       hasStreamingBlock = true;
       currentMessages.push(obj);
     } else {
-      throw new Error(`Unrecognized STS record on line/index ${i + 1}`);
+      throw new TraceInputError(`Unrecognized STS record on line/index ${i + 1}`);
     }
   }
   flushStreamingBlock();
@@ -2627,7 +2628,7 @@ export function fromHfSts(textOrLines: string | readonly unknown[]): ParsedExter
 function parseFirstJsonObject(text: string): Record<string, unknown> {
   const trimmed = text.trim();
   if (!trimmed) {
-    throw new Error('Invalid JSON trace input: input is empty');
+    throw new TraceInputError('Invalid JSON trace input: input is empty');
   }
   // Try parsing first non-empty line for JSONL; fall back to full document for multi-line JSON.
   const firstLine = trimmed.split(/\r?\n/, 1)[0].trim();
@@ -2641,12 +2642,12 @@ function parseFirstJsonObject(text: string): Record<string, unknown> {
   try {
     parsedDoc = JSON.parse(trimmed);
   } catch (err) {
-    throw new Error(`Invalid JSON trace input: ${err instanceof Error ? err.message : String(err)}`, {
+    throw new TraceInputError(`Invalid JSON trace input: ${err instanceof Error ? err.message : String(err)}`, {
       cause: err,
     });
   }
   if (!isPlainObject(parsedDoc)) {
-    throw new Error('Invalid JSON trace input: root value must be a JSON object');
+    throw new TraceInputError('Invalid JSON trace input: root value must be a JSON object');
   }
   return parsedDoc;
 }
@@ -2665,7 +2666,7 @@ export function detectTraceFormat(text: string, _filenameHint?: string): UsfTrac
 
   // Explicitly detect and reject raw native harness JSONLs so they are never mis-parsed as STS.
   if (first.type === 'session' && typeof first.harness !== 'string') {
-    throw new Error(
+    throw new TraceInputError(
       'Unsupported native Pi/OMP raw harness transcript (type="session" without "harness"); expected external USF, ATIF-v1.x, or Hugging Face STS-Format',
     );
   }
@@ -2674,7 +2675,7 @@ export function detectTraceFormat(text: string, _filenameHint?: string): UsfTrac
     || first.type === 'file-history-snapshot'
     || first.type === 'queue-operation'
   ) {
-    throw new Error(
+    throw new TraceInputError(
       'Unsupported native Claude Code raw harness transcript; expected external USF, ATIF-v1.x, or Hugging Face STS-Format',
     );
   }
@@ -2684,7 +2685,7 @@ export function detectTraceFormat(text: string, _filenameHint?: string): UsfTrac
     || first.type === 'event_msg'
     || first.type === 'turn_context'
   ) {
-    throw new Error(
+    throw new TraceInputError(
       'Unsupported native Codex raw rollout transcript; expected external USF, ATIF-v1.x, or Hugging Face STS-Format',
     );
   }
@@ -2697,14 +2698,14 @@ export function detectTraceFormat(text: string, _filenameHint?: string): UsfTrac
     return 'sts';
   }
 
-  throw new Error(
+  throw new TraceInputError(
     'Unsupported or ambiguous trace format; expected USF v1, Harbor ATIF-v1.x, or Hugging Face STS-Format',
   );
 }
 
 function parseUsfObject(raw: unknown): UsfEnvelope {
   if (!isPlainObject(raw)) {
-    throw new Error('Invalid USF input: expected JSON object');
+    throw new TraceInputError('Invalid USF input: expected JSON object');
   }
   let origin: UsfOrigin | undefined;
   let workspace: UsfWorkspace | undefined;
@@ -2720,14 +2721,14 @@ function parseUsfObject(raw: unknown): UsfEnvelope {
   } else if (raw.usf === USF_VERSION) {
     rawSession = raw;
   } else {
-    throw new Error('Invalid USF input: expected UsfEnvelope or UsfSession with usf === 1');
+    throw new TraceInputError('Invalid USF input: expected UsfEnvelope or UsfSession with usf === 1');
   }
 
   const turnsArr = Array.isArray(rawSession.turns) ? rawSession.turns : [];
   for (let i = 0; i < turnsArr.length; i++) {
     const t = turnsArr[i];
     if (isPlainObject(t) && typeof t.ref === 'string' && !Object.hasOwn(t, 'items')) {
-      throw new Error(
+      throw new TraceInputError(
         `Cannot parse USF session "${String(rawSession.id ?? '')}" with unresolved delta turn reference "${t.ref}" at turns[${i}]`,
       );
     }
@@ -2738,7 +2739,7 @@ function parseUsfObject(raw: unknown): UsfEnvelope {
   const checkProfile: UsfProfile = isPublished ? 'published' : 'local';
   const problems = validateUsf(rawSession, { profile: checkProfile, verifyTurnIds: true });
   if (problems.length > 0) {
-    throw new Error(`Invalid USF v1 session: ${problems[0]}`);
+    throw new TraceInputError(`Invalid USF v1 session: ${problems[0]}`);
   }
 
   const typedSession = rawSession as unknown as UsfSession;
@@ -2761,7 +2762,7 @@ function parseUsfObject(raw: unknown): UsfEnvelope {
 
 function parseUsfText(text: string): ParsedExternalTraces {
   const trimmed = text.trim();
-  if (!trimmed) throw new Error('Cannot parse empty USF input');
+  if (!trimmed) throw new TraceInputError('Cannot parse empty USF input');
   const envelopes: UsfEnvelope[] = [];
 
   let parsedSingle: unknown;
@@ -2784,7 +2785,7 @@ function parseUsfText(text: string): ParsedExternalTraces {
       try {
         obj = JSON.parse(line);
       } catch (err) {
-        throw new Error(`Invalid JSON on USF JSONL line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`, {
+        throw new TraceInputError(`Invalid JSON on USF JSONL line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`, {
           cause: err,
         });
       }
@@ -2816,7 +2817,7 @@ export function parseTraceText(
     try {
       parsed = JSON.parse(text);
     } catch (err) {
-      throw new Error(`Invalid ATIF JSON: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      throw new TraceInputError(`Invalid ATIF JSON: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
     const { envelope, report } = fromAtif(parsed);
     return { envelopes: [envelope], report };
@@ -2824,7 +2825,7 @@ export function parseTraceText(
   if (format === 'sts') {
     return fromHfSts(text);
   }
-  throw new Error(`Unsupported trace format: ${String(format)}`);
+  throw new TraceInputError(`Unsupported trace format: ${String(format)}`);
 }
 
 /** Serialize 1..N `UsfEnvelope`s to `usf` (JSON / JSONL), `atif` (single-session JSON), or `sts` (JSONL). */

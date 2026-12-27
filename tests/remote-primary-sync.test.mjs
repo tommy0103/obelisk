@@ -578,6 +578,24 @@ test('remote sync preserves OpenCode origin.parent across arrival orders, re-syn
         `${machineId}@${pLateRawId}`,
       );
 
+      // 2b. Simulate baseline upgrade (child already synced with parent_id on disk; source DB untouched)
+      const syncStateDb = new DatabaseSync(join(peerDataDir, 'sync-state.sqlite'));
+      try {
+        syncStateDb.exec('ALTER TABLE synced_sessions DROP COLUMN origin_parent_json');
+        syncStateDb.prepare("DELETE FROM sync_meta WHERE key = 'origin_parent_marker:opencode'").run();
+      } finally {
+        syncStateDb.close();
+      }
+      serverDb.prepare('DELETE FROM subagents WHERE agent_id = ?').run(`${machineId}@${cEarlyRawId}`);
+      const upgradeStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      assert.ok(upgradeStats.chunksPushed >= 1, 'upgrade sync must backfill previously synced OpenCode child');
+      assert.equal(
+        serverDb.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get(`${machineId}@${cEarlyRawId}`)?.session_id,
+        `${machineId}@${pLateRawId}`,
+      );
+      const noopStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      assert.equal(noopStats.chunksPushed, 0, 'subsequent unchanged sync must push 0 chunks');
+
       // 3. Clearing parent_id without changing turns triggers re-sync and clears stale subagents row
       store.db.prepare('UPDATE session_v2 SET parent_id = NULL, time_updated = 9999 WHERE id = ?').run('ses_c_early');
       await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });

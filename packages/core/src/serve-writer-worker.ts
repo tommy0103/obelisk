@@ -612,9 +612,7 @@ function processTraceImport(msg: Extract<ServeWriterRequestMessage, { type: 'tra
           const res = persistUsf(active, importEnv, {
             storeTurns: true,
             ...(forceScopeRemote ? { scopeSessionId: 'remote-machine' as const } : {}),
-            ...(isRemoteClient && !forceScopeRemote
-              ? { scopeOriginParent: 'remote-machine' as const }
-              : {}),
+            ...(isRemoteClient ? { scopeOriginParent: 'remote-machine' as const } : {}),
             blobsDir,
           });
           if (!res.ok) {

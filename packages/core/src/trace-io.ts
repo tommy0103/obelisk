@@ -57,6 +57,7 @@ import {
   type UsfTraceFormat,
 } from './usf-interop.ts';
 import {
+  TraceInputError,
   USF_VERSION,
   normalizeUsfCwd,
   validateUsf,
@@ -150,11 +151,11 @@ export function parseTraceInputFormatFlag(raw: string, flagName: string): TraceI
     return raw as StandaloneTraceProviderId;
   }
   if (SQLITE_ONLY_TRACE_PROVIDER_SET.has(raw)) {
-    throw new Error(
+    throw new TraceInputError(
       `Provider "${raw}" stores multi-session history in a SQLite database rather than standalone transcript files; index it and run "obelisk trace export --source ${raw}" instead`,
     );
   }
-  throw new Error(
+  throw new TraceInputError(
     `Invalid ${flagName} "${raw}"; expected auto, usf, atif, sts, or a standalone provider ID (${STANDALONE_TRACE_PROVIDER_IDS.join(', ')})`,
   );
 }
@@ -860,6 +861,20 @@ function resolveOriginParent(
     db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'tool_calls'").get(),
   );
 
+  const isOwnedElsewhere = () => (
+    rawToolCallId && hasToolCalls
+      ? (sessionColumns.has('machine_id')
+          ? db
+              .prepare(
+                "SELECT 1 FROM tool_calls tc JOIN sessions ps ON ps.id = tc.session_id WHERE tc.id = ? AND tc.session_id != ? AND COALESCE(ps.machine_id, '') = ?",
+              )
+              .get(rawToolCallId, parentSessionId, row.machine_id ?? '')
+          : db
+              .prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id != ?')
+              .get(rawToolCallId, parentSessionId))
+      : undefined
+  );
+
   let verifiedToolCallId: string | undefined;
   if (parentRow) {
     const parentSource = typeof parentRow.source === 'string' && parentRow.source ? parentRow.source : 'claude';
@@ -868,10 +883,12 @@ function resolveOriginParent(
     if (parentSource !== row.source || parentMachine !== childMachine) {
       return undefined;
     }
-    if (rawToolCallId && hasToolCalls) {
-      const owned = db
-        .prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id = ?')
-        .get(rawToolCallId, parentSessionId);
+    if (rawToolCallId) {
+      const owned = hasToolCalls
+        ? db
+            .prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id = ?')
+            .get(rawToolCallId, parentSessionId)
+        : undefined;
       if (owned) {
         verifiedToolCallId = rawToolCallId;
         const parentPrefix = `${parentSessionId}:`;
@@ -882,21 +899,17 @@ function resolveOriginParent(
             verifiedToolCallId = unprefixed;
           }
         }
+      } else if (!isOwnedElsewhere()) {
+        const parentHasToolCalls = hasToolCalls
+          ? Boolean(db.prepare('SELECT 1 FROM tool_calls WHERE session_id = ? LIMIT 1').get(parentSessionId))
+          : false;
+        if (!parentHasToolCalls) {
+          verifiedToolCallId = rawToolCallId;
+        }
       }
     }
-  } else if (rawToolCallId) {
-    const ownedElsewhere = hasToolCalls
-      ? (sessionColumns.has('machine_id')
-          ? db
-              .prepare(
-                "SELECT 1 FROM tool_calls tc JOIN sessions ps ON ps.id = tc.session_id WHERE tc.id = ? AND tc.session_id != ? AND COALESCE(ps.machine_id, '') = ?",
-              )
-              .get(rawToolCallId, parentSessionId, row.machine_id ?? '')
-          : db
-              .prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id != ?')
-              .get(rawToolCallId, parentSessionId))
-      : undefined;
-    if (!ownedElsewhere) verifiedToolCallId = rawToolCallId;
+  } else if (rawToolCallId && !isOwnedElsewhere()) {
+    verifiedToolCallId = rawToolCallId;
   }
 
   return {

@@ -2248,6 +2248,32 @@ test('persistUsf scopes remote-machine @ origin.parent, handles literal :/ @ too
       db.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get('decl_c')?.session_id,
       'decl_p',
     );
+
+    // 7. Uncollided child must NOT link to server-local 'imported' archived parent or wrong-source parent (#463 R1 #1)
+    const archParentTurn = makeToolTurn('ap-u', 'ap-a', 'ap-tc', '2026-12-27T05:00:00.000Z');
+    const archChildTurn = makeChildTurn('ac', '2026-12-27T05:01:00.000Z');
+    persistUsf(db, {
+      origin: { machine_id: 'imported' },
+      session: { usf: USF_VERSION, id: `${machineA}@arch_p`, harness: { name: 'opencode' }, turns: [archParentTurn] },
+    }, { storeTurns: true });
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: 'arch_p', tool_call_id: 'ap-tc' } },
+      session: { usf: USF_VERSION, id: 'arch_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [archChildTurn] },
+    }, { storeTurns: true, scopeOriginParent: 'remote-machine' });
+    assert.equal(db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get('arch_c'), undefined);
+
+    persistUsf(db, {
+      origin: { machine_id: machineA },
+      session: { usf: USF_VERSION, id: 'wrong_src_p', harness: { name: 'codex' }, turns: [archParentTurn] },
+    }, { storeTurns: true });
+    persistUsf(db, {
+      origin: { machine_id: machineA, parent: { session_id: 'wrong_src_p' } },
+      session: { usf: USF_VERSION, id: 'wrong_src_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [archChildTurn] },
+    }, { storeTurns: true, scopeOriginParent: 'remote-machine' });
+    assert.notEqual(
+      db.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get('wrong_src_c')?.session_id,
+      'wrong_src_p',
+    );
   } finally {
     db.close();
   }

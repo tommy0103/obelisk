@@ -67,6 +67,7 @@ export const DEFAULT_BULK_CHUNK_TARGET_BYTES = 4 * 1024 * 1024;
 export const HOT_TAIL_RETENTION_MS = 24 * 60 * 60 * 1000;
 const SYNC_HEARTBEAT_FRESH_MS = 60_000;
 const RECENT_SYNC_DEBOUNCE_MS = 30_000;
+const SYNC_ORIGIN_PARENT_MARKER_VERSION = 'v1';
 const HOT_PREQUERY_PROBE_LIMIT = 8;
 
 const SYNC_STATE_SCHEMA = `
@@ -461,6 +462,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
     const workBySession = new Map<string, DiscoveredSessionWork>();
     const explicitDeletions = new Set<string>();
     const candidateProviderMarkers = new Map<string, string>();
+    const candidateOriginParentProviders = new Set<string>();
     const incompleteProviders = new Set<string>();
 
     const absoluteChangedVariants: Array<readonly [string, string]> | null =
@@ -545,10 +547,16 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         currentMarker !== undefined
           ? (readMetaStmt.get(`marker:${provider.name}`)?.value as string | undefined)
           : undefined;
+      const parentMarkerChanged =
+        readMetaStmt.get(`origin_parent_marker:${provider.name}`)?.value
+        !== SYNC_ORIGIN_PARENT_MARKER_VERSION;
       const allowProviderMarkerReplay = lane === 'all' && !options.changedPaths;
       const markerChanged = currentMarker !== undefined && storedMarker !== currentMarker;
       const providerMarkerReplay =
-        !full && allowProviderMarkerReplay && markerChanged && indexedSessions.length > 0;
+        !full
+        && allowProviderMarkerReplay
+        && (markerChanged || parentMarkerChanged)
+        && indexedSessions.length > 0;
       const discoverFull = full || providerMarkerReplay;
 
       let units: IndexUnit[];
@@ -571,6 +579,9 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
 
       if ((full || allowProviderMarkerReplay) && currentMarker !== undefined && markerChanged) {
         candidateProviderMarkers.set(provider.name, currentMarker);
+      }
+      if ((full || allowProviderMarkerReplay) && parentMarkerChanged) {
+        candidateOriginParentProviders.add(provider.name);
       }
 
       for (const unit of units) {
@@ -1011,6 +1022,11 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       for (const [providerName, markerVal] of candidateProviderMarkers) {
         if (!incompleteProviders.has(providerName)) {
           upsertMetaStmt.run(`marker:${providerName}`, markerVal);
+        }
+      }
+      for (const providerName of candidateOriginParentProviders) {
+        if (!incompleteProviders.has(providerName)) {
+          upsertMetaStmt.run(`origin_parent_marker:${providerName}`, SYNC_ORIGIN_PARENT_MARKER_VERSION);
         }
       }
       if (!options.changedPaths) {

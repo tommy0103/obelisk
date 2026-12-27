@@ -89,6 +89,7 @@ import {
 import { parseTraceText } from './usf-interop.ts';
 import { preferredUsfCodec, type UsfCompressionCodec } from './usf-codec.ts';
 import {
+  TraceInputError,
   validateUsfOriginParent,
   type UsfEnvelope,
   type UsfOriginParent,
@@ -936,8 +937,11 @@ export async function startObeliskServer(
               ? parseTraceInputFormatFlag(body.format, '--from')
               : 'auto';
         } catch (err) {
-          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
-          return;
+          if (err instanceof TraceInputError) {
+            sendJson(res, 400, { error: err.message });
+            return;
+          }
+          throw err;
         }
         if (fmt !== 'auto' && fmt !== 'usf' && fmt !== 'atif' && fmt !== 'sts') {
           sendJson(res, 400, {
@@ -955,8 +959,11 @@ export async function startObeliskServer(
           warnings = parsed.report.warnings;
           droppedFields = parsed.report.droppedFields;
         } catch (err) {
-          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
-          return;
+          if (err instanceof TraceInputError) {
+            sendJson(res, 400, { error: err.message });
+            return;
+          }
+          throw err;
         }
       } else {
         sendJson(res, 400, {

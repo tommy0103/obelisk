@@ -45,6 +45,13 @@ export interface UsfUsage {
 
 // ── Layer 1: Outer Envelope (provenance, workspace, turn delta refs) ──
 
+export class TraceInputError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'TraceInputError';
+  }
+}
+
 export interface UsfOriginParent {
   readonly session_id: string;
   readonly tool_call_id?: string;
@@ -52,14 +59,7 @@ export interface UsfOriginParent {
 
 const MAX_USF_ORIGIN_PARENT_ID_LENGTH = 512;
 const REMOTE_MACHINE_SCOPE_PREFIX_RE = /^m_[0-9a-f]{32}@/;
-
-function hasControlChars(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
+const CONTROL_CHAR_RE = /\p{Cc}/u;
 
 export function validateUsfOriginParent(
   value: unknown,
@@ -67,46 +67,48 @@ export function validateUsfOriginParent(
 ): UsfOriginParent | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`Invalid USF ${label}: must be an object`);
+    throw new TraceInputError(`Invalid USF ${label}: must be an object`);
   }
   const obj = value as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
     if (key !== 'session_id' && key !== 'tool_call_id') {
-      throw new Error(`Invalid USF ${label}: unknown field "${key}"`);
+      throw new TraceInputError(`Invalid USF ${label}: unknown field "${key}"`);
     }
   }
   const rawSessionId = obj.session_id;
   if (typeof rawSessionId !== 'string' || rawSessionId.trim().length === 0) {
-    throw new Error(`Invalid USF ${label}: "session_id" must be non-empty text`);
+    throw new TraceInputError(`Invalid USF ${label}: "session_id" must be non-empty text`);
   }
-  // Allow one server-applied `m_<32hex>@` prefix on top of the 512-char session ID budget.
-  const unscopedSessionId = REMOTE_MACHINE_SCOPE_PREFIX_RE.test(rawSessionId)
-    ? rawSessionId.slice(35)
-    : rawSessionId;
+  // Allow at most one server-applied `m_<32hex>@` prefix on top of the 512-char session ID budget.
+  const hasOuterMachinePrefix = REMOTE_MACHINE_SCOPE_PREFIX_RE.test(rawSessionId);
+  const unscopedSessionId = hasOuterMachinePrefix ? rawSessionId.slice(35) : rawSessionId;
+  if (hasOuterMachinePrefix && REMOTE_MACHINE_SCOPE_PREFIX_RE.test(unscopedSessionId)) {
+    throw new TraceInputError(`Invalid USF ${label}: "session_id" must not contain multiple machine prefixes`);
+  }
   if (unscopedSessionId.trim().length === 0) {
-    throw new Error(`Invalid USF ${label}: "session_id" must be non-empty text`);
+    throw new TraceInputError(`Invalid USF ${label}: "session_id" must be non-empty text`);
   }
   if (unscopedSessionId.length > MAX_USF_ORIGIN_PARENT_ID_LENGTH) {
-    throw new Error(
+    throw new TraceInputError(
       `Invalid USF ${label}: "session_id" exceeds maximum length of ${MAX_USF_ORIGIN_PARENT_ID_LENGTH} characters`,
     );
   }
-  if (hasControlChars(rawSessionId)) {
-    throw new Error(`Invalid USF ${label}: "session_id" must not contain control characters`);
+  if (CONTROL_CHAR_RE.test(rawSessionId)) {
+    throw new TraceInputError(`Invalid USF ${label}: "session_id" must not contain control characters`);
   }
   let toolCallId: string | undefined;
   if (Object.hasOwn(obj, 'tool_call_id') && obj.tool_call_id !== undefined) {
     const rawToolCallId = obj.tool_call_id;
     if (typeof rawToolCallId !== 'string' || rawToolCallId.trim().length === 0) {
-      throw new Error(`Invalid USF ${label}: "tool_call_id" must be non-empty text`);
+      throw new TraceInputError(`Invalid USF ${label}: "tool_call_id" must be non-empty text`);
     }
     if (rawToolCallId.length > MAX_USF_ORIGIN_PARENT_ID_LENGTH) {
-      throw new Error(
+      throw new TraceInputError(
         `Invalid USF ${label}: "tool_call_id" exceeds maximum length of ${MAX_USF_ORIGIN_PARENT_ID_LENGTH} characters`,
       );
     }
-    if (hasControlChars(rawToolCallId)) {
-      throw new Error(`Invalid USF ${label}: "tool_call_id" must not contain control characters`);
+    if (CONTROL_CHAR_RE.test(rawToolCallId)) {
+      throw new TraceInputError(`Invalid USF ${label}: "tool_call_id" must not contain control characters`);
     }
     toolCallId = rawToolCallId;
   }

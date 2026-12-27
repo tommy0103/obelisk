@@ -2339,21 +2339,16 @@ export function persistUsf(
             rawParentId.startsWith(remotePrefix) && rawParentId.length > remotePrefix.length
               ? rawParentId
               : `${remotePrefix}${rawParentId}`;
-          if (options.scopeSessionId === 'remote-machine') {
-            const existingParent = st.getSession.get(scopedParentId);
-            if (!existingParent || matchesTenant(existingParent)) {
-              resolvedParentId = scopedParentId;
-            }
-          } else {
-            const directParent = st.getSession.get(rawParentId);
-            const scopedParent = st.getSession.get(scopedParentId);
-            if (directParent && matchesTenant(directParent)) {
+          const scopedExisting = st.getSession.get(scopedParentId);
+          if (options.scopeOriginParent === 'remote-machine') {
+            const directExisting = st.getSession.get(rawParentId);
+            if (directExisting && matchesTenant(directExisting)) {
               resolvedParentId = rawParentId;
-            } else if (scopedParent && matchesTenant(scopedParent)) {
-              resolvedParentId = scopedParentId;
-            } else {
+            } else if (!scopedExisting || matchesTenant(scopedExisting)) {
               resolvedParentId = scopedParentId;
             }
+          } else if (!scopedExisting || matchesTenant(scopedExisting)) {
+            resolvedParentId = scopedParentId;
           }
         }
       } else {

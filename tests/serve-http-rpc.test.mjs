@@ -477,6 +477,8 @@ test('POST /v1/rpc/trace-import preserves origin.parent, rejects malformed paylo
       { session_id: 'p'.repeat(513) },
       { session_id: 'p\x07bad' },
       { session_id: 'p', tool_call_id: '   ' },
+      { session_id: 'p\u0085c1' },
+      { session_id: `${peerA.machineId}@${peerA.machineId}@x` },
       { session_id: 'p', extra: true },
     ]) {
       const rEnv = await postImport(peerA.headers, {
@@ -606,6 +608,107 @@ test('POST /v1/rpc/trace-import preserves origin.parent, rejects malformed paylo
     assert.equal(expRes.status, 200);
     const exported = JSON.parse((await expRes.text()).trim());
     assert.deepEqual(exported.origin?.parent, { session_id: 'rpc_pf', tool_call_id: 'p1:task@1' });
+
+    // 5. Review #1 & #2 over HTTP: archived imported parent refused; collided & uncollided children match unscoped-p
+    assert.equal((await postImport(localHeaders, {
+      envelopes: [{
+        origin: { machine_id: 'imported' },
+        session: { usf: 1, id: `${peerA.machineId}@arch_p_http`, harness: { name: 'opencode' }, turns: [sharedP] },
+      }],
+    })).status, 200);
+    assert.equal((await postImport(peerA.headers, {
+      envelopes: [{
+        origin: { machine_id: peerA.machineId, parent: { session_id: 'arch_p_http', tool_call_id: 'sp-tc' } },
+        session: { usf: 1, id: 'arch_c_http', harness: { name: 'opencode' }, started_by: 'agent', turns: [sharedC] },
+      }],
+    })).status, 200);
+
+    const unscopedTurn = makeToolTurn('up-u', 'up-a', 'unscoped_tc', '2026-12-27T05:00:00.000Z');
+    assert.equal((await postImport(peerA.headers, {
+      envelopes: [{
+        origin: { machine_id: peerA.machineId },
+        session: { usf: 1, id: 'unscoped_p', harness: { name: 'opencode' }, turns: [unscopedTurn] },
+      }],
+    })).status, 200);
+    assert.equal((await postImport(localHeaders, {
+      envelopes: [{
+        origin: { machine_id: 'imported' },
+        session: { usf: 1, id: 'coll_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [sharedC] },
+      }],
+    })).status, 200);
+    assert.equal((await postImport(peerA.headers, {
+      envelopes: [
+        {
+          origin: { machine_id: peerA.machineId, parent: { session_id: 'unscoped_p', tool_call_id: 'unscoped_tc' } },
+          session: { usf: 1, id: 'ok_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [sharedC] },
+        },
+        {
+          origin: { machine_id: peerA.machineId, parent: { session_id: 'unscoped_p', tool_call_id: 'unscoped_tc' } },
+          session: { usf: 1, id: 'coll_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [sharedC] },
+        },
+      ],
+    })).status, 200);
+
+    // 6. Review #6: partial parent without tool projection yet retains raw literal tool_call_id on export
+    const partialTurn = makeTurn('pp-u', 'hello', 'pp-a', 'world', '2026-12-27T06:00:00.000Z');
+    const rawLitTc = `${peerA.machineId}@tool:raw`;
+    assert.equal((await postImport(peerA.headers, {
+      envelopes: [
+        {
+          origin: { machine_id: peerA.machineId },
+          session: { usf: 1, id: 'partial_p', harness: { name: 'opencode' }, turns: [partialTurn] },
+        },
+        {
+          origin: { machine_id: peerA.machineId, parent: { session_id: 'partial_p', tool_call_id: rawLitTc } },
+          session: { usf: 1, id: 'partial_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [sharedC] },
+        },
+      ],
+    })).status, 200);
+
+    const db2 = new DatabaseSync(join(dataDir, 'obelisk.sqlite'));
+    try {
+      assert.equal(db2.prepare('SELECT * FROM subagents WHERE agent_id = ?').get('arch_c_http'), undefined);
+      assert.deepEqual(
+        { ...db2.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get('ok_c') },
+        { session_id: 'unscoped_p', parent_tool_use_id: 'unscoped_tc' },
+      );
+      assert.deepEqual(
+        { ...db2.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(`${peerA.machineId}@coll_c`) },
+        { session_id: 'unscoped_p', parent_tool_use_id: 'unscoped_tc' },
+      );
+    } finally {
+      db2.close();
+    }
+
+    const partialExpRes = await fetch(`${srv.baseUrl}/v1/rpc/trace-export`, {
+      method: 'POST',
+      headers: peerA.headers,
+      body: JSON.stringify({ filter: { sessionIds: ['partial_c'] } }),
+    });
+    assert.equal(partialExpRes.status, 200);
+    const partialExp = JSON.parse((await partialExpRes.text()).trim());
+    assert.deepEqual(partialExp.origin?.parent, { session_id: 'partial_p', tool_call_id: rawLitTc });
+
+    // 7. Review #4: internal parser Error returns HTTP 500 while bad format/JSON returns HTTP 400
+    assert.equal((await postImport(peerA.headers, { format: 'nope', text: '{}' })).status, 400);
+    assert.equal((await postImport(peerA.headers, { format: 'usf', text: '{bad json' })).status, 400);
+    const origTest = RegExp.prototype.test;
+    RegExp.prototype.test = function patchedTest(str) {
+      if (str === '__internal_parser_boom__') throw new Error('simulated internal parser error');
+      return origTest.call(this, str);
+    };
+    try {
+      const r500 = await postImport(peerA.headers, {
+        format: 'usf',
+        text: JSON.stringify({
+          origin: { machine_id: peerA.machineId, parent: { session_id: '__internal_parser_boom__' } },
+          session: { usf: 1, id: 'boom_c', harness: { name: 'opencode' }, started_by: 'agent', turns: [sharedC] },
+        }),
+      });
+      assert.equal(r500.status, 500);
+    } finally {
+      RegExp.prototype.test = origTest;
+    }
   } finally {
     await srv.close();
   }
