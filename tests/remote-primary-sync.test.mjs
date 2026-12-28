@@ -446,6 +446,7 @@ test('remote sync preserves OpenCode origin.parent across arrival orders, re-syn
   const opencodeDir = join(peerHome, '.opencode');
   mkdirSync(opencodeDir, { recursive: true });
   const store = upstreamStore('v2.0.32', 'opencode.db', opencodeDir);
+  let storeDb = store.db;
 
   try {
     const target = {
@@ -606,6 +607,8 @@ test('remote sync preserves OpenCode origin.parent across arrival orders, re-syn
         syncStateDb2.close();
       }
       serverDb.prepare('DELETE FROM subagents WHERE agent_id = ?').run(`${machineId}@${cEarlyRawId}`);
+      storeDb?.close();
+      storeDb = null;
       renameSync(opencodeDir, ocMovedDir);
       try {
         const missingStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
@@ -633,7 +636,8 @@ test('remote sync preserves OpenCode origin.parent across arrival orders, re-syn
       assert.equal(afterRestoreNoop.chunksPushed, 0);
 
       // 3. Clearing parent_id without changing turns triggers re-sync and clears stale subagents row
-      store.db.prepare('UPDATE session_v2 SET parent_id = NULL, time_updated = 9999 WHERE id = ?').run('ses_c_early');
+      storeDb = new DatabaseSync(store.path);
+      storeDb.prepare('UPDATE session_v2 SET parent_id = NULL, time_updated = 9999 WHERE id = ?').run('ses_c_early');
       await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
       assert.equal(
         serverDb.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(`${machineId}@${cEarlyRawId}`),
@@ -666,7 +670,11 @@ test('remote sync preserves OpenCode origin.parent across arrival orders, re-syn
     });
     assert.equal(badRes.status, 400);
   } finally {
-    store.db.close();
-    await srv.close();
+    try {
+      storeDb?.close();
+      storeDb = null;
+    } finally {
+      await srv.close();
+    }
   }
 });
