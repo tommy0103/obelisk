@@ -1286,6 +1286,7 @@ function createQueryApi(
           messageUuid,
           'message',
           typeof message.timestamp === 'string' ? message.timestamp : null,
+          includeInactive,
         );
         return usfHit !== null ? sliceRawResult(usfHit, vis) : null;
       }
@@ -1335,7 +1336,7 @@ function createQueryApi(
       if (getSessionStorageMode(db, sessionId) !== 'self-contained') return null;
       const ts = (typeof cm?.timestamp === 'string' ? cm.timestamp : null)
         ?? (typeof rm?.timestamp === 'string' ? rm.timestamp : null);
-      const usfToolHit = readSelfContainedRawPayload(db, sessionId, messageUuid, 'tool', ts);
+      const usfToolHit = readSelfContainedRawPayload(db, sessionId, messageUuid, 'tool', ts, includeInactive);
       if (usfToolHit !== null) {
         return sliceRawResult(usfToolHit, toolVis);
       }

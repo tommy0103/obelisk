@@ -29,6 +29,7 @@ import {
   normalizeUsfCwd,
   validateUsf,
   type UsfAgentRun,
+  type UsfAssistantPart,
   type UsfContent,
   type UsfEnvelope,
   type UsfItem,
@@ -2423,7 +2424,24 @@ function extractUsfRawJsonFromTurn(
   turn: UsfTurn,
   kind: UsfRawLookupKind,
   candidates: readonly string[],
+  includeInactive: boolean,
 ): string | null {
+  // A visible call can contain private items in imported runs. Follow only USF
+  // edges: arbitrary tool inputs and results can themselves contain `items`.
+  const visibleAgent = (agent: UsfAgentRun): UsfAgentRun => ({
+    ...agent,
+    items: agent.items.filter(i => !i.state || (includeInactive && i.state === 'inactive')).map(visibleItem),
+  });
+  const visibleRun = (run: UsfRun): UsfRun => run.kind === 'agent'
+    ? visibleAgent(run) : { ...run, agents: run.agents.map(visibleAgent) };
+  const visiblePart = (part: UsfAssistantPart): UsfAssistantPart => part.type === 'tool_call' && part.runs
+    ? { ...part, runs: part.runs.map(visibleRun) } : part;
+  function visibleItem(item: UsfItem): UsfItem {
+    if (item.type === 'run') return { ...item, run: visibleRun(item.run) };
+    if (item.type === 'assistant' && Array.isArray(item.content)) return { ...item, content: item.content.map(visiblePart) };
+    return item;
+  }
+
   const candidateSet = new Set(candidates);
   const thinkBases = new Set<string>();
   const orphanTrBases = new Set<string>();
@@ -2451,7 +2469,7 @@ function extractUsfRawJsonFromTurn(
     for (const item of items) {
       if (kind === 'message') {
         if ((item.type === 'user' || item.type === 'assistant' || item.type === 'system') && candidateSet.has(item.id)) {
-          return JSON.stringify(item);
+          return JSON.stringify(visibleItem(item));
         }
         if (item.type === 'assistant' && thinkBases.has(item.id) && Array.isArray(item.content)) {
           const reasoning = item.content.filter((p) => p.type === 'reasoning');
@@ -2472,7 +2490,7 @@ function extractUsfRawJsonFromTurn(
         if (item.type === 'assistant' && Array.isArray(item.content)) {
           for (const part of item.content) {
             if (part.type === 'tool_call' && candidateSet.has(part.id)) {
-              return JSON.stringify(part);
+              return JSON.stringify(visiblePart(part));
             }
           }
         } else if (item.type === 'tool_result' && candidateSet.has(item.id)) {
@@ -2580,11 +2598,12 @@ export function readSelfContainedRawPayload(
   lookupId: string,
   kind: UsfRawLookupKind,
   timestamp: string | null = null,
+  includeInactive = false,
 ): string | null {
   if (getSessionStorageMode(db, sessionId) !== 'self-contained') return null;
   const candidates = candidateKeysForSession(sessionId, lookupId);
   return scanSelfContainedTurns(db, sessionId, timestamp, (turn) =>
-    extractUsfRawJsonFromTurn(turn, kind, candidates),
+    extractUsfRawJsonFromTurn(turn, kind, candidates, includeInactive),
   );
 }
 

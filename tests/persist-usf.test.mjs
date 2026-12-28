@@ -919,6 +919,8 @@ test('query.raw() reads lossless messages, :think rows, tool calls/results, summ
                 kind: 'agent',
                 id: 'raw_sub_1',
                 items: [
+                  { type: 'summary', id: 'raw_private', kind: 'compaction-recent', state: 'hidden', content: 'PRIVATE_CHILD' },
+                  { type: 'summary', id: 'raw_old', kind: 'compaction', state: 'inactive', content: 'OLD_CHILD' },
                   {
                     type: 'assistant',
                     id: 'raw_sub_msg_1',
@@ -1115,6 +1117,14 @@ test('query.raw() reads lossless messages, :think rows, tool calls/results, summ
       const parsedTool = JSON.parse(toolRaw.text);
       assert.equal(parsedTool.input.cmd, hugeToolInput);
       assert.equal(parsedTool.result.content, hugeToolOutput);
+      for (const id of ['raw_a1', 'raw_tc1']) {
+        for (const includeInactive of [false, true]) {
+          const raw = query.raw(id, { limit: 100_000, includeInactive });
+          assert.match(raw.text, /sub file content/);
+          assert.doesNotMatch(raw.text, /PRIVATE_CHILD/);
+          assert.equal(raw.text.includes('OLD_CHILD'), includeInactive);
+        }
+      }
 
       // Nested subagent message & tool call resolve
       assert.match(query.raw('raw_sub_msg_1').text, /raw_sub_tc_1/);

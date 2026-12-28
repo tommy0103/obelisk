@@ -396,9 +396,10 @@ export function* parseV2(
       const summaryText = completedCompaction(data);
       if (summaryText !== null) {
         const usage = v2UsageTokens(data.tokens);
+        const summaryId = `${sessionId}:summary:${encodeURIComponent(m.id)}`;
         records.push({
           kind: 'summary',
-          id: `${sessionId}:summary:${encodeURIComponent(m.id)}`,
+          id: summaryId,
           session_id: sessionId,
           timestamp: messageTimestamp,
           // The summary kind, not the provider (skill-doc/references/schema.md).
@@ -407,6 +408,22 @@ export function* parseV2(
           visibility: baseVisibility,
           ...usage,
         } satisfies SummaryRecord);
+        // Only the checkpoint owns usage. Window evidence is local, non-causal
+        // and linked by the escaped source id, even when keepID no longer resolves.
+        const evidence = (tag: string, source: string, content: string) => {
+          records.push({
+            kind: 'summary', id: `${summaryId}:${tag}`, session_id: sessionId,
+            timestamp: messageTimestamp, source, content: trunc(content), visibility: 'hidden',
+          });
+        };
+        const metadata = isRecord(data.metadata) ? data.metadata : {};
+        const recent = typeof metadata.recent === 'string' ? metadata.recent : str(data.recent);
+        if (recent) evidence('recent', 'compaction-recent', recent);
+        const keepID = str(metadata.keepID);
+        if (keepID?.startsWith('msg_')) evidence('keep', 'compaction-keep-id', keepID);
+        // Legacy rows can also carry unrelated step metadata under `native`.
+        const native = isRecord(data.providerContext) ? data.providerContext : data.native;
+        if (isRecord(native) && Array.isArray(native.messages)) evidence('native', 'compaction-native', '');
       } else {
         const usage = v2UsageTokens(data.tokens);
         if (usage.input_tokens !== null || usage.output_tokens !== null) {

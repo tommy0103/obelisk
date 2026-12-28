@@ -96,10 +96,11 @@ export function parseModelRef(value: unknown): string | null {
 
 // Pre-split compaction is inserted only by compaction.ended and has no status.
 // V2 persists running/failed rows too, which must never be presented as summaries.
+// Native and summary compactions can complete with an empty summary string.
 export function completedCompaction(data: JsonRecord): string | null {
   const completed = data.status === 'completed' || (data.status === undefined
     && (data.reason === 'auto' || data.reason === 'manual')
     && typeof data.recent === 'string' && isRecord(data.time)
     && typeof data.time.created === 'number');
-  return completed ? str(data.summary) : null;
+  return completed && typeof data.summary === 'string' ? data.summary : null;
 }

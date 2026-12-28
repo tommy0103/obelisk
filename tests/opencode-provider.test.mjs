@@ -30,6 +30,8 @@ import { openOpencodeDatabaseWithNodeSqlite } from '../packages/core/src/provide
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { assembleUsf } from '../packages/core/src/usf.ts';
+import { serializeTrace } from '../packages/core/src/usf-interop.ts';
+import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
 import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 import { createConfiguredBuiltinProviderRuntime } from '../packages/core/src/provider-settings.ts';
@@ -1918,14 +1920,14 @@ test('review regression: marker upgrade repairs existing canonical rows atomical
     assert.throws(() => idx.run(), /invalid JSON payload/);
     assert.deepEqual(idx.db.prepare('SELECT * FROM messages').all(), before);
     assert.equal(idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(key).cursor, '1000:0:v1:old-empty-fingerprint');
-    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'), undefined);
+    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v10__'), undefined);
     db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'native modern prompt' }));
     const replay = idx.run();
     assert.equal(replay.result.complete, true);
     assert.ok(replay.plan.replayKeys.has('opencode'));
     assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'native modern prompt');
     assert.equal(idx.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 1);
-    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v4__'));
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v10__'));
     assert.equal(idx.run().plan.items.length, 0, 'the upgrade converges rather than replaying forever');
   } finally { db.close(); idx.close(); }
 });
@@ -2682,4 +2684,144 @@ test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id,
   assert.equal(v1Sub.duration_ms, 1200);
   assert.equal(v1Sub.total_tokens, 100);
   assertHarnessConformance(v1Records);
+});
+
+const localSummaries = (db, sessionId, provider) => {
+  const envs = exportIndexedSessionsAsUsf(db, selectIndexedSessions(db, { sessionIds: [sessionId] }),
+    { providerRegistry: createProviderRegistry([provider]) });
+  return { envs, items: envs.find(e => e.session.id === sessionId).session.turns.flatMap(t => t.items).filter(i => i.type === 'summary') };
+};
+
+test('completed OpenCode window evidence survives in local USF across storage modes without leaks, with usage, timing and long text', () => {
+  const longSummary = `${'S'.repeat(20_000)}:SUM_END`;
+  const longRecent = `${'R'.repeat(25_000)}:RECENT_PRIVATE_END`;
+  const source = upstreamStore('v2.0.32');
+  upstreamSession(source.db, 's', 'session_v2');
+  upstreamMessage(source.db, 's', 'msg_1', 'user', 1, { text: 'early body' });
+  upstreamMessage(source.db, 's', 'msg_cp_recent', 'compaction', 2, {
+    status: 'completed', reason: 'auto', summary: longSummary, recent: longRecent, tokens: { input: 40, output: 10 },
+  });
+  upstreamMessage(source.db, 's', 'msg_cp_keep', 'compaction', 3, {
+    status: 'completed', reason: 'auto', summary: longSummary, metadata: { keepID: 'msg_stale_gone' },
+  });
+  let crossModeItems = null;
+  try {
+    for (const storageMode of ['external', 'self-contained']) {
+      const idx = indexFixture(source.provider);
+      try {
+        const sessionId = discover(source.provider)[0].sessionId;
+        assert.equal(idx.run({ sessionStorageMode: storageMode }).result.complete, true);
+        assert.equal(idx.db.prepare('SELECT COUNT(*) n FROM usf_turns').get().n > 0, storageMode === 'self-contained');
+        const query = createQueryApi(idx.db, { providerRegistry: createProviderRegistry([source.provider]) });
+        assert.deepEqual(query.summaries({ sessionId, includeInactive: true }).map(r => r.source), ['compaction', 'compaction']);
+        assert.equal(query.messages({ sessionId, includeInactive: true }).messages.length, 1);
+        assert.deepEqual(query.search('RECENT_PRIVATE_END', { includeMeta: true, includeInactive: true }), []);
+        const { envs, items } = localSummaries(idx.db, sessionId, source.provider);
+        const main = items.filter(i => i.kind === 'compaction');
+        const recent = items.filter(i => i.kind === 'compaction-recent');
+        const keep = items.filter(i => i.kind === 'compaction-keep-id');
+        assert.equal(items.length, 4);
+        assert.deepEqual(main.map(i => i.content), [longSummary, longSummary]);
+        assert.deepEqual(main[0].usage, { input: 40, output: 10 });
+        assert.equal(main[1].usage, undefined);
+        assert.deepEqual(recent.map(i => [i.id, i.content, i.state, i.usage]), [[`${main[0].id}:recent`, longRecent, 'hidden', undefined]]);
+        assert.deepEqual(keep.map(i => [i.id, i.content, i.state, i.usage]), [[`${main[1].id}:keep`, 'msg_stale_gone', 'hidden', undefined]]);
+        assert.ok(recent[0].at && recent[0].at === main[0].at && keep[0].at === main[1].at, 'evidence shares checkpoint time');
+        assert.ok(!JSON.stringify(keep).includes('early body'), 'stale keepID is not resolved to neighbour text');
+        for (const format of ['usf', 'atif', 'sts']) {
+          const out = serializeTrace(envs, { format, profile: 'published' });
+          assert.ok(!out.includes('RECENT_PRIVATE_END') && !out.includes('msg_stale_gone') && out.includes(':SUM_END'), `${storageMode} ${format}`);
+        }
+        if (crossModeItems) assert.deepEqual(items, crossModeItems);
+        crossModeItems = items;
+      } finally { idx.close(); }
+    }
+  } finally { source.db.close(); }
+});
+
+test('window evidence respects completion, revert, native.messages shape, keepID grammar and metadata.recent', () => {
+  const source = upstreamStore('v2.0.32');
+  upstreamSession(source.db, 's', 'session_v2');
+  upstreamMessage(source.db, 's', 'msg_u1', 'user', 1, { text: 'target user text' });
+  const cp = (id, seq, data) => upstreamMessage(source.db, 's', id, 'compaction', seq, {
+    status: 'completed', reason: 'auto', summary: 'digest', ...data,
+  });
+  cp('msg_running', 2, { status: 'running', summary: 'draft', metadata: { recent: 'running secret', keepID: 'msg_run' }, tokens: { input: 5, output: 1 } });
+  cp('msg_failed', 3, { status: 'failed', recent: 'failed secret', metadata: { keepID: 'msg_fail' }, tokens: { input: 6, output: 1 } });
+  cp('msg_native', 4, { summary: '', native: { messages: [{ content: 'NATIVE_SECRET_BODY' }] }, tokens: { input: 20, output: 4, cache: { read: 3 } } });
+  cp('msg_not_native', 5, { summary: '', native: { replacement: 'not-an-array' } });
+  cp('msg_meta_recent', 6, { summary: '', recent: 'legacy recent', metadata: { recent: 'meta recent text', keepID: 42 } });
+  upstreamMessage(source.db, 's', 'msg_cut', 'user', 7, { text: 'cut' });
+  cp('msg_inactive', 8, { summary: '', recent: '', metadata: { keepID: 'msg_u1' } });
+  cp('msg_legacy_native', 9, { summary: '', native: { step: true }, providerContext: { version: 1, messages: [{ content: 'NATIVE_SECRET_BODY' }] } });
+  source.db.prepare('UPDATE session_v2 SET revert = ? WHERE id = ?').run(JSON.stringify({ messageID: 'msg_cut' }), 's');
+
+  const idx = indexFixture(source.provider);
+  try {
+    const unit = discover(source.provider)[0];
+    const sessionId = unit.sessionId;
+    const records = [...source.provider.parse(unit, null)];
+    assertHarnessConformance(records);
+    assert.ok(!JSON.stringify(records).includes('NATIVE_SECRET_BODY') && !JSON.stringify(records).includes('running secret'));
+    assert.equal(idx.run().result.complete, true);
+    const { envs, items } = localSummaries(idx.db, sessionId, source.provider);
+    const byKind = kind => items.filter(i => i.kind === kind);
+    assert.equal(items.length, 9, 'running/failed and rejected fields add no summary items');
+    assert.equal(byKind('compaction').filter(i => i.state === undefined).length, 3);
+    assert.equal(byKind('compaction').filter(i => i.state === 'inactive').length, 2);
+    const nativeMain = byKind('compaction').find(i => i.id.endsWith(':msg_native'));
+    assert.equal(nativeMain.content, '');
+    assert.deepEqual(nativeMain.usage, { input: 23, cached: 3, output: 4 });
+    assert.deepEqual(byKind('compaction-native').map(i => [i.id, i.content, i.state, i.usage]), [
+      [`${nativeMain.id}:native`, '', 'hidden', undefined],
+      [`${sessionId}:summary:msg_legacy_native:native`, '', 'hidden', undefined],
+    ]);
+    assert.deepEqual(byKind('compaction-recent').map(i => i.content), ['meta recent text']);
+    assert.deepEqual(byKind('compaction-keep-id').map(i => [i.content, i.state]), [['msg_u1', 'hidden']]);
+    assert.ok(!serializeTrace(envs, { format: 'usf', profile: 'published' }).includes('meta recent text'));
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('v10 marker replays pre-upgrade indexed evidence once and append/rewrite converge in both storage modes', () => {
+  for (const storageMode of ['external', 'self-contained']) {
+    const source = upstreamStore('v2.0.32');
+    upstreamSession(source.db, 's', 'session_v2');
+    upstreamMessage(source.db, 's', 'msg_1', 'user', 1, { text: 'hello' });
+    upstreamMessage(source.db, 's', 'msg_cp', 'compaction', 2, { status: 'completed', reason: 'auto', summary: 'sum', recent: 'first tail' });
+    const idx = indexFixture(source.provider);
+    try {
+      assert.equal(source.provider.indexVersionMarker, '__opencode_canonical_transcript_v10__');
+      // Seed both the hot projection and the stored turn with the old summary-only shape.
+      const old = { ...source.provider, indexVersionMarker: '__opencode_canonical_transcript_v4__',
+        *parse(...args) {
+          const { values, cursor } = drain(source.provider.parse(...args));
+          yield* values.filter(r => r.kind !== 'summary' || r.source === 'compaction');
+          return cursor;
+        },
+      };
+      const plan = createProviderIndexPlan(idx.db, createProviderRegistry([old]), { sessionStorageMode: storageMode });
+      runWriteTransaction(idx.db, () => indexProviderPlanStrict({ db: idx.db, plan }));
+      assert.deepEqual(idx.db.prepare('SELECT source FROM summaries').all().map(r => r.source), ['compaction']);
+      const upgrade = idx.run({ sessionStorageMode: storageMode });
+      assert.equal(upgrade.result.complete, true);
+      assert.ok(upgrade.plan.replayKeys.has('opencode'));
+      assert.equal(idx.db.prepare("SELECT COUNT(*) n FROM summaries WHERE source = 'compaction-recent'").get().n, 1);
+      assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__opencode_canonical_transcript_v10__'));
+      assert.equal(idx.run({ sessionStorageMode: storageMode }).plan.items.length, 0);
+      const sessionId = discover(source.provider)[0].sessionId;
+      upstreamMessage(source.db, 's', 'msg_2', 'user', 3, { text: 'after' });
+      source.db.prepare('UPDATE session_message SET time_updated = 7000 WHERE id = ?').run('msg_2');
+      source.db.prepare('UPDATE session_v2 SET time_updated = 7000 WHERE id = ?').run('s');
+      idx.run({ sessionStorageMode: storageMode });
+      assert.equal(localSummaries(idx.db, sessionId, source.provider).items.filter(i => i.kind === 'compaction-recent').length, 1);
+      source.db.prepare('UPDATE session_message SET data = ?, time_updated = 8000 WHERE id = ?').run(
+        JSON.stringify({ status: 'completed', reason: 'auto', summary: 'sum', metadata: { keepID: 'msg_1' } }), 'msg_cp');
+      source.db.prepare('UPDATE session_v2 SET time_updated = 8000 WHERE id = ?').run('s');
+      idx.run({ sessionStorageMode: storageMode });
+      const { items } = localSummaries(idx.db, sessionId, source.provider);
+      assert.deepEqual([items.filter(i => i.kind === 'compaction-recent').length,
+        items.filter(i => i.kind === 'compaction-keep-id').map(i => i.content)], [0, ['msg_1']]);
+      assert.equal(idx.run({ sessionStorageMode: storageMode }).plan.items.length, 0);
+    } finally { source.db.close(); idx.close(); }
+  }
 });

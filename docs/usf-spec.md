@@ -151,6 +151,12 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 | `'run'` | `id`, `at?`, `state?`, `run: UsfRun` | 源数据未指明父 `tool_call` 的独立子执行（按子执行首个有效时间定位，不打乱既有消息相对顺序） |
 | `'tool_result'` | `id`, `at?`, `state?`, `error?: true`, `file?: string`, `content: UsfContent` | 仅当记录中完全不存在对应 `tool_call` 时产出的孤儿工具结果（`id` 为 `tool_use_id`） |
 
+OpenCode 的 `session_message` 压缩完成时，`kind: 'compaction'` 记录摘要及用量，正文可以为空。`local` 可在其后附带 `state: 'hidden'` 的 `summary` 条目。这些条目以检查点 ID 加下列后缀标明归属，不另计压缩次数或用量，`published` 不包含这些条目。
+
+- `:recent`（`compaction-recent`）保留源记录中非空的 `metadata.recent` 或旧版 `recent` 文本。
+- `:keep`（`compaction-keep-id`）保留 `metadata.keepID` 指向的源消息 ID。引用可能失效，不能据此断言模型看到了哪些原文。
+- `:native`（`compaction-native`）以空正文标明源记录含 `native.messages` 或旧版 `providerContext.messages` 数组。原生窗口载荷只保存在源库中。
+
 #### C. 子执行树 `UsfRun`（`agent | workflow`）
 
 - **`UsfAgentRun`（`kind: 'agent'`）：** `{ kind: 'agent', id, name?, label?, description?, phase?, model?, status?, duration_ms?, tokens?, tool_calls?, items: UsfItem[] }`。`items` 与主会话同构（可继续递归嵌套工具调用与孙代 `runs`），但不含 `'user'` 条目。
