@@ -950,7 +950,8 @@ test('self-contained root-tree countMode=delta incrementally folds multi-child a
   }
 });
 
-test('root-tree incremental delta routes straddled child ToolResultRecord onto child run instead of leaking top-level orphan tool_result', async () => {
+for (const receipt of ['carrier', 'known', 'unknown']) {
+test(`root-tree incremental delta attaches the straddled result to its child with ${receipt} receipt time`, async () => {
   const { persistSelfContainedUnit } = await import('../packages/core/src/usf-incremental.ts');
   const SID = 'codex:root-straddled-tool';
   const C = 'codex:child-straddled-tool';
@@ -972,7 +973,8 @@ test('root-tree incremental delta routes straddled child ToolResultRecord onto c
 
   // Phase 2: child finishes tool call (ToolResultRecord without Phase 1's carrier MessageRecord!) and replies
   const phase2Delta = [
-    { kind: 'tool_result', tool_use_id: `${C}:child_exec_1`, message_uuid: `${C}:000002`, session_id: SID, content: 'README.md', file_path: null, is_error: 0 },
+    { kind: 'tool_result', tool_use_id: `${C}:child_exec_1`, message_uuid: `${C}:000002`, session_id: SID, content: 'README.md', file_path: null, is_error: 0,
+      ...(receipt === 'carrier' ? {} : { timestamp: receipt === 'known' ? ts(5) : null }) },
     { kind: 'message', uuid: `${C}:000003`, parent_uuid: `${C}:000002`, session_id: SID, agent_id: C, timestamp: ts(5), role: 'assistant', type: 'assistant', model: 'gpt-5-mini', content_type: 'text', text: 'Found README.md', thinking: null, has_thinking: 0, input_tokens: 15, output_tokens: 6, cwd: '/work/tree', is_sidechain: 1, is_meta: 0, source: 'codex' },
     { kind: 'subagent', agent_id: C, session_id: SID, parent_tool_use_id: `${SID}:spawn_1`, agent_type: 'explorer', description: 'Child', duration_ms: 2000, total_tokens: 37 },
     { kind: 'session', id: SID, title: 'Straddled', project: '-work-tree', started_at: ts(1), ended_at: ts(5), git_branch: 'main', version: '0.179.0', message_count: 0, countMode: 'delta', jsonl_path: rootFile, source: 'codex' },
@@ -1027,6 +1029,7 @@ test('root-tree incremental delta routes straddled child ToolResultRecord onto c
     fullDb.close();
   }
 });
+}
 
 test('ADR-0024 Codex self-contained retention: deleted Format-A/B subagents, depth-2 grandchildren under live children, and unlinked runs survive marker replay, obelisk --build, and Desktop preserveDbPath while external mode drops deleted files', () => {
   const home = makeTempDir('sc-adr0024-codex-');

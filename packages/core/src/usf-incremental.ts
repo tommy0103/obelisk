@@ -2054,8 +2054,8 @@ function foldItemSequenceOntoOpenList(
     const targetCall = existingToolCalls.get(rec.tool_use_id);
     if (!targetCall) return;
     const carrier = messagesInDelta.get(rec.message_uuid);
-    let rawResAt: string | null = carrier?.timestamp ?? null;
-    if (rawResAt == null && rec.message_uuid) {
+    let rawResAt = rec.timestamp !== undefined ? rec.timestamp : carrier?.timestamp ?? null;
+    if (rec.timestamp === undefined && rawResAt == null && rec.message_uuid) {
       const storedCarrier = db
         .prepare('SELECT timestamp FROM messages WHERE session_id = ? AND uuid = ?')
         .get(sessionId, rec.message_uuid);

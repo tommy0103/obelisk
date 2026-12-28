@@ -15,6 +15,14 @@ const timestampOfMs = (time: number | null | undefined): string | null => (
   typeof time === 'number' && Number.isFinite(time) && time > 0 ? new Date(time).toISOString() : null
 );
 
+// Explicit receipt times only: unknown or out-of-range values stay null, never the carrier time.
+function receiptTimeOf(timeObj: unknown, key: 'completed' | 'end'): string | null {
+  if (!isRecord(timeObj)) return null;
+  const ms = timeObj[key];
+  if (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0) return null;
+  return ms <= 253402300799999 ? new Date(ms).toISOString() : null; // Last millisecond of RFC 3339 year 9999.
+}
+
 interface RevertInfo {
   messageID: string | null;
   partID: string | null;
@@ -768,6 +776,7 @@ export function* parseV2(
               content: trunc(contentStr),
               file_path: filePath,
               is_error: isError,
+              timestamp: receiptTimeOf(item.time, 'completed'),
             });
           }
         }
@@ -894,6 +903,7 @@ export function* parseV2(
           content: trunc(output),
           file_path: null,
           is_error: failed ? 1 : 0,
+          timestamp: receiptTimeOf(data.time, 'completed'),
         });
       }
       previousMessageUuid = uuid;
@@ -1267,6 +1277,7 @@ export function* parseV1(
               content: trunc(contentStr),
               file_path: filePath,
               is_error: isError,
+              timestamp: receiptTimeOf(state.time, 'end'),
             });
           }
         } else if (pType === 'step-finish') {
