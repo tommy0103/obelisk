@@ -564,8 +564,8 @@ test('structured tools remain branch-local when Pi reuses a native tool id', () 
   db.close();
 });
 
-test('an empty retainedTail checkpoint does not link a later result to discarded tool scope', () => {
-  const records = [
+test('an empty retainedTail checkpoint fork does not link a later result to an abandoned branch tool scope, while in-place compaction preserves active tool linkage', () => {
+  const forkRecords = [
     header({ id: 'checkpoint-tool-scope' }),
     {
       type: 'message',
@@ -588,10 +588,10 @@ test('an empty retainedTail checkpoint does not link a later result to discarded
     {
       type: 'compaction',
       id: 'empty-checkpoint',
-      parentId: 'discarded-call',
+      parentId: 'omitted-call',
       timestamp: '2026-08-02T10:00:02.000Z',
       summary: 'No retained tool context.',
-      firstKeptEntryId: 'discarded-call',
+      firstKeptEntryId: 'omitted-call',
       tokensBefore: 10,
       retainedTail: [],
     },
@@ -610,7 +610,7 @@ test('an empty retainedTail checkpoint does not link a later result to discarded
       },
     },
   ];
-  const { values } = parseOnly(writeSession(jsonl(records)).root);
+  const { values } = parseOnly(writeSession(jsonl(forkRecords)).root);
 
   const discardedCalls = values.filter(record => record.kind === 'tool_call');
   assert.equal(discardedCalls.length, 1);
@@ -627,74 +627,113 @@ test('an empty retainedTail checkpoint does not link a later result to discarded
     values.find(record => record.kind === 'message' && record.text === 'UNRESOLVED RESULT').visibility,
     'visible',
   );
+
+  const inPlaceRecords = forkRecords.map(record => (
+    record.id === 'empty-checkpoint'
+      ? { ...record, parentId: 'discarded-call', firstKeptEntryId: 'discarded-call' }
+      : record
+  ));
+  const inPlaceValues = parseOnly(writeSession(jsonl(inPlaceRecords)).root).values;
+  const activeCall = inPlaceValues.find(record => record.kind === 'tool_call');
+  assert.equal(
+    inPlaceValues.find(record => record.kind === 'message' && record.uuid === activeCall.message_uuid).visibility,
+    'visible',
+  );
+  assert.equal(inPlaceValues.filter(record => record.kind === 'tool_result').length, 1);
+  assert.equal(inPlaceValues.find(record => record.kind === 'tool_result').tool_use_id, activeCall.id);
 });
 
-test('a legacy compaction does not link a visible result to an inactive tool call', () => {
+test('a legacy compaction preserves active-branch tool call visibility while keeping abandoned branches isolated', () => {
   const records = [
     header({ id: 'legacy-tool-scope' }),
     {
       type: 'message',
-      id: 'discarded-call',
+      id: 'abandoned-call',
+      parentId: null,
+      timestamp: '2026-08-02T10:00:00.500Z',
+      message: {
+        role: 'assistant',
+        content: [{
+          type: 'toolCall',
+          id: 'abandoned-native-id',
+          name: 'read',
+          arguments: { path: '/secret/inactive' },
+        }],
+        model: 'probe',
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+        timestamp: Date.parse('2026-08-02T10:00:00.500Z'),
+      },
+    },
+    {
+      type: 'message',
+      id: 'pre-compaction-call',
       parentId: null,
       timestamp: '2026-08-02T10:00:01.000Z',
       message: {
         role: 'assistant',
         content: [{
           type: 'toolCall',
-          id: 'discarded-native-id',
+          id: 'active-native-id',
           name: 'read',
-          arguments: { path: '/secret/inactive' },
+          arguments: { path: '/active/pre-compaction.ts' },
         }],
         model: 'probe',
         usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
         timestamp: Date.parse('2026-08-02T10:00:01.000Z'),
       },
     },
-    userEntry('kept-user', 'discarded-call', 'kept context', '2026-08-02T10:00:02.000Z'),
+    userEntry('kept-user', 'pre-compaction-call', 'kept context', '2026-08-02T10:00:02.000Z'),
     {
       type: 'compaction',
       id: 'legacy-compaction',
       parentId: 'kept-user',
       timestamp: '2026-08-02T10:00:03.000Z',
-      summary: 'Discard the tool call.',
+      summary: 'Compacted earlier turns without superseding them.',
       firstKeptEntryId: 'kept-user',
       tokensBefore: 10,
     },
     {
       type: 'message',
-      id: 'standalone-result',
+      id: 'post-compaction-result',
       parentId: 'legacy-compaction',
       timestamp: '2026-08-02T10:00:04.000Z',
       message: {
         role: 'toolResult',
-        toolCallId: 'discarded-native-id',
+        toolCallId: 'active-native-id',
         toolName: 'read',
-        content: [{ type: 'text', text: 'VISIBLE STANDALONE FAILURE' }],
+        content: [{ type: 'text', text: 'VISIBLE COMPACTED FAILURE' }],
         isError: true,
         timestamp: Date.parse('2026-08-02T10:00:04.000Z'),
       },
     },
   ];
   const { provider, unit, values } = parseOnly(writeSession(jsonl(records)).root);
-  const discardedCall = values.find(record => record.kind === 'tool_call');
+  const activeCall = values.find(record => record.kind === 'tool_call' && record.file_path === '/active/pre-compaction.ts');
+  const abandonedCall = values.find(record => record.kind === 'tool_call' && record.file_path === '/secret/inactive');
   const callMessage = values.find(record => (
     record.kind === 'message'
-    && record.uuid === discardedCall.message_uuid
+    && record.uuid === activeCall.message_uuid
+  ));
+  const abandonedMessage = values.find(record => (
+    record.kind === 'message'
+    && record.uuid === abandonedCall.message_uuid
   ));
   const resultMessage = values.find(record => (
     record.kind === 'message'
-    && record.text === 'VISIBLE STANDALONE FAILURE'
+    && record.text === 'VISIBLE COMPACTED FAILURE'
   ));
 
-  assert.equal(callMessage.visibility, 'inactive');
+  assert.equal(callMessage.visibility, 'visible');
+  assert.equal(abandonedMessage.visibility, 'inactive');
   assert.equal(resultMessage.visibility, 'visible');
-  assert.equal(values.filter(record => record.kind === 'tool_result').length, 0);
+  assert.equal(values.filter(record => record.kind === 'tool_result').length, 1);
 
   const db = new DatabaseSync(':memory:');
   db.exec(SCHEMA);
   persist(db, unit, provider.parse(unit, null));
   const query = createQueryApi(db);
-  assert.deepEqual(query.failures(unit.sessionId), []);
+  assert.equal(query.failures(unit.sessionId).length, 1);
+  assert.equal(query.fileHistory('/active/pre-compaction.ts').length, 1);
   assert.deepEqual(query.fileHistory('/secret/inactive'), []);
   assert.deepEqual(
     query.fileHistory('/secret/inactive', { includeInactive: true })
@@ -824,7 +863,7 @@ test('an empty latest session name clears it and falls back to the physical firs
   );
 });
 
-test('retainedTail replaces complete ancestors when its compaction is on the active branch', () => {
+test('in-place retainedTail compaction keeps complete ancestors visible without duplicating retainedTail messages', () => {
   const records = fixture('harness-source.jsonl')
     .trim()
     .split('\n')
@@ -836,22 +875,18 @@ test('retainedTail replaces complete ancestors when its compaction is on the act
     .filter(record => record.visibility === 'visible')
     .map(record => record.text);
 
-  assert.equal(messages.length, 8, 'physical ancestors and active retained context are both preserved');
+  assert.equal(messages.length, 6, 'in-place retainedTail must not duplicate physical ancestors');
+  assert.ok(messages.every(record => !record.uuid.includes(':tail:') && record.visibility === 'visible'));
   assert.deepEqual(visibleText, [
+    'Harness first user turn',
+    'Harness first assistant turn',
     'Harness retained user turn',
     'Harness retained assistant turn',
     'Harness post-compaction user turn',
     'Harness post-compaction assistant turn',
   ]);
-  assert.equal(
-    messages.find(record => record.text === 'Harness first user turn').visibility,
-    'inactive',
-  );
-  assert.equal(
-    messages.find(record => record.text === 'Harness retained user turn' && !record.uuid.includes(':tail:')).visibility,
-    'inactive',
-  );
   assert.equal(values.find(record => record.kind === 'summary').visibility, 'visible');
+  assert.equal(values.find(record => record.kind === 'session').message_count, 6);
   assert.deepEqual(assembleSessionDetail(values).messages.map(message => message.text), visibleText);
   assert.deepEqual(
     messages.reduce(
@@ -862,19 +897,19 @@ test('retainedTail replaces complete ancestors when its compaction is on the act
       { input: 0, output: 0 },
     ),
     { input: 369, output: 69 },
-    'retained context copies must not duplicate model usage',
+    'complete physical ancestors preserve exact model usage without duplication',
   );
 
   const db = new DatabaseSync(':memory:');
   db.exec(SCHEMA);
   persist(db, unit, provider.parse(unit, null));
   const query = createQueryApi(db);
-  assert.equal(query.search('Harness first').length, 0);
+  assert.equal(query.search('Harness first').length, 2);
   assert.deepEqual(query.thread(unit.sessionId).map(message => message.text), visibleText);
   db.close();
 });
 
-test('legacy compaction exposes only firstKeptEntryId ancestors and later descendants', () => {
+test('legacy compaction keeps pre-compaction ancestors visible on the active branch', () => {
   const records = [
     header({ id: 'first-kept-context' }),
     userEntry('old-root', null, 'old root'),
@@ -894,13 +929,14 @@ test('legacy compaction exposes only firstKeptEntryId ancestors and later descen
   ];
   const { provider, unit, values } = parseOnly(writeSession(jsonl(records)).root);
   const messages = values.filter(record => record.kind === 'message');
+  const expectedVisible = ['old root', 'old near', 'kept start', 'kept end', 'post compaction'];
   assert.deepEqual(
     messages.filter(record => record.visibility === 'visible').map(record => record.text),
-    ['kept start', 'kept end', 'post compaction'],
+    expectedVisible,
   );
   assert.deepEqual(
     messages.filter(record => record.visibility === 'inactive').map(record => record.text),
-    ['old root', 'old near'],
+    [],
   );
   assert.equal(values.find(record => record.kind === 'summary').visibility, 'visible');
 
@@ -908,15 +944,15 @@ test('legacy compaction exposes only firstKeptEntryId ancestors and later descen
   db.exec(SCHEMA);
   persist(db, unit, provider.parse(unit, null));
   const query = createQueryApi(db);
-  assert.equal(query.search('old near').length, 0);
+  assert.equal(query.search('old near').length, 1);
   assert.deepEqual(
     query.thread(unit.sessionId).map(message => message.text),
-    ['kept start', 'kept end', 'post compaction'],
+    expectedVisible,
   );
   db.close();
 });
 
-test('a later legacy compaction can retain context across an earlier compaction', () => {
+test('multiple compactions on the active branch keep all earlier messages and compaction summaries visible', () => {
   const records = [
     header({ id: 'nested-compaction-context' }),
     userEntry('root', null, 'root'),
@@ -937,7 +973,7 @@ test('a later legacy compaction can retain context across an earlier compaction'
       parentId: 'after-first',
       timestamp: '2026-08-02T10:00:05.000Z',
       summary: 'Second summary',
-      firstKeptEntryId: 'root',
+      firstKeptEntryId: 'after-first',
       tokensBefore: 100,
     },
     userEntry('after-second', 'second-compaction', 'after second', '2026-08-02T10:00:06.000Z'),
@@ -958,10 +994,10 @@ test('a later legacy compaction can retain context across an earlier compaction'
   );
 });
 
-test('a retained-tail checkpoint bounds a later legacy compaction like Pi 0.83 storage', () => {
-  const records = [
+test('in-place and checkpoint-fork retained-tail compactions keep active branch history visible across a later legacy compaction', () => {
+  const inPlaceRecords = [
     header({ id: 'mixed-compaction-context' }),
-    userEntry('root', null, 'discarded root'),
+    userEntry('root', null, 'root turn'),
     {
       type: 'compaction',
       id: 'checkpoint',
@@ -972,35 +1008,77 @@ test('a retained-tail checkpoint bounds a later legacy compaction like Pi 0.83 s
       tokensBefore: 50,
       retainedTail: [{
         role: 'user',
-        content: 'checkpoint tail',
-        timestamp: Date.parse('2026-08-02T10:00:02.000Z'),
+        content: 'root turn',
+        timestamp: Date.parse('2026-08-02T10:00:01.000Z'),
       }],
     },
-    userEntry('after-checkpoint', 'checkpoint', 'discarded after checkpoint', '2026-08-02T10:00:03.000Z'),
+    userEntry('after-checkpoint', 'checkpoint', 'after checkpoint', '2026-08-02T10:00:03.000Z'),
     {
       type: 'compaction',
       id: 'later-legacy',
       parentId: 'after-checkpoint',
       timestamp: '2026-08-02T10:00:04.000Z',
       summary: 'Later legacy summary',
-      firstKeptEntryId: 'root',
+      firstKeptEntryId: 'after-checkpoint',
       tokensBefore: 100,
     },
     userEntry('head', 'later-legacy', 'active head', '2026-08-02T10:00:05.000Z'),
   ];
-  const { values } = parseOnly(writeSession(jsonl(records)).root);
+  const { values: inPlaceValues } = parseOnly(writeSession(jsonl(inPlaceRecords)).root);
 
   assert.deepEqual(
-    values
+    inPlaceValues
       .filter(record => record.kind === 'message' && record.visibility === 'visible')
       .map(record => record.text),
-    ['active head'],
+    ['root turn', 'after checkpoint', 'active head'],
   );
   assert.deepEqual(
-    values
+    inPlaceValues
       .filter(record => record.kind === 'summary' && record.visibility === 'visible')
       .map(record => record.content),
-    ['Later legacy summary'],
+    ['Checkpoint summary', 'Later legacy summary'],
+  );
+
+  const forkRecords = [
+    header({ id: 'mixed-fork-compaction-context' }),
+    {
+      type: 'compaction',
+      id: 'checkpoint',
+      parentId: 'omitted-root',
+      timestamp: '2026-08-02T10:00:02.000Z',
+      summary: 'Checkpoint summary',
+      firstKeptEntryId: 'omitted-root',
+      tokensBefore: 50,
+      retainedTail: [{
+        role: 'user',
+        content: 'checkpoint tail',
+        timestamp: Date.parse('2026-08-02T10:00:02.000Z'),
+      }],
+    },
+    userEntry('after-checkpoint', 'checkpoint', 'after checkpoint', '2026-08-02T10:00:03.000Z'),
+    {
+      type: 'compaction',
+      id: 'later-legacy',
+      parentId: 'after-checkpoint',
+      timestamp: '2026-08-02T10:00:04.000Z',
+      summary: 'Later legacy summary',
+      firstKeptEntryId: 'after-checkpoint',
+      tokensBefore: 100,
+    },
+    userEntry('head', 'later-legacy', 'active head', '2026-08-02T10:00:05.000Z'),
+  ];
+  const { values: forkValues } = parseOnly(writeSession(jsonl(forkRecords)).root);
+  assert.deepEqual(
+    forkValues
+      .filter(record => record.kind === 'message' && record.visibility === 'visible')
+      .map(record => record.text),
+    ['checkpoint tail', 'after checkpoint', 'active head'],
+  );
+  assert.deepEqual(
+    forkValues
+      .filter(record => record.kind === 'summary' && record.visibility === 'visible')
+      .map(record => record.content),
+    ['Checkpoint summary', 'Later legacy summary'],
   );
 });
 
@@ -1075,10 +1153,10 @@ test('retained-tail raw evidence never exposes hidden sibling messages', () => {
     {
       type: 'compaction',
       id: 'checkpoint',
-      parentId: 'root',
+      parentId: 'omitted-root',
       timestamp: '2026-08-02T10:00:02.000Z',
       summary: 'Checkpoint summary',
-      firstKeptEntryId: 'root',
+      firstKeptEntryId: 'omitted-root',
       tokensBefore: 50,
       retainedTail: [
         {
@@ -1127,7 +1205,7 @@ test('a retained tail beginning with a tool result remains standalone active evi
     header({ id: 'retained-tool-result' }),
     {
       type: 'message',
-      id: 'physical-call',
+      id: 'abandoned-call',
       parentId: null,
       timestamp: '2026-08-02T10:00:01.000Z',
       message: {
@@ -1145,10 +1223,10 @@ test('a retained tail beginning with a tool result remains standalone active evi
     {
       type: 'compaction',
       id: 'checkpoint',
-      parentId: 'physical-call',
+      parentId: 'omitted-physical-call',
       timestamp: '2026-08-02T10:00:02.000Z',
       summary: 'The preceding tool turn was split.',
-      firstKeptEntryId: 'physical-call',
+      firstKeptEntryId: 'omitted-physical-call',
       tokensBefore: 100,
       retainedTail: [{
         role: 'toolResult',
@@ -1494,14 +1572,13 @@ test('compaction and branch-summary model usage survives canonical persistence',
 test('retained-tail summaries keep distinct canonical identities through persistence', () => {
   const records = [
     header({ id: 'retained-summary-identities' }),
-    userEntry('root', null, 'summarize retained context'),
     {
       type: 'compaction',
       id: 'checkpoint',
-      parentId: 'root',
+      parentId: 'omitted-root',
       timestamp: '2026-08-02T10:00:03.000Z',
       summary: 'Outer compaction',
-      firstKeptEntryId: 'root',
+      firstKeptEntryId: 'omitted-root',
       tokensBefore: 100,
       retainedTail: [
         {

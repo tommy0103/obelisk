@@ -35,7 +35,7 @@ function parseStandaloneAsUsf(provider, targetPath) {
   return assembled.sessions;
 }
 
-test('discoverStandalone across all 13 file/directory built-in providers parses relocated files, compressed archives, and multi-file session directories losslessly', () => {
+test('discoverStandalone across all 13 file/directory built-in providers parses relocated files, compressed archives, and multi-file session directories losslessly', async () => {
   const dir = makeTempDir('standalone-providers-');
   const home = makeTempDir('standalone-empty-home-');
   const registry = createBuiltinProviderRegistry({}, { homeDir: home });
@@ -178,6 +178,76 @@ test('discoverStandalone across all 13 file/directory built-in providers parses 
   const codexFamily = parseStandaloneAsUsf(registry.get('codex'), codexDir);
   assert.equal(codexFamily.length, 1);
   assert.ok(codexFamily[0].session.turns[0].items.some((it) => it.type === 'run' && it.run.kind === 'agent'));
+
+  // 2b. codex ADR-0023: single standalone child rollout projects as started_by='agent' with origin.parent (no hollow 'unknown' shell), and 3-level directory nests R -> C -> G
+  const { parseTraceInputSource } = await import('../packages/core/src/trace-io.ts');
+  const standaloneChildRes = parseTraceInputSource({ kind: 'path', path: codexChildFile }, { providerRegistry: registry });
+  assert.equal(standaloneChildRes.envelopes.length, 1);
+  assert.equal(standaloneChildRes.envelopes[0].session.id, 'codex:01970000-0000-7000-8000-000000000002');
+  assert.equal(standaloneChildRes.envelopes[0].session.harness.name, 'codex');
+  assert.equal(standaloneChildRes.envelopes[0].session.started_by, 'agent');
+  assert.deepEqual(standaloneChildRes.envelopes[0].origin?.parent, {
+    session_id: 'codex:01970000-0000-7000-8000-000000000001',
+  });
+
+  // Self-parented single file (parent_thread_id === id) must not emit a self-referential UsfRunItem
+  const selfParentDir = makeTempDir('standalone-codex-self-parent-');
+  const selfParentFile = join(selfParentDir, 'rollout-self-parent.jsonl');
+  writeFileSync(
+    selfParentFile,
+    [
+      {
+        timestamp: '2026-07-10T11:05:00.000Z',
+        type: 'session_meta',
+        payload: {
+          id: '01970000-0000-7000-8000-000000000099',
+          timestamp: '2026-07-10T11:05:00.000Z',
+          cwd: '/work/codex',
+          source: { subagent: { thread_spawn: { parent_thread_id: '01970000-0000-7000-8000-000000000099', depth: 1 } } },
+        },
+      },
+      {
+        timestamp: '2026-07-10T11:05:01.000Z',
+        type: 'response_item',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Cyclic self parent' }] },
+      },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+  );
+  assert.equal(
+    registry.get('codex').discoverStandalone(selfParentFile),
+    null,
+    'standalone Codex discovery must reject cyclic self-parented single rollout files',
+  );
+
+  const codexGrandchildFile = join(codexDir, 'rollout-grandchild.jsonl');
+  writeFileSync(
+    codexGrandchildFile,
+    [
+      {
+        timestamp: '2026-07-10T11:00:01.600Z',
+        type: 'session_meta',
+        payload: {
+          id: '01970000-0000-7000-8000-000000000003',
+          timestamp: '2026-07-10T11:00:01.600Z',
+          cwd: '/work/codex',
+          source: { subagent: { thread_spawn: { parent_thread_id: '01970000-0000-7000-8000-000000000002', depth: 2 } } },
+        },
+      },
+      {
+        timestamp: '2026-07-10T11:00:01.700Z',
+        type: 'response_item',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Codex grandchild finding' }] },
+      },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+  );
+  const codex3Level = parseStandaloneAsUsf(registry.get('codex'), codexDir);
+  assert.equal(codex3Level.length, 1, '3-level standalone Codex directory collapses into 1 root UsfSession');
+  const depth1Run = codex3Level[0].session.turns[0].items.find((it) => it.type === 'run' && it.run.id === 'codex:01970000-0000-7000-8000-000000000002')?.run;
+  assert.ok(depth1Run && depth1Run.kind === 'agent');
+  assert.ok(
+    depth1Run.items.some((it) => it.type === 'run' && it.run.id === 'codex:01970000-0000-7000-8000-000000000003'),
+    'unlinked depth=2 grandchild nests inside depth=1 child items',
+  );
 
   // 3 & 4. pi and omp
   const piFile = join(dir, 'standalone-pi.jsonl');

@@ -41,10 +41,14 @@ import {
   type UsfWorkflowRun,
 } from './usf.ts';
 import {
-  decodeUsfTurnPayload,
   encodeUsfTurnPayload,
   type UsfCompressionCodec,
 } from './usf-codec.ts';
+import {
+  decodeStoredUsfTurnRow,
+  encodeCasTurnPointer,
+  type CasBlobRecord,
+} from './cas-blobs.ts';
 
 export type { UsfCompressionCodec };
 
@@ -53,6 +57,13 @@ export interface PersistUsfOptions {
   readonly codec?: UsfCompressionCodec;
   readonly storeTurns?: boolean;
   readonly localSourceRef?: string;
+  readonly scopeSessionId?: 'collision' | 'remote-machine';
+  readonly localMachine?: {
+    readonly machineId: string;
+    readonly machineName?: string | null;
+  };
+  readonly casBlobs?: ReadonlyMap<string, CasBlobRecord>;
+  readonly blobsDir?: string;
 }
 
 export interface ProjectUsfOptions {
@@ -786,6 +797,7 @@ function combineUsfState(
           agent_id: scopedAgentId,
           session_id: storedSessionId,
           parent_tool_use_id: parentToolId,
+          ...(agentId !== null ? { parent_agent_id: agentId } : {}),
           agent_type: run.name ?? null,
           description: run.description ?? null,
           duration_ms: run.duration_ms ?? null,
@@ -1413,6 +1425,7 @@ function firstOpeningCausalFingerprint(turns: readonly UsfTurnInput[]): OpeningC
 function resolveCollisionScopedSessionId(
   st: PreparedStatements,
   envelope: UsfEnvelope,
+  options: PersistUsfOptions = {},
 ): {
   storedSessionId: string;
   sessionPrefixed: boolean;
@@ -1422,7 +1435,26 @@ function resolveCollisionScopedSessionId(
 } {
   const rawId = envelope.session.id;
   const source = envelope.session.harness.name;
+  const localMachineId = options.localMachine?.machineId ?? null;
   const machineId = envelope.origin?.machine_id ?? null;
+
+  if (options.scopeSessionId === 'remote-machine') {
+    if (!machineId || machineId.trim().length === 0) {
+      throw new Error('persistUsf scopeSessionId="remote-machine" requires envelope.origin.machine_id');
+    }
+    const prefix = `${machineId}@`;
+    const scopedId = rawId.startsWith(prefix) && rawId.length > prefix.length
+      ? rawId
+      : `${prefix}${rawId}`;
+    return {
+      storedSessionId: scopedId,
+      sessionPrefixed: true,
+      takingOverLocalSession: false,
+      prevSession: st.getSession.get(scopedId),
+      prevUsf: st.getUsfSession.get(scopedId),
+    };
+  }
+
   const sourceRef = envelope.origin?.source_ref ?? null;
   const firstEntry = envelope.session.turns[0];
   const incomingFirstTurnId = firstEntry === undefined
@@ -1475,10 +1507,15 @@ function resolveCollisionScopedSessionId(
       const prevMachine = typeof prev.machine_id === 'string' && prev.machine_id.length > 0
         ? prev.machine_id
         : null;
+      const isSameLocalMachine =
+        localMachineId !== null
+        && (machineId === null || machineId === localMachineId)
+        && (prevMachine === null || prevMachine === localMachineId);
       const sameLogicalSession =
         prevSource === source
         && (
-          (prevMachine !== null && machineId !== null && prevMachine === machineId)
+          isSameLocalMachine
+          || (prevMachine !== null && machineId !== null && prevMachine === machineId)
           || (prevFirstTurnId !== null && prevFirstTurnId === incomingFirstTurnId)
           || (prevMachine === null && machineId === null)
           || (matchingSourceRef && (prevMachine === null || machineId === null))
@@ -1659,7 +1696,7 @@ export function persistUsf(
       takingOverLocalSession,
       prevSession,
       prevUsf,
-    } = resolveCollisionScopedSessionId(st, envelope);
+    } = resolveCollisionScopedSessionId(st, envelope, options);
 
     const prevTurnIds: string[] = prevUsf
       ? (JSON.parse(String(prevUsf.turn_ids_json)) as string[])
@@ -1714,9 +1751,11 @@ export function persistUsf(
       if (prevNonZeroTurnIds.has(entry.ref)) continue;
       const row = st.getUsfTurn.get(storedSessionId, entry.ref);
       if (row) {
-        const decoded = decodeUsfTurnPayload(
+        const decoded = decodeStoredUsfTurnRow(
+          db,
+          String(row.codec),
           row.payload as Uint8Array,
-          String(row.codec) as UsfCompressionCodec,
+          options.blobsDir,
         );
         assertLeadingActiveUserTurn(envelope.session.id, i, decoded);
       }
@@ -1756,9 +1795,11 @@ export function persistUsf(
         if (!isTurnRef(entry)) return entry;
         const row = st.getUsfTurn.get(storedSessionId, entry.ref);
         if (!row) throw new Error(`Missing USF turn payload "${entry.ref}"`);
-        return decodeUsfTurnPayload(
+        return decodeStoredUsfTurnRow(
+          db,
+          String(row.codec),
           row.payload as Uint8Array,
-          String(row.codec) as UsfCompressionCodec,
+          options.blobsDir,
         );
       });
 
@@ -1772,8 +1813,20 @@ export function persistUsf(
           const alreadyStored = Boolean(st.hasUsfTurn.get(storedSessionId, turn.id));
           if (!alreadyStored) {
             const { minAt, maxAt } = computeTurnTimeSpan(turn);
-            const payload = encodeUsfTurnPayload(turn, codec);
-            st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            const casHit = options.casBlobs?.get(turn.id);
+            if (casHit) {
+              st.insertUsfTurn.run(
+                storedSessionId,
+                turn.id,
+                `${casHit.codec}+cas`,
+                minAt,
+                maxAt,
+                encodeCasTurnPointer(casHit),
+              );
+            } else {
+              const payload = encodeUsfTurnPayload(turn, codec);
+              st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            }
             turnsWritten++;
           } else {
             turnsReused++;
@@ -1812,9 +1865,11 @@ export function persistUsf(
         if (hit !== undefined) return hit;
         const row = st.getUsfTurn.get(storedSessionId, turnId);
         if (!row) return null;
-        const decoded = decodeUsfTurnPayload(
+        const decoded = decodeStoredUsfTurnRow(
+          db,
+          String(row.codec),
           row.payload as Uint8Array,
-          String(row.codec) as UsfCompressionCodec,
+          options.blobsDir,
         );
         decodedTurnCache.set(turnId, decoded);
         return decoded;
@@ -2046,8 +2101,20 @@ export function persistUsf(
           const existed = Boolean(st.hasUsfTurn.get(storedSessionId, turn.id));
           if (!existed) {
             const { minAt, maxAt } = computeTurnTimeSpan(turn);
-            const payload = encodeUsfTurnPayload(turn, codec);
-            st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            const casHit = options.casBlobs?.get(turn.id);
+            if (casHit) {
+              st.insertUsfTurn.run(
+                storedSessionId,
+                turn.id,
+                `${casHit.codec}+cas`,
+                minAt,
+                maxAt,
+                encodeCasTurnPointer(casHit),
+              );
+            } else {
+              const payload = encodeUsfTurnPayload(turn, codec);
+              st.insertUsfTurn.run(storedSessionId, turn.id, codec, minAt, maxAt, payload);
+            }
             turnsWritten++;
           } else {
             turnsReused++;
@@ -2143,8 +2210,10 @@ export function persistUsf(
       source,
       envelope.session.started_by ?? null,
       envelope.origin?.machine_id
+        ?? options.localMachine?.machineId
         ?? (typeof prevSession?.machine_id === 'string' ? prevSession.machine_id : null),
       envelope.origin?.machine_name
+        ?? options.localMachine?.machineName
         ?? (typeof prevSession?.machine_name === 'string' ? prevSession.machine_name : null),
       envelope.workspace?.repo
         ?? (typeof prevSession?.repo === 'string' ? prevSession.repo : null),
@@ -2252,7 +2321,7 @@ export function retractUsfSession(
   return runInWriteTx(db, `retractUsfSession:${target.sessionId}`, () => {
     const rawCandidates = [
       target.sessionId,
-      ...(target.machineId ? [`${target.machineId}:${target.sessionId}`] : []),
+      ...(target.machineId ? [`${target.machineId}@${target.sessionId}`, `${target.machineId}:${target.sessionId}`] : []),
       ...(target.machineId && target.source ? [`${target.machineId}:${target.source}:${target.sessionId}`] : []),
       ...(!target.machineId && target.source ? [`${target.source}:${target.sessionId}`] : []),
     ];
@@ -2312,9 +2381,10 @@ function scanSelfContainedTurns<T>(
       const turnId = String(row.turn_id);
       if (checkedTurnIds.has(turnId)) continue;
       checkedTurnIds.add(turnId);
-      const turn = decodeUsfTurnPayload(
+      const turn = decodeStoredUsfTurnRow(
+        db,
+        String(row.codec),
         row.payload as Uint8Array,
-        String(row.codec) as UsfCompressionCodec,
       );
       const hit = visitor(turn);
       if (hit !== null) return hit;

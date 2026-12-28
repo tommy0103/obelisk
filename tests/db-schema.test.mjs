@@ -248,18 +248,20 @@ test('session detail queries use the visible main timeline index', async () => {
         AND tr.session_id = ?
     `).all('session-1', 'session-1');
 
+    // idx_messages_main_timeline includes (visibility, agent_id) so SQLite
+    // uses it as a COVERING INDEX even before ANALYZE populates sqlite_stat1.
     const details = plan => plan.map(row => String(row.detail));
     assert.ok(
-      details(messagePlan).some(detail => /USING INDEX idx_messages_main_timeline/.test(detail)),
+      details(messagePlan).some(detail => /USING (?:COVERING )?INDEX idx_messages_main_timeline/.test(detail)),
       `expected main timeline index, got: ${details(messagePlan).join('; ')}`,
     );
     assert.ok(
-      /USING INDEX idx_messages_main_timeline/.test(details(toolCallPlan)[0])
+      /USING (?:COVERING )?INDEX idx_messages_main_timeline/.test(details(toolCallPlan)[0])
         && details(toolCallPlan).some(detail => /USING INDEX idx_tc_message/.test(detail)),
       `expected main-timeline-first tool call lookup, got: ${details(toolCallPlan).join('; ')}`,
     );
     assert.ok(
-      /USING INDEX idx_messages_main_timeline/.test(details(toolResultPlan)[0])
+      /USING (?:COVERING )?INDEX idx_messages_main_timeline/.test(details(toolResultPlan)[0])
         && details(toolResultPlan).some(detail => /USING INDEX idx_tr_message/.test(detail)),
       `expected main-timeline-first tool result lookup, got: ${details(toolResultPlan).join('; ')}`,
     );

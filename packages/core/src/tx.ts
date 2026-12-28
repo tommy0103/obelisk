@@ -6,6 +6,8 @@
 // node:sqlite (CLI) and better-sqlite3 (app), same injection model as
 // `persist`.
 
+import { totalmem } from 'node:os';
+
 export interface WriteTxDb {
   exec(sql: string): unknown;
   inTransaction(): boolean;
@@ -13,6 +15,16 @@ export interface WriteTxDb {
 
 export interface SqliteConnection {
   exec(sql: string): unknown;
+  prepare?(sql: string): { get(...bindings: unknown[]): Record<string, unknown> | undefined };
+}
+
+const FOUR_GIB_BYTES = 4 * 1024 * 1024 * 1024;
+const LOW_MEM_CACHE_SIZE_KIB = 16_384; // 16 MiB
+const STD_MEM_CACHE_SIZE_KIB = 32_768; // 32 MiB
+const POSIX_READ_MMAP_BYTES = 268_435_456; // 256 MiB
+
+function resolveAdaptiveCacheSizeKib(totalMemBytes = totalmem()): number {
+  return totalMemBytes <= FOUR_GIB_BYTES ? LOW_MEM_CACHE_SIZE_KIB : STD_MEM_CACHE_SIZE_KIB;
 }
 
 type Phase = 'begin' | 'work' | 'commit' | 'rollback';
@@ -129,13 +141,63 @@ export function runWriteTransaction<T>(db: WriteTxDb, work: () => T, options: Wr
   }
 }
 
-// Applies the connection-level pragmas used by every Obelisk writer/reader. Uses
+interface ConfigureConnectionOptions {
+  readonly busyTimeoutMs?: number;
+  readonly totalMemBytes?: number;
+}
+
+// Applies the connection-level pragmas used by every Obelisk writer. Uses
 // exec (not better-sqlite3's .pragma) so one implementation covers both bindings.
-// busy_timeout is a real behavior change for node:sqlite (no default); it is set
-// explicitly for better-sqlite3 too, whose own default already happens to be
-// 5000ms. It is NOT the concurrency fix — see docs/adr/0006.
-export function configureConnection(db: SqliteConnection, { busyTimeoutMs = 5000 } = {}): void {
+// On a brand-new empty database (`page_count === 0`), `auto_vacuum = INCREMENTAL`
+// must run BEFORE `journal_mode = WAL` writes page 1 so SQLite initializes
+// pointer-map pages natively without requiring a later VACUUM.
+export function configureConnection(
+  db: SqliteConnection,
+  { busyTimeoutMs = 5000, totalMemBytes }: ConfigureConnectionOptions = {},
+): void {
   db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+  if (typeof db.prepare === 'function') {
+    try {
+      const pageCount = Number(db.prepare('PRAGMA page_count').get()?.page_count ?? -1);
+      if (pageCount === 0) {
+        db.exec('PRAGMA auto_vacuum=INCREMENTAL');
+      }
+    } catch {
+      // Read-only or mock handles continue directly to WAL/cache setup.
+    }
+  }
   db.exec('PRAGMA journal_mode=WAL');
   db.exec('PRAGMA synchronous=NORMAL');
+  // Keep temp_store=DEFAULT (0) so small sorts stay in the pager cache while
+  // huge unindexed GROUP BY / ORDER BY queries spill safely to anonymous OS
+  // temp files instead of bypassing cache_size in C heap.
+  db.exec('PRAGMA temp_store=DEFAULT');
+  const cacheSizeKib = resolveAdaptiveCacheSizeKib(totalMemBytes);
+  db.exec(`PRAGMA cache_size=-${cacheSizeKib}`);
+}
+
+interface ConfigureReadConnectionOptions {
+  readonly busyTimeoutMs?: number;
+  readonly totalMemBytes?: number;
+  readonly platform?: NodeJS.Platform;
+}
+
+// Applies bounded read-only engine settings across CLI, query-worker, and Desktop
+// without mutating database files. Disables mmap on Windows so MapViewOfFile
+// never blocks WAL truncation, and keeps temp_store=DEFAULT so large unindexed
+// sorts spill to anonymous temp descriptors instead of growing C heap unboundedly.
+export function configureReadConnection(
+  db: SqliteConnection,
+  {
+    busyTimeoutMs = 250,
+    totalMemBytes,
+    platform = process.platform,
+  }: ConfigureReadConnectionOptions = {},
+): void {
+  db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+  db.exec('PRAGMA temp_store=DEFAULT');
+  const cacheSizeKib = resolveAdaptiveCacheSizeKib(totalMemBytes);
+  db.exec(`PRAGMA cache_size=-${cacheSizeKib}`);
+  const mmapBytes = platform === 'win32' ? 0 : POSIX_READ_MMAP_BYTES;
+  db.exec(`PRAGMA mmap_size=${mmapBytes}`);
 }

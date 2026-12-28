@@ -3,7 +3,7 @@
 
 import { parentPort } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { buildIndex } from './indexer.ts';
+import { buildIndex, runMaintenanceSlice } from './indexer.ts';
 import {
   readPersistedProviderSettings,
   resolveSessionStorageMode,
@@ -53,7 +53,11 @@ port.on('message', ({ id, operation, args }: { id: number; operation?: string; a
                 rootDir: typeof args?.rootDir === 'string' ? args.rootDir : undefined,
                 openDatabase: sourcePath => new Database(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 }),
               }).raw(args as unknown as RawLookup)?.messageText ?? null
-              : (() => {
+              : operation === 'runMaintenanceSlice'
+                ? runMaintenanceSlice({
+                  ...(typeof args?.dbPath === 'string' ? { dbPath: args.dbPath } : {}),
+                })
+                : (() => {
                 const buildArgs = { ...(args || {}) };
                 if (typeof buildArgs.settingsPath === 'string' && buildArgs.sessionStorageMode === undefined) {
                   const live = readPersistedProviderSettings(buildArgs.settingsPath);
