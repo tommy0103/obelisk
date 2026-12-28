@@ -151,6 +151,10 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 | `'run'` | `id`, `at?`, `state?`, `run: UsfRun` | 源数据未指明父 `tool_call` 的独立子执行（按子执行首个有效时间定位，不打乱既有消息相对顺序） |
 | `'tool_result'` | `id`, `at?`, `state?`, `error?: true`, `file?: string`, `content: UsfContent` | 仅当记录中完全不存在对应 `tool_call` 时产出的孤儿工具结果（`id` 为 `tool_use_id`） |
 
+Codex 的 `compacted` 记录在所属执行中形成 `kind: 'compaction'` 的检查点。`content` 取自 `payload.message`，空字符串只表示此处没有明文摘要。`context_compacted` 通知不另计一次。检查点本身不能证明模型实际看到了哪些消息。
+
+需要核对 `replacement_history` 时，使用原始本地导出中的检查点 ID `codex:[根作用域:]线程 ID:行序号` 定位同一版本的线程归档。解压后按换行符分隔，从 1 起计数，跳过长度为零的行。核对线程、`compacted` 类型、时间与摘要后，直接读取该行的 `payload.replacement_history`。子执行使用子线程的归档。USF 不复制替换列表或密文，`raw()` 查询也不保证返回源行。源档缺失或版本不可核实时，无法仅凭该坐标恢复替换历史。
+
 #### C. 子执行树 `UsfRun`（`agent | workflow`）
 
 - **`UsfAgentRun`（`kind: 'agent'`）：** `{ kind: 'agent', id, name?, label?, description?, phase?, model?, status?, duration_ms?, tokens?, tool_calls?, items: UsfItem[] }`。`items` 与主会话同构（可继续递归嵌套工具调用与孙代 `runs`），但不含 `'user'` 条目。

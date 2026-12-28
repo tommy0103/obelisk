@@ -1272,12 +1272,10 @@ function computeCheckpointFromMainRecords(
   for (const r of records) {
     if (r.kind === 'session' && r.id === sessionId && r.started_by === 'agent') {
       agentStarted = true;
-    } else if (r.kind === 'message') {
+    } else if (r.kind === 'message' || (r.kind === 'summary' && r.session_id === sessionId)) {
       if (!r.agent_id || r.agent_id === sessionId) mainListed.push(r);
     } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
       if (r.session_id === sessionId && !childMsgUuids.has(r.message_uuid)) mainListed.push(r);
-    } else if (r.kind === 'summary') {
-      if (r.session_id === sessionId) mainListed.push(r);
     }
   }
   const initialCwd = mainListed.find(
@@ -1318,7 +1316,7 @@ function writeChildTailCheckpointsFromRecords(
   }
   const byAgent = new Map<string, UsfListedRecord[]>();
   for (const r of records) {
-    if (r.kind === 'message') {
+    if (r.kind === 'message' || r.kind === 'summary') {
       if (r.agent_id && r.agent_id !== sessionId && !workflowAgentIds.has(r.agent_id)) {
         const list = byAgent.get(r.agent_id) ?? [];
         list.push(r);
@@ -1390,7 +1388,7 @@ function computeAllUuidAliases(
     }
   }
   for (const r of records) {
-    if (r.kind === 'message') {
+    if (r.kind === 'message' || (r.kind === 'summary' && r.session_id === sessionId)) {
       if (r.agent_id && r.agent_id !== sessionId) {
         const list = childByAgent.get(r.agent_id) ?? [];
         list.push(r);
@@ -1407,8 +1405,6 @@ function computeAllUuidAliases(
       } else if (r.session_id === sessionId) {
         mainListed.push(r);
       }
-    } else if (r.kind === 'summary' && r.session_id === sessionId) {
-      mainListed.push(r);
     }
   }
 
@@ -1645,10 +1641,10 @@ function classifyUnitRecords(
       }
     } else if (r.kind === 'workflow' || r.kind === 'workflow_agent') {
       hasChildContent = true;
-    } else if (r.kind === 'message') {
+    } else if (r.kind === 'message' || r.kind === 'summary') {
       if (r.agent_id && r.agent_id !== targetSessionId) hasChildContent = true;
       else hasMainContent = true;
-    } else if (r.kind === 'summary' || r.kind === 'message-turn-duration') {
+    } else if (r.kind === 'message-turn-duration') {
       hasMainContent = true;
     } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
       // Check if its message belongs to a child agent (in this batch or persisted in an earlier delta phase)
@@ -3067,7 +3063,7 @@ function foldMainTranscriptDelta(
   }
 
   for (const r of records) {
-    if (r.kind === 'message') {
+    if (r.kind === 'message' || r.kind === 'summary') {
       if (!r.agent_id || r.agent_id === targetSessionId) {
         deltaListed.push(r);
       } else {
@@ -3092,8 +3088,6 @@ function foldMainTranscriptDelta(
       } else {
         deltaListed.push(r);
       }
-    } else if (r.kind === 'summary') {
-      deltaListed.push(r);
     } else if (r.kind === 'message-turn-duration') {
       durations.push(r);
     } else if (r.kind === 'subagent') {
