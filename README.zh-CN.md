@@ -82,6 +82,8 @@ obelisk --version
 obelisk install
 ```
 
+若 npm 11+ 输出 `@parcel/watcher`（`build-from-source.js`）的 `allowScripts` 警告，可直接忽略：常见平台已默认装好预编译原生二进制，无需额外授权 `--allow-scripts`。
+
 macOS、Linux、WSL 也可以直接用一键脚本安装 CLI：
 
 ```bash

@@ -25,6 +25,11 @@ obelisk install
 obelisk --query /tmp/query.mjs
 ```
 
+On npm 11+, you can safely ignore the `allowScripts` warning for
+`@parcel/watcher` (`build-from-source.js`): prebuilt native binaries are
+already installed for common platforms, and Obelisk falls back to pure-Node
+polling when native watching is unavailable.
+
 ### Multiple Claude Code roots
 
 To index multiple Claude Code configuration directories (such as separate
