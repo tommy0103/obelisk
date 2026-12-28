@@ -20,7 +20,7 @@ export const QUERY_CONTRACT = {
   recent: { signature: 'recent(optsOrSessionIdOrLimit?)', options: [...scope, 'limit'], returns: 'Array<session>' },
   summaries: { signature: 'summaries(optsOrSessionIdOrLimit?)', options: [...scope, 'limit', 'includeInactive'], returns: 'Array<summary & { session_title, project }>' },
   raw: { signature: 'raw(uuid, opts?)', options: ['offset', 'limit', 'includeInactive'], returns: '{ text, totalLength, offset, limit, hasMore, visibility } | null' },
-  memories: { signature: 'memories(optsOrSessionIdOrLimit?)', options: [...scope, 'limit', 'query'], returns: 'Array<memory & { rank? }>' },
+  memories: { signature: 'memories(optsOrSessionIdOrLimit?)', options: [...scope, 'limit', 'query', 'includeContent'], returns: 'Array<memory & { rank?, content? }>' },
   overview: { signature: 'overview(optsOrProjectOrLimit?)', options: ['project', 'limit', 'projectLimit', 'memoryLimit'], returns: '{ current, current_project, projects, totals }' },
 };
 

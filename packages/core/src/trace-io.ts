@@ -49,7 +49,7 @@ import {
   type UsfItem,
   type UsfRunItem,
 } from './usf.ts';
-import { decodeUsfTurnPayload, type UsfCompressionCodec } from './usf-codec.ts';
+import { decodeStoredUsfTurnRow } from './cas-blobs.ts';
 import { computeUsfTurnId, sha256Hex } from './usf-hash.ts';
 import {
   detectTraceFormat,
@@ -265,8 +265,16 @@ function assembleStandaloneUnits(
     const sourceRef = options.allowSourceRef
       ? (item.source_ref ?? options.fallbackSourceRef)
       : undefined;
+    const parent = item.detached ? item.parent : undefined;
+    const origin: UsfOrigin | undefined = sourceRef || parent
+      ? {
+          machine_id: 'imported',
+          ...(sourceRef ? { source_ref: sourceRef } : {}),
+          ...(parent ? { parent } : {}),
+        }
+      : undefined;
     return {
-      ...(sourceRef ? { origin: { machine_id: 'imported', source_ref: sourceRef } } : {}),
+      ...(origin ? { origin } : {}),
       ...(item.workspace ? { workspace: item.workspace } : {}),
       session: item.session,
     };
@@ -787,7 +795,7 @@ function collectToolCallIdsInStoredUsfTurns(db: SqliteDb, sessionId: string): Se
     const turnRow = getTurnStmt.get(sessionId, String(rawTurnId));
     if (!turnRow) continue;
     try {
-      const turn = decodeUsfTurnPayload(turnRow.payload as Uint8Array, String(turnRow.codec) as UsfCompressionCodec);
+      const turn = decodeStoredUsfTurnRow(db, String(turnRow.codec), turnRow.payload as Uint8Array);
       visitItems(turn.items);
     } catch {
       // Ignore corrupt turn BLOBs during optional tool_call_id unprefixing; export validation handles errors on parent export.
@@ -957,7 +965,7 @@ function decodeSelfContainedTurnsWithChildren(
       );
     }
     turns.push(
-      decodeUsfTurnPayload(turnRow.payload as Uint8Array, String(turnRow.codec) as UsfCompressionCodec),
+      decodeStoredUsfTurnRow(db, String(turnRow.codec), turnRow.payload as Uint8Array),
     );
   }
 

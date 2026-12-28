@@ -12,10 +12,13 @@ test('canonical transcript persistence schema changes only by explicit decision'
   const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url));
   assert.equal(
     createHash('sha256').update(schema).digest('hex'),
-    // 2026-12-21: sessions.{machine_id,machine_name,repo} + idx_sessions_repo,
-    // and internal USF snapshot/turn tables usf_sessions and usf_turns (ADR-0019).
-    // All sessions additions are nullable; existing local rows stay valid.
-    '27440598dde009d5a75f9ca1cd522669547be834851ba1606378f565b1fe7db4',
+    // 2026-12-26: 1.0 storage/query covering index suite — drop redundant
+    // idx_messages_session; upgrade idx_messages_ts (chronological ASC for 0.x
+    // session compatibility + forward/reverse B-tree covering), idx_messages_time,
+    // idx_messages_main_timeline, idx_sessions_project_start, and
+    // idx_tr_failure_session to covering; add partial covering idx_messages_cwd.
+    // Zero table or column changes.
+    '22fa27d1047e0170b7daa5bf754503fafee22a9a056db07fc40decb823574448',
   );
 });
 

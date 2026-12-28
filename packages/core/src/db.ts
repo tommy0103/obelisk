@@ -8,8 +8,12 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, trunc, truncJson, extractText, extractContentType, extractMessageIsMeta, filePath, isDir, readLines } from './parsing.ts';
 import { resolveObeliskPaths, warnLegacyStorageIgnored } from './paths.ts';
-import { configureConnection } from './tx.ts';
-import { migrateCoreSchemaColumns } from './schema-migrations.ts';
+import { configureConnection, configureReadConnection } from './tx.ts';
+import {
+  hasPopulatedCoreTables,
+  migrateCoreSchemaColumns,
+  stripDeferredPopulatedIndexes,
+} from './schema-migrations.ts';
 import type { NodeSqliteDb, SqliteDb } from './sqlite-types.ts';
 
 const PATHS = resolveObeliskPaths();
@@ -17,6 +21,7 @@ const OBELISK_DIR = PATHS.dataDir;
 const LEGACY_DB_PATH = PATHS.legacyDbPath;
 const DB_PATH = PATHS.dbPath;
 const SCHEMA = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
+const SCHEMA_WITHOUT_DEFERRED_POPULATED_INDEXES = stripDeferredPopulatedIndexes(SCHEMA);
 let legacyStorageWarningShown = false;
 
 function migrateLegacyDbIfNeeded() {
@@ -32,18 +37,24 @@ function migrateLegacyDbIfNeeded() {
   copyFileSync(LEGACY_DB_PATH, DB_PATH);
 }
 
-function openDb(): NodeSqliteDb {
+function openDb({ skipSchemaInstall = false }: { skipSchemaInstall?: boolean } = {}): NodeSqliteDb {
   migrateLegacyDbIfNeeded();
   mkdirSync(dirname(DB_PATH), { recursive: true });
   const db = new DatabaseSync(DB_PATH);
   configureConnection(db, { busyTimeoutMs: 250 });
-  migrateCoreSchemaColumns(db);
-  installSchema(db);
+  if (!skipSchemaInstall) {
+    migrateCoreSchemaColumns(db);
+    installSchema(db);
+  }
   return db;
 }
 
 function installSchema(db: SqliteDb): void {
-  db.exec(SCHEMA);
+  // Always add missing columns on existing legacy tables BEFORE running SCHEMA
+  // so indexes referencing newly added columns (e.g. `sessions.repo`) never fail,
+  // and defer 1.0 covering index builds on already-populated DBs to background slices.
+  migrateCoreSchemaColumns(db);
+  db.exec(hasPopulatedCoreTables(db) ? SCHEMA_WITHOUT_DEFERRED_POPULATED_INDEXES : SCHEMA);
   migrateCoreSchemaColumns(db);
 }
 
@@ -51,7 +62,7 @@ function installSchema(db: SqliteDb): void {
 // The caller is responsible for ensuring the database exists first.
 function openReadDb(): NodeSqliteDb {
   const db = new DatabaseSync(DB_PATH, { readOnly: true });
-  db.exec('PRAGMA busy_timeout=250');
+  configureReadConnection(db, { busyTimeoutMs: 250 });
   return db;
 }
 
