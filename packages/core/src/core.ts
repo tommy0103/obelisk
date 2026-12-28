@@ -12,7 +12,7 @@
 // non-bundled tsc output. Core source lives in the @obelisk/core workspace.
 
 import { Console } from 'node:console';
-import { Script, createContext } from 'node:vm';
+import { createContext, runInNewContext } from 'node:vm';
 import { types as utilTypes } from 'node:util';
 import { QUERY_CONTRACT } from './query-contract.ts';
 
@@ -463,9 +463,12 @@ function runCodeActScript(api: SandboxApi, scriptContent: string): Promise<unkno
     ...api, JSON, Math, Array, Object, Set, Map, Date, RegExp,
     parseInt, parseFloat, String, Number, Boolean, Error, Promise, console: sandboxConsole, setTimeout,
   };
-  let compiled: Script;
+  const ctx = createContext(sandbox);
   try {
-    compiled = new Script(`(async()=>{${scriptContent}\n})()`);
+    // Compile-time SyntaxErrors throw synchronously before returning a Promise,
+    // so runtime SyntaxErrors (e.g. JSON.parse) reject the Promise instead and
+    // are never caught here.
+    return runInNewContext(`(async()=>{${scriptContent}})()`, ctx, { timeout: 30000 }) as Promise<unknown>;
   } catch (error) {
     if (utilTypes.isNativeError(error) && error.name === 'SyntaxError' && /\b(?:import|export)\b/i.test(error.message)) {
       const stack = error.stack;
@@ -474,12 +477,26 @@ function runCodeActScript(api: SandboxApi, scriptContent: string): Promise<unkno
     }
     throw error;
   }
-  const ctx = createContext(sandbox);
-  return compiled.runInContext(ctx, { timeout: 30000 }) as Promise<unknown>;
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function isIdentifierChar(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch === '_' || ch === '$';
+}
+
+function hasBareCall(scriptContent: string, identifier: string): boolean {
+  let idx = scriptContent.indexOf(identifier);
+  while (idx !== -1) {
+    const prev = idx > 0 ? scriptContent[idx - 1] : '';
+    if (prev !== '.' && !isIdentifierChar(prev)) {
+      let pos = idx + identifier.length;
+      while (pos < scriptContent.length && (scriptContent[pos] === ' ' || scriptContent[pos] === '\t' || scriptContent[pos] === '\n' || scriptContent[pos] === '\r')) {
+        pos += 1;
+      }
+      if (scriptContent[pos] === '(') return true;
+    }
+    idx = scriptContent.indexOf(identifier, idx + 1);
+  }
+  return false;
 }
 
 function findSingleEditDistanceOneMatch(missing: string, candidates: readonly string[]): string | null {
@@ -504,16 +521,9 @@ function enrichScriptReferenceError(scriptContent: string, error: unknown, mode:
   const missing = /^([A-Za-z_$][\w$]*) is not defined$/.exec(error.message)?.[1];
   if (!missing) return;
 
-  // Keep strict single-line matching so existing scripts that throw/forge
-  // ReferenceError are never misclassified; allow multi-line diagnosis only
-  // when the script does not contain throw/ReferenceError and actually invokes
-  // the missing name as a bare call.
-  const directCall = /^\s*(?:await\s+Promise\.resolve\(\)\s*;\s*)?return\s+([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;?\s*$/s.exec(scriptContent);
-  const assignedCall = /^\s*(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;\s*return\s+\1\s*;?\s*$/s.exec(scriptContent);
-  const calledName = directCall?.[1] ?? assignedCall?.[2];
-  const safeMultilineCall = !/\b(?:throw|ReferenceError)\b/.test(scriptContent)
-    && new RegExp(`(?<![.\\w$])${escapeRegExp(missing)}\\s*\\(`).test(scriptContent);
-  if (calledName !== missing && !safeMultilineCall) return;
+  // Guard against scripts that throw/forge ReferenceError; diagnose only when
+  // the script contains no throw/ReferenceError and calls `missing(...)` bare.
+  if (/\b(?:throw|ReferenceError)\b/.test(scriptContent) || !hasBareCall(scriptContent, missing)) return;
 
   const stack = error.stack;
   if (mode === 'query') {
@@ -860,7 +870,8 @@ export async function executeQuery(scriptContent: string, invocation?: Invocatio
   const db = openReadDb();
   try {
     try {
-      return await runCodeActScript(createQueryApi(db, { providerRegistry, invokingSessionId }), scriptContent);
+      const normalized = scriptContent.endsWith('\n') ? scriptContent : `${scriptContent}\n`;
+      return await runCodeActScript(createQueryApi(db, { providerRegistry, invokingSessionId }), normalized);
     } catch (error) {
       enrichScriptReferenceError(scriptContent, error, 'query');
       return rethrowUnlessSchemaBlocked(error);
@@ -897,7 +908,8 @@ export async function executeAttune(scriptContent: string): Promise<unknown> {
     // same budget instead of failing the open with a misleading error.
     runMutation(() => probeAttuneMemoryLayer(db));
     try {
-      return await runCodeActScript(createAttuneApi(db, runMutation), scriptContent);
+      const normalized = scriptContent.endsWith('\n') ? scriptContent : `${scriptContent}\n`;
+      return await runCodeActScript(createAttuneApi(db, runMutation), normalized);
     } catch (error) {
       enrichScriptReferenceError(scriptContent, error, 'attune');
       throw error;
