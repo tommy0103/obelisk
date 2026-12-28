@@ -95,7 +95,7 @@ function parseServeFlags(args: readonly string[]): ParsedServeFlags {
         'Public Internet Bastion mode (--public) is not enabled in Layer 1; bind to loopback, --tailscale, or a private LAN IP instead',
       );
     } else {
-      throw new Error(`Unknown obelisk serve option: ${arg}`);
+      throw new Error(`Unknown obelisk serve option: ${arg}; run "obelisk serve --help"`);
     }
   }
 
@@ -203,7 +203,7 @@ export async function runServeCommand(
     let json = false;
     for (let i = 1; i < subArgs.length; i++) {
       if (subArgs[i] === '--json') json = true;
-      else throw new Error(`Unknown serve status option: ${subArgs[i]}`);
+      else throw new Error(`Unknown serve status option: ${subArgs[i]}; run "obelisk serve --help"`);
     }
     const active = await probeActiveServerForDataDir(dataDir);
     const autostart = getAutostartStatus({ kind: 'serve', dataDir });
@@ -357,7 +357,7 @@ export async function runServeCommand(
 
   if (first !== undefined && !first.startsWith('--')) {
     throw new Error(
-      `Unknown serve subcommand "${first}"; expected start, stop, status, revoke, or options`,
+      `Unknown serve subcommand "${first}"; expected start, stop, status, revoke, or options; run "obelisk serve --help"`,
     );
   }
 

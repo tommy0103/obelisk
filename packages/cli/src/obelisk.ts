@@ -309,7 +309,7 @@ async function runTraceView(
     else if (arg === '-' || !arg.startsWith('--')) {
       if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
       inputTarget = arg;
-    } else throw new Error(`Unknown trace view option: ${arg}`);
+    } else throw new Error(`Unknown trace view option: ${arg}; run "obelisk trace view --help"`);
   }
 
   const filtered = Object.keys(filter).length > 0;
@@ -378,7 +378,7 @@ async function runTraceCommand(
       else if (arg === '--profile') profile = parseProfileValue(nextVal());
       else if (arg === '--out') outFile = nextVal();
       else if (arg === '--out-dir') outDir = nextVal();
-      else throw new Error(`Unknown trace export option: ${arg}`);
+      else throw new Error(`Unknown trace export option: ${arg}; run "obelisk trace export --help"`);
     }
 
     const format = formatFlag ?? inferFormatFromPath(outFile);
@@ -442,7 +442,7 @@ async function runTraceCommand(
         if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
         inputTarget = arg;
       } else {
-        throw new Error(`Unknown trace convert option: ${arg}`);
+        throw new Error(`Unknown trace convert option: ${arg}; run "obelisk trace convert --help"`);
       }
     }
 
@@ -490,7 +490,7 @@ async function runTraceCommand(
         if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
         inputTarget = arg;
       } else {
-        throw new Error(`Unknown trace import option: ${arg}`);
+        throw new Error(`Unknown trace import option: ${arg}; run "obelisk trace import --help"`);
       }
     }
 
