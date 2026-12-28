@@ -364,12 +364,18 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
 
   const allowedOptionSets = new PMap();
   const allowedOptionLists = new PMap();
+  const allowedOptionSuffixes = new PMap();
   const contractHelperNames = ObjectKeys(cfg.contractOptions);
   for (let i = 0; i < contractHelperNames.length; i++) {
     const hName = contractHelperNames[i];
     const list = cfg.contractOptions[hName];
     mapSet(allowedOptionLists, hName, list);
     mapSet(allowedOptionSets, hName, makeSet(list));
+    let joined = '';
+    for (let j = 0; j < list.length; j++) {
+      joined += (j > 0 ? ', ' : '') + list[j];
+    }
+    mapSet(allowedOptionSuffixes, hName, joined ? ' (supported: ' + joined + ')' : '');
   }
 
   const callableMetadataNames = makeSet(['name', 'length', 'prototype', 'arguments', 'caller']);
@@ -429,9 +435,10 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
     if (typeof rawOpts !== 'object' && typeof rawOpts !== 'function') {
       return { value: rawOpts, undefOptKeys: null };
     }
+    const suffix = mapGet(allowedOptionSuffixes, helperName) || '';
     if (ArrayIsArray(rawOpts)) {
       throw new PTypeError(
-        helperName + "() does not support array options; see help('" + helperName + "') for supported options",
+        helperName + "() does not support array options" + suffix + "; see help('" + helperName + "') for supported options",
       );
     }
     const allowedList = mapGet(allowedOptionLists, helperName) || [];
@@ -440,8 +447,9 @@ function buildQuickJsPreludeSource(apiNames: readonly string[]): string {
     for (let i = 0; i < foundNames.length; i++) {
       const k = foundNames[i];
       if (!allowedSet || !setHas(allowedSet, k)) {
+        const keySuffix = suffix || ' (takes no options)';
         throw new PTypeError(
-          helperName + "() does not support option " + k + "; see help('" + helperName + "') for supported options",
+          helperName + "() does not support option " + k + keySuffix + "; see help('" + helperName + "') for supported options",
         );
       }
     }

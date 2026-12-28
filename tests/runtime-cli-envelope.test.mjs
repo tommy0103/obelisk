@@ -20,6 +20,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { QUERY_CONTRACT } from '../packages/core/src/query-contract.ts';
 import { runCli as runRuntime } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -140,7 +141,8 @@ test('--query rejects unsupported scope and bounds before returning broader data
 
       assert.equal(result.status, 1, 'unsupported options must fail the query');
       const payload = JSON.parse(result.stdout);
-      assert.equal(payload.error, `${helper}() does not support option ${option}; see help('${helper}') for supported options`);
+      const supported = QUERY_CONTRACT[helper].options.join(', ');
+      assert.equal(payload.error, `${helper}() does not support option ${option} (supported: ${supported}); see help('${helper}') for supported options`);
       assert.equal(typeof payload.stack, 'string');
     });
   }
@@ -346,10 +348,64 @@ test('--search preserves option-like positional text and supports the -- delimit
   for (const [parts, error] of [
     [['--'], '--search requires text'],
     [['needle', '--limit'], '--limit requires a value'],
-    [['needle', '--typo'], 'Unknown --search option: --typo'],
+    [['needle', '--typo'], 'Unknown --search option: --typo; supported: --limit, --project-path, --session-id, --snippet-tokens, --context-limit, --after, --before, --source, --nonce'],
+    [['needle', '--project', 'quiet-zero'], 'Unknown --search option: --project (use --project-path for exact path, or --query for fuzzy project slug); supported: --limit, --project-path, --session-id, --snippet-tokens, --context-limit, --after, --before, --source, --nonce'],
   ]) {
     const invalid = runRuntime(['--search', ...parts], { home });
     assert.equal(invalid.status, 1);
     assert.equal(JSON.parse(invalid.stdout).error, error);
   }
+});
+
+test('--query rejects missing return value, missing/extra CLI args, and inline SQL paths with actionable context', () => {
+  const home = tempHome();
+  const scriptPath = join(home, 'no-return.mjs');
+  writeFileSync(scriptPath, 'const x = 42; console.log(x);');
+
+  const noReturn = runRuntime(['--query', scriptPath], { home });
+  assert.equal(noReturn.status, 1);
+  assert.match(JSON.parse(noReturn.stdout).error, /returned undefined.*return <value>/i);
+  assert.match(noReturn.stderr, /\b42\b/);
+
+  // console.log with return must not corrupt JSON stdout
+  const withReturnPath = join(home, 'with-log.mjs');
+  writeFileSync(withReturnPath, 'console.log("debug-line"); return { ok: true };');
+  const withLog = runRuntime(['--query', withReturnPath], { home });
+  assert.equal(withLog.status, 0, withLog.stderr || withLog.stdout);
+  assert.deepEqual(JSON.parse(withLog.stdout), { ok: true });
+  assert.match(withLog.stderr, /debug-line/);
+
+  // --attune without return must not fail after a committed write, emitting valid JSON null + stderr warning
+  const memFile = join(home, 'note.md');
+  writeFileSync(memFile, '# Note\n');
+  const attuneNoReturn = join(home, 'attune-no-return.mjs');
+  writeFileSync(attuneNoReturn, `remember({ path: ${JSON.stringify(memFile)}, project: 'p', summary: 'Decision: keep stdout valid JSON.' });`);
+  const attuneRes = runRuntime(['--attune', attuneNoReturn], { home });
+  assert.equal(attuneRes.status, 0, attuneRes.stderr || attuneRes.stdout);
+  assert.equal(JSON.parse(attuneRes.stdout), null);
+  assert.match(attuneRes.stderr, /--attune script returned undefined/);
+
+  const missingQuery = runRuntime(['--query'], { home });
+  assert.equal(missingQuery.status, 1);
+  assert.match(JSON.parse(missingQuery.stdout).error, /--query requires a script file path/);
+
+  const missingAttune = runRuntime(['--attune'], { home });
+  assert.equal(missingAttune.status, 1);
+  assert.match(JSON.parse(missingAttune.stdout).error, /--attune requires a script file path/);
+
+  const missingSearch = runRuntime(['--search'], { home });
+  assert.equal(missingSearch.status, 1);
+  assert.equal(JSON.parse(missingSearch.stdout).error, '--search requires text');
+
+  const extraQuery = runRuntime(['--query', scriptPath, '--limit', '5'], { home });
+  assert.equal(extraQuery.status, 1);
+  assert.match(JSON.parse(extraQuery.stdout).error, /Unexpected extra argument "--limit" for --query/);
+
+  const extraAttune = runRuntime(['--attune', scriptPath, '--force'], { home });
+  assert.equal(extraAttune.status, 1);
+  assert.match(JSON.parse(extraAttune.stdout).error, /Unexpected extra argument "--force" for --attune/);
+
+  const inlineSql = runRuntime(['--query', 'SELECT id FROM sessions LIMIT 5'], { home });
+  assert.equal(inlineSql.status, 1);
+  assert.match(JSON.parse(inlineSql.stdout).error, /ENOENT.*not inline code or SQL/i);
 });

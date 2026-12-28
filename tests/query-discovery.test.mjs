@@ -286,3 +286,107 @@ for (const [helper, property] of [['context', 'includeInactive'], ['trace', 'inc
     db.close();
   });
 }
+
+test('sql() errors inline public table/column metadata and positional parameter guidance without leaking private tables', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8'));
+  db.exec('CREATE TABLE unrelated(secret_col TEXT)');
+  const api = createQueryApi(db);
+
+  assert.throws(() => api.sql('SELECT * FROM nonexistent'), error => {
+    assert.match(error.message, /no such table: nonexistent/);
+    assert.match(error.message, /available tables:.*sessions.*messages.*tool_calls/);
+    assert.doesNotMatch(error.message, /unrelated|messages_fts_data/);
+    return true;
+  });
+
+  assert.throws(() => api.sql('SELECT tc.tool_name FROM tool_calls tc'), error => {
+    assert.match(error.message, /no such column: tc\.tool_name/);
+    assert.match(error.message, /tool_calls columns:.*id.*message_uuid.*name.*input_json/);
+    return true;
+  });
+
+  assert.throws(() => api.sql('SELECT tc.timestamp FROM tool_calls tc'), error => {
+    assert.match(error.message, /no such column: tc\.timestamp/);
+    assert.match(error.message, /tool_calls columns:.*message_uuid/);
+    assert.match(error.message, /no timestamp column.*join messages/i);
+    return true;
+  });
+
+  assert.throws(() => api.sql('SELECT missing_col FROM unrelated'), error => {
+    assert.match(error.message, /no such column: missing_col/);
+    assert.doesNotMatch(error.message, /unrelated columns|secret_col/);
+    return true;
+  });
+
+  assert.throws(() => api.sql('SELECT * FROM sessions WHERE id = ?', ['sid-1']), error => {
+    assert.match(error.message, /Unknown named parameter '0'/);
+    assert.match(error.message, /separate arguments.*not an array or object/i);
+    return true;
+  });
+
+  assert.throws(() => api.sql('SELECT * FROM sessions WHERE source = ?', { source: 'claude' }), error => {
+    assert.match(error.message, /Unknown named parameter 'source'/);
+    assert.match(error.message, /separate arguments.*not an array or object/i);
+    return true;
+  });
+
+  assert.throws(() => api.messages({ around: 'x', limit: 10 }), error => {
+    assert.match(error.message, /limit is not supported with around/);
+    assert.match(error.message, /beforeCount.*afterCount/);
+    return true;
+  });
+
+  assert.throws(() => api.messages({ sessionId: 's', limit: 1000 }), error => {
+    assert.ok(error instanceof RangeError);
+    assert.match(error.message, /0 to 500.*1000.*nextCursor/i);
+    return true;
+  });
+
+  db.close();
+});
+
+test('built query and attune CLIs diagnose multi-line typos, cross-mode calls, and module syntax errors', () => {
+  const home = makeTempDir('obelisk-cli-diag-');
+  const scriptPath = join(home, 'script.mjs');
+
+  // Initialize DB so --attune reaches script execution.
+  writeFileSync(scriptPath, 'return "ready";');
+  assert.equal(runCli(['--query', scriptPath], { home }).status, 0);
+
+  // Multi-line helper typo in --query
+  writeFileSync(scriptPath, 'const scope = { limit: 5 };\nconst hits = serch("needle", scope);\nreturn hits;\n');
+  let result = runCli(['--query', scriptPath], { home });
+  assert.equal(result.status, 1);
+  assert.match(JSON.parse(result.stdout).error, /serch is not defined; if you meant search\(\), see help\('search'\)/);
+
+  // Cross-mode remember() inside --query
+  writeFileSync(scriptPath, 'const res = remember({ path: "a.md", summary: "x" });\nreturn res;\n');
+  result = runCli(['--query', scriptPath], { home });
+  assert.equal(result.status, 1);
+  assert.match(JSON.parse(result.stdout).error, /remember is not defined.*obelisk --attune/);
+
+  // Cross-mode search() inside --attune
+  writeFileSync(scriptPath, 'const hits = search("needle");\nreturn hits;\n');
+  result = runCli(['--attune', scriptPath], { home });
+  assert.equal(result.status, 1);
+  assert.match(JSON.parse(result.stdout).error, /search is not defined.*--attune exposes only remember\(\) and forget\(\).*obelisk --query/);
+
+  // Module syntax (export / import) in --query
+  writeFileSync(scriptPath, 'export default function () { return sessions(1); }');
+  result = runCli(['--query', scriptPath], { home });
+  assert.equal(result.status, 1);
+  assert.match(JSON.parse(result.stdout).error, /Unexpected token 'export'.*no import\/export.*return <value>/i);
+
+  // Runtime JSON.parse SyntaxError must NOT be misclassified as import/export module syntax
+  writeFileSync(scriptPath, 'return JSON.parse("{\\"x\\": 1");');
+  result = runCli(['--query', scriptPath], { home });
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(JSON.parse(result.stdout).error, /no import\/export/i);
+
+  // Trailing single-line comment without newline must still execute cleanly
+  writeFileSync(scriptPath, 'return { ok: true }; // trailing comment');
+  result = runCli(['--query', scriptPath], { home });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { ok: true });
+});
