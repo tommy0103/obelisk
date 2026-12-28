@@ -189,7 +189,7 @@ function readCliVersion(): string {
     readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
   ) as { version?: string };
   if (typeof packageJson.version === 'string') return packageJson.version;
-  return '0.5.0';
+  return '1.0.0-rc.1';
 }
 
 function maybeReviveBackgroundSync(target: ResolvedRemoteTarget | null): void {
