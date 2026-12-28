@@ -177,7 +177,7 @@ function readPackageVersion(): string {
   } catch {
     // Ignore
   }
-  return '0.5.0';
+  return '1.0.0-rc.1';
 }
 
 function writeLockAtomic(lockPath: string, lock: ServerLockRecord): void {
