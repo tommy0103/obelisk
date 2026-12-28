@@ -1,10 +1,10 @@
 ---
 name: obelisk
 description: >
-  Search and query past Claude Code, Codex, Kimi Code, Kiro, OMP, and Pi session history.
+  Search and query local coding-agent session history (Claude Code, Codex, Kimi Code, Kiro, OMP, and Pi, plus Antigravity, OpenCode, DeepSeek, Copilot, Devin, Hermes, MiniMax, ZCode) and durable memories via the `obelisk` CLI.
   Reactive: when the user asks "how did I fix X", "what did we do last time", "find the session where", "上次怎么修的", "之前的session", "历史记录".
-  Proactive: when the user references past work you lack context for, when you're about to modify a file with complex edit history, when the user says "继续之前的" or "continue where we left off", or when understanding prior decisions would improve your current response.
-  Memory: when the user says "记住这个", "remember this", "写入记忆", "save this conclusion", or when you determine a retrieval result contains a conclusion worth persisting.
+  Proactive: when the user references past work you lack context for, before modifying a file with complex edit history, when continuing prior work ("继续之前的"), or when prior decisions would improve the response.
+  Memory: when the user asks to remember/save/forget a conclusion ("记住这个", "remember this", "写入记忆"), or when retrieval yields a durable conclusion worth persisting.
 allowed-tools:
   - Read
   - Bash(obelisk --search *)
@@ -14,119 +14,81 @@ allowed-tools:
 
 # obelisk
 
-Retrieve local coding-agent history through the installed `obelisk` CLI.
-Write a bounded JS query, read its JSON result, then answer from evidence.
+Query local coding-agent history (`~/.obelisk/obelisk.sqlite` + FTS5) and durable markdown memories via `obelisk`. Write a bounded JS query script, read JSON stdout, answer concisely from evidence.
 
-## Retrieval workflow
+## 1. Core Boundaries & Semantics
 
-1. Choose the narrowest project, file, session, time range, or topic scope.
-   Read the matching reference below before writing the query.
-2. Normally start a new task with `overview({ limit: 6 })`; skip orientation
-   for an exact session ID, message UUID, or absolute file path. Overview is
-   a navigation map, not evidence.
-3. Recall prior conclusions with `memories()` and verify against session
-   evidence with `search()` or scoped helpers. Use English memory query terms.
-   Expand selected hits with `messages()` rather than loading entire sessions.
-4. Group, deduplicate, and project inside the query. Return stable IDs and short
-   snippets; keep synthesis JSON around 10k–12k characters when possible.
-5. Answer with concise evidence. Identify prior memories naturally when they
-   influence the answer. Offer to save a durable, new conclusion; wait for
-   approval before writing the memory file or changing memory records.
+- **Fresh Index & Permissions**: Every CLI query refreshes `~/.obelisk/obelisk.sqlite` first — never fall back to a stale, read-only index or direct SQLite/JSONL reads. Escalate write permissions (`sandbox_permissions: "require_escalated"` or host equivalent) **only when the command exits non-zero** due to DB write errors (`SQLITE_READONLY`, `EROFS`, or `EACCES`/`EPERM` on `~/.obelisk`); do **not** escalate on exit-0 stderr warnings (e.g. `Warning: incomplete ... source inventory: EPERM`). If escalated access is denied, report the blocker and stop.
+- **Self-Session (`is_invoking`)**: Pre-query refresh indexes your live session and marks it `is_invoking: true` (`overview().current.session_id`). Never treat `is_invoking: true` as historical evidence.
+- **Evidence Surfaces**:
+  - `content_type`: `text` (visible claims), `thinking` (reasoning trace, not visible output), `tool_use`/`tool_result` (markers — payloads live in `tool_calls`/`tool_results`), `unknown`.
+  - `is_meta=1`: harness/injected control-plane text. Helpers exclude it by default; raw `sql()` for ordinary conversation must include `COALESCE(m.is_meta, 0) = 0`.
+  - `visibility`: `visible` (default), `inactive` (Pi/OMP superseded branches — opt in via `includeInactive: true` and explicitly label as tried-then-superseded), `hidden` (never returned).
+  - **10k Truncation**: Indexed `messages.text`, `tool_calls.input_json`, and `tool_results.content` truncate at 10,000 chars; call `raw(id, { offset, limit, includeInactive? })` for full payloads (reads compressed in-DB USF turns when stored, else local files; returns `{ text, totalLength, offset, limit, hasMore, visibility } | null`).
+- **Scope & Identity**:
+  - `opts.project` (`sessions.project`) is a fuzzy SQL `LIKE` slug (`'%quiet-zero%'`); `opts.projectPath` (`sessions.project_path`) is exact.
+  - Only `sessions()` resolves raw native session-ID fragments; all other helpers require exact canonical `sessionId`.
+  - Omit `source` unless provenance matters (`antigravity`, `antigravity-cli`, `claude`, `codex`, `codexhost-antigravity`, `copilot`, `deepseek`, `devin`, `dsbot`, `hermes`, `kimi`, `kiro`, `minimax`, `omp`, `opencode`, `pi`, `zcode`).
+  - Empty scoped results are valid — report no match rather than broadening or fabricating.
 
-Treat `is_invoking: true` as your current session, not independent historical
-evidence. Ordinary conversation evidence uses visible, non-meta text;
-thinking and tool output have different evidentiary roles. Read retrieval
-semantics before querying those surfaces or superseded branches.
+## 2. Running Queries & Helper Surface
 
-## Run a query
-
-Use a unique temporary directory so the query path cannot collide:
+Write a bounded JS query to a unique literal `/tmp/obq-<unique-id>/query.mjs` via shell (use a random suffix like 6–8 hex chars so concurrent queries never collide; always single-quote `<<'OBQ_EOF'` so JS `$`/backticks/backslashes are never shell-expanded; keep the script as a temp file so follow-up passes can reuse or tweak it; avoid `$(mktemp ...)` command substitution and avoid out-of-workspace file-write tools on `/tmp`):
 
 ```bash
-qdir=$(mktemp -d /tmp/obq.XXXXXX 2>/dev/null || { d="/tmp/obq.$$.$RANDOM"; mkdir "$d"; echo "$d"; })
-qfile="$qdir/query.mjs"
-cat > "$qfile" <<'JS'
-const hits = search('auth fix', { limit: 5 });
-return hits.map(h => ({
-  session_id: h.session.id, uuid: h.message.uuid,
-  content_type: h.message.content_type,
-  snippet: h.message.text?.slice(0, 240),
-}));
-JS
-obelisk --query "$qfile"
+mkdir -p /tmp/obq-<unique-id> && cat > /tmp/obq-<unique-id>/query.mjs <<'OBQ_EOF'
+const map = overview({ limit: 6 });
+const project = map.current.project?.project;
+const scoped = project ? { project } : {};
+const prior = memories({ ...scoped, query: 'English topic terms', limit: 5 });
+const hits = search('auth fix', { ...scoped, limit: 20, snippetTokens: 16, contextLimit: 0 })
+  .filter(h => !h.session?.is_invoking);
+const ctx = hits[0] ? messages({ around: hits[0].message.uuid, relation: 'parents', beforeCount: 3, afterCount: 0, contentTypes: ['text'] }) : null;
+return { project, prior: prior.map(m => ({ id: m.id, path: m.path, summary: m.summary?.slice(0, 220) })), hits: hits.slice(0, 8).map(h => ({ sid: h.session.id, uuid: h.message.uuid, snippet: h.message.text })), ctx: ctx?.messages.map(m => ({ uuid: m.uuid, role: m.role, text: m.text?.slice(0, 220) })) };
+OBQ_EOF
+obelisk --query /tmp/obq-<unique-id>/query.mjs
 ```
 
-The CLI runs the file in an async wrapper; `return` emits JSON. The helper
-API is read-only, but `--query` evaluates JavaScript with the privileges of
-the CLI process — it is not an isolated sandbox. Only run trusted scripts. For broad
-history, adapt the first-pass recipe in query patterns instead of this tiny
-keyword example.
-
-For a quick keyword lookup:
+Scripts run in a 30s async wrapper (`return` emits JSON; CLI privileges — trusted scripts only). Filter, group, and slice inside JS so stdout stays compact (~10–12k chars). Quick keyword lookup (literal unique nonce, never shell substitution):
 
 ```bash
-obelisk --search "keyword" --nonce "obq-<unique-token-you-invent>"
+obelisk --search "keyword" --limit 10 --snippet-tokens 20 --context-limit 0 --nonce "obq-<unique-token>"
 ```
 
-Type a unique literal nonce: shell substitutions cannot identify the invocation in the transcript.
-Query-file identity resolves through its recorded path or script content.
+Helpers reject unknown option keys (`TypeError`) and out-of-range limits (`RangeError`). List helpers also accept a scalar string (`sessionId`, or `project` for `overview`) or number (`limit`).
 
-## Fresh index and permissions
-
-A successful CLI invocation is required: it refreshes `~/.obelisk/obelisk.sqlite`
-before retrieval. Never degrade to a stale, read-only index when refresh fails.
-
-If the command fails with a write-permission error for `~/.obelisk` (such as
-`SQLITE_READONLY`, `EACCES`, or `EPERM`), rerun the same command with
-`sandbox_permissions: "require_escalated"`, or the host's equivalent write
-permission mechanism. If access is unavailable or denied, stop and report the
-blocker. Direct SQLite or JSONL reads do not substitute for a successful refresh.
-
-## Choose helpers
-
-The default retrieval surface is:
-
-| Helper | Purpose |
+| Helper | Purpose & Exact Option Keys |
 |---|---|
-| `overview` | Orient to projects and recent entry points. |
-| `sessions` | Locate sessions by canonical ID or native-ID fragment under structural filters. |
-| `search` | Find message evidence by topic. |
-| `messages` | Read one message, a bounded window, or a session interval (CLI 0.3.0+). |
-| `memories` | Recall previously saved conclusions. |
-| `summaries` | Read recorded session summaries. |
-| `sql` | Express joins or aggregations the other helpers cannot. |
+| `overview(opts?)` | Cwd/project map, recent sessions, totals (navigation map, not evidence). Opts: `project`, `limit`, `projectLimit`, `memoryLimit`. |
+| `sessions(opts?)` | Sessions newest first (`ended_at` DESC); **only** helper resolving native-ID fragments. Opts: `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`. |
+| `search(text, opts?)` | FTS5 search (`rank` ASC; auto-quotes malformed syntax; `fallback: 'or'` retries on zero hits; `{ snippetTokens, contextLimit: 0 }` for compact scans). Opts: `limit`, `sessionId`, `project`, `projectPath`, `after`, `before`, `cwd`, `source`, `includeMeta`, `includeInactive`, `contextLimit` (`0..6`), `snippetTokens` (`1..64`), `fallback`. |
+| `messages(optsOrUuid)` | Pass one locator: `uuid` (or string shorthand), `around`, or `sessionId`. `around`: `relation` (`'timeline'\|'parents'`), `beforeCount`, `afterCount` (`0..500`, window ≤ 500; `parents` requires `afterCount: 0`); `sessionId`: `after`, `before`, `limit` (`0..500`), `cursor`, `agentId`; shared: `contentTypes`, `includeMeta`, `includeInactive`, `includeSession`. Returns `{ anchor, messages, session, hasMore, nextCursor } \| null`. |
+| `memories(opts?)` | Active saved markdown conclusions (`deleted_at IS NULL`; `query` is **English-indexed**; `includeContent: true` inlines file text). Opts: `query`, `includeContent`, `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`. |
+| `summaries(opts?)` | Session summaries newest first (`summaries.source` is summary kind, not provider). Opts: `sessionId`, `sessions`, `project`, `after`, `before`, `branch`, `source`, `limit`, `includeInactive`. |
+| `sql(stmt, ...params)` | Read-only `SELECT`/`WITH` (`?` bindings) for exact counts, joins, or aggregations (**read `references/schema.md` first** before writing raw SQL). |
 
-Specialized and legacy helpers remain callable; read their API contracts when
-needed. Check uncertain option names and row fields before relying on them.
-Use `help()` for runtime orientation or recovery, `help('search')` for a helper
-contract, and `help('tables')` or `help('table:messages')` for schema metadata.
-Continue to write JavaScript queries; the API reference contains full details.
+**Specialized**:
+- `fileHistory(absPath, { limit, after, before, source, includeInactive }?)` — oldest first, includes `Read`/`Edit`/`Write`.
+- `failures({ sessionId, sessions, project, after, before, branch, source, limit, includeInactive }?)` — errored calls + next 3 msgs (use `sql()` for exact counts).
+- `subagents({ sessionId, sessions, project, after, before, branch, source, limit }?)` — subagent metadata + `messageCount`.
+- `raw(id, { offset, limit, includeInactive }?)` — untruncated payload window (`messages.uuid`, `memories.id`, `tool_use_id`, `summaries.id`).
+- Compatibility globals (`context`, `thread`, `trace`, `workflows`, `workflowTree`) and metadata inspection (`help()`, `help('<name>')`, `help('tables')`, `help('table:<name>')`) remain callable.
 
-When many hits are plausible but response space is tight, make the first pass
-`search(topic, { projectPath, limit: 30, snippetTokens: 16, contextLimit: 0 })`.
-Inspect UUIDs and matched excerpts, then expand only useful hits with
-`context(uuid)` or `raw(uuid)`. The snippet is navigation, not full evidence;
-keep normal full-text/context results when the question already needs them.
+**SQL caveats**: `tool_calls` and `tool_results` have **no timestamp column** (join `messages m ON m.uuid = tc.message_uuid` / `tr.message_uuid`); filter `COALESCE(m.visibility, 'visible') = 'visible'`, `COALESCE(m.is_meta, 0) = 0`, and `memories.deleted_at IS NULL`; `summaries.source` is summary kind, not provider (provider lives on `sessions.source` / `messages.source`).
 
-## Load references by task
+CLI also supports `obelisk trace <export|convert|import|view>` and `obelisk config session-storage-mode` (`obelisk --help`).
 
-Load only the references needed for the current task. Each reference owns its
-contracts or recipes; do not preload the whole directory.
+## 3. Durable Memory (`--attune`)
 
-| Before doing this | Read |
+- **Recall & Verify**: Treat `memories()` as prior notes to verify against raw sessions; cite naturally when they inform an answer.
+- **English-Only**: Translate non-English topics to English for `memories({ query })` and write `remember().summary` in English (runtime rejects CJK).
+- **Approval Gate**: Offer briefly for reusable, uncovered conclusions; **wait for user approval** before writing a markdown file or running `--attune` (an explicit user request to save/forget/correct one clear memory counts as approval).
+- **Mutation**: Find source/memory IDs via `--query` → write file (prefer `.obelisk/memories/<slug>.md`) → run `obelisk --attune <script>` (exposes only `remember({ path, summary, session_id?, message_start?, message_end?, project?, anchors? })` and `forget({ id, reason })`). `forget()` archives the DB row (`deleted_at`, `deleted_reason`) and leaves the file intact; updating = `forget()` old + write & `remember()` new.
+
+## 4. On-Demand References
+
+| Need | Read |
 |---|---|
-| Broad synthesis, design history, progress summaries, ordinary weekly/monthly reviews, or what the user did, learned, decided, tried, or abandoned | [Query patterns](references/query-patterns.md) and [retrieval semantics](references/retrieval-semantics.md). |
-| Scoped project/file/session searches, multi-step retrieval, correlation, or evidence classification | [Retrieval semantics](references/retrieval-semantics.md). |
-| Choosing helper options, fields, paging, or specialized/legacy helpers | [API reference](references/api-reference.md); for message expansion, the [messages contract](references/api-reference.md#messagesoptsoruuid). |
-| Writing raw SQL | [Schema](references/schema.md) before execution. |
-| Saving, archiving, or updating memory | [Memory workflow](references/memory-workflow.md) before writing files or running a mutation. |
-| Workflow-specific retrieval | [Advanced helpers](references/advanced-helpers.md). |
-| Recovering from an error or resolving FTS, ordering, row-shape, or raw-record surprises | [Pitfalls](references/pitfalls.md). |
-| Explicit `/obelisk recap ...` | [Recap overview](references/recap/overview.md) before the first query, then follow its card-by-card disclosure. |
-
-Route to recap only when the first word after `/obelisk` is `recap`; ordinary
-weekly/monthly summaries do not select that workflow.
-
-Approved memory changes run locally through a separate mutation entry point:
-`obelisk --attune /tmp/register-memory.mjs`. Retrieve the necessary IDs first
-with `--query`; `--attune` exposes only `remember()` and `forget()`.
+| Detailed return row shapes, legacy/workflow helpers (`context`, `thread`, `trace`, `workflows`, `workflowTree`), or full `--attune` contracts | [API reference](references/api-reference.md) |
+| Full SQLite tables, columns, foreign keys, and indexes for `sql()` | [Schema](references/schema.md) |
+| Explicit `/obelisk recap ...` (only when the first word after `/obelisk` is `recap`; ordinary weekly/monthly summaries do not select that workflow) | [Recap overview](references/recap/overview.md) before the first query |

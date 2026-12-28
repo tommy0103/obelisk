@@ -277,8 +277,8 @@ currently configured set. Existing Settings actions preserve the configured
 array rather than replacing it with a single folder.
 
 Adapter internals (identity hashing, supersession replay, per-provider root
-discovery) are documented in
-[retrieval semantics](skill-doc/references/retrieval-semantics.md) and the
+discovery) and query boundaries are documented in
+[the Obelisk skill guide](skill-doc/SKILL.md) and the
 [ADRs](docs/adr/).
 
 ## Advanced configuration
