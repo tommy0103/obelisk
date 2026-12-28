@@ -370,7 +370,7 @@ test('api reference documents query helpers and current return fields', async ()
 test('skill routes agents to the right reference document', async () => {
   const skill = await readSkill();
 
-  assert.match(skill, /Claude Code, Codex, Kimi Code, Kiro, OMP, and Pi/);
+  assert.match(skill, /`antigravity`.*`claude`.*`codex`.*`deepseek`.*`kimi`.*`kiro`.*`omp`.*`opencode`.*`pi`/);
   assert.doesNotMatch(skill, /\brecent\(/);
   const routes = [
     ['references/api-reference.md', /helper/i],

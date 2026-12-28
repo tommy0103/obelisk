@@ -1,11 +1,12 @@
 ---
 name: obelisk
 description: >
-  Search and query local or remote-synced coding-agent session history (Claude Code, Codex, Kimi Code, Kiro, OMP, and Pi, plus Antigravity, OpenCode, DeepSeek, Copilot, Devin, Hermes, MiniMax, ZCode), manage durable memories, sync across machines, and export/convert/import/view traces via the `obelisk` CLI.
-  Reactive: when the user asks "how did I fix X", "what did we do last time", "find the session where", "上次怎么修的", "之前的session", "历史记录".
-  Proactive: when the user references past work you lack context for, before modifying a file with complex edit history, when continuing prior work ("继续之前的"), or when prior decisions would improve the response.
-  Memory: when the user asks to remember/save/forget a conclusion ("记住这个", "remember this", "写入记忆"), or when retrieval yields a durable conclusion worth persisting.
-  Operations: when the user asks to set up or manage multi-machine sync (`obelisk serve` / `obelisk remote`), export/convert/import/view USF/ATIF/STS traces (`obelisk trace`), change storage mode (`obelisk config session-storage-mode`), or compact `obelisk.sqlite` (`obelisk compact`).
+  Search and query coding-agent session history across local or synced machines,
+  manage durable memories, and operate the `obelisk` CLI (`serve`, `remote`,
+  `trace`, `config`, `compact`). Use when recalling prior sessions, decisions,
+  or file edit history, continuing prior work, saving or forgetting durable
+  conclusions ("记住这个", "remember this"), or managing multi-machine sync,
+  USF/ATIF/STS traces, storage mode, and index compaction.
 allowed-tools:
   - Read
   - Bash(obelisk --search *)
