@@ -11,7 +11,8 @@
 // via type stripping in development, while the CLI package ships readable,
 // non-bundled tsc output. Core source lives in the @obelisk/core workspace.
 
-import { createContext, runInNewContext } from 'node:vm';
+import { Console } from 'node:console';
+import { Script, createContext } from 'node:vm';
 import { types as utilTypes } from 'node:util';
 import { QUERY_CONTRACT } from './query-contract.ts';
 
@@ -457,12 +458,88 @@ function rethrowUnlessSchemaBlocked(error: unknown): never {
 // convenience scoping, not as a security boundary — see
 // https://nodejs.org/api/vm.html#vm-executing-javascript
 function runCodeActScript(api: SandboxApi, scriptContent: string): Promise<unknown> {
+  const sandboxConsole = new Console({ stdout: process.stderr, stderr: process.stderr });
   const sandbox = {
     ...api, JSON, Math, Array, Object, Set, Map, Date, RegExp,
-    parseInt, parseFloat, String, Number, Boolean, Error, Promise, console, setTimeout,
+    parseInt, parseFloat, String, Number, Boolean, Error, Promise, console: sandboxConsole, setTimeout,
   };
+  let compiled: Script;
+  try {
+    compiled = new Script(`(async()=>{${scriptContent}\n})()`);
+  } catch (error) {
+    if (utilTypes.isNativeError(error) && error.name === 'SyntaxError' && /\b(?:import|export)\b/i.test(error.message)) {
+      const stack = error.stack;
+      error.message += '; scripts run inside an async function body with injected globals (no import/export); use "return <value>" to emit JSON';
+      error.stack = stack;
+    }
+    throw error;
+  }
   const ctx = createContext(sandbox);
-  return runInNewContext(`(async()=>{${scriptContent}})()`, ctx, { timeout: 30000 });
+  return compiled.runInContext(ctx, { timeout: 30000 }) as Promise<unknown>;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findSingleEditDistanceOneMatch(missing: string, candidates: readonly string[]): string | null {
+  if (missing.length < 3) return null;
+  const matches = candidates.filter(name => {
+    if (Math.abs(name.length - missing.length) > 1) return false;
+    for (let i = 0; i < Math.max(name.length, missing.length); i++) {
+      if (name[i] !== missing[i]) {
+        return name.slice(i + 1) === missing.slice(i + 1)
+          || name.slice(i) === missing.slice(i + 1)
+          || name.slice(i + 1) === missing.slice(i)
+          || (name[i] === missing[i + 1] && name[i + 1] === missing[i] && name.slice(i + 2) === missing.slice(i + 2));
+      }
+    }
+    return false;
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function enrichScriptReferenceError(scriptContent: string, error: unknown, mode: 'query' | 'attune'): void {
+  if (!utilTypes.isNativeError(error) || error.name !== 'ReferenceError') return;
+  const missing = /^([A-Za-z_$][\w$]*) is not defined$/.exec(error.message)?.[1];
+  if (!missing) return;
+
+  // Keep strict single-line matching so existing scripts that throw/forge
+  // ReferenceError are never misclassified; allow multi-line diagnosis only
+  // when the script does not contain throw/ReferenceError and actually invokes
+  // the missing name as a bare call.
+  const directCall = /^\s*(?:await\s+Promise\.resolve\(\)\s*;\s*)?return\s+([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;?\s*$/s.exec(scriptContent);
+  const assignedCall = /^\s*(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;\s*return\s+\1\s*;?\s*$/s.exec(scriptContent);
+  const calledName = directCall?.[1] ?? assignedCall?.[2];
+  const safeMultilineCall = !/\b(?:throw|ReferenceError)\b/.test(scriptContent)
+    && new RegExp(`(?<![.\\w$])${escapeRegExp(missing)}\\s*\\(`).test(scriptContent);
+  if (calledName !== missing && !safeMultilineCall) return;
+
+  const stack = error.stack;
+  if (mode === 'query') {
+    if (missing === 'remember' || missing === 'forget') {
+      error.message += `; ${missing}() is only available in "obelisk --attune <file>"`;
+      error.stack = stack;
+      return;
+    }
+    const candidate = findSingleEditDistanceOneMatch(missing, Object.keys(QUERY_CONTRACT));
+    if (candidate) {
+      error.message += `; if you meant ${candidate}(), see help('${candidate}')`;
+      error.stack = stack;
+    }
+    return;
+  }
+
+  if (Object.hasOwn(QUERY_CONTRACT, missing)) {
+    error.message += `; --attune exposes only remember() and forget(); use "obelisk --query <file>" for read queries`;
+    error.stack = stack;
+    return;
+  }
+  const candidate = findSingleEditDistanceOneMatch(missing, ['remember', 'forget']);
+  if (candidate) {
+    error.message += `; if you meant ${candidate}()`;
+    error.stack = stack;
+  }
 }
 
 // Recency bound for the tool_calls leg below: `input_json LIKE '%nonce%'` is
@@ -785,28 +862,7 @@ export async function executeQuery(scriptContent: string, invocation?: Invocatio
     try {
       return await runCodeActScript(createQueryApi(db, { providerRegistry, invokingSessionId }), scriptContent);
     } catch (error) {
-      // Restrict classification to scripts whose first executable operation is
-      // resolving the call target. Arbitrary scripts can forge VM error stacks.
-      const directCall = /^\s*(?:await\s+Promise\.resolve\(\)\s*;\s*)?return\s+([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;?\s*$/s.exec(scriptContent);
-      const assignedCall = /^\s*(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;\s*return\s+\1\s*;?\s*$/s.exec(scriptContent);
-      const calledName = directCall?.[1] ?? assignedCall?.[2];
-      if (calledName && utilTypes.isNativeError(error) && error.name === 'ReferenceError') {
-        const missing = /^([A-Za-z_$][\w$]*) is not defined$/.exec(error.message)?.[1];
-        if (missing && missing === calledName && missing.length >= 3) {
-          const candidates = Object.keys(QUERY_CONTRACT).filter(name => {
-            if (Math.abs(name.length - missing.length) > 1) return false;
-            for (let i = 0; i < Math.max(name.length, missing.length); i++) {
-              if (name[i] !== missing[i]) return name.slice(i + 1) === missing.slice(i + 1) || name.slice(i) === missing.slice(i + 1) || name.slice(i + 1) === missing.slice(i) || (name[i] === missing[i + 1] && name[i + 1] === missing[i] && name.slice(i + 2) === missing.slice(i + 2));
-            }
-            return false;
-          });
-          if (candidates.length === 1) {
-            const stack = error.stack;
-            error.message += `; if you meant ${candidates[0]}(), see help('${candidates[0]}')`;
-            error.stack = stack;
-          }
-        }
-      }
+      enrichScriptReferenceError(scriptContent, error, 'query');
       return rethrowUnlessSchemaBlocked(error);
     }
   } finally {
@@ -840,7 +896,12 @@ export async function executeAttune(scriptContent: string): Promise<unknown> {
     // retryable transaction wrapper, so lock contention is waited out by the
     // same budget instead of failing the open with a misleading error.
     runMutation(() => probeAttuneMemoryLayer(db));
-    return await runCodeActScript(createAttuneApi(db, runMutation), scriptContent);
+    try {
+      return await runCodeActScript(createAttuneApi(db, runMutation), scriptContent);
+    } catch (error) {
+      enrichScriptReferenceError(scriptContent, error, 'attune');
+      throw error;
+    }
   } finally {
     db.close();
   }
