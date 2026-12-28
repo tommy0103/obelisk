@@ -93,6 +93,11 @@ obelisk --version
 obelisk install
 ```
 
+On npm 11+, you can safely ignore the `allowScripts` warning for
+`@parcel/watcher` (`build-from-source.js`): prebuilt native binaries are
+already installed for common platforms, so no `--allow-scripts` override is
+needed.
+
 On macOS, Linux, or WSL, the shell installer is equivalent to `npm install`:
 
 ```bash
