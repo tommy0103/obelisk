@@ -409,3 +409,38 @@ test('--query rejects missing return value, missing/extra CLI args, and inline S
   assert.equal(inlineSql.status, 1);
   assert.match(JSON.parse(inlineSql.stdout).error, /ENOENT.*not inline code or SQL/i);
 });
+
+test('non-query subcommands point unknown options to a working --help command', () => {
+  const home = tempHome();
+  const cases = [
+    [['serve', '--bogus'], 'obelisk serve --help'],
+    [['serve', 'status', '--bogus'], 'obelisk serve --help'],
+    [['serve', 'bogus-subcmd'], 'obelisk serve --help'],
+    [['remote', 'set', 'http://127.0.0.1:7432', '--bogus'], 'obelisk remote --help'],
+    [['remote', 'status', '--bogus'], 'obelisk remote --help'],
+    [['remote', 'sync', '--bogus'], 'obelisk remote --help'],
+    [['compact', '--bogus'], 'obelisk compact --help'],
+    [['trace', 'export', '--bogus'], 'obelisk trace export --help'],
+    [['trace', 'convert', '--bogus'], 'obelisk trace convert --help'],
+    [['trace', 'import', '--bogus'], 'obelisk trace import --help'],
+    [['trace', 'view', '--bogus'], 'obelisk trace view --help'],
+  ];
+
+  const verifiedHelpCommands = new Set();
+  for (const [argv, expectedHelp] of cases) {
+    const res = runRuntime(argv, { home });
+    assert.equal(res.status, 1, `expected exit 1 for "obelisk ${argv.join(' ')}", got ${res.status}`);
+    assert.ok(
+      res.stderr.includes(`run "${expectedHelp}"`),
+      `expected stderr for "obelisk ${argv.join(' ')}" to include 'run "${expectedHelp}"', got: ${res.stderr}`,
+    );
+
+    if (!verifiedHelpCommands.has(expectedHelp)) {
+      const helpArgs = expectedHelp.split(' ').slice(1);
+      const helpRes = runRuntime(helpArgs, { home });
+      assert.equal(helpRes.status, 0, `expected "${expectedHelp}" to succeed, stderr: ${helpRes.stderr}`);
+      assert.match(helpRes.stdout, /^Usage:/m);
+      verifiedHelpCommands.add(expectedHelp);
+    }
+  }
+});

@@ -1,10 +1,11 @@
 ---
 name: obelisk
 description: >
-  Search and query local coding-agent session history (Claude Code, Codex, Kimi Code, Kiro, OMP, and Pi, plus Antigravity, OpenCode, DeepSeek, Copilot, Devin, Hermes, MiniMax, ZCode) and durable memories via the `obelisk` CLI.
+  Search and query local or remote-synced coding-agent session history (Claude Code, Codex, Kimi Code, Kiro, OMP, and Pi, plus Antigravity, OpenCode, DeepSeek, Copilot, Devin, Hermes, MiniMax, ZCode), manage durable memories, sync across machines, and export/convert/import/view traces via the `obelisk` CLI.
   Reactive: when the user asks "how did I fix X", "what did we do last time", "find the session where", "上次怎么修的", "之前的session", "历史记录".
   Proactive: when the user references past work you lack context for, before modifying a file with complex edit history, when continuing prior work ("继续之前的"), or when prior decisions would improve the response.
   Memory: when the user asks to remember/save/forget a conclusion ("记住这个", "remember this", "写入记忆"), or when retrieval yields a durable conclusion worth persisting.
+  Operations: when the user asks to set up or manage multi-machine sync (`obelisk serve` / `obelisk remote`), export/convert/import/view USF/ATIF/STS traces (`obelisk trace`), change storage mode (`obelisk config session-storage-mode`), or compact `obelisk.sqlite` (`obelisk compact`).
 allowed-tools:
   - Read
   - Bash(obelisk --search *)
@@ -14,7 +15,7 @@ allowed-tools:
 
 # obelisk
 
-Query local coding-agent history (`~/.obelisk/obelisk.sqlite` + FTS5) and durable markdown memories via `obelisk`. Write a bounded JS query script, read JSON stdout, answer concisely from evidence.
+Query local or remote-synced coding-agent history (`~/.obelisk/obelisk.sqlite` + FTS5), manage durable markdown memories, and operate Obelisk CLI tools (`serve`, `remote`, `trace`, `config`, `compact`). For retrieval, write a bounded JS query script, read JSON stdout, and answer concisely from evidence.
 
 ## 1. Core Boundaries & Semantics
 
@@ -76,16 +77,23 @@ Helpers reject unknown option keys (`TypeError`) and out-of-range limits (`Range
 
 **SQL caveats**: `tool_calls` and `tool_results` have **no timestamp column** (join `messages m ON m.uuid = tc.message_uuid` / `tr.message_uuid`); filter `COALESCE(m.visibility, 'visible') = 'visible'`, `COALESCE(m.is_meta, 0) = 0`, and `memories.deleted_at IS NULL`; `summaries.source` is summary kind, not provider (provider lives on `sessions.source` / `messages.source`).
 
-CLI also supports `obelisk trace <export|convert|import|view>` and `obelisk config session-storage-mode` (`obelisk --help`).
-
 ## 3. Durable Memory (`--attune`)
 
-- **Recall & Verify**: Treat `memories()` as prior notes to verify against raw sessions; cite naturally when they inform an answer.
+- **Recall & Verify**: Treat `memories()` as prior notes to verify against raw sessions (pass `includeContent: true` or call `raw(memory.id)` to read the markdown body directly, especially across synced machines); cite naturally when they inform an answer.
 - **English-Only**: Translate non-English topics to English for `memories({ query })` and write `remember().summary` in English (runtime rejects CJK).
 - **Approval Gate**: Offer briefly for reusable, uncovered conclusions; **wait for user approval** before writing a markdown file or running `--attune` (an explicit user request to save/forget/correct one clear memory counts as approval).
 - **Mutation**: Find source/memory IDs via `--query` → write file (prefer `.obelisk/memories/<slug>.md`) → run `obelisk --attune <script>` (exposes only `remember({ path, summary, session_id?, message_start?, message_end?, project?, anchors? })` and `forget({ id, reason })`). `forget()` archives the DB row (`deleted_at`, `deleted_reason`) and leaves the file intact; updating = `forget()` old + write & `remember()` new.
 
-## 4. On-Demand References
+## 4. CLI Operations (`serve`, `remote`, `trace`, `config`, `compact`)
+
+Inspect exact flags with `obelisk <cmd> --help` (or `obelisk trace <subcmd> --help`) before first use; prefer `--json` where supported (`serve status/start`, `remote status`, `compact`).
+
+- **Multi-machine sync**: `obelisk serve [start|stop|status|revoke]` and `obelisk remote <set|status|sync|clear>`. Once `remote set` is configured, `--search`/`--query`/`--attune`/`--build` (full remote sync) and `trace export|import|view` transparently target the remote server; pass `--local` for local `obelisk.sqlite` (`config`, `compact`, and `trace convert` are always local).
+- **Never run foreground-blocking commands synchronously**: bare `obelisk serve` (without `start`) and `obelisk trace view` (without `--export-static <dir>`) run HTTP servers until Ctrl+C. Use `obelisk serve start` for background hosting, and `--export-static <dir>` or a background/daemon task with `--no-open` for `trace view`.
+- **Traces & storage**: `obelisk trace <export|convert|import|view>` (pass `--out <file>` or `--out-dir <dir>` on `export`/`convert` so full lossless traces do not flood stdout), `obelisk config session-storage-mode [external|self-contained]`, `obelisk compact [--incremental] [--json]` (refuses while Desktop `Obelisk.app` is open; full compact requires ~2× DB size + 256 MiB free disk).
+- **Confirmation & secret hygiene**: Ask before opening listeners or OS autostart daemons (`serve start`, `remote set` — use `--no-autostart` if non-persistent), revoking machines (`serve revoke`), clearing remotes (`remote clear`), changing storage mode, or compacting. `serve start` prints the Bearer token once (only SHA-256 is stored in `server.json`); never copy tokens into memories, logs, or commits.
+
+## 5. On-Demand References
 
 | Need | Read |
 |---|---|
