@@ -231,8 +231,8 @@ inactive——默认查询看不到，支持的查询方法可以用 `includeIna
 
 非默认位置——比如 Pi 的 `--session-dir`、OMP 的自定义目录、DS Bot 的 `providerRoots.dsbot`、OpenCode 数据根目录（显式配置优先于 `$OPENCODE_DB`）、VS Code Insiders 的 `User` 目录——可以在应用的 **Settings** 里手动选。
 
-适配器的内部细节（identity 哈希、覆盖重放、各 provider 的目录发现逻辑）见
-[检索语义](skill-doc/references/retrieval-semantics.md)和 [ADR](docs/adr/)。
+适配器的内部细节（identity 哈希、覆盖重放、各 provider 的目录发现逻辑）与查询边界见
+[Obelisk Skill 文档](skill-doc/SKILL.md)和 [ADR](docs/adr/)。
 
 ## 参与贡献
 
