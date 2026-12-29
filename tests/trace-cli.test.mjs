@@ -422,7 +422,12 @@ test('obelisk --help and obelisk trace [subcommand] --help document options on s
   const home = makeTempDir('obelisk-cli-help-');
 
   const cases = [
-    { args: ['--help'], tokens: ['Usage:', 'obelisk trace', '--build', '--search', '--query', '--attune'] },
+    { args: ['--help'], tokens: [
+      'Usage:', 'obelisk trace', '--build', '--search', '--query', '--attune',
+      '--search and --query may scan configured sources', 'outside the current project',
+      'write to the local index before', 'running a query script',
+      'Only the query script is read-only', '--local selects the local database', 'does not disable refresh',
+    ] },
     { args: ['-h'], tokens: ['Usage:', 'obelisk trace'] },
     { args: ['--build', '--help'], tokens: ['Usage:', '--build'] },
     { args: ['--query', '--help'], tokens: ['Usage:', '--query'] },
