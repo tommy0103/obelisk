@@ -790,6 +790,29 @@ test('events during a build produce exactly one follow-up and no ghost build', a
   assert.equal(calls.length, 2, 'no ghost build fires afterwards');
 });
 
+test('a writer-lease retry does not start a full inventory after the pending paths succeed', async () => {
+  const timers = manualTimers();
+  const first = Promise.withResolvers();
+  const batches = [];
+  const runner = createWatchRunner({
+    timers,
+    runBatch({ batch }) {
+      batches.push(batch);
+      return batches.length === 1 ? first.promise : { complete: true };
+    },
+  });
+
+  const drain = runner.runBuildNow('watch', ['a.jsonl']);
+  runner.scheduleBuild('watch', 'b.jsonl');
+  first.resolve({ deferred: true, complete: false, inventoryIssues: [] });
+  await drain;
+  assert.deepEqual(new Set(batches[1].paths), new Set(['a.jsonl', 'b.jsonl']));
+
+  timers.flush();
+  await runner.idle();
+  assert.deepEqual(batches.map((batch) => batch.kind), ['paths', 'paths']);
+});
+
 test('each burst re-arms the max-wait ceiling after the previous build', async () => {
   const timers = manualTimers();
   const calls = [];
