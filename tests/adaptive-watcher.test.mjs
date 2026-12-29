@@ -524,6 +524,7 @@ test('native events promote matching paths before delivering the invalidation', 
     assert.deepEqual([...new Set(statCalls)], [join(root, 'new-session.jsonl')],
       'only filter-matching paths enter the hot set');
     const afterPromotion = invalidations.length;
+    assert.equal(afterPromotion, 1, 'the first poll does not repeat a native event without a build hint');
 
     // Event promotion baselines silently (the event already delivered the
     // change); a later append through a possibly-invisible writer is polled.
@@ -540,6 +541,46 @@ test('native events promote matching paths before delivering the invalidation', 
     await tick();
     assert.ok(!statCalls.includes(join(root, 'gone.jsonl')), 'a delete event does not promote');
   } finally {
+    await watcher.close();
+  }
+});
+
+test('a build hint after a native create catches an append before the first hot poll exactly once', async () => {
+  const root = makeTempDir('obelisk-adw-create-hint-');
+  const file = join(root, 'session.jsonl');
+  const timers = fakeTimers();
+  const { subscriptions, subscribe } = fakeSubscribeStore();
+  const reads = [];
+  const watcher = createAdaptiveWatcher({
+    targets: [{ kind: 'tree', path: root }],
+    hotPolling: true,
+    subscribe,
+    timers,
+    onInvalidate(inv) {
+      if (inv.type === 'paths' && inv.paths.includes(file)) reads.push(fs.readFileSync(file, 'utf8'));
+    },
+  });
+  const tick = async () => {
+    timers.flush();
+    assert.ok(await waitFor(() => timers.pendingCount === 1), 'the next poll tick is scheduled');
+  };
+
+  const fd = fs.openSync(file, 'a');
+  try {
+    assert.ok(await waitFor(() => subscriptions.length === 1), 'the tree root is subscribed');
+    fs.writeSync(fd, '1\n');
+    subscriptions[0].callback(null, [{ type: 'create', path: file }]);
+    assert.deepEqual(reads, ['1\n']);
+    watcher.promote([file]);
+    fs.writeSync(fd, '2\n');
+    await tick();
+    assert.deepEqual(reads, ['1\n', '1\n2\n']);
+
+    watcher.promote([file]);
+    await tick();
+    assert.equal(reads.length, 2, 'the catch-up build hint does not trigger another read');
+  } finally {
+    fs.closeSync(fd);
     await watcher.close();
   }
 });
