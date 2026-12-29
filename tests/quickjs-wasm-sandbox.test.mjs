@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { installSchema } from '../packages/core/src/db.ts';
+import { QUERY_CONTRACT } from '../packages/core/src/query-contract.ts';
 import { buildQueryWorkerPermissionArgs, createQueryPool } from '../packages/core/src/query-pool.ts';
 import { createQuickJsWasmScriptRunner } from '../packages/core/src/quickjs-runner.ts';
 import { registerRemoteMachine, remoteAttune, remoteQuery } from '../packages/core/src/remote-client.ts';
@@ -223,9 +224,10 @@ test('obelisk serve /v1/rpc/query and /v1/rpc/attune execute on QuickJS-NG WASM 
       await assert.rejects(
         () => remoteQuery({ target, dataDir: cliDataDir, script: `return ${expr};` }),
         (err) => {
+          const supported = QUERY_CONTRACT[helper].options.join(', ');
           assert.equal(
             err.message,
-            `${helper}() does not support option ${option}; see help('${helper}') for supported options`,
+            `${helper}() does not support option ${option} (supported: ${supported}); see help('${helper}') for supported options`,
           );
           return true;
         },

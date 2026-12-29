@@ -1,8 +1,12 @@
 # Obelisk CLI
 
-The local Obelisk runtime used by coding agents. It indexes Claude Code, Codex, GitHub Copilot,
-Kimi Code, Kiro, OpenCode, and Pi transcripts into `~/.obelisk/obelisk.sqlite` and exposes the
-stable `build`, `search`, `query`, and `attune` process interface.
+The local Obelisk runtime used by coding agents. It indexes 17 coding-agent
+harnesses (Antigravity, Antigravity CLI, Claude Code, Codex, CodexHost
+Antigravity, GitHub Copilot, DeepSeek Harness, Devin, DS Bot, Hermes Agent,
+Kimi Code, Kiro, MiniMax Code, OMP, OpenCode, Pi, and ZCode) into
+`~/.obelisk/obelisk.sqlite` and exposes the stable `build`, `search`, `query`,
+and `attune` process interface alongside `serve`, `remote`, `trace`, `compact`,
+and `config`.
 
 CLI 0.3.0 adds bounded `messages` retrieval. The default query surface is
 `overview`, `sessions`, `search`, `messages`, `memories`, `summaries`, and `sql`.
@@ -20,6 +24,11 @@ obelisk --version
 obelisk install
 obelisk --query /tmp/query.mjs
 ```
+
+On npm 11+, you can safely ignore the `allowScripts` warning for
+`@parcel/watcher` (`build-from-source.js`): prebuilt native binaries are
+already installed for common platforms, and Obelisk falls back to pure-Node
+polling when native watching is unavailable.
 
 ### Multiple Claude Code roots
 
@@ -71,8 +80,10 @@ setting.
 ### Agent skill
 
 `obelisk install` installs the separate docs-only agent skill from
-`tommy0103/obelisk-skill`. The CLI itself remains daemon-free: each command
-refreshes the local index when write ownership is available, then exits.
+`tommy0103/obelisk-skill`. In local-only mode, each query command refreshes the
+local index when write ownership is available and exits; for continuous
+background syncing or multi-machine hosting, use `obelisk serve start` and
+`obelisk remote set` below.
 
 ### Headless multi-machine server & remote sync (`obelisk serve` / `obelisk remote`)
 

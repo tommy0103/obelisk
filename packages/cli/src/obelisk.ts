@@ -189,7 +189,7 @@ function readCliVersion(): string {
     readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
   ) as { version?: string };
   if (typeof packageJson.version === 'string') return packageJson.version;
-  return '0.5.0';
+  return '1.0.0-rc.1';
 }
 
 function maybeReviveBackgroundSync(target: ResolvedRemoteTarget | null): void {
@@ -309,7 +309,7 @@ async function runTraceView(
     else if (arg === '-' || !arg.startsWith('--')) {
       if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
       inputTarget = arg;
-    } else throw new Error(`Unknown trace view option: ${arg}`);
+    } else throw new Error(`Unknown trace view option: ${arg}; run "obelisk trace view --help"`);
   }
 
   const filtered = Object.keys(filter).length > 0;
@@ -378,7 +378,7 @@ async function runTraceCommand(
       else if (arg === '--profile') profile = parseProfileValue(nextVal());
       else if (arg === '--out') outFile = nextVal();
       else if (arg === '--out-dir') outDir = nextVal();
-      else throw new Error(`Unknown trace export option: ${arg}`);
+      else throw new Error(`Unknown trace export option: ${arg}; run "obelisk trace export --help"`);
     }
 
     const format = formatFlag ?? inferFormatFromPath(outFile);
@@ -442,7 +442,7 @@ async function runTraceCommand(
         if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
         inputTarget = arg;
       } else {
-        throw new Error(`Unknown trace convert option: ${arg}`);
+        throw new Error(`Unknown trace convert option: ${arg}; run "obelisk trace convert --help"`);
       }
     }
 
@@ -490,7 +490,7 @@ async function runTraceCommand(
         if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
         inputTarget = arg;
       } else {
-        throw new Error(`Unknown trace import option: ${arg}`);
+        throw new Error(`Unknown trace import option: ${arg}; run "obelisk trace import --help"`);
       }
     }
 
@@ -571,10 +571,26 @@ function runConfigCommand(subArgs: readonly string[]): void {
   );
 }
 
+function readScriptFile(verb: '--query' | '--attune', fileArg: string): string {
+  try {
+    return readFileSync(resolve(fileArg), 'utf8');
+  } catch (error) {
+    if (error instanceof Error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      const stack = error.stack;
+      const looksInline = /\s|\(|^(?:SELECT|WITH|return|const|let|var)\b/i.test(fileArg);
+      error.message += looksInline
+        ? `; ${verb} expects a path to a JS script file, not inline code or SQL`
+        : `; ${verb} expects an existing JS script file path`;
+      error.stack = stack;
+    }
+    throw error;
+  }
+}
+
 async function main() {
   const { useLocal, args } = extractLocalFlag(process.argv.slice(2));
   const fail = (value: unknown): void => {
-    const error = value instanceof Error || (args[0] === '--query' && utilTypes.isNativeError(value))
+    const error = value instanceof Error || ((args[0] === '--query' || args[0] === '--attune') && utilTypes.isNativeError(value))
       ? value : new Error(String(value));
     process.stdout.write(JSON.stringify({ error: error.message, stack: error.stack }) + '\n');
     process.exitCode = 1;
@@ -710,8 +726,9 @@ async function main() {
     } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === '--search' && args[1]) {
+  if (args[0] === '--search') {
     try {
+      if (!args[1]) throw new Error('--search requires text');
       // --nonce <token> marks this invocation in the transcript so the query
       // layer can identify the invoking session; it is not part of the FTS text.
       let nonce: string | undefined;
@@ -722,6 +739,7 @@ async function main() {
         '--project-path': 'projectPath', '--session-id': 'sessionId',
         '--after': 'after', '--before': 'before', '--source': 'source',
       };
+      const supportedSearchFlags = '--limit, --project-path, --session-id, --snippet-tokens, --context-limit, --after, --before, --source, --nonce';
       const rest = args.slice(1);
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i];
@@ -740,8 +758,12 @@ async function main() {
             if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`${arg} requires a non-negative integer`);
             searchOpts[valueFlags[arg]] = parsed;
           } else searchOpts[valueFlags[arg]] = value;
-        } else if (arg.startsWith('--')) throw new Error(`Unknown --search option: ${arg}`);
-        else textParts.push(arg);
+        } else if (arg.startsWith('--')) {
+          const projectHint = arg === '--project'
+            ? ' (use --project-path for exact path, or --query for fuzzy project slug)'
+            : '';
+          throw new Error(`Unknown --search option: ${arg}${projectHint}; supported: ${supportedSearchFlags}`);
+        } else textParts.push(arg);
       }
       if (!textParts.length) throw new Error('--search requires text');
       const remoteTarget = resolveTargetOrNull();
@@ -762,13 +784,21 @@ async function main() {
     } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === '--query' && args[1]) {
+  if (args[0] === '--query') {
+    if (!args[1]) {
+      fail(new Error('--query requires a script file path (usage: obelisk --query <file.js>)'));
+      return;
+    }
     if (isHelpFlag(args[1])) {
       process.stdout.write(TOP_LEVEL_HELP);
       return;
     }
+    if (args.length > 2) {
+      fail(new Error(`Unexpected extra argument "${args[2]}" for --query; --query accepts only <file.js> (pass options inside the script)`));
+      return;
+    }
     try {
-      const script = readFileSync(resolve(args[1]), 'utf8');
+      const script = readScriptFile('--query', args[1]);
       // Nonce candidates, tried in order: the file path as typed (not
       // resolved), then the script content itself. The transcript records the
       // content verbatim (Write input, heredoc command text) even when the
@@ -783,37 +813,56 @@ async function main() {
         ? [args[1], { value: trimmed, strict: true }]
         : [args[1]];
       const remoteTarget = resolveTargetOrNull();
+      let result: unknown;
       if (remoteTarget !== null) {
         await flushAndReviveBeforeRemoteRpc(remoteTarget);
-        emit(
-          await remoteQuery({
-            target: remoteTarget,
-            script,
-            cwd: process.cwd(),
-            invocationNonce: nonceCandidates,
-          }),
-        );
+        result = await remoteQuery({
+          target: remoteTarget,
+          script,
+          cwd: process.cwd(),
+          invocationNonce: nonceCandidates,
+        });
       } else {
         await maybeReviveLocalServe();
-        emit(await executeQuery(script, { invocationNonce: nonceCandidates }));
+        result = await executeQuery(script, { invocationNonce: nonceCandidates });
       }
+      if (result === undefined) {
+        throw new Error('Query script returned undefined; use "return <value>" to emit JSON (console.log writes to stderr, not the JSON result)');
+      }
+      emit(result);
     } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === '--attune' && args[1]) {
+  if (args[0] === '--attune') {
+    if (!args[1]) {
+      fail(new Error('--attune requires a script file path (usage: obelisk --attune <file.js>)'));
+      return;
+    }
     if (isHelpFlag(args[1])) {
       process.stdout.write(TOP_LEVEL_HELP);
       return;
     }
+    if (args.length > 2) {
+      fail(new Error(`Unexpected extra argument "${args[2]}" for --attune; --attune accepts only <file.js>`));
+      return;
+    }
     try {
-      const script = readFileSync(resolve(args[1]), 'utf8');
+      const script = readScriptFile('--attune', args[1]);
       const remoteTarget = resolveTargetOrNull();
+      let result: unknown;
       if (remoteTarget !== null) {
         await flushAndReviveBeforeRemoteRpc(remoteTarget);
-        emit(await remoteAttune({ target: remoteTarget, script, cwd: process.cwd() }));
+        result = await remoteAttune({ target: remoteTarget, script, cwd: process.cwd() });
       } else {
         await maybeReviveLocalServe();
-        emit(await executeAttune(script));
+        result = await executeAttune(script);
+      }
+      if (result === undefined) {
+        // Mutations may already have committed; do not fail and trigger duplicate writes.
+        process.stderr.write('Warning: --attune script returned undefined; use "return <value>" to emit JSON results\n');
+        emit(null);
+      } else {
+        emit(result);
       }
     } catch (error) { fail(error); }
     return;
