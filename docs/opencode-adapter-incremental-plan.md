@@ -33,6 +33,7 @@ read all payloads. No source triggers, indexes or journal changes will be instal
 
 - OpenCode v1.19.3: `e3c4eb242585dcd77be1a867391b7c25fd47ce52`.
 - OpenCode v2.0.32: `843a6c514e606b436a7fe713422ace0a93ad3d61`.
+- OpenCode v2.6.7: `e78283a2217c8c7501c5b45a4687ab1781f8e8c2`.
 - Starting Obelisk head: `ee9f60a57395dc2b7834ef8a8e0c2bdc50eeeb6e`;
   PR base: `a4b7329e1fcb8d907ec1f1c9543a26513d87631c`.
 
@@ -53,11 +54,29 @@ The checked-in upstream SQL fixtures contain the complete extracted schema.
 A fresh connection's data_version is not a durable revision. WAL offsets/salts,
 rowid tails, wall clocks and owner_id alone cannot establish continuity. Relevant
 schema, store identity, complete session/header inventory, aggregate heads and
-legacy member metadata form the observation. Unexplained physical source changes
-must take a conservative reconciliation path, preserving existing same-millisecond
-and body-only mutation tests. Concurrent arbitrary SQL edits that deliberately
-hide behind another aggregate's legitimate write cannot be inferred from public
-upstream metadata; do not claim a universal CDC protocol.
+legacy member metadata form the observation. By default, unexplained physical
+changes require reconciliation. An edit hidden behind another session's visible
+change cannot in general be inferred from this metadata.
+
+### Routine refresh on the OpenCode v2.6.7 layout
+
+For #474, the proposed exception covers stores with the split message tables,
+aggregate heads, KV and the tested migration boundary
+`20261220221803_clear_env_secret`. This identifies a layout, not the running
+writer. Routine refresh assumes OpenCode's [atomic projection and head updates](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/bus.ts#L425-L463).
+It compares each V2 session's header and aggregate head, including decreases and
+disappearances. [Import](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/session/transfer.ts#L99-L182)
+can reuse an ID, creation time and sequence, so compare the import time and
+regenerated slug too. Neither is guaranteed unique. Retained V1 sessions still
+compare member metadata; only after V1 migration completes can a physical write
+alone skip their body check. Missing V2 heads retain conservative reconciliation.
+
+Changing the migration journal or [V1 migration cursor](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/database/v1-migration.bun.ts#L642-L758)
+invalidates the observation even if other sessions visibly changed. Existing
+indexes without that evidence replay once. Pending work and dependent child
+replays still apply. If a tool edits only transcript bodies outside OpenCode,
+routine searches can keep returning old text. Run `obelisk --local --build`
+and check for success to rebuild the local index across all configured sources.
 
 ## Module boundaries
 
@@ -140,7 +159,7 @@ writers retain member metadata comparison. Changed sessions replay complete bodi
 Each successful cursor stores the local manifest, body attestation, physical source
 identity/stamp, schema digest and recovery generation. Any cursor at the current
 stamp can explain a normal store observation; it does not acknowledge failed
-siblings. An unexplained physical write schedules per-session reconciliation;
+siblings. Where the physical-write fallback applies, it schedules per-session reconciliation;
 equal bodies update only cursors, while changed bodies replace their session.
 A monotonically increasing recovery generation carried by successful unit cursors
 keeps failed reconciliation units pending across partial commits and restart.

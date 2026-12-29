@@ -2069,12 +2069,13 @@ test('pre-split completed compaction is a summary in direct, SQLite and raw proj
 });
 
 function instrumentedProvider(source) {
-  const reads = { payloadRows: 0, payloadBytes: 0, metadataRows: 0, payloadSessions: new Set() };
+  const reads = { payloadRows: 0, payloadBytes: 0, metadataRows: 0, memberRows: 0, payloadSessions: new Set() };
   const provider = createOpencodeProvider({ rootDir: source.dir, openDatabase: path => {
     const db = openDb(path);
     return { exec: sql => db.exec(sql), close: () => db.close(), prepare: sql => {
       const stmt = db.prepare(sql);
       const count = (rows, args) => {
+        if (/FROM (session_message|session_part)\b/i.test(sql)) reads.memberRows += rows.length;
         for (const row of rows) {
           if (typeof row.data === 'string') {
             reads.payloadRows++; reads.payloadBytes += Buffer.byteLength(row.data);
@@ -2088,7 +2089,7 @@ function instrumentedProvider(source) {
         get: (...args) => { const row = stmt.get(...args); count(row ? [row] : [], args); return row; } };
     } };
   } });
-  const reset = () => { reads.payloadRows = reads.payloadBytes = reads.metadataRows = 0; reads.payloadSessions.clear(); };
+  const reset = () => { reads.payloadRows = reads.payloadBytes = reads.metadataRows = reads.memberRows = 0; reads.payloadSessions.clear(); };
   return { provider, reads, reset };
 }
 
@@ -2155,6 +2156,128 @@ test('legacy import prefix discovers remaining parts without a header or head up
     assert.equal(idx.run().result.complete, true);
     assert.deepEqual(idx.db.prepare('SELECT text FROM messages ORDER BY rowid').all().map(r => r.text), ['prefix', 'remaining']);
     reset(); assert.equal(idx.run().plan.items.length, 0); assert.equal(reads.payloadRows, 0);
+  } finally { source.db.close(); idx.close(); }
+});
+
+function migratedStore() {
+  const source = upstreamStore('v2.6.7');
+  // migration.ts creates this journal separately from schema.gen.ts.
+  source.db.exec(`CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);
+    INSERT INTO migration VALUES ('20261220221803_clear_env_secret', 1000);
+    INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}',1000,1000)`);
+  for (const id of ['a', 'b']) {
+    upstreamSession(source.db, id, 'session_v2');
+    upstreamMessage(source.db, id, `m${id}`, 'user', 1, { text: `old ${id}` });
+    source.db.prepare('INSERT INTO event_sequence VALUES (?,1,?)').run(id, 'owner');
+  }
+  // A fork can inherit an older version than its writer.
+  source.db.exec("UPDATE session_v2 SET version='2.6.7' WHERE id='a'");
+  return source;
+}
+
+test('OpenCode v2.6.7: a cache write reads no message members; a same-tick event replays only its session', () => {
+  const source = migratedStore();
+  const { provider, reads, reset } = instrumentedProvider(source);
+  const idx = indexFixture(provider);
+  try {
+    idx.run();
+    reset();
+    assert.equal(idx.run().plan.items.length, 0);
+    source.db.exec(`INSERT INTO kv VALUES ('models-dev:v10:catalog:meta','{}',1,1)`);
+    assert.equal(transcriptItems(idx.run({ readMode: 'strict' }).plan.items).length, 0);
+    assert.equal(reads.memberRows, 0);
+    source.db.exec(`BEGIN;
+      UPDATE session_message SET data='{"text":"new a"}' WHERE id='ma';
+      UPDATE event_sequence SET seq=seq+1 WHERE aggregate_id='a';
+      COMMIT`);
+    assert.equal(transcriptItems(idx.run().plan.items).length, 1);
+    assert.deepEqual([...reads.payloadSessions], ['a']);
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='new a'").get());
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('OpenCode v2.6.7: migration invalidates unchanged heads even when a sibling advances', () => {
+  const source = migratedStore();
+  const idx = indexFixture(source.provider);
+  const fresh = indexFixture(source.provider);
+  try {
+    source.db.exec(`UPDATE kv SET value='{"phase":"sessions","cursor":"a"}'`);
+    idx.run();
+    source.db.exec(`BEGIN;
+      UPDATE session_message SET data='{"text":"migrated"}' WHERE id='ma';
+      UPDATE kv SET value='{"phase":"completed"}';
+      UPDATE event_sequence SET seq=2 WHERE aggregate_id='b';
+      COMMIT`);
+    idx.run();
+    fresh.run();
+    const texts = db => db.prepare('SELECT uuid,text FROM messages ORDER BY uuid').all();
+    assert.deepEqual(texts(idx.db), texts(fresh.db));
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='migrated'").get());
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); fresh.close(); }
+});
+
+test('OpenCode v2.6.7: retained V1 members still detect late parts after migration', () => {
+  const source = migratedStore();
+  const legacy = upstreamStore();
+  const { provider, reads, reset } = instrumentedProvider(source);
+  const idx = indexFixture(provider);
+  try {
+    for (const table of ['session', 'message', 'part']) {
+      source.db.exec(legacy.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table).sql);
+    }
+    upstreamSession(source.db, 'legacy');
+    source.db.exec(`INSERT INTO message VALUES ('m','legacy',1,1,'{"role":"user"}');
+      INSERT INTO part VALUES ('p','m','legacy',1,1,'{"type":"text","text":"prefix"}')`);
+    idx.run();
+    reset();
+    source.db.exec("INSERT INTO kv VALUES ('cache','{}',1,1)");
+    assert.equal(transcriptItems(idx.run().plan.items).length, 0);
+    assert.equal(reads.payloadRows, 0);
+    source.db.exec(`INSERT INTO part VALUES ('p2','m','legacy',1,1,'{"type":"text","text":"suffix"}')`);
+    assert.equal(transcriptItems(idx.run().plan.items).length, 1);
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='suffix'").get());
+  } finally { legacy.db.close(); source.db.close(); idx.close(); }
+});
+
+test('OpenCode v2.6.7: reimport can repeat a head and creation time; a missing head stays conservative', () => {
+  const source = migratedStore();
+  const idx = indexFixture(source.provider);
+  try {
+    idx.run();
+    for (const slug of ['a', 'another-import']) {
+      source.db.exec("DELETE FROM session_v2 WHERE id='a'; DELETE FROM event_sequence WHERE aggregate_id='a'");
+      upstreamSession(source.db, 'a', 'session_v2');
+      source.db.prepare("UPDATE session_v2 SET version='2.6.7', time_updated=2000, slug=? WHERE id='a'").run(slug);
+      source.db.exec("INSERT INTO event_sequence VALUES ('a',1,'owner')");
+      upstreamMessage(source.db, 'a', 'ma', 'user', 1, { text: `import ${slug}` });
+      assert.equal(transcriptItems(idx.run().plan.items).length, 1);
+      assert.ok(idx.db.prepare('SELECT 1 FROM messages WHERE text=?').get(`import ${slug}`));
+    }
+    source.db.exec("DELETE FROM event_sequence WHERE aggregate_id='a'");
+    assert.equal(transcriptItems(idx.run().plan.items).length, 1);
+    source.db.exec(`UPDATE session_message SET data='{"text":"headless"}' WHERE id='ma'`);
+    assert.equal(transcriptItems(idx.run().plan.items).length, 1);
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='headless'").get());
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('OpenCode v2.6.7: force recovers a SQL-only edit; an unknown migration falls back to reconciliation', () => {
+  const source = migratedStore();
+  const idx = indexFixture(source.provider);
+  try {
+    idx.run();
+    source.db.exec(`UPDATE session_message SET data='{"text":"manual"}' WHERE id='ma'`);
+    assert.equal(transcriptItems(idx.run().plan.items).length, 0);
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='old a'").get());
+    idx.run({ force: true });
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='manual'").get());
+    source.db.exec("INSERT INTO migration VALUES ('20270101000000_unknown', 2000)");
+    assert.equal(transcriptItems(idx.run().plan.items).length, 2);
+    source.db.exec(`UPDATE session_message SET data='{"text":"changed"}' WHERE id='ma'`);
+    idx.run();
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='changed'").get());
   } finally { source.db.close(); idx.close(); }
 });
 
