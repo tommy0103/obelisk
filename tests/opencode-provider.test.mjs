@@ -20,8 +20,7 @@ import {
   readRecentTranscriptHints,
 } from '../packages/core/src/provider-indexing.ts';
 import { runWriteTransaction } from '../packages/core/src/tx.ts';
-import { persistUsf, projectUsfRecords } from '../packages/core/src/persist-usf.ts';
-import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
+import * as storedUsf from '../packages/core/src/persist-usf.ts';
 import {
   createOpencodeProvider,
   defaultOpencodeDataRoot,
@@ -36,6 +35,7 @@ import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 import { createConfiguredBuiltinProviderRuntime } from '../packages/core/src/provider-settings.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
+import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
 import { upstreamStore, upstreamSession, upstreamMessage } from './opencode-test-helpers.mjs';
 
 const SCHEMA = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
@@ -2580,7 +2580,7 @@ test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id,
 
     const run1 = idxV2.run();
     assert.equal(run1.result.complete, true);
-    assert.ok(run1.plan.replayKeys.has('opencode'), 'v3 marker triggers replay to v4');
+    assert.ok(run1.plan.replayKeys.has('opencode'), 'v3 marker triggers replay');
 
     const subRow1 = idxV2.db.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(childId);
     assert.equal(subRow1.parent_tool_use_id, expectedV2ToolCallId, 'non-task read tool must not hijack parent_tool_use_id');
@@ -2767,7 +2767,7 @@ test('OpenCode V2 session_v2 external/self-contained exports and non-forced v4->
       assert.equal(idx.run({ sessionStorageMode: mode }).result.complete, true);
       const exportUsf = () => exportIndexedSessionsAsUsf(idx.db, selectIndexedSessions(idx.db, { sessionIds: [sid] }), { providerRegistry: registry })[0].session;
       assert.deepEqual(resultAts(exportUsf()), expected, `${mode} export uses native times`);
-      const projected = projectUsfRecords({ session: exportUsf() });
+      const projected = storedUsf.projectUsfRecords({ session: exportUsf() });
       assert.deepEqual(resultAts(assembleUsf(projected).sessions[0].session), expected, 'projection preserves explicit and unknown receipt times');
       if (mode === 'self-contained') {
         const unit = discover(provider).find(u => u.sessionId === sid);
@@ -2776,7 +2776,7 @@ test('OpenCode V2 session_v2 external/self-contained exports and non-forced v4->
           const { timestamp: _t, ...rest } = r;
           return rest;
         })).sessions[0].session.turns;
-        persistUsf(idx.db, { session: { ...exportUsf(), turns: staleTurns } }, { storeTurns: true, localSourceRef: unit.key });
+        storedUsf.persistUsf(idx.db, { session: { ...exportUsf(), turns: staleTurns } }, { storeTurns: true, localSourceRef: unit.key });
         assert.notEqual(resultAts(exportUsf()).build, expected.build, 'precondition: stored USF holds stale carrier time');
         idx.db.prepare("DELETE FROM index_state WHERE jsonl_path='__opencode_canonical_transcript_v9__'").run();
         idx.db.prepare("INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__opencode_canonical_transcript_v4__', 1, 0)").run();
