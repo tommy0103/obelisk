@@ -38,7 +38,7 @@ export function runCompactCommand(args: readonly string[]): CompactDatabaseResul
     } else if (arg === '--json') {
       json = true;
     } else {
-      throw new Error(`Unknown "obelisk compact" option: ${arg}`);
+      throw new Error(`Unknown "obelisk compact" option: ${arg}; run "obelisk compact --help"`);
     }
   }
 
