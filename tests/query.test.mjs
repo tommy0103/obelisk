@@ -1410,3 +1410,84 @@ test('recent() keeps default limit 10 while accepting sessions() option grammar'
   );
   db.close();
 });
+
+test('query helpers avoid idx_messages_agent NULL-skew scans after ANALYZE', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  const insertSession = db.prepare(`
+    INSERT INTO sessions (id, title, project, project_path, started_at, ended_at, source)
+    VALUES (?, ?, 'proj', '/work/proj', '2026-08-31T00:00:00Z', '2026-08-31T01:00:00Z', 'codex')
+  `);
+  const insertMsg = db.prepare(`
+    INSERT INTO messages (uuid, session_id, type, timestamp, role, text, content_type, is_meta, visibility, agent_id, input_tokens, output_tokens, source)
+    VALUES (?, ?, 'assistant', ?, 'assistant', ?, 'text', 0, 'visible', ?, ?, ?, 'codex')
+  `);
+  for (let s = 0; s < 10; s++) {
+    const sid = `skew-s-${s}`;
+    insertSession.run(sid, `Session ${s}`);
+    for (let m = 0; m < 200; m++) {
+      const ts = `2026-08-31T00:${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}Z`;
+      insertMsg.run(`${sid}-m-${m}`, sid, ts, `msg ${m}`, null, 10, 5);
+    }
+  }
+  for (let a = 0; a < 200; a++) {
+    insertMsg.run(`sub-m-${a}`, `skew-s-${a % 10}`, '2026-08-31T01:00:00Z', `sub ${a}`, `agent-${a}`, 1, 1);
+  }
+  // Cross-session subagent whose child session stores messages with agent_id IS NULL.
+  insertSession.run('child-cross', 'Child cross-session subagent');
+  insertMsg.run('child-cross-m-0', 'child-cross', '2026-08-31T00:30:00Z', 'child turn 1', null, 100, 25);
+  insertMsg.run('child-cross-m-1', 'child-cross', '2026-08-31T00:31:00Z', 'child turn 2', null, 40, 10);
+  db.prepare('INSERT INTO subagents (agent_id, session_id, agent_type) VALUES (?, ?, ?)').run('child-cross', 'skew-s-0', 'worker');
+  db.exec('ANALYZE');
+
+  const stat = Object.fromEntries(
+    db.prepare("SELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'messages'").all().map((r) => [r.idx, r.stat]),
+  );
+  assert.ok(
+    Number(stat.idx_messages_agent.split(' ')[1]) < Number(stat.idx_messages_ts.split(' ')[1]),
+    `expected skewed stat1: ${JSON.stringify(stat)}`,
+  );
+
+  const statements = [];
+  const recording = {
+    prepare: (sql) => {
+      statements.push(sql);
+      return db.prepare(sql);
+    },
+  };
+  const api = createQueryApi(recording);
+
+  const mainPage = api.messages({ sessionId: 'skew-s-0', agentId: null, limit: 5 });
+  assert.equal(mainPage.messages.length, 5);
+
+  const aroundRes = api.messages({ around: 'skew-s-0-m-100', relation: 'timeline', beforeCount: 2, afterCount: 2 });
+  assert.equal(aroundRes.messages.length, 5);
+
+  const crossMsgs = api.messages({ sessionId: 'skew-s-0', agentId: 'child-cross' });
+  assert.deepEqual(crossMsgs.messages.map((m) => m.uuid), ['child-cross-m-0', 'child-cross-m-1']);
+
+  const subs = api.subagents({ sessionId: 'skew-s-0', after: '2026-08-31T00:00:00Z' });
+  assert.equal(subs.length, 1);
+  assert.equal(subs[0].agent_id, 'child-cross');
+  assert.equal(subs[0].messageCount, 2);
+  assert.equal(subs[0].total_tokens, 175);
+
+  // Every query matching an agent_id NULL/IS? predicate must seek by
+  // idx_messages_ts (session_id=?) on its NULL branch rather than idx_messages_agent.
+  const guarded = statements.filter((sql) => /agent_id IS (?:NULL|\?)/.test(sql));
+  assert.ok(guarded.length >= 6, `expected >=6 guarded statements, got ${guarded.length}`);
+  for (const sql of guarded) {
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((row) => row.detail);
+    assert.ok(
+      plan.some((d) => d.includes('idx_messages_ts (session_id=?)')),
+      `expected idx_messages_ts (session_id=?) in plan for:\n${sql}\n---\n${plan.join('\n')}`,
+    );
+    if (!plan.some((d) => d.includes('MULTI-INDEX OR'))) {
+      assert.ok(
+        !plan.some((d) => d.includes('idx_messages_agent')),
+        `unexpected idx_messages_agent scan in plan for:\n${sql}\n---\n${plan.join('\n')}`,
+      );
+    }
+  }
+  db.close();
+});
