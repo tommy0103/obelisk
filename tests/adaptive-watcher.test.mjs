@@ -545,45 +545,52 @@ test('native events promote matching paths before delivering the invalidation', 
   }
 });
 
-test('a build hint after a native create catches an append before the first hot poll exactly once', async () => {
-  const root = makeTempDir('obelisk-adw-create-hint-');
-  const file = join(root, 'session.jsonl');
-  const timers = fakeTimers();
-  const { subscriptions, subscribe } = fakeSubscribeStore();
-  const reads = [];
-  const watcher = createAdaptiveWatcher({
-    targets: [{ kind: 'tree', path: root }],
-    hotPolling: true,
-    subscribe,
-    timers,
-    onInvalidate(inv) {
-      if (inv.type === 'paths' && inv.paths.includes(file)) reads.push(fs.readFileSync(file, 'utf8'));
-    },
+for (const timing of ['before', 'after']) {
+  test(`a build hint ${timing} the first hot poll catches a silent append exactly once`, async () => {
+    const root = makeTempDir('obelisk-adw-create-hint-');
+    const file = join(root, 'session.jsonl');
+    const timers = fakeTimers();
+    const { subscriptions, subscribe } = fakeSubscribeStore();
+    const reads = [];
+    const watcher = createAdaptiveWatcher({
+      targets: [{ kind: 'tree', path: root }],
+      hotPolling: true,
+      subscribe,
+      timers,
+      onInvalidate(inv) {
+        if (inv.type === 'paths' && inv.paths.includes(file)) reads.push(fs.readFileSync(file, 'utf8'));
+      },
+    });
+    const tick = async () => {
+      timers.flush();
+      assert.ok(await waitFor(() => timers.pendingCount === 1), 'the next poll tick is scheduled');
+    };
+
+    const fd = fs.openSync(file, 'a');
+    try {
+      assert.ok(await waitFor(() => subscriptions.length === 1), 'the tree root is subscribed');
+      fs.writeSync(fd, '1\n');
+      subscriptions[0].callback(null, [{ type: 'create', path: file }]);
+      assert.deepEqual(reads, ['1\n']);
+      if (timing === 'before') watcher.promote([file]);
+      fs.writeSync(fd, '2\n');
+      if (timing === 'after') {
+        await tick();
+        assert.equal(reads.length, 1);
+        watcher.promote([file]);
+      }
+      await tick();
+      assert.deepEqual(reads, ['1\n', '1\n2\n']);
+
+      watcher.promote([file]);
+      await tick();
+      assert.equal(reads.length, 2, 'the catch-up build hint does not trigger another read');
+    } finally {
+      fs.closeSync(fd);
+      await watcher.close();
+    }
   });
-  const tick = async () => {
-    timers.flush();
-    assert.ok(await waitFor(() => timers.pendingCount === 1), 'the next poll tick is scheduled');
-  };
-
-  const fd = fs.openSync(file, 'a');
-  try {
-    assert.ok(await waitFor(() => subscriptions.length === 1), 'the tree root is subscribed');
-    fs.writeSync(fd, '1\n');
-    subscriptions[0].callback(null, [{ type: 'create', path: file }]);
-    assert.deepEqual(reads, ['1\n']);
-    watcher.promote([file]);
-    fs.writeSync(fd, '2\n');
-    await tick();
-    assert.deepEqual(reads, ['1\n', '1\n2\n']);
-
-    watcher.promote([file]);
-    await tick();
-    assert.equal(reads.length, 2, 'the catch-up build hint does not trigger another read');
-  } finally {
-    fs.closeSync(fd);
-    await watcher.close();
-  }
-});
+}
 
 test('a directory hint is dropped from the hot set instead of being polled forever', async () => {
   // Kimi's unit key is the session directory, so watchHints can contain
