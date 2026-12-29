@@ -32,10 +32,14 @@ sessions by default.
 
 ## Fresh Index and Sandbox Permissions
 
+Local `--search` and `--query` may scan configured sources outside the current
+project and write to the local index before returning results or running a query
+script. Only the query script is read-only. `--local` selects the local database.
+It does not disable refresh. If the user forbids index refreshes or writes,
+stop and ask for permission before running either command.
+
 Treat a successful Obelisk invocation as a precondition for using its results.
-Obelisk refreshes `~/.obelisk/obelisk.sqlite` before retrieval so the answer
-includes the latest sessions and can identify the invoking session. Never
-degrade to a stale, read-only index when that refresh cannot write.
+Never degrade to a stale, read-only index when the refresh cannot write.
 
 In Codex `workspace-write` or managed sandboxes, `~/.obelisk` may be outside the
 writable roots. If an Obelisk command fails with `SQLITE_READONLY`, `EACCES`,

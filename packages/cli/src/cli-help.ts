@@ -55,6 +55,12 @@ Retrieval & Index Runtime:
     -- <text...>           Treat remaining tokens as literal search text
   --query <file.js>        Execute a read-only Obelisk query script (emits JSON)
   --attune <file.js>       Execute a memory mutation script (remember / forget; emits JSON)
+
+Local retrieval:
+  --search and --query may scan configured sources outside the current project
+  and write to the local index before returning results or running a query script.
+  Only the query script is read-only.
+  --local selects the local database. It does not disable refresh.
 `;
 
 export const TRACE_HELP = `Usage:
