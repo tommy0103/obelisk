@@ -220,7 +220,7 @@ export function createAdaptiveWatcher({
   let fileTargets: Array<readonly [string, string]> = [];
   const pinnedFiles = new Map<string, string>();
   const hotFiles = new Map<string, string>();
-  const silentFirstBaseline = new Set<string>();
+  const firstHotPoll = new Map<string, 'silent' | 'catch-up'>();
   const baselines = new Map<string, FileSignature | null | undefined>();
 
   const logicalRoots = new Map<string, LogicalRoot>();
@@ -428,19 +428,20 @@ export function createAdaptiveWatcher({
         if (isHot && next !== null && next.isDirectory) {
           hotFiles.delete(key);
           baselines.delete(key);
-          silentFirstBaseline.delete(key);
+          firstHotPoll.delete(key);
           continue;
         }
 
         const prev = baselines.get(key);
         if (prev === undefined) {
           baselines.set(key, next);
-          const silent = isHot && silentFirstBaseline.delete(key);
+          const silent = isHot && firstHotPoll.get(key) === 'silent';
           if (next !== null && !silent) changed.push(currentFile);
           continue;
         }
 
-        if (signatureChanged(prev ?? null, next)) {
+        if (firstHotPoll.get(key) === 'catch-up' || signatureChanged(prev, next)) {
+          firstHotPoll.delete(key);
           baselines.set(key, next);
           if (next !== null) lastWarned.delete(key);
           changed.push(currentFile);
@@ -448,7 +449,6 @@ export function createAdaptiveWatcher({
             if (next === null) {
               hotFiles.delete(key);
               baselines.delete(key);
-              silentFirstBaseline.delete(key);
             } else {
               hotFiles.delete(key);
               hotFiles.set(key, currentFile);
@@ -472,8 +472,11 @@ export function createAdaptiveWatcher({
     if (pinnedFiles.has(key)) return;
     const existingDisplay = hotFiles.get(key);
     if (existingDisplay !== undefined) {
-      // A build hint must cover appends after the native event's reader finished.
-      if (!silent) silentFirstBaseline.delete(key);
+      // The silent poll may have sampled a later append than the reader that sent the hint.
+      if (!silent && firstHotPoll.get(key) === 'silent') {
+        if (baselines.get(key)) firstHotPoll.set(key, 'catch-up');
+        else firstHotPoll.delete(key);
+      }
       hotFiles.delete(key);
       hotFiles.set(key, existingDisplay);
       ensurePollLoop();
@@ -484,11 +487,11 @@ export function createAdaptiveWatcher({
       if (oldestKey === undefined) break;
       hotFiles.delete(oldestKey);
       baselines.delete(oldestKey);
-      silentFirstBaseline.delete(oldestKey);
+      firstHotPoll.delete(oldestKey);
     }
     hotFiles.set(key, resolved);
     baselines.set(key, undefined);
-    if (silent) silentFirstBaseline.add(key);
+    if (silent) firstHotPoll.set(key, 'silent');
     ensurePollLoop();
   };
 
@@ -952,7 +955,7 @@ export function createAdaptiveWatcher({
         pinnedFiles.set(newKey, newPath);
         if (hotFiles.has(newKey)) {
           hotFiles.delete(newKey);
-          silentFirstBaseline.delete(newKey);
+          firstHotPoll.delete(newKey);
         } else if (!baselines.has(newKey)) {
           baselines.set(newKey, undefined);
         }
@@ -1015,7 +1018,7 @@ export function createAdaptiveWatcher({
         if (!stillHot) {
           hotFiles.delete(hKey);
           baselines.delete(hKey);
-          silentFirstBaseline.delete(hKey);
+          firstHotPoll.delete(hKey);
         }
       }
     }
