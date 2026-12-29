@@ -220,6 +220,8 @@ export function createWatchRunner({
     if (isDeferred) {
       if (incompleteInventory || batch.kind === 'full') requestFullInventory();
       else addChangedPath(batch.paths);
+      // The pending batch will drain the requeued work immediately.
+      if (pending) return;
 
       if (retryKind === 'incomplete-inventory') {
         clearRetryTimer();
