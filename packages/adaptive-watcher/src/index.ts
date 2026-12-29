@@ -472,6 +472,8 @@ export function createAdaptiveWatcher({
     if (pinnedFiles.has(key)) return;
     const existingDisplay = hotFiles.get(key);
     if (existingDisplay !== undefined) {
+      // A build hint must cover appends after the native event's reader finished.
+      if (!silent) silentFirstBaseline.delete(key);
       hotFiles.delete(key);
       hotFiles.set(key, existingDisplay);
       ensurePollLoop();
