@@ -2281,6 +2281,203 @@ test('OpenCode v2.6.7: force recovers a SQL-only edit; an unknown migration fall
   } finally { source.db.close(); idx.close(); }
 });
 
+const replayedIds = items => transcriptItems(items).map(i => i.unit.meta.rawSessionId);
+
+test('OpenCode v2.6.7: changing only time_created updates the session start time', () => {
+  const source = migratedStore();
+  const idx = indexFixture(source.provider);
+  try {
+    idx.run();
+    const sessionId = opencodeSessionId('a', source.path);
+    assert.equal(idx.db.prepare('SELECT started_at FROM sessions WHERE id=?').get(sessionId).started_at, '1970-01-01T00:00:01.000Z');
+    source.db.prepare('UPDATE session_v2 SET time_created=5000 WHERE id=?').run('a');
+    assert.deepEqual(replayedIds(idx.run().plan.items), ['a']);
+    assert.equal(idx.db.prepare('SELECT started_at FROM sessions WHERE id=?').get(sessionId).started_at, '1970-01-01T00:00:05.000Z');
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('OpenCode v2.6.7: changing only project_id advances only the affected session cursor', () => {
+  const source = migratedStore();
+  source.db.prepare('INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES (?,?,?,?,?)')
+    .run('p2', '/workspace/other', 1000, 1000, '[]');
+  const idx = indexFixture(source.provider);
+  try {
+    idx.run();
+    const cursorOf = id => idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(opencodeUnitKey(source.path, id)).cursor;
+    const beforeA = cursorOf('a');
+    const beforeB = cursorOf('b');
+    // project_id is not part of canonical rows or the body fingerprint; the contract is header re-observation.
+    source.db.prepare("UPDATE session_v2 SET project_id='p2' WHERE id='a'").run();
+    assert.deepEqual(replayedIds(idx.run().plan.items), ['a']);
+    assert.notEqual(cursorOf('a'), beforeA);
+    assert.equal(cursorOf('b'), beforeB);
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('OpenCode v2.6.7: a revert-only change at the same head replays visibility for its session', () => {
+  const source = migratedStore();
+  upstreamMessage(source.db, 'a', 'ma2', 'user', 2, { text: 'later a' });
+  source.db.exec("UPDATE event_sequence SET seq=2 WHERE aggregate_id='a'");
+  const idx = indexFixture(source.provider);
+  try {
+    idx.run();
+    source.db.prepare('UPDATE session_v2 SET revert=? WHERE id=?').run(JSON.stringify({ messageID: 'ma2', partID: null }), 'a');
+    assert.deepEqual(replayedIds(idx.run().plan.items), ['a']);
+    assert.equal(idx.db.prepare("SELECT visibility FROM messages WHERE text='later a'").get().visibility, 'inactive');
+    assert.equal(idx.db.prepare("SELECT message_count FROM sessions WHERE id=?").get(opencodeSessionId('a', source.path)).message_count, 1);
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('OpenCode v2.6.7: a changed migration record before the last ID invalidates unchanged heads', () => {
+  const source = migratedStore();
+  source.db.exec("INSERT INTO migration VALUES ('20260622170816_reset_v2_session_state',1000)");
+  const idx = indexFixture(source.provider);
+  const fresh = indexFixture(source.provider);
+  try {
+    idx.run();
+    source.db.exec(`BEGIN;
+      UPDATE session_message SET data='{"text":"backfilled"}' WHERE id='ma';
+      UPDATE migration SET time_completed=2000 WHERE id='20260622170816_reset_v2_session_state';
+      COMMIT`);
+    idx.run();
+    fresh.run();
+    const texts = db => db.prepare('SELECT uuid,text FROM messages ORDER BY uuid').all();
+    assert.deepEqual(texts(idx.db), texts(fresh.db));
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='backfilled'").get());
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); fresh.close(); }
+});
+
+test('OpenCode v2.6.7: advancing the migration cursor within the same phase invalidates unchanged heads', () => {
+  const source = migratedStore();
+  source.db.exec(`UPDATE kv SET value='{"phase":"sessions","cursor":"a"}' WHERE key='migration.v1-v2'`);
+  const idx = indexFixture(source.provider);
+  try {
+    idx.run();
+    source.db.exec(`BEGIN;
+      UPDATE session_message SET data='{"text":"after cursor advance"}' WHERE id='ma';
+      UPDATE kv SET value='{"phase":"sessions","cursor":"b"}' WHERE key='migration.v1-v2';
+      COMMIT`);
+    idx.run();
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='after cursor advance'").get());
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('OpenCode v2.6.7: aggregate head regression replays only the regressed session', () => {
+  const source = migratedStore();
+  source.db.exec("UPDATE event_sequence SET seq=5 WHERE aggregate_id='a'");
+  const idx = indexFixture(source.provider);
+  try {
+    idx.run();
+    source.db.exec(`BEGIN;
+      UPDATE session_message SET data='{"text":"rolled back"}' WHERE id='ma';
+      UPDATE event_sequence SET seq=2 WHERE aggregate_id='a';
+      COMMIT`);
+    assert.deepEqual(replayedIds(idx.run().plan.items), ['a']);
+    assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='rolled back'").get());
+    assert.equal(idx.db.prepare("SELECT count(*) AS n FROM messages WHERE text='old a'").get().n, 0);
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('OpenCode v2.6.7: a split part edit with a head advance rereads only the affected session', () => {
+  const source = migratedStore();
+  upstreamMessage(source.db, 'a', 'asst_a', 'assistant', 2, { content: [] });
+  source.db.exec(`INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data)
+    VALUES ('asst_a','a',0,'text',1000,1000,'{"type":"text","text":"draft"}');
+    UPDATE event_sequence SET seq=2 WHERE aggregate_id='a'`);
+  const { provider, reads, reset } = instrumentedProvider(source);
+  const idx = indexFixture(provider);
+  try {
+    idx.run();
+    const messageRows = source.db.prepare('SELECT * FROM session_message ORDER BY id').all();
+    const sessionRows = source.db.prepare('SELECT * FROM session_v2 ORDER BY id').all();
+    source.db.exec(`BEGIN;
+      UPDATE session_part SET data='{"type":"text","text":"part delta"}' WHERE message_id='asst_a' AND ordinal=0;
+      UPDATE event_sequence SET seq=seq+1 WHERE aggregate_id='a';
+      COMMIT`);
+    assert.deepEqual(source.db.prepare('SELECT * FROM session_message ORDER BY id').all(), messageRows);
+    assert.deepEqual(source.db.prepare('SELECT * FROM session_v2 ORDER BY id').all(), sessionRows);
+    reset();
+    assert.deepEqual(replayedIds(idx.run().plan.items), ['a']);
+    assert.deepEqual([...reads.payloadSessions], ['a']);
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); }
+});
+
+test('OpenCode v2.6.7: replaying a parent restores the child link to the updated call', () => {
+  const source = migratedStore();
+  upstreamSession(source.db, 'child', 'session_v2', 'a');
+  source.db.prepare("INSERT INTO event_sequence VALUES ('child',1,'owner')").run();
+  upstreamMessage(source.db, 'child', 'mchild', 'user', 1, { text: 'child prompt' });
+  upstreamMessage(source.db, 'a', 'task_a', 'assistant', 2, {
+    content: [{ type: 'tool', id: 'call_spawn', name: 'task', state: {
+      status: 'completed', input: { description: 'child' }, output: 'done',
+      metadata: { sessionId: 'child' }, time: { start: 1000, end: 2000 },
+    } }],
+  });
+  source.db.exec("UPDATE event_sequence SET seq=2 WHERE aggregate_id='a'");
+  const idx = indexFixture(source.provider);
+  try {
+    idx.run();
+    const childId = opencodeSessionId('child', source.path);
+    const dispatch = () => idx.db.prepare(`SELECT t.id FROM subagents s JOIN tool_calls t
+      ON t.id=s.parent_tool_use_id AND t.session_id=s.session_id WHERE s.agent_id=?`).get(childId)?.id;
+    assert.match(dispatch(), /:call_spawn$/);
+    source.db.exec(`BEGIN;
+      UPDATE session_message SET data=json_set(data,'$.content[0].id','call_new') WHERE id='task_a';
+      UPDATE event_sequence SET seq=3 WHERE aggregate_id='a';
+      COMMIT`);
+    assert.deepEqual(replayedIds(idx.run().plan.items), ['a', 'child']);
+    assert.match(dispatch(), /:call_new$/);
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); }
+});
+
+function checkRetryAfterRestart({ headless }) {
+  const source = migratedStore();
+  if (headless) source.db.exec('DELETE FROM event_sequence');
+  const path = join(makeTempDir('opencode-retry-'), 'index.sqlite');
+  let idx = indexFixture(source.provider, path);
+  try {
+    idx.run();
+    source.db.exec(`BEGIN;
+      UPDATE session_message SET data=json_object('text','new ' || session_id);
+      UPDATE event_sequence SET seq=seq+1;
+      COMMIT`);
+    const partial = indexProviderPlan({
+      db: idx.db,
+      plan: createProviderIndexPlan(idx.db, createProviderRegistry([source.provider])),
+      runTransaction: (_label, work) => runWriteTransaction(idx.db, work),
+      onPersisted: item => { if (item.unit.meta.rawSessionId === 'a') throw new Error('synthetic destination failure'); },
+      onError: () => 'skip',
+    });
+    assert.equal(partial.complete, false);
+    assert.equal(partial.failedItems.length, 1);
+    assert.deepEqual(replayedIds(partial.committed), ['b']);
+    const texts = () => idx.db.prepare('SELECT text FROM messages ORDER BY text').all().map(row => row.text);
+    assert.deepEqual(texts(), ['new b', 'old a']);
+    idx.close();
+    if (!headless) source.db.exec("INSERT INTO kv VALUES ('cache','{}',1,1)");
+    idx = indexFixture(createOpencodeProvider({ rootDir: source.dir, openDatabase: openDb }), path);
+    assert.deepEqual(replayedIds(idx.run().result.committed), ['a']);
+    assert.deepEqual(texts(), ['new a', 'new b']);
+    assert.equal(idx.run().plan.items.length, 0);
+  } finally { source.db.close(); idx.close(); }
+}
+
+test('OpenCode v2.6.7: failed event replay retries after sibling commit, cache write and restart', () => {
+  checkRetryAfterRestart({ headless: false });
+});
+
+test('OpenCode v2.6.7: failed headless reconciliation retries after sibling commit and restart', () => {
+  checkRetryAfterRestart({ headless: true });
+});
+
 test('unexplained-write reconciliation retries failed sessions independently after sibling commits and restart', () => {
   const source = upstreamStore('v2.0.32');
   for (const id of ['a', 'b', 'c']) {
