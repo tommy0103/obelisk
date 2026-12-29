@@ -143,7 +143,7 @@ export function createWatchRunner({
   let heartbeatTimer: unknown = null;
   let reconcileTimer: unknown = null;
   let retryTimer: unknown = null;
-  let retryKind: 'writer-lease' | 'incomplete-inventory' | null = null;
+  let inventoryRetryTimer: unknown = null;
 
   let running = false;
   let pending = false;
@@ -155,7 +155,13 @@ export function createWatchRunner({
   let nextInventoryRetryMs = heartbeatMs;
   let idlePromise: Promise<void> = Promise.resolve();
 
+  const clearInventoryRetryTimer = () => {
+    if (inventoryRetryTimer !== null) timers.clearTimeout(inventoryRetryTimer);
+    inventoryRetryTimer = null;
+  };
+
   const requestFullInventory = () => {
+    clearInventoryRetryTimer();
     fullInventoryPending = true;
     changedPaths.clear();
   };
@@ -209,7 +215,6 @@ export function createWatchRunner({
   const clearRetryTimer = () => {
     if (retryTimer !== null) timers.clearTimeout(retryTimer);
     retryTimer = null;
-    retryKind = null;
   };
 
   const requeueDeferredOrIncomplete = (
@@ -221,32 +226,21 @@ export function createWatchRunner({
       if (incompleteInventory || batch.kind === 'full') requestFullInventory();
       else addChangedPath(batch.paths);
 
-      if (retryKind === 'incomplete-inventory') {
-        clearRetryTimer();
-      }
-      if (!stopped && retryTimer === null) {
-        retryKind = 'writer-lease';
+      if (retryTimer === null) {
         retryTimer = timers.setTimeout(() => {
           retryTimer = null;
-          retryKind = null;
           void runBuildNow('writer-lease', batch.kind === 'paths' && !incompleteInventory ? [] : undefined);
         }, deferredRetryMs);
       }
       return;
     }
 
-    // For `!isDeferred && incompleteInventory`: do NOT mark `fullInventoryPending = true`
-    // until the backoff timer actually fires, so ordinary single-file watch events during
-    // the 30s -> 10m backoff window stay fast targeted `paths` builds instead of escalating
-    // every file edit into a 17-provider full scan!
-    if (!stopped && retryTimer === null) {
-      const retryMs = nextInventoryRetryMs;
-      retryKind = 'incomplete-inventory';
-      retryTimer = timers.setTimeout(() => {
-        retryTimer = null;
-        retryKind = null;
+    // Keep edits and their writer retries targeted until the full scan is due.
+    if (inventoryRetryTimer === null) {
+      inventoryRetryTimer = timers.setTimeout(() => {
+        inventoryRetryTimer = null;
         void runBuildNow('incomplete-inventory');
-      }, retryMs);
+      }, nextInventoryRetryMs);
       nextInventoryRetryMs = Math.min(
         nextInventoryRetryMs * 2,
         Math.max(heartbeatMs, MAX_INVENTORY_RETRY_MS),
@@ -296,9 +290,7 @@ export function createWatchRunner({
     const incompleteInventory = (result?.inventoryIssues?.length ?? 0) > 0;
     if (!result?.deferred && !incompleteInventory && batch.kind === 'full') {
       nextInventoryRetryMs = heartbeatMs;
-      if (retryKind === 'incomplete-inventory') {
-        clearRetryTimer();
-      }
+      clearInventoryRetryTimer();
     }
 
     if (result?.deferred || incompleteInventory) {
@@ -356,9 +348,7 @@ export function createWatchRunner({
     if (paths === undefined) requestFullInventory();
     else addChangedPath(paths);
     if (stopped) return idlePromise;
-    if (paths === undefined || retryKind !== 'incomplete-inventory') {
-      clearRetryTimer();
-    }
+    clearRetryTimer();
     if (running) {
       pending = true;
       pendingExplicitReason = reason;
@@ -381,9 +371,7 @@ export function createWatchRunner({
     else addChangedPath(changedPath);
     lastReason = reason;
 
-    if (changedPath === undefined || retryKind !== 'incomplete-inventory') {
-      clearRetryTimer();
-    }
+    clearRetryTimer();
 
     if (running) {
       pending = true;
@@ -490,6 +478,7 @@ export function createWatchRunner({
     pendingExplicitReason = null;
     clearBurstTimers();
     clearRetryTimer();
+    clearInventoryRetryTimer();
     nextInventoryRetryMs = heartbeatMs;
     if (typeof timers.clearInterval === 'function') {
       if (heartbeatTimer !== null) timers.clearInterval(heartbeatTimer);
