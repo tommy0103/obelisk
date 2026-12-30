@@ -684,6 +684,54 @@ test('remote sync folds single-unit Codex and Claude appends incrementally with 
       [true],
     );
 
+    // Prune Codex hot_turns_blob (simulating >24h idle archive), then update session_index.jsonl
+    // title: metadataOnly path must push a 0-turn metadata patch using stored cursor without full re-parse!
+    const pruneDb = new DatabaseSync(join(clientDataDir, 'sync-state.sqlite'));
+    try {
+      pruneDb
+        .prepare('UPDATE synced_sessions SET hot_turns_blob = NULL, hot_codec = NULL WHERE session_id = ?')
+        .run(codexSid);
+    } finally {
+      pruneDb.close();
+    }
+    parseEvents.length = 0;
+    const sessionIndexPath = join(codexRoot, 'session_index.jsonl');
+    writeFileSync(
+      sessionIndexPath,
+      JSON.stringify({
+        id: codexRawId,
+        thread_name: 'Renamed Codex Thread Title',
+        updated_at: '2026-12-30T10:01:30.000Z',
+      }) + '\n',
+    );
+    const stepMetaOnly = await runRemoteSyncOnce({
+      target,
+      dataDir: clientDataDir,
+      homeDir: clientHome,
+      providerRegistry: registry,
+      changedPaths: [sessionIndexPath],
+      lane: 'all',
+    });
+    assert.equal(stepMetaOnly.sessionsSynced, 1);
+    assert.equal(stepMetaOnly.chunksPushed, 1);
+    assert.equal(stepMetaOnly.turnsWritten, 0);
+    assert.deepEqual(
+      parseEvents.filter((e) => e.provider === 'codex').map((e) => e.hasCursor),
+      [true],
+      'Codex metadataOnly update after 24h hot-tail pruning must not trigger full re-parse',
+    );
+    const srvDbTitle = new DatabaseSync(join(serverHome, '.obelisk', 'obelisk.sqlite'), {
+      readOnly: true,
+    });
+    try {
+      const titleRow = srvDbTitle
+        .prepare("SELECT title FROM sessions WHERE id LIKE ? LIMIT 1")
+        .get(`%@${codexSid}`);
+      assert.equal(titleRow?.title, 'Renamed Codex Thread Title');
+    } finally {
+      srvDbTitle.close();
+    }
+
     // Append a second turn to Claude and verify incremental cursor usage.
     parseEvents.length = 0;
     appendFileSync(

@@ -430,6 +430,43 @@ function serializePublishedMeta(meta: RemoteHotTailMeta, sourceRef: string): str
   });
 }
 
+function parsePublishedMeta(
+  metaJson: string | null,
+): { readonly sourceRef: string; readonly meta: RemoteHotTailMeta } | null {
+  if (!metaJson) return null;
+  try {
+    const parsed = JSON.parse(metaJson) as {
+      source_ref?: unknown;
+      workspace?: unknown;
+      harness?: unknown;
+      title?: unknown;
+      started_by?: unknown;
+    } | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const harness = parsed.harness as { name?: unknown; version?: unknown } | null | undefined;
+    if (!harness || typeof harness !== 'object' || typeof harness.name !== 'string') return null;
+    const workspace =
+      parsed.workspace && typeof parsed.workspace === 'object'
+        ? (parsed.workspace as UsfWorkspace)
+        : undefined;
+    const meta: RemoteHotTailMeta = {
+      ...(workspace ? { workspace } : {}),
+      harness: {
+        name: harness.name,
+        ...(typeof harness.version === 'string' && harness.version ? { version: harness.version } : {}),
+      },
+      ...(typeof parsed.title === 'string' && parsed.title ? { title: parsed.title } : {}),
+      ...(parsed.started_by === 'agent' ? { started_by: 'agent' as const } : {}),
+    };
+    return {
+      sourceRef: typeof parsed.source_ref === 'string' ? parsed.source_ref : '',
+      meta,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function encodeHotTailSnapshot(
   snapshot: RemoteHotTailSnapshot | null,
   codec: UsfCompressionCodec,
@@ -1111,6 +1148,165 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
           : primaryUnitKey;
       const prevMetaJson =
         typeof prevRow?.meta_json === 'string' && prevRow.meta_json ? prevRow.meta_json : null;
+      const singleUnit = work.units.length === 1 ? work.units[0]! : null;
+      const singleUnitMetaKind = (singleUnit?.meta as { kind?: unknown } | undefined)?.kind;
+      const singleUnitMetadataOnly =
+        (singleUnit?.meta as { metadataOnly?: unknown } | undefined)?.metadataOnly === true;
+      const needsFullPrefixAnchor = work.provider.name !== 'codex';
+
+      // Handle metadata-only units (e.g. Codex `session_index.jsonl` updates across hundreds
+      // of archived `.jsonl.zst` sessions) directly from `synced_sessions.meta_json` without
+      // requiring `hot_turns_blob` or decompressing any archive file!
+      if (
+        !full
+        && singleUnit !== null
+        && singleUnitMetadataOnly
+        && !singleUnit.isSubagent
+        && !(singleUnit.retractSessionIds && singleUnit.retractSessionIds.length > 0)
+        && prevHeadId !== null
+        && prevTurnIds.length > 0
+      ) {
+        const prevPublished = parsePublishedMeta(prevMetaJson);
+        const storedCursor = readStoredCursorForMarker(singleUnit.key, providerMarker);
+        if (prevPublished !== null && storedCursor !== null) {
+          let metaRecords: TranscriptRecord[] = [];
+          let metaCursor: Cursor = null;
+          let metaParseOk = true;
+          try {
+            const drained = drainUnitRecords(work.provider, singleUnit, storedCursor);
+            metaRecords = drained.records;
+            metaCursor = drained.cursor;
+          } catch {
+            metaParseOk = false;
+          }
+          if (
+            metaParseOk
+            && metaRecords.every((r) => r.kind === 'session' && r.id === work.sessionId)
+          ) {
+            const metaRec =
+              metaRecords.length > 0 ? (metaRecords[metaRecords.length - 1] as SessionRecord) : null;
+            const nextSourceRef = metaRec?.jsonl_path || prevPublished.sourceRef || prevSourceRef;
+            const prevMeta = prevPublished.meta;
+            const nextWorkspace: UsfWorkspace | undefined =
+              prevMeta.workspace || metaRec?.project || metaRec?.git_branch
+                ? {
+                    ...(prevMeta.workspace ?? {}),
+                    ...(metaRec?.project ? { project: metaRec.project } : {}),
+                    ...(metaRec?.git_branch ? { branch: metaRec.git_branch } : {}),
+                  }
+                : undefined;
+            const nextTitle =
+              metaRec && typeof metaRec.title === 'string' && metaRec.title.length > 0
+                ? metaRec.title
+                : prevMeta.title;
+            const mergedMeta: RemoteHotTailMeta = {
+              ...(nextWorkspace ? { workspace: nextWorkspace } : {}),
+              harness: {
+                name: metaRec?.source || prevMeta.harness.name,
+                ...(metaRec?.version || prevMeta.harness.version
+                  ? { version: metaRec?.version || prevMeta.harness.version }
+                  : {}),
+              },
+              ...(nextTitle ? { title: nextTitle } : {}),
+              ...(metaRec?.started_by === 'agent' || prevMeta.started_by === 'agent'
+                ? { started_by: 'agent' as const }
+                : {}),
+            };
+            const mergedMetaJson = serializePublishedMeta(mergedMeta, nextSourceRef);
+            const existingHot = decodeHotTailSnapshot(
+              prevRow?.hot_turns_blob,
+              prevRow?.hot_codec,
+              prevTurnIds[prevTurnIds.length - 1],
+            );
+            const refreshedHot =
+              existingHot !== null && typeof metaCursor === 'string' && metaCursor.length > 0
+                ? { ...existingHot, cursor: metaCursor, meta: mergedMeta }
+                : null;
+            const encodedRefreshedHot = encodeHotTailSnapshot(refreshedHot, codec);
+            if (mergedMetaJson === prevMetaJson) {
+              const now = Date.now();
+              runInSyncTx(() => {
+                recordUnitCursor(
+                  singleUnit.key,
+                  work.provider.name,
+                  work.sessionId,
+                  metaCursor,
+                  now,
+                  nextSourceRef,
+                  providerMarker,
+                );
+                if (prevRow?.hot_turns_blob != null) {
+                  updateHotTailStmt.run(
+                    encodedRefreshedHot?.blob ?? null,
+                    encodedRefreshedHot?.codec ?? null,
+                    mergedMetaJson,
+                    now,
+                    work.sessionId,
+                  );
+                }
+              });
+              continue;
+            }
+            // Metadata actually changed: push a 0-turn metadata patch without re-reading the archive.
+            const metaPatch: SyncSessionPatch = {
+              session_id: work.sessionId,
+              origin: {
+                machine_name: identity.machine_name,
+                ...(nextSourceRef ? { source_ref: nextSourceRef } : {}),
+              },
+              ...(mergedMeta.workspace ? { workspace: mergedMeta.workspace } : {}),
+              harness: mergedMeta.harness,
+              ...(mergedMeta.title ? { title: mergedMeta.title } : {}),
+              ...(mergedMeta.started_by ? { started_by: mergedMeta.started_by } : {}),
+              mode: 'patch',
+              previous_head: prevHeadId,
+              replace_from: prevTurnIds.length,
+              turns: [],
+            };
+            const pushRes = await remotePushSync({
+              target: options.target,
+              dataDir,
+              request: { patches: [metaPatch] },
+              preferredCodec: codec,
+              ...(options.signal ? { signal: options.signal } : {}),
+            });
+            chunksPushed++;
+            const single = pushRes.results[0];
+            if (single?.ok) {
+              turnsWritten += single.turns_written;
+              turnsReused += single.turns_reused;
+              sessionsSynced++;
+              const now = Date.now();
+              runInSyncTx(() => {
+                upsertSyncedSessionStmt.run(
+                  work.sessionId,
+                  work.provider.name,
+                  primaryUnitKey,
+                  nextSourceRef,
+                  single.head_id,
+                  JSON.stringify(prevTurnIds),
+                  encodedRefreshedHot?.blob ?? null,
+                  encodedRefreshedHot?.codec ?? null,
+                  mergedMetaJson,
+                  now,
+                );
+                recordUnitCursor(
+                  singleUnit.key,
+                  work.provider.name,
+                  work.sessionId,
+                  metaCursor,
+                  now,
+                  nextSourceRef,
+                  providerMarker,
+                );
+              });
+              continue;
+            }
+            // If server reported head divergence, fall through to normal full path for self-healing.
+          }
+        }
+      }
+
       const hotTail = !full
         ? decodeHotTailSnapshot(
             prevRow?.hot_turns_blob,
@@ -1132,11 +1328,6 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       let noopCursorOnly = false;
       let skipWork = false;
 
-      const singleUnit = work.units.length === 1 ? work.units[0]! : null;
-      const singleUnitMetaKind = (singleUnit?.meta as { kind?: unknown } | undefined)?.kind;
-      const singleUnitMetadataOnly =
-        (singleUnit?.meta as { metadataOnly?: unknown } | undefined)?.metadataOnly === true;
-      const needsFullPrefixAnchor = work.provider.name !== 'codex';
       const canAttemptIncremental =
         !full
         && singleUnit !== null
