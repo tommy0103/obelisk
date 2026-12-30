@@ -1782,6 +1782,35 @@ export function persistUsf(
     let turnsReused: number;
     let turnsDeleted = 0;
     let skippedSuffixLen = 0;
+    let prefixBackfilled = 0;
+
+    if (storeTurns && prevTurnsStored && commonPrefixLen > 0) {
+      // Self-healing envelopes may supply concrete turns inside an otherwise matching
+      // manifest prefix to restore missing `usf_turns` BLOB rows without full replay.
+      for (let i = 0; i < commonPrefixLen; i++) {
+        const entry = envelope.session.turns[i]!;
+        if (isTurnRef(entry)) continue;
+        if (!st.hasUsfTurn.get(storedSessionId, entry.id)) {
+          const { minAt, maxAt } = computeTurnTimeSpan(entry);
+          const casHit = options.casBlobs?.get(entry.id);
+          if (casHit) {
+            st.insertUsfTurn.run(
+              storedSessionId,
+              entry.id,
+              `${casHit.codec}+cas`,
+              minAt,
+              maxAt,
+              encodeCasTurnPointer(casHit),
+            );
+          } else {
+            const payload = encodeUsfTurnPayload(entry, codec);
+            st.insertUsfTurn.run(storedSessionId, entry.id, codec, minAt, maxAt, payload);
+          }
+          turnsWritten++;
+          prefixBackfilled++;
+        }
+      }
+    }
 
     if (isFastAppend) {
       const initialPrevMsgUuid = prevTurnIds.length > 0 && prevUsf
@@ -1807,7 +1836,7 @@ export function persistUsf(
         st.deleteAllUsfTurns.run(storedSessionId);
       }
 
-      turnsReused = commonPrefixLen;
+      turnsReused = Math.max(0, commonPrefixLen - prefixBackfilled);
       for (const turn of suffixTurns) {
         if (storeTurns) {
           const alreadyStored = Boolean(st.hasUsfTurn.get(storedSessionId, turn.id));
@@ -2095,7 +2124,7 @@ export function persistUsf(
         deleteScopedCandidates(droppedKeys.summaries, liveSumIds, st.delSum);
       }
 
-      turnsReused = startIdx + skippedSuffixLen;
+      turnsReused = Math.max(0, startIdx + skippedSuffixLen - prefixBackfilled);
       if (storeTurns) {
         for (const turn of activeTurns) {
           const existed = Boolean(st.hasUsfTurn.get(storedSessionId, turn.id));
