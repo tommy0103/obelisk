@@ -19,7 +19,7 @@ import zai from '@lobehub/icons-static-svg/icons/zai.svg?inline';
 import type { CSSProperties } from 'react';
 import { SparkIcon } from '../icons.tsx';
 
-/** By the name a trace gives its harness. OMP and DS Bot have no mark of their own to show. */
+/** By the name a trace gives its harness. Alma, OMP and DS Bot have no Lobe icon mark. */
 const MARKS: ReadonlyMap<string, string> = new Map([
   ['antigravity', antigravity],
   ['antigravity-cli', antigravity],

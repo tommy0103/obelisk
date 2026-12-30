@@ -26,6 +26,18 @@ const STAMP = 'Created At: 2026-12-02T09:09:49-08:00\nCompleted At: 2026-12-02T0
 const blocks = (...texts) => JSON.stringify(texts.map((text) => ({ type: 'input_text', text })));
 
 export const HARNESS_CALLS = {
+  alma: {
+    seen: 'index',
+    calls: [
+      ['Bash', { command: 'npm test' }, ran],
+      ['Read', { file_path: 'src/a.ts' }, readA],
+      ['Edit', { file_path: 'src/a.ts', old_string: 'old', new_string: 'new' }, edited],
+      ['Write', { file_path: 'src/a.ts', content: 'new\n' }, wrote],
+      ['WebFetch', { url: 'https://a.dev' }, page],
+      ['WebSearch', { query: 'sqlite wal' }, web],
+      ['AskUserQuestion', { questions: [{ question: 'Which?', options }] }, asked],
+    ],
+  },
   claude: {
     seen: 'index',
     calls: [
