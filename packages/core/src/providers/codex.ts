@@ -362,14 +362,46 @@ function decodeStrictBase64Url(payload: unknown): Buffer | null {
   return decoded.toString('base64url') === payload ? decoded : null;
 }
 
+interface CodexCursorDecodeCache {
+  readonly storeBySuffix: Map<string, CodexStoreParseResult>;
+  readonly zstMetaByCursor: Map<string, CodexZstMetaParseResult>;
+  readonly cursorByValue: Map<string, DecodedCodexCursor | null>;
+}
+
+let activeCodexDecodeCache: CodexCursorDecodeCache | null = null;
+
+function withCodexCursorDecodeCache<T>(work: () => T): T {
+  if (activeCodexDecodeCache !== null) return work();
+  activeCodexDecodeCache = {
+    storeBySuffix: new Map(),
+    zstMetaByCursor: new Map(),
+    cursorByValue: new Map(),
+  };
+  try {
+    return work();
+  } finally {
+    activeCodexDecodeCache = null;
+  }
+}
+
 function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
   if (cursor === null) return { status: 'absent' };
+  const cached = activeCodexDecodeCache?.zstMetaByCursor.get(cursor);
+  if (cached !== undefined) return cached;
+  const result = parseCodexZstMetaUncached(cursor);
+  activeCodexDecodeCache?.zstMetaByCursor.set(cursor, result);
+  return result;
+}
+
+function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
   if (parseCodexStore(cursor).status === 'invalid') return { status: 'invalid' };
-  const withoutStore = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!;
-  if (!withoutStore.includes(CODEX_ZST_META_CURSOR_TAG)) return { status: 'absent' };
-  const parts = withoutStore.split(CODEX_ZST_META_CURSOR_TAG);
-  if (parts.length !== 2 || parts[1]!.length === 0) return { status: 'invalid' };
-  const decoded = decodeStrictBase64Url(parts[1]!);
+  const storeIdx = cursor.indexOf(CODEX_STORE_CURSOR_TAG);
+  const withoutStore = storeIdx === -1 ? cursor : cursor.slice(0, storeIdx);
+  const metaIdx = withoutStore.indexOf(CODEX_ZST_META_CURSOR_TAG);
+  if (metaIdx === -1) return { status: 'absent' };
+  const payload = withoutStore.slice(metaIdx + CODEX_ZST_META_CURSOR_TAG.length);
+  if (payload.length === 0 || payload.includes(CODEX_ZST_META_CURSOR_TAG)) return { status: 'invalid' };
+  const decoded = decodeStrictBase64Url(payload);
   if (decoded === null) return { status: 'invalid' };
   try {
     const value: unknown = JSON.parse(decoded.toString('utf8'));
@@ -462,10 +494,20 @@ function decodeCodexZstMeta(cursor: Cursor): CodexZstCursorMeta | null {
 }
 
 function parseCodexStore(cursor: Cursor): CodexStoreParseResult {
-  if (cursor === null || !cursor.includes(CODEX_STORE_CURSOR_TAG)) return { status: 'absent' };
-  const parts = cursor.split(CODEX_STORE_CURSOR_TAG);
-  if (parts.length !== 2 || parts[1]!.length === 0) return { status: 'invalid' };
-  const decoded = decodeStrictBase64Url(parts[1]!);
+  if (cursor === null) return { status: 'absent' };
+  const idx = cursor.indexOf(CODEX_STORE_CURSOR_TAG);
+  if (idx === -1) return { status: 'absent' };
+  const suffix = cursor.slice(idx + CODEX_STORE_CURSOR_TAG.length);
+  if (suffix.length === 0 || suffix.includes(CODEX_STORE_CURSOR_TAG)) return { status: 'invalid' };
+  const cached = activeCodexDecodeCache?.storeBySuffix.get(suffix);
+  if (cached !== undefined) return cached;
+  const result = parseCodexStoreSuffix(suffix);
+  activeCodexDecodeCache?.storeBySuffix.set(suffix, result);
+  return result;
+}
+
+function parseCodexStoreSuffix(suffix: string): CodexStoreParseResult {
+  const decoded = decodeStrictBase64Url(suffix);
   if (decoded === null) return { status: 'invalid' };
   try {
     const value: unknown = JSON.parse(decoded.toString('utf8'));
@@ -579,31 +621,51 @@ function codexCursorSignatureDiffers(cursor: string, filePath: string, expectedR
       || !cursorIntegerMatches(parts[4]!, stat.inoExact);
   }
   if (parts.length < 5) return true;
+  if (Number(parts[0]) !== stat.mtimeMs
+    || Number(parts[3]) !== stat.ctimeMs
+    || !cursorIntegerMatches(parts[4]!, stat.inoExact)) {
+    return true;
+  }
   let sourceSize = Number(parts[2]);
   let cursorRootScope: string | null = null;
   let sourceBirthtimeNs: string | null = null;
   let sourceDev: string | null = null;
   let legacyUnsafeIdentity = true;
-  try {
-    const decodedState = decodeStrictBase64Url(parts[5]!);
-    if (decodedState !== null) {
-      const state = JSON.parse(decodedState.toString('utf8'));
-      if (Number.isSafeInteger(state?.sourceSize) && state.sourceSize >= 0) sourceSize = state.sourceSize;
-      if (typeof state?.rootScope === 'string' && state.rootScope.length > 0) cursorRootScope = state.rootScope;
-      if (usableBirthtimeNs(state?.sourceBirthtimeNs)) sourceBirthtimeNs = state.sourceBirthtimeNs;
-      if (typeof state?.dev === 'string') sourceDev = state.dev;
-      legacyUnsafeIdentity = state?.sourceIdentityEncoding !== 'uint64-decimal-v1'
-        && (!safeLegacyIdentity(state?.dev) || !safeLegacyIdentity(state?.sourceInode ?? parts[4]!));
+  const cachedDecoded = activeCodexDecodeCache !== null ? decodeCodexCursor(cursor) : null;
+  if (cachedDecoded !== null) {
+    if (Number.isSafeInteger(cachedDecoded.sourceSize) && (cachedDecoded.sourceSize as number) >= 0) {
+      sourceSize = cachedDecoded.sourceSize as number;
     }
-  } catch { /* legacy or malformed cursor: force replay */ }
+    if (typeof cachedDecoded.rootScope === 'string' && cachedDecoded.rootScope.length > 0) {
+      cursorRootScope = cachedDecoded.rootScope;
+    }
+    if (usableBirthtimeNs(cachedDecoded.sourceBirthtimeNs)) {
+      sourceBirthtimeNs = cachedDecoded.sourceBirthtimeNs;
+    }
+    if (typeof cachedDecoded.dev === 'string') {
+      sourceDev = cachedDecoded.dev;
+    }
+    legacyUnsafeIdentity = cachedDecoded.sourceIdentityEncoding !== 'uint64-decimal-v1'
+      && (!safeLegacyIdentity(cachedDecoded.dev ?? '') || !safeLegacyIdentity(cachedDecoded.sourceInode ?? parts[4]!));
+  } else {
+    try {
+      const decodedState = decodeStrictBase64Url(parts[5]!);
+      if (decodedState !== null) {
+        const state = JSON.parse(decodedState.toString('utf8'));
+        if (Number.isSafeInteger(state?.sourceSize) && state.sourceSize >= 0) sourceSize = state.sourceSize;
+        if (typeof state?.rootScope === 'string' && state.rootScope.length > 0) cursorRootScope = state.rootScope;
+        if (usableBirthtimeNs(state?.sourceBirthtimeNs)) sourceBirthtimeNs = state.sourceBirthtimeNs;
+        if (typeof state?.dev === 'string') sourceDev = state.dev;
+        legacyUnsafeIdentity = state?.sourceIdentityEncoding !== 'uint64-decimal-v1'
+          && (!safeLegacyIdentity(state?.dev) || !safeLegacyIdentity(state?.sourceInode ?? parts[4]!));
+      }
+    } catch { /* legacy or malformed cursor: force replay */ }
+  }
   return cursorRootScope !== expectedRootScope
     || legacyUnsafeIdentity
     || sourceDev === null
     || !cursorIntegerMatches(sourceDev, stat.devExact)
-    || Number(parts[0]) !== stat.mtimeMs
     || sourceSize !== stat.size
-    || Number(parts[3]) !== stat.ctimeMs
-    || !cursorIntegerMatches(parts[4]!, stat.inoExact)
     || (sourceBirthtimeNs !== null && !cursorIntegerMatches(sourceBirthtimeNs, stat.birthtimeNsExact));
 }
 
@@ -1537,14 +1599,18 @@ function discoverAtRoot(
   const treeOwnerRootByMemberPath = new Map<string, string>();
   const rootsNeedingTreeUpgrade = new Set<string>();
 
+  const seenCandidateRoots = new Set<string>();
   const registerCandidateRootCursors = (candidateRootPath: string): void => {
+    if (seenCandidateRoots.has(candidateRootPath)) return;
+    seenCandidateRoots.add(candidateRootPath);
     const normRoot = normalize(candidateRootPath);
     const lastCur = ctx.lastCursor(candidateRootPath);
+    let lastTree: CodexTreeCursorState | null = null;
     if (lastCur !== null) {
-      const tree = extractCodexTreeState(lastCur);
-      if (tree !== null) {
-        priorTreeByRootPath.set(normRoot, tree);
-        for (const [mp, mCur] of Object.entries(tree.treeMembers)) {
+      lastTree = extractCodexTreeState(lastCur);
+      if (lastTree !== null) {
+        priorTreeByRootPath.set(normRoot, lastTree);
+        for (const [mp, mCur] of Object.entries(lastTree.treeMembers)) {
           const normMp = normalize(mp);
           embeddedLastCursor.set(normMp, withInheritedStoreSuffix(mCur, lastCur));
           treeOwnerRootByMemberPath.set(normMp, normRoot);
@@ -1563,7 +1629,7 @@ function discoverAtRoot(
     }
     if (!isCensusPass) {
       const prevCur = ctx.previousCursor?.(candidateRootPath) ?? null;
-      const treePrev = extractCodexTreeState(prevCur);
+      const treePrev = prevCur === lastCur ? lastTree : extractCodexTreeState(prevCur);
       if (treePrev !== null) {
         for (const [mp, mCur] of Object.entries(treePrev.treeMembers)) {
           embeddedPreviousCursor.set(normalize(mp), withInheritedStoreSuffix(mCur, prevCur));
@@ -3611,7 +3677,18 @@ function isPendingSilentReasoning(value: unknown): value is CodexPendingSilentRe
 
 function decodeCodexCursor(cursor: Cursor): DecodedCodexCursor | null {
   if (cursor === null) return null;
-  const parts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
+  const storeIdx = cursor.indexOf(CODEX_STORE_CURSOR_TAG);
+  const base = storeIdx === -1 ? cursor : cursor.slice(0, storeIdx);
+  if (activeCodexDecodeCache !== null && activeCodexDecodeCache.cursorByValue.has(base)) {
+    return activeCodexDecodeCache.cursorByValue.get(base)!;
+  }
+  const result = decodeCodexCursorUncached(base);
+  activeCodexDecodeCache?.cursorByValue.set(base, result);
+  return result;
+}
+
+function decodeCodexCursorUncached(base: string): DecodedCodexCursor | null {
+  const parts = base.split(':');
   if (parts.length < 6) return null;
   const mtimeMs = Number(parts[0]);
   const lineCount = Number(parts[1]);
@@ -7285,7 +7362,7 @@ export function createCodexProvider({
       ...codexTranscriptDirs(root).map((dir) => ({ kind: 'tree' as const, path: dir, filter: TRANSCRIPT_FILE_FILTER })),
       { kind: 'file' as const, path: join(root, 'session_index.jsonl') },
     ]),
-    discover: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => {
+    discover: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => withCodexCursorDecodeCache(() => {
       const retained = new Set<string>();
       const ctx: DiscoverContext = {
         ...input,
@@ -7916,7 +7993,7 @@ export function createCodexProvider({
         const bIsChild = (b.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
         return aIsChild - bIsChild;
       }));
-    }),
+    })),
     discoverStandalone: discoverStandaloneCodex,
     *parse(unit, cursor, metrics?: CodexParseMetrics, testHooks?: CodexParseTestHooks) {
       if (parseCodexStore(cursor).status === 'invalid') {
