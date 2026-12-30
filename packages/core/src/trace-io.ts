@@ -139,7 +139,7 @@ export interface ParsedTraceInputResult {
 }
 
 const STANDALONE_TRACE_PROVIDER_SET = new Set<string>(STANDALONE_TRACE_PROVIDER_IDS);
-const SQLITE_ONLY_TRACE_PROVIDER_SET = new Set<string>(['opencode', 'hermes', 'devin', 'zcode']);
+const SQLITE_ONLY_TRACE_PROVIDER_SET = new Set<string>(['alma', 'opencode', 'hermes', 'devin', 'zcode']);
 
 /** Validate `--from` / `--format` values for `trace convert`, `trace import`, and `trace view`. */
 export function parseTraceInputFormatFlag(raw: string, flagName: string): TraceInputFormat | 'auto' {

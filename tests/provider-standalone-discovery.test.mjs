@@ -42,7 +42,7 @@ test('discoverStandalone across all 13 file/directory built-in providers parses 
   const hugeSuffix = 'HUGE_PAYLOAD_' + 'X'.repeat(12_500) + '_TAIL_OK';
 
   // 4 SQLite-only providers do NOT expose discoverStandalone
-  for (const sqliteOnly of ['opencode', 'hermes', 'devin', 'zcode']) {
+  for (const sqliteOnly of ['alma', 'opencode', 'hermes', 'devin', 'zcode']) {
     assert.equal(registry.get(sqliteOnly)?.discoverStandalone, undefined);
   }
 

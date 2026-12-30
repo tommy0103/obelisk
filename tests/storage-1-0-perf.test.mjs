@@ -1129,7 +1129,7 @@ test('branch review regressions: main_timeline covering upgrade, Desktop idle co
     dbPath: appDbPath,
     claudeDir: join(appDir, '.claude'),
     projectsDir: join(appDir, '.claude', 'projects'),
-    providerSettings: { retiredProviders: ['codex', 'copilot', 'kimi', 'kiro', 'opencode', 'pi', 'omp', 'deepseek', 'dsbot', 'hermes', 'devin', 'zcode', 'minimax', 'antigravity', 'antigravity-cli', 'codexhost-antigravity'] },
+    providerSettings: { retiredProviders: ['alma', 'codex', 'copilot', 'kimi', 'kiro', 'opencode', 'pi', 'omp', 'deepseek', 'dsbot', 'hermes', 'devin', 'zcode', 'minimax', 'antigravity', 'antigravity-cli', 'codexhost-antigravity'] },
     DatabaseImpl: NodeSqliteAsBetter,
   });
   assert.equal(

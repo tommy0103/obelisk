@@ -18,6 +18,7 @@ import {
   type ProviderRegistry,
 } from './providers/registry.ts';
 import { resolveObeliskPaths } from './paths.ts';
+import type { AlmaDatabaseOpener } from './providers/alma.ts';
 import type { CopilotChronicleOpener } from './providers/copilot.ts';
 import { defaultCopilotUserDataRoots } from './providers/copilot.ts';
 import { canonicalRootPath } from './providers/claude.ts';
@@ -347,6 +348,7 @@ export function createConfiguredBuiltinProviderRuntime(
     codexHomeDir = homeDir,
     cwd = process.cwd(),
     baseRoots = {},
+    openAlmaDatabase,
     openCopilotChronicle,
     openHermesStore,
     openZcodeDatabase,
@@ -361,6 +363,7 @@ export function createConfiguredBuiltinProviderRuntime(
     codexHomeDir?: string;
     cwd?: string;
     baseRoots?: BuiltinProviderRoots;
+    openAlmaDatabase?: AlmaDatabaseOpener;
     openCopilotChronicle?: CopilotChronicleOpener;
     openHermesStore?: HermesStoreOpener;
     openZcodeDatabase?: ZcodeDatabaseOpener;
@@ -372,7 +375,7 @@ export function createConfiguredBuiltinProviderRuntime(
     resolveCanonicalRoot?: CanonicalRootResolver;
   } = {},
 ): { roots: Record<string, string>; registry: ProviderRegistry } {
-  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase, resolveCanonicalRoot });
+  const defaults = createBuiltinProviderRegistry(baseRoots, { cwd, homeDir, codexHomeDir, openAlmaDatabase, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase, resolveCanonicalRoot });
   const roots = resolveProviderRoots(defaults, persisted, { homeDir, codexHomeDir });
   const codexConfiguredRoots = resolveCodexConfiguredRoots(persisted, { homeDir: codexHomeDir });
   const codexInvalidArray = (
@@ -402,7 +405,7 @@ export function createConfiguredBuiltinProviderRuntime(
       ...(opencodeUsesAutomaticRoots ? { opencode: undefined } : {}),
     },
     {
-      cwd, homeDir, codexHomeDir, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase,
+      cwd, homeDir, codexHomeDir, openAlmaDatabase, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase, openDevinDatabase, openAntigravityDatabase,
       copilotUserDataRoots,
       claudeSourceRoots,
       claudeDefaultRoot,

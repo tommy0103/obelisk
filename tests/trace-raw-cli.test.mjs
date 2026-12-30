@@ -509,7 +509,7 @@ test('SQLite-only providers (opencode, hermes, devin, zcode) and invalid formats
   const dummyFile = join(home, 'dummy.jsonl');
   writeFileSync(dummyFile, '{"type":"session"}\n');
 
-  for (const sqliteProvider of ['opencode', 'hermes', 'devin', 'zcode']) {
+  for (const sqliteProvider of ['alma', 'opencode', 'hermes', 'devin', 'zcode']) {
     for (const cmdArgs of [
       ['trace', 'import', dummyFile, '--from', sqliteProvider],
       ['trace', 'convert', dummyFile, '--from', sqliteProvider, '--to', 'usf'],

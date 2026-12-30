@@ -19,6 +19,7 @@ import { kiroSessionId } from '../packages/core/src/providers/kiro.ts';
 import { copilotSessionId } from '../packages/core/src/providers/copilot.ts';
 import { canonicalSessionId as zcodeSessionId } from '../packages/core/src/providers/zcode.ts';
 import { opencodeSessionId } from '../packages/core/src/providers/opencode-identity.ts';
+import { almaSessionId } from '../packages/core/src/providers/alma.ts';
 import { devinSessionId } from '../packages/core/src/providers/devin.ts';
 import { minimaxSessionId } from '../packages/core/src/providers/minimax.ts';
 import { createQueryApi, createAttuneApi } from '../packages/core/src/query.ts';
@@ -801,6 +802,8 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   const canonicalAntigravityCli = antigravityCliSessionId(rawAntigravityCli);
   const canonicalNativeAntigravity = antigravitySessionId(rawNativeAntigravity);
   const canonicalOpencode = opencodeSessionId(rawOpencode, '/Users/me/opencode/db.sqlite');
+  const rawAlma = 'alma-thread-42';
+  const canonicalAlma = almaSessionId('/Users/me/.config/alma/chat_threads.db', rawAlma);
   const canonicalDevin = devinSessionId('/Users/me/.local/share/devin/cli/sessions.db', rawDevin);
   const canonicalMinimax = minimaxSessionId(rawMinimax);
   const insertSession = db.prepare(`
@@ -818,6 +821,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
   insertSession.run(canonicalZcode, 'Zcode session', '-Users-me-zcode', '/Users/me/zcode', '2026-09-18T02:00:00Z', '2026-09-18T03:00:00Z', null, 1, 'zcode');
   insertSession.run(canonicalHermes, 'Hermes session', '-Users-me-hermes', '/Users/me/hermes', '2026-09-18T01:00:00Z', '2026-09-18T02:00:00Z', null, 1, 'hermes');
   insertSession.run(canonicalKiro, kiroHeader.title, '-workspace-demo', kiroHeader.workspacePaths[0], kiroHeader.createdAt, kiroHeader.lastModifiedAt, null, 1, 'kiro');
+  insertSession.run(canonicalAlma, 'Alma session', '-Users-me-alma', '/Users/me/alma', '2026-09-18T00:36:00Z', '2026-09-18T00:41:00Z', null, 1, 'alma');
   insertSession.run(canonicalDevin, 'Devin session', '-Users-me-devin', '/Users/me/devin', '2026-09-18T00:35:00Z', '2026-09-18T00:40:00Z', null, 1, 'devin');
   insertSession.run(canonicalDsbot, 'DS Bot session', '-Users-me-dsbot', '/Users/me/dsbot', '2026-09-18T04:30:00Z', '2026-09-18T05:30:00Z', null, 1, 'dsbot');
   insertSession.run(canonicalMinimax, 'Minimax session', '-Users-me-minimax', '/Users/me/minimax', '2026-09-18T00:32:00Z', '2026-09-18T00:42:00Z', null, 1, 'minimax');
@@ -839,6 +843,7 @@ test('sessions resolves raw provider native ids to canonical ids', () => {
 
   // Every registered provider has an exercised native-ID lookup case.
   const lookups = {
+    alma: [rawAlma, [canonicalAlma]],
     antigravity: [rawNativeAntigravity, [canonicalNativeAntigravity]],
     'antigravity-cli': [rawAntigravityCli, [canonicalAntigravityCli]],
     claude: [rawClaude, [rawClaude]],
@@ -912,6 +917,7 @@ test('every provider embeds the native session id verbatim in its canonical id',
   const piHeader = { type: 'session', id: native, cwd: '/Users/me/obelisk' };
   const canonical = {
     // claude has no namespacing step: the canonical id is the native uuid.
+    alma: almaSessionId('/Users/me/.config/alma/chat_threads.db', native),
     antigravity: antigravitySessionId(native),
     'antigravity-cli': antigravityCliSessionId(native),
     claude: native,

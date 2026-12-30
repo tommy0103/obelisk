@@ -4,6 +4,7 @@
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
+import { createAlmaProvider, type AlmaDatabaseOpener } from './alma.ts';
 import { createAntigravityCliProvider, createAntigravityProvider, type AntigravityDatabaseOpener } from './antigravity.ts';
 import { createClaudeProvider } from './claude.ts';
 import { createCodexProvider } from './codex.ts';
@@ -46,6 +47,7 @@ export function createBuiltinProviderRegistry(
     claudeSourceRoots,
     claudeDefaultRoot,
     codexRoots,
+    openAlmaDatabase,
     openCopilotChronicle,
     openHermesStore,
     openZcodeDatabase,
@@ -64,6 +66,7 @@ export function createBuiltinProviderRegistry(
     claudeSourceRoots?: readonly string[];
     claudeDefaultRoot?: string;
     codexRoots?: readonly string[];
+    openAlmaDatabase?: AlmaDatabaseOpener;
     openCopilotChronicle?: CopilotChronicleOpener;
     openHermesStore?: HermesStoreOpener;
     openZcodeDatabase?: ZcodeDatabaseOpener;
@@ -99,6 +102,7 @@ export function createBuiltinProviderRegistry(
     }
     : dsbotProvider;
   return createProviderRegistry([
+    createAlmaProvider({ rootDir: roots['alma'], homeDir, openDatabase: openAlmaDatabase }),
     createAntigravityProvider({ rootDir: roots['antigravity'], homeDir, openDatabase: openAntigravityDatabase }),
     createAntigravityCliProvider({ rootDir: roots['antigravity-cli'], homeDir, openDatabase: openAntigravityDatabase }),
     createClaudeProvider({
