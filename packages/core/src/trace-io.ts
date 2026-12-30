@@ -25,7 +25,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { DB_PATH, openDb, openReadDb, openWriterLeaseDb } from './db.ts';
 import { backfillSessionTitles } from './index-finalize.ts';
 import { buildIndex } from './indexer.ts';
-import { withTextLimit } from './parsing.ts';
+import { normalizeTranscriptTimestamp, withTextLimit } from './parsing.ts';
 import { getSessionStorageMode, persistUsf } from './persist-usf.ts';
 import { readProviderSessionProvenance, storedRawCursor } from './provider-indexing.ts';
 import {
@@ -685,14 +685,15 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
     params.push(filter.source);
   }
 
+  // Match the index's UTC millisecond representation before comparing as text.
   if (filter.after !== undefined) {
     clauses.push('COALESCE(s.ended_at, s.started_at) >= ?');
-    params.push(filter.after);
+    params.push(normalizeTranscriptTimestamp(filter.after) ?? filter.after);
   }
 
   if (filter.before !== undefined) {
     clauses.push('COALESCE(s.started_at, s.ended_at) <= ?');
-    params.push(filter.before);
+    params.push(normalizeTranscriptTimestamp(filter.before) ?? filter.before);
   }
 
   const direction = filter.order === 'desc' ? 'DESC' : 'ASC';

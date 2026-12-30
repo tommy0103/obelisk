@@ -386,6 +386,20 @@ test('ObeliskServer enforces header-first auth, anti-browser headers, EADDRINUSE
     const importJson = await importRes.json();
     assert.equal(importJson.ok, true);
     assert.deepEqual(importJson.importedSessions, ['ext-trace-1']);
+
+    // Both bounds name the imported turn's instant, 08:00 UTC.
+    const bounded = await fetch(`${baseUrl}/v1/rpc/trace-export`, {
+      method: 'POST',
+      headers: { ...machineHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ filter: {
+        sessionIds: ['ext-trace-1'],
+        after: '2026-12-25T16:00:00+08:00',
+        before: '2026-12-25T03:00:00-05:00',
+      } }),
+    });
+    assert.equal(bounded.status, 200);
+    const ids = (await bounded.text()).split('\n').filter(Boolean).map(line => JSON.parse(line).session.id);
+    assert.deepEqual(ids, ['ext-trace-1']);
   } finally {
     await srv.close();
   }
