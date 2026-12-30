@@ -46,7 +46,7 @@ import {
   type SyncTurnInput,
 } from './sync-protocol.ts';
 import { configureConnection } from './tx.ts';
-import { assembleUsf } from './usf.ts';
+import { assembleUsf, type UsfAssembly } from './usf.ts';
 import {
   canonicalizeUsfJson,
   encodeUsfTurnPayload,
@@ -96,12 +96,20 @@ CREATE INDEX IF NOT EXISTS idx_synced_sessions_provider ON synced_sessions(provi
 
 export interface RemoteSyncStats {
   readonly sessionsSynced: number;
+  /** Sessions this pass could not parse or assemble; a later pass retries them. */
+  readonly sessionsSkipped: number;
   readonly turnsWritten: number;
   readonly turnsReused: number;
   readonly chunksPushed: number;
   readonly casBlobsUploaded: number;
   readonly deletionsSent: number;
   readonly budgetReached: boolean;
+}
+
+export interface RemoteSyncSessionError {
+  readonly provider: string;
+  readonly sessionId: string;
+  readonly error: unknown;
 }
 
 export interface RunRemoteSyncOptions {
@@ -119,6 +127,7 @@ export interface RunRemoteSyncOptions {
   readonly bulkChunkTargetBytes?: number;
   readonly casRawTurnSpillBytes?: number;
   readonly casCompressedTurnSpillBytes?: number;
+  readonly onSessionError?: (failure: RemoteSyncSessionError) => void;
 }
 
 function openSyncStateDb(
@@ -385,6 +394,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
 
   const syncDb = openSyncStateDb(dataDir, options.target.url, identity.machine_id);
   let sessionsSynced = 0;
+  let sessionsSkipped = 0;
   let turnsWritten = 0;
   let turnsReused = 0;
   let chunksPushed = 0;
@@ -692,6 +702,11 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       const unitCursors = new Map<string, Cursor>();
       const parsedDeletions = new Set<string>();
       let skipWork = false;
+      // One unreadable session must not hold back the others queued behind it.
+      const skipSession = (error: unknown): void => {
+        sessionsSkipped++;
+        options.onSessionError?.({ provider: work.provider.name, sessionId: work.sessionId, error });
+      };
 
       for (const unit of work.units) {
         try {
@@ -704,13 +719,27 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
               allRecords.push(rec);
             }
           }
-        } catch {
+        } catch (error) {
+          skipSession(error);
           skipWork = true;
           break;
         }
       }
       if (skipWork) {
         incompleteProviders.add(work.provider.name);
+        continue;
+      }
+
+      // Assemble before flushing deletions: adapters retract a session ahead of re-emitting it,
+      // so a failure after the flush would leave the server without its last good copy.
+      let assembled: UsfAssembly;
+      try {
+        assembled = assembleUsf(allRecords);
+      } catch (error) {
+        // Forgetting this session's cursors retries it alone; withholding the provider marker
+        // would replay every healthy session of the provider on each pass.
+        for (const unit of work.units) deleteCursorStmt.run(unit.key);
+        skipSession(error);
         continue;
       }
 
@@ -725,7 +754,6 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         }
       }
 
-      const assembled = assembleUsf(allRecords);
       const hit =
         assembled.sessions.find((s) => s.session.id === work.sessionId)
         ?? assembled.sessions[0];
@@ -984,6 +1012,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
 
   return {
     sessionsSynced,
+    sessionsSkipped,
     turnsWritten,
     turnsReused,
     chunksPushed,
@@ -1163,6 +1192,7 @@ export function createRemoteSyncWatchRunner({
   providerRegistry,
   reconcileMs,
   onError,
+  onSessionError,
 }: {
   readonly target: ResolvedRemoteTarget;
   readonly dataDir?: string;
@@ -1171,6 +1201,7 @@ export function createRemoteSyncWatchRunner({
   readonly providerRegistry?: ProviderRegistry;
   readonly reconcileMs?: number;
   readonly onError?: (err: unknown) => void;
+  readonly onSessionError?: (failure: RemoteSyncSessionError) => void;
 }): WatchRunner {
   const settingsRead = readPersistedProviderSettings(settingsPath);
   const runtime = providerRegistry
@@ -1208,6 +1239,7 @@ export function createRemoteSyncWatchRunner({
           settingsPath,
           homeDir,
           providerRegistry: registry,
+          ...(onSessionError ? { onSessionError } : {}),
           ...(changedPaths ? { changedPaths } : {}),
         });
         return {

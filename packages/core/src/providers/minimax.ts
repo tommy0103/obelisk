@@ -41,6 +41,7 @@ import {
   normalizeObservedCwd,
   projectSlugFromPath,
   sourceInventoryIssue,
+  toWellFormedText,
   trunc,
   truncJson,
 } from '../parsing.ts';
@@ -329,30 +330,6 @@ function sha256Hex(value: string | Buffer): string {
 
 function messageIdDigest(messageId: string): string {
   return sha256Hex(messageId).slice(0, 16);
-}
-
-function toWellFormedText(s: string): string {
-  // Replace lone UTF-16 surrogates with U+FFFD so in-memory records match SQLite UTF-8 storage (ADR-0007).
-  const fn = (s as unknown as { toWellFormed?: () => string }).toWellFormed;
-  if (typeof fn === 'function') return fn.call(s);
-  let out = '';
-  for (let i = 0; i < s.length; i++) {
-    const code = s.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        out += s[i]! + s[i + 1]!;
-        i++;
-      } else {
-        out += '\ufffd';
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      out += '\ufffd';
-    } else {
-      out += s[i]!;
-    }
-  }
-  return out;
 }
 
 function cleanTrunc(s: string, limit?: number): string {

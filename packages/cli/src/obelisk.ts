@@ -47,7 +47,7 @@ import { fileURLToPath } from 'node:url';
 import { checkStaticTarget, exportStaticViewer, serveViewer, tracePreload } from './trace-view.ts';
 import { ensureLazyServeDaemonAlive, ensureLazySyncDaemonAlive } from './autostart.ts';
 import { runDaemonServe, runServeCommand } from './serve-cli.ts';
-import { runDaemonSync, runRemoteCommand } from './remote-cli.ts';
+import { createSkippedSessionWarner, runDaemonSync, runRemoteCommand } from './remote-cli.ts';
 import { runCompactCommand } from './compact-cli.ts';
 import {
   CONFIG_HELP,
@@ -684,7 +684,11 @@ async function main() {
       await maybeReviveLocalServe();
       const remoteTarget = resolveTargetOrNull();
       if (remoteTarget !== null) {
-        const stats = await runRemoteSyncOnce({ target: remoteTarget, full: true });
+        const stats = await runRemoteSyncOnce({
+          target: remoteTarget,
+          full: true,
+          onSessionError: createSkippedSessionWarner(),
+        });
         maybeReviveBackgroundSync(remoteTarget);
         process.stdout.write(
           JSON.stringify({
