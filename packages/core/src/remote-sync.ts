@@ -1213,6 +1213,9 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
                 : {}),
             };
             const mergedMetaJson = serializePublishedMeta(mergedMeta, nextSourceRef);
+            if (mergedMetaJson === prevMetaJson && metaCursor === storedCursor) {
+              continue;
+            }
             const existingHot = decodeHotTailSnapshot(
               prevRow?.hot_turns_blob,
               prevRow?.hot_codec,
