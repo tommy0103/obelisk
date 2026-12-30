@@ -120,6 +120,31 @@ test('trace export and view compare ISO bounds by instant, including both endpoi
   assert.deepEqual(preload.envelopes.map(env => env.session.id), ['capture']);
 });
 
+test('indexed trace bounds include equal instants in older read-only indexes', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at TEXT, ended_at TEXT);
+      INSERT INTO sessions VALUES
+        ('seconds', '2026-09-14T18:00:48Z', NULL),
+        ('offset', NULL, '2026-09-15T02:00:48+08:00'),
+        ('local', '2026-09-14T18:00:48', NULL),
+        ('canonical', '2026-09-14T18:00:48.000Z', NULL),
+        ('later', '2026-09-14T18:00:48.001Z', NULL);
+      PRAGMA query_only = ON;
+    `);
+    const ids = filter => selectIndexedSessions(db, filter).map(row => row.id).sort();
+    const at = '2026-09-14T18:00:48Z';
+    assert.deepEqual(ids({ after: at, before: at }), ['canonical', 'offset', 'seconds']);
+    assert.deepEqual(ids({ after: '2026-09-14T18:00:48.001Z' }), ['later']);
+    assert.deepEqual(ids({ before: '2026-09-14T18:00:47.999Z' }), []);
+    const local = '2026-09-14T18:00:48';
+    assert.deepEqual(ids({ after: local, before: local }), ['local']);
+  } finally {
+    db.close();
+  }
+});
+
 test('obelisk trace convert: file and stdin (-) conversion across usf, atif, and sts', () => {
   const home = makeTempDir('obelisk-trace-convert-');
   const sampleAtif = {

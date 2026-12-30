@@ -602,6 +602,17 @@ function hasAnyFilter(filter: TraceSessionFilter): boolean {
   );
 }
 
+// Older read-only indexes may still contain whole seconds or an offset. Keep
+// canonical rows on the text path and leave zone-less values uninterpreted.
+function indexedTimeSql(value: string): string {
+  return `CASE
+    WHEN ${value} GLOB '????-??-??T??:??:??.???Z' THEN ${value}
+    WHEN ${value} GLOB '????-??-??T*Z' OR ${value} GLOB '????-??-??T*[+-]??:??'
+      THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ${value}), ${value})
+    ELSE ${value}
+  END`;
+}
+
 /** Select indexed sessions from a read-only `obelisk.sqlite` handle matching `filter`. */
 export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter): IndexedSessionRow[] {
   if (!hasAnyFilter(filter)) {
@@ -687,12 +698,12 @@ export function selectIndexedSessions(db: SqliteDb, filter: TraceSessionFilter):
 
   // Match the index's UTC millisecond representation before comparing as text.
   if (filter.after !== undefined) {
-    clauses.push('COALESCE(s.ended_at, s.started_at) >= ?');
+    clauses.push(`${indexedTimeSql('COALESCE(s.ended_at, s.started_at)')} >= ?`);
     params.push(normalizeTranscriptTimestamp(filter.after) ?? filter.after);
   }
 
   if (filter.before !== undefined) {
-    clauses.push('COALESCE(s.started_at, s.ended_at) <= ?');
+    clauses.push(`${indexedTimeSql('COALESCE(s.started_at, s.ended_at)')} <= ?`);
     params.push(normalizeTranscriptTimestamp(filter.before) ?? filter.before);
   }
 
