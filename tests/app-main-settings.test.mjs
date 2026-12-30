@@ -11,6 +11,7 @@ import { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSy
 import { join } from 'node:path';
 
 import { acquireWriterLease } from '../packages/core/src/writer-lease.ts';
+import { defaultAlmaRoot } from '../packages/core/src/providers/alma.ts';
 import { defaultKiroDatabasePath } from '../packages/core/src/providers/kiro.ts';
 import { defaultDevinRoot } from '../packages/core/src/providers/devin.ts';
 import { defaultCopilotUserDataRoots } from '../packages/core/src/providers/copilot.ts';
@@ -262,6 +263,7 @@ test('main process watches every root declared by the built-in provider registry
   const originalCodexHostData = process.env.CODEXHOST_DATA_DIR;
   const originalMinimaxData = process.env.MINIMAX_DATA_DIR;
   const originalMavisData = process.env.MAVIS_DATA_DIR;
+  const originalAlmaData = process.env.ALMA_DATA_DIR;
   const home = makeTempDir(`obelisk-main-watch-dirs-${Date.now()}`);
   const claudeDir = join(home, '.claude');
   const codexDir = join(home, '.codex');
@@ -279,6 +281,7 @@ test('main process watches every root declared by the built-in provider registry
   process.env.CODEXHOST_DATA_DIR = join(home, '.codexhost');
   delete process.env.MINIMAX_DATA_DIR;
   delete process.env.MAVIS_DATA_DIR;
+  delete process.env.ALMA_DATA_DIR;
   const [stableCopilotRoot, insidersCopilotRoot] = defaultCopilotUserDataRoots();
 
   const serviceOptions = [];
@@ -352,6 +355,8 @@ test('main process watches every root declared by the built-in provider registry
 
     assert.equal(serviceOptions.length, 1);
     assert.deepEqual(serviceOptions[0].watchTargets, [
+      { kind: 'file', path: join(defaultAlmaRoot({ homeDir: home }), 'chat_threads.db') },
+      { kind: 'file', path: join(defaultAlmaRoot({ homeDir: home }), 'chat_threads.db-wal') },
       { kind: 'tree', path: join(home, '.gemini', 'antigravity', 'brain'), filter: /^transcript(?:_full)?\.jsonl$/ },
       { kind: 'file', path: join(home, '.gemini', 'antigravity', 'conversation_summaries.db') },
       { kind: 'file', path: join(home, '.gemini', 'antigravity', 'conversation_summaries.db-wal') },
@@ -427,6 +432,7 @@ test('main process watches every root declared by the built-in provider registry
     restoreEnvVar('CODEXHOST_DATA_DIR', originalCodexHostData);
     restoreEnvVar('MINIMAX_DATA_DIR', originalMinimaxData);
     restoreEnvVar('MAVIS_DATA_DIR', originalMavisData);
+    restoreEnvVar('ALMA_DATA_DIR', originalAlmaData);
     rmSync(home, { recursive: true, force: true });
   }
 });

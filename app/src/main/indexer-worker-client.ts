@@ -21,7 +21,8 @@ type WorkerOperation =
   | 'readHermesMessageText'
   | 'readKiroMessageText'
   | 'readOpencodeMessageText'
-  | 'readDevinMessageText';
+  | 'readDevinMessageText'
+  | 'readAlmaMessageText';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -96,6 +97,7 @@ function createWorkerBuildIndex({
   const readKiroMessageText = (args: RawLookup & { rootDir?: string }) => request<string | null>('readKiroMessageText', args);
   const readOpencodeMessageText = (args: RawLookup) => request<string | null>('readOpencodeMessageText', args);
   const readDevinMessageText = (args: RawLookup & { rootDir?: string }) => request<string | null>('readDevinMessageText', args);
+  const readAlmaMessageText = (args: RawLookup & { rootDir?: string }) => request<string | null>('readAlmaMessageText', args);
 
   const stop = () => {
     const current = worker;
@@ -113,6 +115,7 @@ function createWorkerBuildIndex({
     readKiroMessageText,
     readOpencodeMessageText,
     readDevinMessageText,
+    readAlmaMessageText,
     stop,
   };
 }

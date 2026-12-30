@@ -8,6 +8,7 @@ import {
   readPersistedProviderSettings,
   resolveSessionStorageMode,
 } from '../../../packages/core/src/provider-settings.ts';
+import { createAlmaProvider } from '../../../packages/core/src/providers/alma.ts';
 import { createHermesProvider } from '../../../packages/core/src/providers/hermes.ts';
 import { createZcodeProvider } from '../../../packages/core/src/providers/zcode.ts';
 import { createKiroProvider } from '../../../packages/core/src/providers/kiro.ts';
@@ -53,6 +54,11 @@ port.on('message', ({ id, operation, args }: { id: number; operation?: string; a
                 rootDir: typeof args?.rootDir === 'string' ? args.rootDir : undefined,
                 openDatabase: sourcePath => new Database(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 }),
               }).raw(args as unknown as RawLookup)?.messageText ?? null
+              : operation === 'readAlmaMessageText'
+                ? createAlmaProvider({
+                  rootDir: typeof args?.rootDir === 'string' ? args.rootDir : undefined,
+                  openDatabase: sourcePath => new Database(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 }),
+                }).raw(args as unknown as RawLookup)?.messageText ?? null
               : operation === 'runMaintenanceSlice'
                 ? runMaintenanceSlice({
                   ...(typeof args?.dbPath === 'string' ? { dbPath: args.dbPath } : {}),

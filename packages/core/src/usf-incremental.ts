@@ -63,7 +63,7 @@ import {
   type UsfWorkspace,
 } from './usf.ts';
 
-const COMPOUND_UNIT_PATH_RE = /^(.*?)#(?:ses|session|z|kiro|devin):/;
+const COMPOUND_UNIT_PATH_RE = /^(.*?)#(?:ses|session|z|kiro|devin|alma):/;
 const TAIL_STATE_PREFIX = '__usf_tail__:';
 const MAX_TAIL_UUID_ENTRIES = 256;
 

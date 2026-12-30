@@ -405,6 +405,7 @@ function buildIndex({
         ...(codexDir !== undefined ? { codex: codexDir } : {}),
         ...providerRoots,
       };
+      const openAlmaDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
       const openCopilotChronicle = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true });
       const openHermesStore = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true });
       const openZcodeDatabase = (sourcePath: string) => new DatabaseImpl(sourcePath, { readonly: true, fileMustExist: true, timeout: 500 });
@@ -418,7 +419,7 @@ function buildIndex({
           ? createBuiltinProviderRegistry(roots, {
             homeDir: compatibilityHome,
             claudeDefaultRoot: effectiveDefaultClaudeDir,
-            openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase,
+            openAlmaDatabase, openCopilotChronicle, openHermesStore, openZcodeDatabase, openKiroDatabase, openMinimaxDatabase, openOpencodeDatabase,
             openDevinDatabase, openAntigravityDatabase,
           })
           : createConfiguredBuiltinProviderRuntime(providerSettings, {
@@ -431,6 +432,7 @@ function buildIndex({
               ...(!hasExplicitProviderRoot(providerSettings, 'opencode') ? { opencode: undefined } : {}),
               ...(!hasExplicitProviderRoot(providerSettings, 'codex') && codexDir === undefined && !Object.prototype.hasOwnProperty.call(providerRoots, 'codex') ? { codex: undefined } : {}),
             },
+            openAlmaDatabase,
             openCopilotChronicle,
             openHermesStore,
             openZcodeDatabase,

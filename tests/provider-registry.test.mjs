@@ -69,6 +69,7 @@ test('built-in provider registry exposes every source without caller-side branch
   const sourcesRoot = resolve('/sources');
   const root = (name) => join(sourcesRoot, name);
   const registry = createBuiltinProviderRegistry({
+    alma: root('alma'),
     antigravity: root('antigravity'),
     'antigravity-cli': root('antigravity-cli'),
     claude: root('claude'),
@@ -89,6 +90,7 @@ test('built-in provider registry exposes every source without caller-side branch
   });
 
   assert.deepEqual(registry.catalog().map(({ id, name }) => ({ id, name })), [
+    { id: 'alma', name: 'Alma' },
     { id: 'antigravity', name: 'Antigravity' },
     { id: 'antigravity-cli', name: 'Antigravity CLI' },
     { id: 'claude', name: 'Claude Code' },
@@ -108,6 +110,8 @@ test('built-in provider registry exposes every source without caller-side branch
     { id: 'zcode', name: 'ZCode' },
   ]);
   assert.deepEqual(registry.watchTargets(), [
+    { kind: 'file', path: join(root('alma'), 'chat_threads.db') },
+    { kind: 'file', path: join(root('alma'), 'chat_threads.db-wal') },
     { kind: 'tree', path: join(root('antigravity'), 'brain'), filter: /^transcript(?:_full)?\.jsonl$/ },
     { kind: 'file', path: join(root('antigravity'), 'conversation_summaries.db') },
     { kind: 'file', path: join(root('antigravity'), 'conversation_summaries.db-wal') },

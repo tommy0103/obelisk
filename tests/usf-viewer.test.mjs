@@ -1015,7 +1015,7 @@ test('the start page says how to open a trace and offers every sample as a sampl
   assert.equal(html.match(/class="start-sample"/g)?.length, SAMPLE_TRACES.length);
 });
 
-test('every built-in harness shows its own mark, but for the two that have none', { timeout: 120_000 }, async () => {
+test('every built-in harness shows its own mark, except those without a Lobe icon', { timeout: 120_000 }, async () => {
   const { renderHead } = await renderer();
   const unmarked = createBuiltinProviderRegistry({}, { homeDir: makeTempDir('obelisk-usf-viewer-home-') }).list()
     .map((provider) => provider.name)
@@ -1024,7 +1024,7 @@ test('every built-in harness shows its own mark, but for the two that have none'
       trace.session = { ...trace.session, harness: { name } };
       return !renderHead(JSON.stringify(trace), 'h.usf.json', 'local', false).includes('harness-mark');
     });
-  assert.deepEqual(unmarked.sort(), ['dsbot', 'omp']);
+  assert.deepEqual(unmarked.sort(), ['alma', 'dsbot', 'omp']);
 });
 
 test('trace text renders as text: HTML, javascript: links and remote images in a trace never become markup', { timeout: 120_000 }, async () => {
