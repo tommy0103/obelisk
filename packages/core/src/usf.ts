@@ -128,6 +128,13 @@ export interface UsfAssemblyStats {
   partsJoined: number;
 }
 
+export interface UsfMainTailCheckpoint {
+  readonly hasExplicitParents: boolean;
+  readonly uuidToItemId: Readonly<Record<string, string>>;
+  readonly tail: UsfStreamTailState;
+  readonly activeCwd?: string;
+}
+
 export interface AssembledUsfSession {
   readonly session: UsfSession;
   readonly workspace?: UsfWorkspace;
@@ -136,6 +143,7 @@ export interface AssembledUsfSession {
   readonly stats: UsfAssemblyStats;
   readonly joined: string[];
   readonly detached: boolean;
+  readonly tailCheckpoint?: UsfMainTailCheckpoint;
 }
 
 export interface UsfAssembly {
@@ -1223,6 +1231,8 @@ function assembleSession(input: SessionRecords): {
     };
   };
 
+  let topMainBuilt: BuildUsfItemsResult | null = null;
+
   const buildItems = (
     records: ListedRecord[],
     top: boolean,
@@ -1253,6 +1263,9 @@ function assembleSession(input: SessionRecords): {
       },
     });
     const items = built.items;
+    if (top) {
+      topMainBuilt = built;
+    }
 
     const placeUnlinkedAgent = (agent: AgentRecords) => {
       placed.add(agent.agentId);
@@ -1344,6 +1357,24 @@ function assembleSession(input: SessionRecords): {
       }
     : undefined;
 
+  let tailCheckpoint: UsfMainTailCheckpoint | undefined;
+  if (topMainBuilt !== null && turns.length > 0) {
+    const builtTop: BuildUsfItemsResult = topMainBuilt;
+    const openTurn = turns[turns.length - 1]!;
+    const openItemIds = new Set(openTurn.items.map((it) => it.id));
+    const entries: Array<[string, string]> = [];
+    for (const [rawUuid, itemId] of builtTop.emittedCausalIdByMsgUuid) {
+      if (openItemIds.has(itemId)) entries.push([rawUuid, itemId]);
+    }
+    const boundedEntries = entries.length > 256 ? entries.slice(entries.length - 256) : entries;
+    tailCheckpoint = {
+      hasExplicitParents: builtTop.hasExplicitParents,
+      uuidToItemId: Object.fromEntries(boundedEntries),
+      tail: builtTop.tailState,
+      ...(builtTop.activeCwd !== undefined ? { activeCwd: builtTop.activeCwd } : {}),
+    };
+  }
+
   return {
     assembled: {
       session: {
@@ -1363,6 +1394,7 @@ function assembleSession(input: SessionRecords): {
       stats,
       joined,
       detached: false,
+      ...(tailCheckpoint ? { tailCheckpoint } : {}),
     },
     placed,
   };

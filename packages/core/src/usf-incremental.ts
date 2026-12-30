@@ -50,6 +50,7 @@ import {
   type UsfContent,
   type UsfEnvelope,
   type UsfItem,
+  type UsfMainTailCheckpoint,
   type UsfListedRecord,
   type UsfRawUsageAccumulator,
   type UsfRun,
@@ -209,8 +210,10 @@ export function isProviderTombstoneUnit(unit: IndexUnit): boolean {
     kind?: unknown;
     rawSessionId?: unknown;
     members?: unknown;
+    storeGate?: unknown;
   } | undefined;
   if (!meta || typeof meta !== 'object') return false;
+  if (meta.storeGate === true) return false;
   if (meta.tombstone === true) return true;
   if (meta.mode === 'tombstone') return true;
   if (typeof meta.kind === 'string' && meta.kind.includes('tombstone')) return true;
@@ -1768,7 +1771,7 @@ function relocateMatchingRunItemsIntoToolCalls(
 }
 
 function foldItemSequenceOntoOpenList(
-  db: SqliteDb,
+  db: SqliteDb | null,
   sessionId: string,
   existingItems: readonly UsfItem[],
   deltaListed: readonly UsfListedRecord[],
@@ -1782,6 +1785,8 @@ function foldItemSequenceOntoOpenList(
 ): {
   readonly combinedItems: UsfItem[];
   readonly nextCheckpoint: StoredUnitTailCheckpoint;
+  readonly nextTailCwd: string | undefined;
+  readonly unresolvedExternal: boolean;
 } {
   const workingItems = cloneTurnItemsForMutation(existingItems);
   const existingToolCalls = collectTurnToolCallMap(workingItems);
@@ -1807,6 +1812,7 @@ function foldItemSequenceOntoOpenList(
 
   let activeCwd = options.initialTailCwd;
   let currentTail: UsfStreamTailState = options.checkpoint?.tail ?? { kind: 'other' };
+  let unresolvedExternal = false;
 
   const messagesInDelta = new Map<string, MessageRecord>();
   const callsByMsgInDelta = new Map<string, { index: number; record: ToolCallRecord }[]>();
@@ -2048,6 +2054,12 @@ function foldItemSequenceOntoOpenList(
   }
 
   // Seam Rule 1: Attach `ToolResultRecord`s matching `existingToolCalls` in `workingItems`.
+  const workingItemById = new Map<string, UsfItem>();
+  for (const it of workingItems) {
+    if (it.type === 'user' || it.type === 'assistant' || it.type === 'system') {
+      workingItemById.set(it.id, it);
+    }
+  }
   const matchedResultsByCarrierMsg = new Map<string, ToolResultRecord[]>();
   deltaListed.forEach((rec, idx) => {
     if (consumed.has(idx) || rec.kind !== 'tool_result') return;
@@ -2056,11 +2068,20 @@ function foldItemSequenceOntoOpenList(
     const carrier = messagesInDelta.get(rec.message_uuid);
     let rawResAt: string | null = carrier?.timestamp ?? null;
     if (rawResAt == null && rec.message_uuid) {
-      const storedCarrier = db
-        .prepare('SELECT timestamp FROM messages WHERE session_id = ? AND uuid = ?')
-        .get(sessionId, rec.message_uuid);
-      if (storedCarrier && typeof storedCarrier.timestamp === 'string') {
-        rawResAt = storedCarrier.timestamp;
+      if (db !== null) {
+        const storedCarrier = db
+          .prepare('SELECT timestamp FROM messages WHERE session_id = ? AND uuid = ?')
+          .get(sessionId, rec.message_uuid);
+        if (storedCarrier && typeof storedCarrier.timestamp === 'string') {
+          rawResAt = storedCarrier.timestamp;
+        }
+      } else {
+        const existingCarrierItem = workingItemById.get(rec.message_uuid);
+        if (existingCarrierItem) {
+          rawResAt = existingCarrierItem.at ?? null;
+        } else {
+          unresolvedExternal = true;
+        }
       }
     }
     const resAt = rawResAt != null && isUsfTime(rawResAt) ? rawResAt : undefined;
@@ -2079,6 +2100,7 @@ function foldItemSequenceOntoOpenList(
 
   // Seam Rule 1b: Consume carrier `content_type === 'tool_result'` messages whose results attached to `workingItems`
   // when they carry no extra non-result text and no unconsumed orphan tool results.
+  const absorbedCarrierUuids = new Set<string>();
   deltaListed.forEach((rec, idx) => {
     if (consumed.has(idx) || rec.kind !== 'message' || rec.content_type !== 'tool_result') return;
     const allResultsForCarrier = resultsByMsgInDelta.get(rec.uuid) ?? [];
@@ -2091,10 +2113,12 @@ function foldItemSequenceOntoOpenList(
     if (hasExtraText) return;
 
     consumed.add(idx);
+    absorbedCarrierUuids.add(rec.uuid);
     // Forward parent chain across the absorbed tool-result carrier message
     let parentCursor = rec.parent_uuid;
     const seen = new Set<string>([rec.uuid]);
     let forwardedTarget: string | undefined;
+    let terminatedAtNull = parentCursor === null;
     while (parentCursor !== null) {
       if (seen.has(parentCursor)) break;
       seen.add(parentCursor);
@@ -2105,15 +2129,28 @@ function foldItemSequenceOntoOpenList(
       }
       const inDelta = messagesInDelta.get(parentCursor);
       if (inDelta) {
+        if (db === null && !absorbedCarrierUuids.has(parentCursor)) {
+          // Unabsorbed message in delta will be emitted as its own causal item;
+          // pre-forwarding across it before buildUsfItemsFromRecords would skip it.
+          unresolvedExternal = true;
+          break;
+        }
         parentCursor = inDelta.parent_uuid;
+        if (parentCursor === null) terminatedAtNull = true;
         continue;
       }
-      forwardedTarget = lookupStoredMessageCausalId(db, sessionId, parentCursor);
+      if (db !== null) {
+        forwardedTarget = lookupStoredMessageCausalId(db, sessionId, parentCursor);
+      } else {
+        unresolvedExternal = true;
+      }
       break;
     }
     if (forwardedTarget !== undefined) {
       emittedMap.set(rec.uuid, forwardedTarget);
-    } else if (lastCausalId !== null) {
+    } else if (db === null && terminatedAtNull) {
+      unresolvedExternal = true;
+    } else if (lastCausalId !== null && (db !== null || rec.parent_uuid !== null)) {
       emittedMap.set(rec.uuid, lastCausalId);
     }
     currentTail = { kind: 'other' };
@@ -2129,6 +2166,8 @@ function foldItemSequenceOntoOpenList(
         uuidToItemId: Object.fromEntries(emittedMap),
         tail: currentTail,
       },
+      nextTailCwd: activeCwd,
+      unresolvedExternal,
     };
   }
 
@@ -2148,6 +2187,8 @@ function foldItemSequenceOntoOpenList(
         uuidToItemId: Object.fromEntries(emittedMap),
         tail: currentTail,
       },
+      nextTailCwd: activeCwd,
+      unresolvedExternal,
     };
   }
 
@@ -2160,8 +2201,13 @@ function foldItemSequenceOntoOpenList(
     initialHasExplicitParents: explicitParentSeen,
     initialEmittedCausalIdByMsgUuid: emittedMap,
     knownExistingToolCallIds: new Set(existingToolCalls.keys()),
-    resolveExternalParentCausalId: (rawParentUuid) =>
-      lookupStoredMessageCausalId(db, sessionId, rawParentUuid),
+    resolveExternalParentCausalId: (rawParentUuid) => {
+      if (db !== null) {
+        return lookupStoredMessageCausalId(db, sessionId, rawParentUuid);
+      }
+      unresolvedExternal = true;
+      return undefined;
+    },
   });
 
   return {
@@ -2171,6 +2217,337 @@ function foldItemSequenceOntoOpenList(
       hasExplicitParents: built.hasExplicitParents,
       uuidToItemId: Object.fromEntries(built.emittedCausalIdByMsgUuid),
       tail: built.tailState,
+    },
+    nextTailCwd: built.activeCwd,
+    unresolvedExternal,
+  };
+}
+
+export type FoldMainTailDeltaResult =
+  | { readonly ok: false }
+  | {
+      readonly ok: true;
+      readonly tailTurns: readonly UsfTurn[];
+      readonly nextCheckpoint: UsfMainTailCheckpoint;
+    };
+
+function sameNonUsageMessageFields(a: MessageRecord, b: MessageRecord): boolean {
+  return (
+    a.uuid === b.uuid
+    && a.session_id === b.session_id
+    && a.type === b.type
+    && a.role === b.role
+    && a.content_type === b.content_type
+    && a.text === b.text
+    && a.parent_uuid === b.parent_uuid
+    && a.timestamp === b.timestamp
+    && a.is_meta === b.is_meta
+    && (a.harness_kind ?? null) === (b.harness_kind ?? null)
+    && (a.visibility ?? 'visible') === (b.visibility ?? 'visible')
+    && a.model === b.model
+    && a.is_sidechain === b.is_sidechain
+    && a.agent_id === b.agent_id
+    && a.cwd === b.cwd
+    && a.skill === b.skill
+    && (a.call_id ?? null) === (b.call_id ?? null)
+    && (a.source ?? null) === (b.source ?? null)
+  );
+}
+
+function nonNegToken(value: number | null | undefined): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Pure DB-less incremental tail fold for main-transcript appends (used by remote sync).
+ * Returns `{ ok: false }` whenever the delta cannot be resolved strictly against the open
+ * tail turn (e.g. child/subagent records, snapshot resets, cross-turn tool results or parent
+ * links), signaling the caller to fall back to a full `assembleUsf()` pass.
+ */
+export function foldMainTranscriptTailDelta(params: {
+  readonly sessionId: string;
+  readonly tailTurn: UsfTurn;
+  readonly tailIndex: number;
+  readonly agentStarted: boolean;
+  readonly checkpoint: UsfMainTailCheckpoint;
+  readonly records: readonly TranscriptRecord[];
+  readonly allowUsageUpdateCoalesce?: boolean;
+  readonly hasClosedMessageUuid?: (uuid: string) => boolean;
+}): FoldMainTailDeltaResult {
+  const {
+    sessionId,
+    tailTurn,
+    tailIndex,
+    agentStarted,
+    checkpoint,
+    records,
+    allowUsageUpdateCoalesce = false,
+    hasClosedMessageUuid,
+  } = params;
+
+  // Reject if the open tail turn holds an unlinked top-level run item (would require DB run links).
+  if (tailTurn.items.some((item) => item.type === 'run')) {
+    return { ok: false };
+  }
+
+  const tailToolCallIds = collectTurnToolCallMap(tailTurn.items);
+  const tailKnownUuids = new Set<string>(Object.keys(checkpoint.uuidToItemId));
+  const tailItemsById = new Map<string, UsfItem>();
+  for (const item of tailTurn.items) {
+    if (item.type === 'user' || item.type === 'assistant' || item.type === 'system') {
+      tailKnownUuids.add(item.id);
+      tailItemsById.set(item.id, item);
+    }
+  }
+
+  // First pass: validate ownership, coalesce pure usage-only re-emissions within the same delta
+  // (e.g. Codex incremental `pendingTokenUpdate`), and collect standalone tail-item usage updates.
+  const mergedDeltaMsgByUuid = new Map<string, MessageRecord>();
+  const tailUsageUpdates = new Map<string, MessageRecord>();
+  const coalescedRecords: TranscriptRecord[] = [];
+  const deltaToolCallIds = new Set<string>();
+
+  for (const rec of records) {
+    if (rec.kind === 'message') {
+      if (rec.session_id !== sessionId || (rec.agent_id && rec.agent_id !== sessionId)) {
+        return { ok: false };
+      }
+      // Transitioning from implicit to explicit parents retroactively changes earlier items (`parent: null`).
+      if (!checkpoint.hasExplicitParents && rec.parent_uuid !== null) {
+        return { ok: false };
+      }
+      const prevInDelta = mergedDeltaMsgByUuid.get(rec.uuid);
+      if (prevInDelta !== undefined) {
+        if (!allowUsageUpdateCoalesce) {
+          return { ok: false };
+        }
+        const prevHadUsage =
+          prevInDelta.input_tokens != null
+          || prevInDelta.output_tokens != null
+          || prevInDelta.cached_tokens != null
+          || prevInDelta.reasoning_tokens != null;
+        const nextHasUsage =
+          rec.input_tokens != null
+          || rec.output_tokens != null
+          || rec.cached_tokens != null
+          || rec.reasoning_tokens != null;
+        if (prevHadUsage || !nextHasUsage || !sameNonUsageMessageFields(prevInDelta, rec)) {
+          return { ok: false };
+        }
+        // Coalesce updated usage fields onto the original delta message record in place.
+        const merged: MessageRecord = {
+          ...prevInDelta,
+          input_tokens: rec.input_tokens ?? prevInDelta.input_tokens,
+          output_tokens: rec.output_tokens ?? prevInDelta.output_tokens,
+          ...(rec.cached_tokens !== undefined ? { cached_tokens: rec.cached_tokens } : {}),
+          ...(rec.reasoning_tokens !== undefined ? { reasoning_tokens: rec.reasoning_tokens } : {}),
+        };
+        mergedDeltaMsgByUuid.set(rec.uuid, merged);
+        const slotIdx = coalescedRecords.indexOf(prevInDelta);
+        if (slotIdx >= 0) coalescedRecords[slotIdx] = merged;
+        continue;
+      }
+      if (!tailKnownUuids.has(rec.uuid) && hasClosedMessageUuid?.(rec.uuid)) {
+        return { ok: false };
+      }
+      if (tailKnownUuids.has(rec.uuid)) {
+        if (!allowUsageUpdateCoalesce) {
+          return { ok: false };
+        }
+        // Only allow in-place usage update on a standalone (non-call_id-merged) assistant item in tailTurn.
+        const existingItem = tailItemsById.get(rec.uuid);
+        const isMergedCallIdTail =
+          checkpoint.tail.kind === 'assistant'
+          && checkpoint.tail.itemId === rec.uuid
+          && checkpoint.tail.callId !== null;
+        if (
+          !existingItem
+          || existingItem.type !== 'assistant'
+          || !isPlainUsfAssistantRecord(rec)
+          || (rec.call_id ?? null) !== null
+          || isMergedCallIdTail
+          || (existingItem.state ?? undefined) !== stateOf(rec.visibility).state
+          || (existingItem.model ?? null) !== (rec.model ?? null)
+          || (existingItem.skill ?? null) !== (rec.skill ?? null)
+        ) {
+          return { ok: false };
+        }
+        // Verify text matches for string-content assistant items; fall back for any non-usage divergence.
+        if (typeof existingItem.content === 'string') {
+          if (existingItem.content !== (rec.text ?? '')) return { ok: false };
+        } else if (Array.isArray(existingItem.content)) {
+          const contentOk =
+            (rec.content_type === 'tool_use' && (rec.text ?? '') === '')
+            || (rec.content_type === 'thinking'
+              && existingItem.content.some(
+                (p) => p.type === 'reasoning' && p.text === (rec.text ?? ''),
+              ))
+            || (rec.content_type === 'text'
+              && existingItem.content.some(
+                (p) => p.type === 'text' && p.text === (rec.text ?? ''),
+              ));
+          if (!contentOk) return { ok: false };
+        }
+        tailUsageUpdates.set(rec.uuid, rec);
+        continue;
+      }
+      mergedDeltaMsgByUuid.set(rec.uuid, rec);
+      coalescedRecords.push(rec);
+      continue;
+    }
+    if (rec.kind === 'tool_call') {
+      if (rec.session_id !== sessionId) return { ok: false };
+      deltaToolCallIds.add(rec.id);
+    }
+    coalescedRecords.push(rec);
+  }
+
+  const deltaMsgUuids = new Set(mergedDeltaMsgByUuid.keys());
+  const deltaListed: UsfListedRecord[] = [];
+  const durations: MessageTurnDurationRecord[] = [];
+  for (const rec of coalescedRecords) {
+    if (rec.kind === 'delete-session') return { ok: false };
+    if (rec.kind === 'session') {
+      if (rec.id !== sessionId || rec.countMode === 'total') return { ok: false };
+      continue;
+    }
+    if (rec.kind === 'subagent' || rec.kind === 'workflow' || rec.kind === 'workflow_agent') {
+      return { ok: false };
+    }
+    if (rec.kind === 'message') {
+      deltaListed.push(rec);
+    } else if (rec.kind === 'tool_call') {
+      if (!deltaMsgUuids.has(rec.message_uuid)) {
+        return { ok: false };
+      }
+      deltaListed.push(rec);
+    } else if (rec.kind === 'tool_result') {
+      if (rec.session_id !== sessionId) return { ok: false };
+      if (
+        rec.message_uuid
+        && !deltaMsgUuids.has(rec.message_uuid)
+        && !tailKnownUuids.has(rec.message_uuid)
+      ) {
+        return { ok: false };
+      }
+      if (!deltaToolCallIds.has(rec.tool_use_id) && !tailToolCallIds.has(rec.tool_use_id)) {
+        return { ok: false };
+      }
+      deltaListed.push(rec);
+    } else if (rec.kind === 'summary') {
+      if (rec.session_id !== sessionId) return { ok: false };
+      deltaListed.push(rec);
+    } else if (rec.kind === 'message-turn-duration') {
+      // Overwrite vs sum semantics for existing turn durations or absorbed tool_result carriers require full assembly.
+      const deltaOwner = mergedDeltaMsgByUuid.get(rec.uuid);
+      const validNewCausal = deltaOwner !== undefined && deltaOwner.content_type !== 'tool_result';
+      const validTailCausal = tailItemsById.has(rec.uuid);
+      if (tailTurn.duration_ms !== undefined || (!validNewCausal && !validTailCausal)) {
+        return { ok: false };
+      }
+      durations.push(rec);
+    } else {
+      return { ok: false };
+    }
+  }
+
+  if (deltaListed.length === 0 && durations.length === 0 && tailUsageUpdates.size === 0) {
+    return { ok: true, tailTurns: [tailTurn], nextCheckpoint: checkpoint };
+  }
+
+  const baseTailItems: UsfItem[] =
+    tailUsageUpdates.size === 0
+      ? [...tailTurn.items]
+      : tailTurn.items.map((item): UsfItem => {
+          if (item.type !== 'assistant') return item;
+          const upd = tailUsageUpdates.get(item.id);
+          if (!upd) return item;
+          const nextUsage = clampSubsetUsage(
+            nonNegToken(upd.input_tokens),
+            nonNegToken(upd.cached_tokens),
+            nonNegToken(upd.output_tokens),
+            nonNegToken(upd.reasoning_tokens),
+          );
+          if (!nextUsage) {
+            if (item.usage !== undefined) return item;
+            return item;
+          }
+          return { ...item, usage: nextUsage };
+        });
+
+  const folded = foldItemSequenceOntoOpenList(null, sessionId, baseTailItems, deltaListed, {
+    top: true,
+    agentStarted,
+    initialTailCwd: checkpoint.activeCwd,
+    priorCausalBeforeList: tailIndex > 0 ? 1 : 0,
+    checkpoint: {
+      sessionId,
+      hasExplicitParents: checkpoint.hasExplicitParents,
+      uuidToItemId: { ...checkpoint.uuidToItemId },
+      tail: checkpoint.tail,
+    },
+  });
+  if (folded.unresolvedExternal) {
+    return { ok: false };
+  }
+
+  const drafts: { items: UsfItem[]; duration_ms?: number }[] = [];
+  const submits = (it: UsfItem) => it.type === 'user' && !it.state;
+  for (const item of folded.combinedItems) {
+    const activeTurnIdx = tailIndex + Math.max(0, drafts.length - 1);
+    const currentHasSubmit = drafts.length > 0 && drafts[drafts.length - 1]!.items.some(submits);
+    if (submits(item) && drafts.length > 0 && (currentHasSubmit || activeTurnIdx > 0)) {
+      drafts.push({ items: [] });
+    }
+    if (drafts.length === 0) {
+      drafts.push({
+        items: [],
+        ...(tailTurn.duration_ms !== undefined ? { duration_ms: tailTurn.duration_ms } : {}),
+      });
+    }
+    drafts[drafts.length - 1]!.items.push(item);
+  }
+  if (drafts.length === 0) {
+    return { ok: false };
+  }
+
+  if (durations.length > 0) {
+    // Deduplicate same-UUID duration records by last valid value (matching `usf.ts` `durations.set()`).
+    const dedupedDurations = new Map<string, MessageTurnDurationRecord>();
+    for (const dur of durations) {
+      const ms = dur.turn_duration_ms;
+      if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
+        dedupedDurations.set(dur.uuid, dur);
+      }
+    }
+    applyDurationsToDrafts([...dedupedDurations.values()], drafts, folded.nextCheckpoint.uuidToItemId);
+  }
+
+  const openTurnDraft = drafts[drafts.length - 1]!;
+  const openItemIds = new Set(openTurnDraft.items.map((it) => it.id));
+  const entries: Array<[string, string]> = [];
+  for (const [rawUuid, itemId] of Object.entries(folded.nextCheckpoint.uuidToItemId)) {
+    if (openItemIds.has(itemId)) entries.push([rawUuid, itemId]);
+  }
+  const boundedEntries =
+    entries.length > MAX_TAIL_UUID_ENTRIES
+      ? entries.slice(entries.length - MAX_TAIL_UUID_ENTRIES)
+      : entries;
+
+  const tailTurns: UsfTurn[] = drafts.map((d) => ({
+    id: computeUsfTurnId(d, 'local'),
+    ...(d.duration_ms !== undefined ? { duration_ms: d.duration_ms } : {}),
+    items: d.items,
+  }));
+
+  return {
+    ok: true,
+    tailTurns,
+    nextCheckpoint: {
+      hasExplicitParents: folded.nextCheckpoint.hasExplicitParents,
+      uuidToItemId: Object.fromEntries(boundedEntries),
+      tail: folded.nextCheckpoint.tail,
+      ...(folded.nextTailCwd !== undefined ? { activeCwd: folded.nextTailCwd } : {}),
     },
   };
 }
