@@ -26,6 +26,7 @@ import {
 } from '../packages/core/src/parsing.ts';
 import { scanZstdFrames } from '../packages/core/src/vendor/dsh-zstd.ts';
 import { makeTempDir } from './temp-dirs.mjs';
+import { namedExportsOf } from './module-namespace.mjs';
 
 const SCHEMA = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
 
@@ -888,7 +889,7 @@ for (const [phase, code] of [['early', 'ENOENT'], ['final', 'ENOENT'], ['early',
   writeCompressedRollout(first);
   writeFileSync(alias, readFileSync(first));
   let removeAtProof = false;
-  const fsMock = t.mock.module('node:fs', { namedExports: { ...fs, statSync: (path, options) => {
+  const fsMock = t.mock.module('node:fs', { namedExports: { ...namedExportsOf(fs), statSync: (path, options) => {
     const stack = removeAtProof && path === first ? new Error().stack : '';
     if (stack && (phase === 'early' ? stack.includes('codexCursorSignatureDiffers') && stack.includes('Array.map') : stack.includes('Array.every'))) {
       removeAtProof = false;
@@ -1229,7 +1230,7 @@ test('reused rollout inode with newer birthtime retains family while child is un
   let reusedBirthtimeNs = null;
   const fsMock = t.mock.module('node:fs', {
     namedExports: {
-      ...fs,
+      ...namedExportsOf(fs),
       statSync: (target, options) => {
         const result = statSync(target, options);
         if (target !== plain || !options?.bigint) return result;
@@ -1606,7 +1607,7 @@ test('archive transition census skips unrelated unchanged .jsonl.zst archives wh
   const opened = [];
   const fsMock = t.mock.module('node:fs', {
     namedExports: {
-      ...fs,
+      ...namedExportsOf(fs),
       openSync: (filePath, ...rest) => {
         opened.push(String(filePath));
         return fs.openSync(filePath, ...rest);
@@ -1754,7 +1755,7 @@ test('session_index.jsonl refresh updates unchanged compressed roots without dec
   const opened = [];
   const fsMock = t.mock.module('node:fs', {
     namedExports: {
-      ...fs,
+      ...namedExportsOf(fs),
       openSync: (filePath, ...rest) => {
         opened.push(String(filePath));
         return fs.openSync(filePath, ...rest);
@@ -1881,7 +1882,7 @@ test('device-shifted .jsonl.zst recovery verifies cached :codex-zst-meta-v1: thr
   const origStatSync = fs.statSync;
   const fsMock = t.mock.module('node:fs', {
     namedExports: {
-      ...fs,
+      ...namedExportsOf(fs),
       statSync: (p, opts) => {
         const st = origStatSync(p, opts);
         if (String(p).startsWith(root) && opts?.bigint) {
@@ -2204,7 +2205,7 @@ async function setupRoundedInodeArchives(t, prefix) {
   const pathByFd = new Map();
   const fsMock = t.mock.module('node:fs', {
     namedExports: {
-      ...fs,
+      ...namedExportsOf(fs),
       statSync: (p, opts) => patchStat(fs.statSync(p, opts), String(p)),
       openSync: (p, flags, mode) => {
         const fd = fs.openSync(p, flags, mode);

@@ -1228,7 +1228,7 @@ test('changed paths under a symlinked root (realpath) still route to the tree', 
   const dir = makeTempDir('obelisk-symlink-');
   const real = writeTree(dir);
   const link = join(dir, 'linked-sessions');
-  symlinkSync(real, link);
+  symlinkSync(real, link, process.platform === 'win32' ? 'junction' : 'dir');
   const provider = createDeepseekProvider({ rootDir: link });
   const db = freshDb();
   const store = cursorStore();
@@ -1295,7 +1295,7 @@ test('symlinked root + move reported by old realpath routes to the moved tree', 
     writeFileSync(join(d, 'session.jsonl'), [JSON.stringify(hdr(sid))].join('\n') + '\n');
   }
   const link = join(dir, 'linked');
-  symlinkSync(real, link);
+  symlinkSync(real, link, process.platform === 'win32' ? 'junction' : 'dir');
   const provider = createDeepseekProvider({ rootDir: link });
   const store = cursorStore();
   for (const unit of provider.discover({ lastCursor: () => null })) {

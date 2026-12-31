@@ -11,6 +11,7 @@ import {
   normalizeRoots,
   resolveFileReference,
 } from '../app/src/main/file-reference.ts';
+import { fileSymlinkSkip } from './file-symlinks.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 function tempProject() {
@@ -21,17 +22,17 @@ function tempProject() {
 }
 
 test('normalizeRoots keeps absolute paths and drops the rest', () => {
-  assert.deepEqual(normalizeRoots(['/tmp/a', 'relative', '', null, undefined, '/tmp/a']), ['/tmp/a']);
+  assert.deepEqual(normalizeRoots(['/tmp/a', 'relative', '', null, undefined, '/tmp/a']), [path.resolve('/tmp/a')]);
 });
 
 test('candidates cover absolute, cwd-relative and project-relative shapes', () => {
   const candidates = fileReferenceCandidates({ rawPath: 'src/app.ts', cwd: '/tmp/proj' });
-  assert.ok(candidates.includes(path.join('/tmp/proj', 'src/app.ts')));
+  assert.ok(candidates.includes(path.resolve('/tmp/proj', 'src/app.ts')));
 
   // A leading slash in transcripts usually means "project root", not filesystem root.
   const rooted = fileReferenceCandidates({ rawPath: '/src/app.ts', cwd: '/tmp/proj' });
-  assert.ok(rooted.includes('/src/app.ts'));
-  assert.ok(rooted.includes(path.join('/tmp/proj', 'src/app.ts')));
+  assert.ok(rooted.includes(path.resolve('/src/app.ts')));
+  assert.ok(rooted.includes(path.resolve('/tmp/proj', 'src/app.ts')));
 });
 
 test('resolves a relative reference against the message cwd asynchronously', async () => {
@@ -66,13 +67,21 @@ test('refuses paths outside the session roots', async () => {
   assert.equal(await resolveFileReference({ rawPath: '../../etc/hosts', cwd: root }), null);
 });
 
-test('refuses a symlink that escapes the session roots', async () => {
+test('refuses a symlink that escapes the session roots', { skip: fileSymlinkSkip }, async () => {
   const root = tempProject();
   const outside = makeTempDir('obelisk-outside-');
   const secret = path.join(outside, 'secret.txt');
   fs.writeFileSync(secret, 'nope\n');
   fs.symlinkSync(secret, path.join(root, 'escape.txt'));
   assert.equal(await resolveFileReference({ rawPath: 'escape.txt', cwd: root }), null);
+});
+
+test('refuses a directory link that escapes the session roots', async () => {
+  const root = tempProject();
+  const outside = makeTempDir('obelisk-outside-');
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'nope\n');
+  fs.symlinkSync(outside, path.join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await resolveFileReference({ rawPath: 'escape/secret.txt', cwd: root }), null);
 });
 
 test('refuses directories, missing files and rootless queries', async () => {
