@@ -117,6 +117,7 @@ import {
   HOT_TAIL_RETENTION_MS,
   readSyncStateSummary,
   runRemoteSyncOnce,
+  type RemoteSyncSessionError,
   type RemoteSyncStats,
   type RunRemoteSyncOptions,
 } from './remote-sync.ts';
@@ -335,6 +336,7 @@ export {
   type QueryPoolOptions,
   type RegisteredMachineRecord,
   type RegisteredMachineRole,
+  type RemoteSyncSessionError,
   type RemoteSyncStats,
   type ResolvedRemoteTarget,
   type RunningObeliskServer,

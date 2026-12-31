@@ -20,6 +20,7 @@ import {
   runRemoteSyncOnce,
   updateMachineName,
   writePersistedRemoteConfig,
+  type RemoteSyncSessionError,
   type ResolvedRemoteTarget,
 } from '../../core/src/core.ts';
 import {
@@ -30,6 +31,18 @@ import {
   writeDaemonPidRecord,
 } from './autostart.ts';
 import { REMOTE_HELP, isHelpFlag } from './cli-help.ts';
+
+/** Warns once per session and cause, because the background daemon retries a skipped session on every pass. */
+export function createSkippedSessionWarner(): (failure: RemoteSyncSessionError) => void {
+  const warned = new Set<string>();
+  return ({ provider, sessionId, error }) => {
+    const cause = error instanceof Error ? error.message : String(error);
+    const line = `Warning: remote sync skipped ${provider} session ${sessionId}: ${cause}\n`;
+    if (warned.has(line)) return;
+    warned.add(line);
+    process.stderr.write(line);
+  };
+}
 
 export async function runDaemonSync({
   cliEntryPath,
@@ -58,6 +71,7 @@ export async function runDaemonSync({
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`Warning: background remote sync deferred: ${msg}\n`);
     },
+    onSessionError: createSkippedSessionWarner(),
   });
   runner.start({ buildOnStart: true });
 
@@ -167,6 +181,7 @@ export async function runRemoteCommand(
       dataDir,
       lane: 'fast-only',
       budgetMs: 3000,
+      onSessionError: createSkippedSessionWarner(),
     });
 
     if (autostart) {
@@ -288,7 +303,12 @@ export async function runRemoteCommand(
     // Verify active non-revoked registration before scanning local provider trees so
     // revoked credentials or unreachable endpoints fail closed even when 0 files changed.
     await registerRemoteMachine({ target, dataDir });
-    const stats = await runRemoteSyncOnce({ target, dataDir, full });
+    const stats = await runRemoteSyncOnce({
+      target,
+      dataDir,
+      full,
+      onSessionError: createSkippedSessionWarner(),
+    });
     process.stdout.write(
       `${JSON.stringify({ ok: true, remote: target.url, ...stats }, null, 2)}\n`,
     );

@@ -103,6 +103,45 @@ function withTextLimit<T>(limit: number, fn: () => T): T {
   return textLimitStorage.run(limit, fn);
 }
 
+function toWellFormedText(s: string): string {
+  // Replace lone UTF-16 surrogates with U+FFFD so in-memory records match SQLite UTF-8 storage (ADR-0007).
+  const fn = (s as unknown as { toWellFormed?: () => string }).toWellFormed;
+  if (typeof fn === 'function') return fn.call(s);
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += s[i]! + s[i + 1]!;
+        i++;
+      } else {
+        out += '\ufffd';
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\ufffd';
+    } else {
+      out += s[i]!;
+    }
+  }
+  return out;
+}
+
+/** `toWellFormedText` over every string and key of a parsed JSON value. Values already well-formed are returned as is. */
+function toWellFormedJson(value: unknown): unknown {
+  if (typeof value === 'string') return toWellFormedText(value);
+  if (Array.isArray(value)) {
+    const out = value.map(toWellFormedJson);
+    return out.some((item, index) => item !== value[index]) ? out : value;
+  }
+  if (typeof value !== 'object' || value === null) return value;
+  const entries = Object.entries(value);
+  const out = entries.map(([key, item]) => [toWellFormedText(key), toWellFormedJson(item)] as const);
+  return out.some(([key, item], index) => key !== entries[index]![0] || item !== entries[index]![1])
+    ? Object.fromEntries(out)
+    : value;
+}
+
 function trunc(s: any, limit = getTextLimit()): any {
   return typeof s === 'string' ? sliceText(s, limit) : s;
 }
@@ -959,7 +998,7 @@ const TRANSCRIPT_FILE_FILTER = /\.(?:jsonl(?:\.zstd?)?|json)$/;
 
 export {
   CLAUDE_DIR, CODEX_DIR, TEXT_LIMIT, TRANSCRIPT_FILE_FILTER, getTextLimit, setTextLimit, withTextLimit, sliceText,
-  trunc, truncJson, extractText, extractContentType, extractHarnessKind, extractMessageIsMeta, isSkillInstructions, filePath, isDir, readLines, readLinesIter, tryRealpath,
+  toWellFormedText, toWellFormedJson, trunc, truncJson, extractText, extractContentType, extractHarnessKind, extractMessageIsMeta, isSkillInstructions, filePath, isDir, readLines, readLinesIter, tryRealpath,
   isCodexCompressedPath, isCodexTranscriptPath, readZstdLines, readCodexBufferLines, readCodexLines,
   normalizeObservedCwd, projectSlugFromPath, inferProjectPath,
   discoverJsonlFiles, discoverCodexJsonlFiles, sourceInventoryIssue, normalizeTranscriptTimestamp,

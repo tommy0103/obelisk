@@ -81,7 +81,7 @@ import { exactFstatSync } from './exact-stat.ts';
 import { homedir } from 'node:os';
 import { dirname, basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 
-import { TRANSCRIPT_FILE_FILTER, filePath, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
+import { TRANSCRIPT_FILE_FILTER, filePath, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, toWellFormedJson, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
 import { createZstdFrameDecoder, scanZstdFrames } from '../vendor/dsh-zstd.ts';
 import {
   canonicalDeepseekAssistantMessageUuid,
@@ -241,6 +241,16 @@ function readDshHeader(path: string): DshHeader | null {
   }
 }
 
+// JSON may escape half a surrogate pair (V8 quotes one in JSON.parse errors, which
+// the harness logs as tool output), but neither SQLite's UTF-8 nor USF can hold it.
+// Decoded lines cannot contain one unescaped, so only lines with an escape are walked.
+const SURROGATE_ESCAPE_RE = /\\u[dD][89a-fA-F]/;
+
+function parseWellFormedJson(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  return SURROGATE_ESCAPE_RE.test(text) ? toWellFormedJson(value) : value;
+}
+
 function readLogRecords(plaintext: string): LogRecord[] {
   const records: LogRecord[] = [];
   for (const line of plaintext.split('\n')) {
@@ -248,7 +258,7 @@ function readLogRecords(plaintext: string): LogRecord[] {
     if (!trimmed) continue;
     let value: unknown;
     try {
-      value = JSON.parse(trimmed);
+      value = parseWellFormedJson(trimmed);
     } catch {
       continue;
     }
@@ -293,7 +303,7 @@ function classifyAssistantContent(content: unknown): AssistantClassification {
 function parseToolArguments(value: unknown): unknown {
   if (typeof value !== 'string') return value;
   try {
-    return JSON.parse(value);
+    return parseWellFormedJson(value);
   } catch {
     return value;
   }
