@@ -2226,8 +2226,47 @@ test('DSH plugin bot relays are visible with harness_kind other while kickoff, s
   );
 });
 
-test('bumping deepseek canonical transcript marker from v5 to v6 re-parses existing relay messages to searchable', () => {
-  const dir = makeTempDir('obelisk-dsh-v5-v6-');
+test('official DSH IM-host relays are visible and preserve XML while unknown IM forms remain reminders', () => {
+  const dir = makeTempDir('obelisk-dsh-im-relay-');
+  const sessionsDir = join(dir, 'sessions');
+  const sessionDir = join(sessionsDir, '--dsh-fixtures--', 'im-relay-session-1');
+  mkdirSync(sessionDir, { recursive: true });
+  const captured = fileURLToPath(new URL('./fixtures/deepseek/im-relay/session.v4.jsonl', import.meta.url));
+  const capturedEnvelope = JSON.parse(readFileSync(captured, 'utf8').split('\n')[1]).data.content[0].text;
+  copyFileSync(captured, join(sessionDir, 'session.v4.jsonl'));
+  const user = (seq, text, source) => ({
+    type: 'user/message', seq, time: 1767000001000 + seq * 100,
+    data: { content: [{ type: 'text', text }], source, role: 'user', id: `msg-${seq}` },
+  });
+  const qqEnvelope = '<im-chat key="qq:fixture|group_fixture" source="im-connector:bot-fixture" type="group" />\n'
+    + '<im-message seq="1" from="member_fixture" time="22:08">hello from QQ</im-message>';
+  appendFileSync(join(sessionDir, 'session.v4.jsonl'), [
+    user(9, qqEnvelope, { kind: 'im', form: 'relay' }),
+    user(10, 'runtime context', { kind: 'runtime-context', form: 'snapshot' }),
+    user(11, 'im without form', { kind: 'im' }),
+    user(12, 'im with unknown form', { kind: 'im', form: 'snapshot' }),
+  ].map((event) => JSON.stringify(event)).join('\n') + '\n');
+
+  const provider = createDeepseekProvider({ rootDir: sessionsDir });
+  const unit = provider.discover({ lastCursor: () => null })[0];
+  const { values } = drain(provider.parse(unit, null));
+  const messages = values.filter((record) => record.kind === 'message');
+  assertHarnessConformance(values);
+  assert.deepEqual(
+    messages.map((m) => [m.text, m.is_meta, m.harness_kind]),
+    [
+      [capturedEnvelope, 0, 'other'],
+      [qqEnvelope, 0, 'other'],
+      ['runtime context', 1, 'reminder'],
+      ['im without form', 1, 'reminder'],
+      ['im with unknown form', 1, 'reminder'],
+    ],
+  );
+  assert.equal(messages[0].text, capturedEnvelope, 'classification must not alter the captured Lark XML envelope');
+});
+
+test('bumping deepseek canonical transcript marker from v7 to v8 re-parses existing IM and bot relays to searchable', () => {
+  const dir = makeTempDir('obelisk-dsh-v7-v8-');
   const sessionsDir = join(dir, 'sessions');
   const dbPath = join(dir, 'index.sqlite');
   const sessionDir = join(sessionsDir, '--tmp-dsh-project--', 'relay-backfill-1');
@@ -2240,7 +2279,11 @@ test('bumping deepseek canonical transcript marker from v5 to v6 re-parses exist
     },
     {
       type: 'user/message', seq: 2, time: 1753005602000,
-      data: { content: [{ type: 'text', text: '[Message from Coordinator] relay_backfill_token' }], source: { kind: 'bot', form: 'relay', role: 'request' }, role: 'user', id: 'm-relay' },
+      data: { content: [{ type: 'text', text: '[Message from Coordinator] bot_relay_backfill_token' }], source: { kind: 'bot', form: 'relay', role: 'request' }, role: 'user', id: 'm-relay' },
+    },
+    {
+      type: 'user/message', seq: 3, time: 1753005603000,
+      data: { content: [{ type: 'text', text: '<im-message seq="1" from="ou_fixture">im_relay_backfill_token</im-message>' }], source: { kind: 'im', form: 'relay' }, role: 'user', id: 'm-im-relay' },
     },
   ].map((event) => JSON.stringify(event)).join('\n') + '\n');
 
@@ -2254,10 +2297,10 @@ test('bumping deepseek canonical transcript marker from v5 to v6 re-parses exist
   }
 
   const current = createDeepseekProvider({ rootDir: sessionsDir });
-  assert.equal(current.indexVersionMarker, '__deepseek_canonical_transcript_v7__');
+  assert.equal(current.indexVersionMarker, '__deepseek_canonical_transcript_v8__');
   const legacy = {
     ...current,
-    indexVersionMarker: '__deepseek_canonical_transcript_v5__',
+    indexVersionMarker: '__deepseek_canonical_transcript_v7__',
     *parse(unit, cursor) {
       const records = current.parse(unit, cursor);
       let step = records.next();
@@ -2276,21 +2319,27 @@ test('bumping deepseek canonical transcript marker from v5 to v6 re-parses exist
   assert.equal(buildAppIndex({ dbPath, DatabaseImpl: LocalTestDb, providerRegistry: createProviderRegistry([legacy]) }).complete, true);
 
   const dbBefore = new DatabaseSync(dbPath, { readOnly: true });
-  assert.equal(createQueryApi(dbBefore).search('relay_backfill_token').length, 0, 'v5 legacy row was hidden as meta');
+  assert.equal(createQueryApi(dbBefore).search('bot_relay_backfill_token').length, 0, 'v7 legacy bot row was hidden as meta');
+  assert.equal(createQueryApi(dbBefore).search('im_relay_backfill_token').length, 0, 'v7 legacy IM row was hidden as meta');
   dbBefore.close();
 
   assert.equal(buildAppIndex({ dbPath, DatabaseImpl: LocalTestDb, providerRegistry: createProviderRegistry([{ ...legacy, parse: current.parse }]) }).complete, true);
   const dbUnchanged = new DatabaseSync(dbPath, { readOnly: true });
-  assert.equal(createQueryApi(dbUnchanged).search('relay_backfill_token').length, 0, 'without a marker change the unchanged source is not re-parsed');
+  assert.equal(createQueryApi(dbUnchanged).search('bot_relay_backfill_token').length, 0, 'without a marker change the unchanged source is not re-parsed');
+  assert.equal(createQueryApi(dbUnchanged).search('im_relay_backfill_token').length, 0, 'without a marker change the unchanged IM source is not re-parsed');
   dbUnchanged.close();
 
   assert.equal(buildAppIndex({ dbPath, DatabaseImpl: LocalTestDb, providerRegistry: createProviderRegistry([current]) }).complete, true);
 
   const dbAfter = new DatabaseSync(dbPath, { readOnly: true });
   const apiAfter = createQueryApi(dbAfter);
-  assert.equal(apiAfter.search('relay_backfill_token').length, 1, 'a marker bump re-parses relay into searchable text');
+  assert.equal(apiAfter.search('bot_relay_backfill_token').length, 1, 'a marker bump re-parses bot relay into searchable text');
+  assert.equal(apiAfter.search('im_relay_backfill_token').length, 1, 'a marker bump re-parses IM relay into searchable text');
+  const imAfter = dbAfter.prepare('SELECT is_meta, harness_kind FROM messages WHERE text LIKE ?').get('%im_relay_backfill_token%');
+  assert.equal(imAfter.is_meta, 0, 'replayed IM relay is no longer meta');
+  assert.equal(imAfter.harness_kind, 'other', 'replayed IM relay is labelled as external input');
   assert.equal(apiAfter.search('kickoff_marker_token').length, 0, 'kickoff remains meta/reminder after the re-parse');
   assert.equal(apiAfter.search('kickoff_marker_token', { includeMeta: true }).length, 1);
-  assert.ok(dbAfter.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__deepseek_canonical_transcript_v7__'));
+  assert.ok(dbAfter.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__deepseek_canonical_transcript_v8__'));
   dbAfter.close();
 });

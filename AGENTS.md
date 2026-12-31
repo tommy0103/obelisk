@@ -57,9 +57,11 @@ in production mode (`!` entries in [knip.jsonc](knip.jsonc), tests excluded).
 | No new synchronous IO in main-process modules, no new `v-html` | Budgets in `tests/app-source-budgets.test.mjs`; lower them when you remove a use |
 | USF Viewer corners, margins, paddings and gaps use the `--radius-*` and `--space-*` tokens, never a pixel value | `tests/usf-viewer.test.mjs` |
 | Tests make temp directories with `makeTempDir()` (realpath, removed on exit), never `os.tmpdir()` | ESLint `no-restricted-imports`/`no-restricted-properties` on `tests/**`; `tests/temp-dirs.test.mjs` |
+| Tests never read the developer's own sessions: `npm test` preloads `tests/setup-env.mjs`, and `cliEnv({ home })` builds the environment of a process a test spawns | `tests/isolated-env.test.mjs` |
 | Every `app/tests/electron-*.mjs` suite runs in `test:electron:all` | `app/tests/run-electron-suites.mjs` discovers suites by name |
 | `schema.sql` changes are deliberate | sha256 pin in `tests/provider-schema-stability.test.mjs` |
 | Every built-in provider checks that its records say who wrote each message (`assertHarnessConformance()`) | `tests/provider-harness-conformance.test.mjs` |
+| Each step of the `package` job in `cli.yml` runs one command: on Windows, PowerShell reports only the last command's exit code | `tests/cli-workflow.test.mjs` |
 
 An exception goes on the offending line as an `eslint-disable-next-line` with
 the reason above it. When a review catches a mistake that a check could catch,
