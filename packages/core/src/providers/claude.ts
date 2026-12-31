@@ -1332,6 +1332,15 @@ function* parseUnit(unit: IndexUnit, cursor: Cursor): Generator<TranscriptRecord
     }
   });
 
+  // A child with a live main transcript has no SessionRecord to convey countMode.
+  if (isSubagent && skip === 0 && unit.onFullRead) {
+    // A partial rewrite is not evidence that missing tool calls were retracted.
+    if (records.length === 0 || cursorLines < lineNum) {
+      throw new RetryableSourceReadError(unit.key, 'Incomplete Claude subagent replacement');
+    }
+    unit.onFullRead();
+  }
+
   if (isSubagent) {
     let callSum = 0;
     for (const v of subagentCallTokens.values()) callSum += v.input + v.output;
