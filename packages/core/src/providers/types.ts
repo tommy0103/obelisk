@@ -204,6 +204,8 @@ export interface SummaryRecord {
   kind: 'summary';
   id: string;
   session_id: string;
+  /** Owning subagent for non-causal checkpoints emitted inside a child execution; omitted or null for the main session. */
+  agent_id?: string | null;
   timestamp: string | null;
   source: string;
   content: string;
