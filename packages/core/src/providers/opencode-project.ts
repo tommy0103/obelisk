@@ -97,26 +97,21 @@ function extractToolStateText(state: Record<string, unknown>): string {
   return '';
 }
 
-function extractTaskChildSessionId(
-  toolName: string,
-  state: Record<string, unknown>,
-  input: unknown,
-): string | null {
-  if (toolName.toLowerCase() !== 'task') return null;
-  if (isRecord(state.metadata)) {
-    const metaId = str(state.metadata.sessionId) ?? str(state.metadata.session_id);
-    if (metaId !== null) return metaId;
+function launchedChildSessionId(toolName: string, state: Record<string, unknown>): string | null {
+  const input = isRecord(state.input) ? state.input : {};
+  const metadata = isRecord(state.metadata) ? state.metadata : {};
+  const tool = toolName.toLowerCase();
+  if (tool === 'subagent') {
+    // V2 removes an empty sessionID before execution. A real follow-up also
+    // echoes the child ID in metadata, but never creates a replacement.
+    return input.sessionID === undefined || input.sessionID === '' ? str(metadata.sessionID) : null;
   }
-  const outText = extractToolStateText(state);
-  if (outText.length > 0) {
-    const match = TASK_METADATA_SESSION_RE.exec(outText);
-    if (match?.[1]) return match[1];
-  }
-  if (isRecord(input)) {
-    const inId = str(input.task_id) ?? str(input.session_id) ?? str(input.sessionId);
-    if (inId !== null) return inId;
-  }
-  return null;
+  if (tool !== 'task') return null;
+  // V1 can create a different session when task_id no longer resolves.
+  const childId = str(metadata.sessionId) ?? str(metadata.session_id)
+    ?? TASK_METADATA_SESSION_RE.exec(extractToolStateText(state))?.[1] ?? null;
+  const resumeId = str(input.task_id) ?? str(input.sessionId) ?? str(input.session_id);
+  return childId === resumeId ? null : childId;
 }
 
 function extractToolStateDurationMs(state: Record<string, unknown>): number | null {
@@ -182,8 +177,7 @@ export function resolveParentTaskLink(
         const toolName = str(item.name);
         if (callId === null || toolName === null) continue;
         const state = isRecord(item.state) ? item.state : {};
-        const input = state.input ?? {};
-        if (extractTaskChildSessionId(toolName, state, input) !== childRawId) continue;
+        if (launchedChildSessionId(toolName, state) !== childRawId) continue;
         const blockKey = String(cIdx).padStart(4, '0');
         const uuid = `${parentSessionId}:m:${String(m.seq).padStart(6, '0')}:${encodeURIComponent(m.id)}:c:${blockKey}:tool`;
         const hit: ParentTaskLink = {
@@ -251,8 +245,7 @@ export function resolveParentTaskLink(
       const toolName = str(pData.tool);
       if (callId === null || toolName === null) continue;
       const state = isRecord(pData.state) ? pData.state : {};
-      const input = state.input ?? {};
-      if (extractTaskChildSessionId(toolName, state, input) !== childRawId) continue;
+      if (launchedChildSessionId(toolName, state) !== childRawId) continue;
       const uuid = `${parentSessionId}:m:${String(mIdx).padStart(6, '0')}:${encodeURIComponent(m.id)}:p:${encodeURIComponent(p.id)}:tool`;
       const hit: ParentTaskLink = {
         toolCallId: `${uuid}:call:${encodeURIComponent(callId)}`,
