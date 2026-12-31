@@ -47,6 +47,8 @@ jobs:
           }
           appendFileSync(process.env.GITHUB_OUTPUT, `version=${pkg.version}\n`);
           NODE
+      - name: Check tracked files for hidden Unicode runs
+        run: node .github/scripts/check-variation-selectors.mjs
       - run: npm ci
       - run: npm --prefix app ci
       - run: npm test
