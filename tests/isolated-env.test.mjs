@@ -14,6 +14,9 @@ import { makeTempDir } from './temp-dirs.mjs';
 
 const coreSrc = join(repoRoot, 'packages', 'core', 'src');
 
+// Core reads these but none locates a store: it forwards them to the query worker.
+const NON_STORE_KEYS = new Set(['TEMP', 'TMP', 'TMPDIR', 'TZ']);
+
 // Every variable core reads, found in the source so a new one is covered too.
 function envKeysReadByCore() {
   const keys = new Set();
@@ -55,8 +58,9 @@ test('no store resolves outside the test home, whatever the developer environmen
 
   const env = isolateEnv(developerEnv, home);
   // By name first: core reads some variables only on Windows, where CI does not run this file.
-  const inherited = keys.filter(key => env[key] !== undefined && !env[key].startsWith(home + sep));
-  assert.deepEqual(inherited, [], 'add these to tests/isolated-env.mjs');
+  const inherited = keys.filter(key => !NON_STORE_KEYS.has(key)
+    && env[key] !== undefined && env[key] !== home && !env[key].startsWith(home + sep));
+  assert.deepEqual(inherited, [], 'add these to tests/isolated-env.mjs, or to NON_STORE_KEYS if they locate no store');
 
   const paths = storePaths(env);
 

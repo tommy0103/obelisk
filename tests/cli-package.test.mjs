@@ -228,18 +228,8 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   const remoteCliHome = join(root, 'remote-cli-home');
   mkdirSync(srvHome, { recursive: true });
   mkdirSync(remoteCliHome, { recursive: true });
-  const srvEnv = {
-    ...process.env,
-    HOME: srvHome,
-    USERPROFILE: srvHome,
-    OBELISK_HOME: join(srvHome, '.obelisk'),
-  };
-  const remoteCliEnv = {
-    ...process.env,
-    HOME: remoteCliHome,
-    USERPROFILE: remoteCliHome,
-    OBELISK_HOME: join(remoteCliHome, '.obelisk'),
-  };
+  const srvEnv = cliEnv({ home: srvHome, env: { OBELISK_HOME: join(srvHome, '.obelisk') } });
+  const remoteCliEnv = cliEnv({ home: remoteCliHome, env: { OBELISK_HOME: join(remoteCliHome, '.obelisk') } });
   try {
     const started = spawnSync(
       installedBin,

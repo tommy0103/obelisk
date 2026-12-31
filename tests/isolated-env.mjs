@@ -3,8 +3,9 @@
 
 import { join } from 'node:path';
 
-// Variables that locate a store ahead of the home directory. A value inherited
-// from the developer's shell would point a test at their real sessions.
+// Variables that locate a store ahead of the home directory, local or remote. A
+// value inherited from the developer's shell would point a test at their real
+// sessions.
 const STORE_ENV_KEYS = [
   'CODEXHOST_DATA_DIR',
   'CODEX_HOME',
@@ -14,6 +15,9 @@ const STORE_ENV_KEYS = [
   'MAVIS_DATA_DIR',
   'MINIMAX_DATA_DIR',
   'OBELISK_HOME',
+  'OBELISK_REMOTE_ALLOW_INSECURE_HTTP',
+  'OBELISK_REMOTE_TOKEN',
+  'OBELISK_REMOTE_URL',
   'OBELISK_USE_XDG',
   'OPENCODE_DB',
   'PI_CODING_AGENT_DIR',
