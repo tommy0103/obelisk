@@ -28,6 +28,7 @@ import { persist } from '../packages/core/src/persist.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
+import { fileSymlinkSkip } from './file-symlinks.mjs';
 
 const SCHEMA = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
 const FIXTURES = new URL('./fixtures/pi/', import.meta.url);
@@ -1866,7 +1867,7 @@ test('discovery deduplicates identical same-project copies and rejects divergent
   }
 });
 
-test('discovery follows readable Pi JSONL file symlinks without retracting provenance', () => {
+test('discovery follows readable Pi JSONL file symlinks without retracting provenance', { skip: fileSymlinkSkip }, () => {
   const written = writeSession(jsonl([
     header({ id: 'symlink-session' }),
     userEntry('symlink-user', null, 'symlink evidence'),

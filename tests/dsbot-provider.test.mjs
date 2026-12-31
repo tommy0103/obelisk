@@ -266,7 +266,7 @@ test('same-physical-directory guard disables dsbot across registry and runtime s
   const linkDsbotDir = join(dir, 'link-to-dsh');
   cpSync(FIXTURES_ROOT, initialDsbotDir, { recursive: true });
   cpSync(join(FIXTURES_ROOT, '--dsbot-fixtures--', 'dsbot-room-post'), join(dshDir, '--dsbot-fixtures--', 'dsbot-room-post'), { recursive: true });
-  symlinkSync(dshDir, linkDsbotDir, 'dir');
+  symlinkSync(dshDir, linkDsbotDir, process.platform === 'win32' ? 'junction' : 'dir');
 
   const dbPath = join(dir, 'index.sqlite');
   const initialRegistry = isolatedBuiltinRegistry(dir, {
@@ -337,7 +337,7 @@ test('createConfiguredBuiltinProviderRuntime converges default symlink and expli
   mkdirSync(join(fakeHome, '.ds-bot'), { recursive: true });
   cpSync(FIXTURES_ROOT, dsbotDefault, { recursive: true });
   cpSync(join(FIXTURES_ROOT, '--dsbot-fixtures--', 'dsbot-room-post'), join(dshSessions, '--dsbot-fixtures--', 'dsbot-room-post'), { recursive: true });
-  symlinkSync(dshSessions, explicitSameDir, 'dir');
+  symlinkSync(dshSessions, explicitSameDir, process.platform === 'win32' ? 'junction' : 'dir');
 
   const priorDshHome = process.env.DSH_HOME;
   delete process.env.DSH_HOME;
@@ -367,7 +367,7 @@ test('createConfiguredBuiltinProviderRuntime converges default symlink and expli
     assert.deepEqual(explicitRefresh.incompleteProviders, []);
 
     rmSync(dsbotDefault, { recursive: true, force: true });
-    symlinkSync(dshSessions, dsbotDefault, 'dir');
+    symlinkSync(dshSessions, dsbotDefault, process.platform === 'win32' ? 'junction' : 'dir');
     const symlinkRuntime = createConfiguredBuiltinProviderRuntime({}, { homeDir: fakeHome, baseRoots });
     assert.equal(symlinkRuntime.roots.dsbot, undefined);
     const symlinkDsbot = symlinkRuntime.registry.get('dsbot');
@@ -448,7 +448,7 @@ test('dsbot stays enabled when an invalid deepseek root shares its default physi
   );
   mkdirSync(join(fakeHome, '.ds-bot'), { recursive: true });
   cpSync(FIXTURES_ROOT, dshSessions, { recursive: true });
-  symlinkSync(dshSessions, dsbotDefault, 'dir');
+  symlinkSync(dshSessions, dsbotDefault, process.platform === 'win32' ? 'junction' : 'dir');
 
   const priorDshHome = process.env.DSH_HOME;
   delete process.env.DSH_HOME;

@@ -617,7 +617,7 @@ test('Review regressions #2, #4, #5, #6: XDG & symlinked dataDir stay carved out
   mkdirSync(join(homeReal, '.local', 'share', 'obelisk', 'tls'), { recursive: true });
   mkdirSync(join(homeReal, 'custom-claude'), { recursive: true });
   mkdirSync(join(homeReal, 'custom-codex'), { recursive: true });
-  symlinkSync(homeReal, homeLink);
+  symlinkSync(homeReal, homeLink, process.platform === 'win32' ? 'junction' : 'dir');
 
   const xdgDataDirLink = join(homeLink, '.local', 'share', 'obelisk');
   const serverJsonLink = join(xdgDataDirLink, 'server.json');

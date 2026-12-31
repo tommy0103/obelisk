@@ -501,9 +501,9 @@ test('Kiro root settings drive real discovery and custom roots exclude the platf
   assert.equal(runtime.roots.kiro, root);
   assert.equal(discover(provider).length, 1);
   assert.deepEqual(provider.watchTargets(root).map(target => target.path), [join(root, 'sessions'), join(root, 'data.sqlite3'), join(root, 'data.sqlite3-wal')]);
-  assert.equal(defaultKiroDatabasePath({ homeDir: '/home/example', platform: 'linux', env: {} }), '/home/example/.local/share/kiro-cli/data.sqlite3');
-  assert.equal(defaultKiroDatabasePath({ homeDir: '/home/example', platform: 'linux', env: { XDG_DATA_HOME: '/data' } }), '/data/kiro-cli/data.sqlite3');
-  assert.equal(defaultKiroDatabasePath({ homeDir: '/home/example', platform: 'darwin', env: {} }), '/home/example/Library/Application Support/kiro-cli/data.sqlite3');
+  assert.equal(defaultKiroDatabasePath({ homeDir: '/home/example', platform: 'linux', env: {} }), join('/home/example', '.local', 'share', 'kiro-cli', 'data.sqlite3'));
+  assert.equal(defaultKiroDatabasePath({ homeDir: '/home/example', platform: 'linux', env: { XDG_DATA_HOME: '/data' } }), join('/data', 'kiro-cli', 'data.sqlite3'));
+  assert.equal(defaultKiroDatabasePath({ homeDir: '/home/example', platform: 'darwin', env: {} }), join('/home/example', 'Library', 'Application Support', 'kiro-cli', 'data.sqlite3'));
   assert.equal(defaultKiroDatabasePath({ homeDir: 'C:\\Users\\example', platform: 'win32', env: { LOCALAPPDATA: 'D:\\Local' } }), 'D:\\Local\\kiro-cli\\data.sqlite3');
 });
 

@@ -1333,7 +1333,7 @@ test('claude explicit roots: symlinked root does not emit false missing-inventor
   const realRoot = join(fakeHome, 'real-profile');
   const linkRoot = join(fakeHome, 'link-profile');
   copyRealFixture(realRoot);
-  symlinkSync(realRoot, linkRoot);
+  symlinkSync(realRoot, linkRoot, process.platform === 'win32' ? 'junction' : 'dir');
 
   const provider = createClaudeProvider({
     rootDir: join(fakeHome, '.claude'),

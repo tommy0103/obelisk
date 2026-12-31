@@ -693,7 +693,7 @@ test('retargeting a configured root symlink does not erase unchanged sessions', 
   seedSource(secondRoot);
   mkdirSync(join(home, '.zcode'), { recursive: true });
   const link = join(home, '.zcode', 'cli');
-  symlinkSync(join(firstRoot, '.zcode', 'cli'), link);
+  symlinkSync(join(firstRoot, '.zcode', 'cli'), link, process.platform === 'win32' ? 'junction' : 'dir');
   build(home);
   const first = openIndex(home);
   const ids = zcodeSessions(first).map(session => session.id);
@@ -701,7 +701,7 @@ test('retargeting a configured root symlink does not erase unchanged sessions', 
   first.close();
 
   rmSync(link);
-  symlinkSync(join(secondRoot, '.zcode', 'cli'), link);
+  symlinkSync(join(secondRoot, '.zcode', 'cli'), link, process.platform === 'win32' ? 'junction' : 'dir');
   clearDebounce(home);
   build(home);
   const second = openIndex(home);

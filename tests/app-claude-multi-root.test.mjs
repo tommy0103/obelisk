@@ -228,7 +228,7 @@ test('desktop force rebuild treats a staged v7 marker row with null cursor as es
   const codexRoot = join(fakeHome, '.codex');
   mkdirSync(rootA, { recursive: true });
   mkdirSync(rootB, { recursive: true });
-  symlinkSync(rootA, defaultRoot, 'dir');
+  symlinkSync(rootA, defaultRoot, process.platform === 'win32' ? 'junction' : 'dir');
   copyRealFixture(rootA);
   const oldPath = join(rootA, 'projects', REAL_SLUG, `${REAL_SID}.jsonl`);
 
@@ -257,7 +257,7 @@ test('desktop force rebuild treats a staged v7 marker row with null cursor as es
   oldDb.close();
 
   unlinkSync(defaultRoot);
-  symlinkSync(rootB, defaultRoot, 'dir');
+  symlinkSync(rootB, defaultRoot, process.platform === 'win32' ? 'junction' : 'dir');
   const settings = { providerRoots: { claude: [rootA, defaultRoot] } };
   const runtime = createConfiguredBuiltinProviderRuntime(settings, {
     homeDir: fakeHome,
