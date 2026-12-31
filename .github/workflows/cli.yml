@@ -25,6 +25,8 @@ jobs:
           node-version: '22'
           cache: npm
 
+      - name: Check tracked files for hidden Unicode runs
+        run: node .github/scripts/check-variation-selectors.mjs
       - run: npm ci
       - name: Install app test dependencies
         env:
@@ -103,6 +105,8 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             app/package-lock.json
+      - name: Check tracked files for hidden Unicode runs
+        run: node .github/scripts/check-variation-selectors.mjs
       - run: npm ci
       - run: npm --prefix app ci
       - run: npm run build:core
