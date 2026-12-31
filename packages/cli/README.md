@@ -1,8 +1,12 @@
 # Obelisk CLI
 
-The local Obelisk runtime used by coding agents. It indexes Claude Code, Codex, GitHub Copilot,
-Kimi Code, Kiro, OpenCode, and Pi transcripts into `~/.obelisk/obelisk.sqlite` and exposes the
-stable `build`, `search`, `query`, and `attune` process interface.
+The local Obelisk runtime used by coding agents. It indexes 17 coding-agent
+harnesses (Antigravity, Antigravity CLI, Claude Code, Codex, CodexHost
+Antigravity, GitHub Copilot, DeepSeek Harness, Devin, DS Bot, Hermes Agent,
+Kimi Code, Kiro, MiniMax Code, OMP, OpenCode, Pi, and ZCode) into
+`~/.obelisk/obelisk.sqlite` and exposes the stable `build`, `search`, `query`,
+and `attune` process interface alongside `serve`, `remote`, `trace`, `compact`,
+and `config`.
 
 CLI 0.3.0 adds bounded `messages` retrieval. The default query surface is
 `overview`, `sessions`, `search`, `messages`, `memories`, `summaries`, and `sql`.
@@ -18,8 +22,14 @@ the desktop app separately runs on Electron's embedded Node 24 and uses
 npm install --global @obelisk-apps/cli
 obelisk --version
 obelisk install
+obelisk --query --help   # how to write a query script
 obelisk --query /tmp/query.mjs
 ```
+
+On npm 11+, you can safely ignore the `allowScripts` warning for
+`@parcel/watcher` (`build-from-source.js`): prebuilt native binaries are
+already installed for common platforms, and Obelisk falls back to pure-Node
+polling when native watching is unavailable.
 
 ### Multiple Claude Code roots
 
@@ -71,8 +81,52 @@ setting.
 ### Agent skill
 
 `obelisk install` installs the separate docs-only agent skill from
-`tommy0103/obelisk-skill`. The CLI itself remains daemon-free: each command
-refreshes the local index when write ownership is available, then exits.
+`tommy0103/obelisk-skill`. In local-only mode, each query command refreshes the
+local index when write ownership is available and exits; for continuous
+background syncing or multi-machine hosting, use `obelisk serve start` and
+`obelisk remote set` below.
+
+### Headless multi-machine server & remote sync (`obelisk serve` / `obelisk remote`)
+
+Any machine with `@obelisk-apps/cli` installed can host a shared private or
+Tailscale Obelisk store (`obelisk serve`) so laptops, desktops, and headless
+devboxes sync their transcripts and query a unified multi-machine history
+without changing the four-verb agent runtime (`--build`, `--search`, `--query`,
+`--attune`; see [ADR-0022](../../docs/adr/0022-headless-stateful-serve-and-multi-machine-sync.md)):
+
+```bash
+# On the server machine (binds Tailscale IP, loopback 127.0.0.1, or private LAN IP)
+obelisk serve start --tailscale --machine-name Studio-Hub
+obelisk serve status
+
+# On each client machine (runs the exact onboarding command printed by "serve start")
+obelisk remote set http://100.x.y.z:7432 --token obk_... --name Travel-MBP
+obelisk remote status
+
+# Existing agent commands now flush recent turns and query the remote store transparently;
+# pass --local to force local ~/.obelisk/obelisk.sqlite on a single invocation:
+obelisk --search "auth token refresh"
+obelisk --local --search "local-only check"
+
+# Manual foreground sync, machine revocation, or returning to local-only mode
+obelisk remote sync
+obelisk serve revoke m_<32-hex>
+obelisk remote clear
+obelisk serve stop
+```
+
+- Layer 1 `obelisk serve` refuses wildcard (`0.0.0.0` / `::`) and public
+  Internet binds, stores only SHA-256 credential digests in `0600`
+  `~/.obelisk/server.json`, scopes remote sessions as `<machine_id>@<session_id>`,
+  and yields write ownership when Desktop `Obelisk.app` is active on the same host.
+- `obelisk serve start` and `obelisk remote set` register zero-root user-level
+  autostart services (macOS `LaunchAgents`, Linux `systemd --user`, Windows Task
+  Scheduler `ONLOGON`), falling back to a `dataDir`-scoped detached background
+  daemon with lazy CLI self-revive in custom `OBELISK_HOME` or container
+  environments.
+- `@parcel/watcher` is installed as an optional dependency for native directory
+  watching and degrades automatically to pure-Node polling when omitted
+  (`npm install --omit=optional`).
 
 ### Local session storage mode (`sessionStorageMode`)
 
@@ -98,6 +152,28 @@ obelisk --build
   sync, and once the raw transcript is removed on disk, the self-contained
   session is retained across incremental refreshes and `obelisk --build`.
 - Switching back to `external` leaves existing `self-contained` sessions intact.
+
+### Local database compaction (`obelisk compact`)
+
+Fresh 1.0 databases initialize SQLite with `auto_vacuum = INCREMENTAL` and reclaim
+freed pages automatically in bounded idle slices. Existing `0.x` databases keep
+`auto_vacuum = NONE` across automatic index upgrades so startup never requires
+temporary disk space; run `obelisk compact` once on demand (requiring at least
+`2x` DB size + `256 MiB` free disk space when the database and system temp
+directory share a volume, or `1x` + `256 MiB` on each volume when `SQLITE_TMPDIR`
+points to a separate disk) to defragment cold B-tree pages, reclaim
+historical freelist pages, and permanently enable incremental auto-vacuum:
+
+```bash
+# Full defragmentation + one-time upgrade to auto_vacuum=INCREMENTAL
+obelisk compact
+
+# Zero-copy online freelist reclamation on an already-incremental database
+obelisk compact --incremental
+```
+
+- `obelisk compact` always targets the local host database (ignoring `remote.json`)
+  and refuses to run while Desktop `Obelisk.app` owns index writes.
 
 ### Trace interoperability & standalone raw ingestion (`obelisk trace`)
 

@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 
-import { repoRoot, runCli } from './cli-test-helpers.mjs';
+import { cliEnv, repoRoot, runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -120,6 +120,12 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   const metadata = packed[0];
   const paths = metadata.files.map(file => file.path);
   assert.ok(paths.includes('dist/cli/src/obelisk.js'));
+  assert.ok(paths.includes('dist/core/src/serve-writer-worker.js'));
+  assert.ok(paths.includes('dist/core/src/query-worker.js'));
+  assert.ok(paths.includes('dist/core/src/quickjs-runner.js'));
+  assert.ok(paths.includes('dist/quickjs/quickjs-emscripten-core/index.mjs'));
+  assert.ok(paths.includes('dist/quickjs/quickjs-ng-wasmfile-release-sync/emscripten-module.wasm'));
+  assert.ok(paths.includes('dist/quickjs/THIRD_PARTY_LICENSES.md'));
   assert.ok(paths.includes('dist/core/src/schema.sql'));
   assert.ok(paths.includes('dist/viewer/index.html'));
   assert.ok(paths.includes('dist/viewer/THIRD_PARTY_LICENSES.md'));
@@ -129,7 +135,7 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   const tarball = join(packDir, metadata.filename);
   execFileSync(
     npmCommand,
-    ['install', '--global', '--prefix', prefix, tarball, '--ignore-scripts'],
+    ['install', '--global', '--prefix', prefix, tarball, '--ignore-scripts', '--omit=optional'],
     {
       cwd: repoRoot,
       env: npmEnv,
@@ -150,6 +156,22 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
 
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.equal(result.stdout.trim(), cliPackage.version);
+
+  const serveHelp = spawnSync(installedBin, ['serve', '--help'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+  });
+  assert.equal(serveHelp.status, 0, serveHelp.stderr || serveHelp.stdout);
+  assert.match(serveHelp.stdout, /obelisk serve/);
+
+  const remoteHelp = spawnSync(installedBin, ['remote', '--help'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+  });
+  assert.equal(remoteHelp.status, 0, remoteHelp.stderr || remoteHelp.stdout);
+  assert.match(remoteHelp.stdout, /obelisk remote/);
 
   // The installed package has the viewer it serves, with nothing else installed.
   const site = join(root, 'site');
@@ -191,12 +213,7 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
     encoding: 'utf8',
     shell: process.platform === 'win32',
     timeout: 30_000,
-    env: {
-      ...process.env,
-      HOME: home, USERPROFILE: home,
-      APPDATA: join(home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(home, '.config'),
-      CODEX_HOME: join(home, '.codex'), CODEXHOST_DATA_DIR: hostRoot, DSH_HOME: join(home, '.dsh'), HERMES_HOME: join(home, '.hermes'),
-    },
+    env: cliEnv({ home }),
   });
   assert.equal(indexed.status, 0, indexed.stderr || indexed.stdout);
   const evidence = JSON.parse(indexed.stdout);
@@ -204,4 +221,64 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   assert.deepEqual(evidence.hits.toSorted(), ['redacted assistant response', 'redacted user request']);
   assert.equal(JSON.parse(evidence.raw.text).item.text, 'redacted assistant response');
   assert.equal(evidence.raw.hasMore, false);
+
+  // Exercise `obelisk serve` + `obelisk remote` + QuickJS-NG WASM sandbox from the
+  // standalone installed tarball (`--omit=optional`, zero workspace `node_modules`).
+  const srvHome = join(root, 'srv-home');
+  const remoteCliHome = join(root, 'remote-cli-home');
+  mkdirSync(srvHome, { recursive: true });
+  mkdirSync(remoteCliHome, { recursive: true });
+  const srvEnv = cliEnv({ home: srvHome, env: { OBELISK_HOME: join(srvHome, '.obelisk') } });
+  const remoteCliEnv = cliEnv({ home: remoteCliHome, env: { OBELISK_HOME: join(remoteCliHome, '.obelisk') } });
+  try {
+    const started = spawnSync(
+      installedBin,
+      ['serve', 'start', '--host', '127.0.0.1', '--port', '0', '--no-local-watch'],
+      { cwd: root, env: srvEnv, encoding: 'utf8', shell: process.platform === 'win32' },
+    );
+    assert.equal(started.status, 0, started.stderr || started.stdout);
+    const onboarding = /obelisk remote set (http:\/\/127\.0\.0\.1:\d+) --token (obk_[A-Za-z0-9_-]+)/.exec(
+      started.stdout,
+    );
+    assert.ok(onboarding, `Expected onboarding line in:\n${started.stdout}`);
+
+    const remoteSet = spawnSync(
+      installedBin,
+      ['remote', 'set', onboarding[1], '--token', onboarding[2]],
+      { cwd: root, env: remoteCliEnv, encoding: 'utf8', shell: process.platform === 'win32' },
+    );
+    assert.equal(remoteSet.status, 0, remoteSet.stderr || remoteSet.stdout);
+
+    const wasmQueryPath = join(remoteCliHome, 'wasm-pack-query.mjs');
+    writeFileSync(
+      wasmQueryPath,
+      'return { sessions: sessions().length, wasmIsolated: typeof Buffer === "undefined" && typeof process === "undefined", sorted: [3, 1, 2].toSorted() };',
+    );
+    const remoteRes = spawnSync(installedBin, ['--query', wasmQueryPath], {
+      cwd: root,
+      env: remoteCliEnv,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+      timeout: 30_000,
+    });
+    assert.equal(remoteRes.status, 0, remoteRes.stderr || remoteRes.stdout);
+    assert.deepEqual(JSON.parse(remoteRes.stdout), {
+      sessions: 0,
+      wasmIsolated: true,
+      sorted: [1, 2, 3],
+    });
+  } finally {
+    spawnSync(installedBin, ['remote', 'clear'], {
+      cwd: root,
+      env: remoteCliEnv,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+    spawnSync(installedBin, ['serve', 'stop'], {
+      cwd: root,
+      env: srvEnv,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+  }
 });

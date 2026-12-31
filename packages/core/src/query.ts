@@ -20,6 +20,7 @@ import {
   readSelfContainedRawPayload,
   type SessionStorageMode,
 } from './persist-usf.ts';
+import { readMemoryMarkdownContent, resolveDbDataDir } from './cas-blobs.ts';
 
 export { getSessionStorageMode, readSelfContainedMessageText, type SessionStorageMode };
 
@@ -41,6 +42,7 @@ interface QueryOptions extends Record<string, any> {
   source?: string;
   includeMeta?: boolean;
   includeInactive?: boolean;
+  includeContent?: boolean;
   fallback?: 'or';
   query?: string;
   projectLimit?: number;
@@ -141,13 +143,18 @@ function* queryOptionNames(opts: object | null): Iterable<string> {
 
 function assertSupportedOptions(helper: keyof typeof QUERY_CONTRACT, keys: Iterable<string>): void {
   const allowed: readonly string[] = QUERY_CONTRACT[helper].options;
+  const supported = allowed.length ? ` (supported: ${allowed.join(', ')})` : ' (takes no options)';
   for (const key of keys) {
-    if (!allowed.includes(key)) throw new TypeError(`${helper}() does not support option ${key}; see help('${helper}') for supported options`);
+    if (!allowed.includes(key)) throw new TypeError(`${helper}() does not support option ${key}${supported}; see help('${helper}') for supported options`);
   }
 }
 
 function assertHelperOptions(helper: keyof typeof QUERY_CONTRACT, opts: object | null): void {
-  if (Array.isArray(opts)) throw new TypeError(`${helper}() does not support array options; see help('${helper}') for supported options`);
+  if (Array.isArray(opts)) {
+    const allowed: readonly string[] = QUERY_CONTRACT[helper].options;
+    const supported = allowed.length ? ` (supported: ${allowed.join(', ')})` : '';
+    throw new TypeError(`${helper}() does not support array options${supported}; see help('${helper}') for supported options`);
+  }
   assertSupportedOptions(helper, queryOptionNames(opts));
 }
 
@@ -404,6 +411,68 @@ function buildSafeFtsQuery(text: unknown, separator = ' '): string {
     .join(separator);
 }
 
+function isSameOrChildPath(candidateCwd: string, projectPath: string): boolean {
+  if (candidateCwd === projectPath) return true;
+  const trimmedProj = projectPath.replace(/[\\/]+$/, '');
+  if (!trimmedProj) return false;
+  if (candidateCwd === trimmedProj) return true;
+  return (
+    candidateCwd.startsWith(`${trimmedProj}/`)
+    || candidateCwd.startsWith(`${trimmedProj}\\`)
+    || candidateCwd.startsWith(`${projectPath}${sep}`)
+  );
+}
+
+const SQL_CLAUSE_KEYWORDS = new Set([
+  'on', 'where', 'left', 'right', 'inner', 'outer', 'full', 'cross', 'natural',
+  'join', 'using', 'group', 'order', 'limit', 'offset', 'union', 'except',
+  'intersect', 'having', 'select', 'set', 'values', 'and', 'or', 'as',
+]);
+
+function stripSqlLiteralsAndComments(sqlText: string): string {
+  return sqlText
+    .replace(/--[^\n]*/g, ' ')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/'(?:''|[^'])*'/g, "''");
+}
+
+function extractReferencedPublicTables(
+  sqlText: string,
+  availableTables: readonly string[],
+): { tables: string[]; aliasToTable: Map<string, string> } {
+  const availableSet = new Set(availableTables);
+  const cleaned = stripSqlLiteralsAndComments(sqlText);
+  const tables: string[] = [];
+  const seen = new Set<string>();
+  const aliasToTable = new Map<string, string>();
+  const re = /\b(?:FROM|JOIN)\s+["`[]?([A-Za-z_]\w*)["`\]]?(?:\s+(?:AS\s+)?["`[]?([A-Za-z_]\w*)["`\]]?)?/gi;
+  for (const match of cleaned.matchAll(re)) {
+    const rawTable = match[1];
+    if (!availableSet.has(rawTable)) continue;
+    if (!seen.has(rawTable)) {
+      seen.add(rawTable);
+      tables.push(rawTable);
+    }
+    aliasToTable.set(rawTable.toLowerCase(), rawTable);
+    const maybeAlias = match[2];
+    if (maybeAlias && !SQL_CLAUSE_KEYWORDS.has(maybeAlias.toLowerCase())) {
+      aliasToTable.set(maybeAlias.toLowerCase(), rawTable);
+    }
+  }
+  return { tables, aliasToTable };
+}
+
+function getAvailablePublicTables(db: SqliteDb): string[] {
+  const rows = db.prepare("SELECT name FROM main.sqlite_master WHERE type = 'table'").all();
+  const names = new Set(rows.map(row => row.name));
+  return PUBLIC_TABLES.filter(name => names.has(name));
+}
+
+function getPublicTableColumns(db: SqliteDb, table: string): string[] {
+  const cols = db.prepare('SELECT name FROM pragma_table_info(?, ?)').all(table, 'main');
+  return cols.map(row => String(row.name));
+}
+
 function createQueryApi(
   db: SqliteDb,
   {
@@ -413,7 +482,8 @@ function createQueryApi(
       openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
     }),
     invokingSessionId = null,
-  }: { providerRegistry?: ProviderRegistry; invokingSessionId?: string | null } = {},
+    cwd: explicitCwd,
+  }: { providerRegistry?: ProviderRegistry; invokingSessionId?: string | null; cwd?: string } = {},
 ) {
   installWriteDenylist(db);
   const q = (sql: string, ...p: any[]) => {
@@ -422,10 +492,39 @@ function createQueryApi(
     try {
       return prepareReadOnlyStatement(db, text).all(...p);
     } catch (error) {
-      if (error instanceof Error && /^no such (table|column): /.test(error.message)) {
+      if (error instanceof Error) {
         const stack = error.stack;
-        error.message += "; inspect help('tables') and help('table:<name>')";
-        error.stack = stack;
+        if (/^no such table: /.test(error.message)) {
+          const available = getAvailablePublicTables(db);
+          const tableHint = available.length ? `; available tables: ${available.join(', ')}` : '';
+          error.message += `${tableHint}; inspect help('tables') and help('table:<name>')`;
+          error.stack = stack;
+        } else if (/^no such column: /.test(error.message)) {
+          const hints: string[] = [];
+          if (!/should this be a string literal/i.test(error.message)) {
+            const colRef = error.message.slice('no such column: '.length).trim();
+            const available = getAvailablePublicTables(db);
+            const { tables, aliasToTable } = extractReferencedPublicTables(text, available);
+            const dotIndex = colRef.indexOf('.');
+            const qualifier = dotIndex > 0 ? colRef.slice(0, dotIndex).toLowerCase() : null;
+            const colName = (dotIndex > 0 ? colRef.slice(dotIndex + 1) : colRef).toLowerCase();
+            const resolvedQualified = qualifier ? aliasToTable.get(qualifier) : undefined;
+            const targetTables = resolvedQualified ? [resolvedQualified] : tables.slice(0, 3);
+            for (const table of targetTables) {
+              const cols = getPublicTableColumns(db, table);
+              if (cols.length) hints.push(`${table} columns: ${cols.join(', ')}`);
+            }
+            if (colName === 'timestamp' && targetTables.some(t => t === 'tool_calls' || t === 'tool_results')) {
+              hints.push('tool_calls/tool_results have no timestamp column (join messages m ON m.uuid = message_uuid)');
+            }
+          }
+          const detail = hints.length ? `; ${hints.join('; ')}` : '';
+          error.message += `${detail}; inspect help('tables') and help('table:<name>')`;
+          error.stack = stack;
+        } else if (/^Unknown named parameter /i.test(error.message)) {
+          error.message += '; sql(statement, ...params) binds positional ? parameters as separate arguments (e.g. sql(q, a, b)), not an array or object';
+          error.stack = stack;
+        }
       }
       throw error;
     }
@@ -434,9 +533,7 @@ function createQueryApi(
   const help = (target?: string) => {
     if (target === undefined) return { helpers: Object.keys(QUERY_CONTRACT), usage: ["help('<helper>')", "help('tables')", "help('table:<name>')"] };
     if (target === 'tables') {
-      const rows = db.prepare("SELECT name FROM main.sqlite_master WHERE type = 'table'").all();
-      const names = new Set(rows.map(row => row.name));
-      return PUBLIC_TABLES.filter(name => names.has(name));
+      return getAvailablePublicTables(db);
     }
     if (typeof target === 'string' && target.startsWith('table:')) {
       const name = target.slice(6);
@@ -639,11 +736,23 @@ function createQueryApi(
     const rangeKeys = ['after', 'before', 'limit', 'cursor', 'agentId'];
     const windowKeys = ['relation', 'beforeCount', 'afterCount'];
     for (const key of [...(mode !== 'sessionId' ? rangeKeys : []), ...(mode !== 'around' ? windowKeys : [])]) {
-      if (key in opts) throw new TypeError(`messages() ${key} is not supported with ${mode}`);
+      if (key in opts) {
+        const guidance = mode === 'around'
+          ? `(around supports relation, beforeCount, afterCount; ${key} requires sessionId)`
+          : mode === 'sessionId'
+            ? `(sessionId supports after, before, limit, cursor, agentId; ${key} requires around)`
+            : '(use around for windows or sessionId for pages/ranges)';
+        throw new TypeError(`messages() ${key} is not supported with ${mode} ${guidance}; see help('messages')`);
+      }
     }
     const boundedCount = (value: number | undefined, fallback: number, key: string) => {
       const count = value === undefined ? fallback : value;
-      if (!Number.isSafeInteger(count) || count < 0 || count > 500) throw new RangeError(`messages() ${key} must be an integer from 0 to 500`);
+      if (!Number.isSafeInteger(count) || count < 0 || count > 500) {
+        const pageHint = key === 'limit' && typeof count === 'number' && Number.isSafeInteger(count) && count > 500
+          ? ` (got ${count}); use nextCursor to paginate`
+          : '';
+        throw new RangeError(`messages() ${key} must be an integer from 0 to 500${pageHint}`);
+      }
       return count;
     };
     const relation = opts.relation === undefined ? 'timeline' : opts.relation;
@@ -959,21 +1068,26 @@ function createQueryApi(
     ].join(' AND ');
     const allParams = [...filterParams, limit];
     const rows = db.prepare(`
-      SELECT tr.*,
-        CASE
-          WHEN COALESCE(rm.visibility,'visible') = 'inactive'
-            OR COALESCE(cm.visibility,'visible') = 'inactive'
-          THEN 'inactive'
-          ELSE 'visible'
-        END AS visibility
-      FROM tool_results tr
-      LEFT JOIN messages rm ON rm.uuid=tr.message_uuid
-      LEFT JOIN tool_calls tc ON tc.id=tr.tool_use_id
-      LEFT JOIN messages cm ON cm.uuid=tc.message_uuid
-      ${join}
-      WHERE ${errorCond} AND ${where}
-      ORDER BY rm.timestamp DESC
-      LIMIT ?
+      WITH matched_failures AS (
+        SELECT tr.tool_use_id,
+          CASE
+            WHEN COALESCE(rm.visibility,'visible') = 'inactive'
+              OR COALESCE(cm.visibility,'visible') = 'inactive'
+            THEN 'inactive'
+            ELSE 'visible'
+          END AS visibility
+        FROM tool_results tr
+        LEFT JOIN messages rm ON rm.uuid=tr.message_uuid
+        LEFT JOIN tool_calls tc ON tc.id=tr.tool_use_id
+        LEFT JOIN messages cm ON cm.uuid=tc.message_uuid
+        ${join}
+        WHERE ${errorCond} AND ${where}
+        ORDER BY rm.timestamp DESC
+        LIMIT ?
+      )
+      SELECT tr.*, mf.visibility
+      FROM matched_failures mf
+      CROSS JOIN tool_results tr ON tr.tool_use_id = mf.tool_use_id
     `).all(...allParams);
     return rows.map((r: DbRow) => {
       const tc = db.prepare('SELECT * FROM tool_calls WHERE id=?').get(r.tool_use_id);
@@ -1044,7 +1158,7 @@ function createQueryApi(
   const overview = (optsOrScalar?: QueryOptions | string | number) => {
     const opts = normalizeOverviewOpts(optsOrScalar);
     assertHelperOptions('overview', opts);
-    const cwd = process.cwd();
+    const cwd = explicitCwd && explicitCwd.trim().length > 0 ? explicitCwd : process.cwd();
     const sessionLimit = opts.limit ?? 8;
     const projectLimit = opts.projectLimit ?? 20;
     const memoryLimit = opts.memoryLimit ?? 100;
@@ -1091,19 +1205,19 @@ function createQueryApi(
         GROUP BY project, project_path
       `).all();
       const byProjectPath = paths
-        .filter((r: DbRow) => cwd === r.project_path || cwd.startsWith(r.project_path + sep))
+        .filter((r: DbRow) => typeof r.project_path === 'string' && isSameOrChildPath(cwd, r.project_path))
         .sort((a: DbRow, b: DbRow) => b.project_path.length - a.project_path.length || String(b.last_seen || '').localeCompare(String(a.last_seen || '')))[0];
       if (byProjectPath) return projectDescriptor(byProjectPath, 'cwd_project_path', 'exact');
 
-      const byMessageCwd = db.prepare(`
+      const byMessageCwd = cwd !== '' ? db.prepare(`
         SELECT s.project, s.project_path, MAX(m.timestamp) AS last_seen
         FROM messages m
         LEFT JOIN sessions s ON s.id=m.session_id
-        WHERE m.cwd = ? AND s.project IS NOT NULL
+        WHERE m.cwd = ? AND m.cwd != '' AND s.project IS NOT NULL
         GROUP BY s.project, s.project_path
         ORDER BY last_seen DESC
         LIMIT 1
-      `).get(cwd);
+      `).get(cwd) : undefined;
       if (byMessageCwd) return projectDescriptor(byMessageCwd, 'cwd_messages', 'inferred');
 
       return null;
@@ -1339,6 +1453,19 @@ function createQueryApi(
       return null;
     }
 
+    // Probe memories by memory id (e.g. mem-...) for local or server-hosted Markdown content.
+    const memory = hasTable('memories')
+      ? db.prepare('SELECT * FROM memories WHERE id=?').get(messageUuid)
+      : undefined;
+    if (memory !== undefined) {
+      const isArchived = memory.deleted_at !== null && memory.deleted_at !== undefined;
+      if (isArchived && !includeInactive) return null;
+      const memVis: QueryVisibility = isArchived ? 'inactive' : 'visible';
+      const memPath = typeof memory.path === 'string' ? memory.path : '';
+      const mdText = readMemoryMarkdownContent(memPath, resolveDbDataDir(db));
+      return mdText !== null ? sliceRawResult(mdText, memVis) : null;
+    }
+
     return null;
     } catch (error) {
       return rethrowArgumentError(error, 'raw', opts === null, false);
@@ -1348,7 +1475,10 @@ function createQueryApi(
   const memories = (optsOrSid?: QueryOptions | string) => {
     const opts = normalizeOpts(optsOrSid);
     assertHelperOptions('memories', opts);
-    const { limit = 50, query } = opts;
+    const { limit = 50, query, includeContent = false } = opts;
+    if (typeof includeContent !== 'boolean') {
+      throw new TypeError('memories() includeContent must be boolean');
+    }
     assertNonNegativeLimit(limit, 'memories() limit');
     assertEnglishMemoryText(query, 'memories() query');
     const needsJoin = opts.branch || opts.source;
@@ -1363,22 +1493,34 @@ function createQueryApi(
     const join = needsJoin ? 'LEFT JOIN sessions s ON s.id=mem.session_id' : '';
     const hasQuery = String(query || '').trim().length > 0;
     const ftsQuery = buildSafeFtsQuery(query);
+    const attachContent = (rows: DbRow[]): DbRow[] => {
+      if (!includeContent) return rows;
+      const dataDir = resolveDbDataDir(db);
+      return rows.map((row) => ({
+        ...row,
+        content: readMemoryMarkdownContent(typeof row.path === 'string' ? row.path : '', dataDir),
+      }));
+    };
     if (!hasQuery) {
       params.push(limit);
-      return db.prepare(`SELECT mem.* FROM memories mem ${join} WHERE ${where} ORDER BY mem.created_at DESC LIMIT ?`).all(...params);
+      return attachContent(
+        db.prepare(`SELECT mem.* FROM memories mem ${join} WHERE ${where} ORDER BY mem.created_at DESC LIMIT ?`).all(...params),
+      );
     }
     if (!ftsQuery) return [];
     params.unshift(ftsQuery);
     params.push(limit);
-    return db.prepare(`
-      SELECT mem.*, mf.rank AS rank
-      FROM memories_fts mf
-      JOIN memories mem ON mem.rowid = mf.rowid
-      ${join}
-      WHERE memories_fts MATCH ? AND ${where}
-      ORDER BY mf.rank, mem.created_at DESC
-      LIMIT ?
-    `).all(...params);
+    return attachContent(
+      db.prepare(`
+        SELECT mem.*, mf.rank AS rank
+        FROM memories_fts mf
+        JOIN memories mem ON mem.rowid = mf.rowid
+        ${join}
+        WHERE memories_fts MATCH ? AND ${where}
+        ORDER BY mf.rank, mem.created_at DESC
+        LIMIT ?
+      `).all(...params),
+    );
   };
 
   return { help, sql: q, search, messages, context, trace, thread, subagents, workflows, workflowTree, fileHistory, failures, sessions, recent, summaries, raw, memories, overview };

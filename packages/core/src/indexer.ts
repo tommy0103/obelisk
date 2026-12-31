@@ -5,6 +5,7 @@
 import { RetryableSourceReadError } from './providers/source-read-error.ts';
 import { existsSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { prepareRetainedSnapshot } from './snapshot.ts';
 import { DB_PATH, installSchema, openDb, openReadDb, openWriterLeaseDb } from './db.ts';
 import {
@@ -35,7 +36,13 @@ import {
   resolveSessionStorageMode,
 } from './provider-settings.ts';
 import type { SessionStorageMode } from './persist-usf.ts';
-import { coreSchemaNeedsMigration } from './schema-migrations.ts';
+import { readExistingMachineStamp, type LocalMachineStamp } from './machine-identity.ts';
+import { runIdleMaintenanceSlice, refreshAllPlannerStats } from './index-maintenance.ts';
+import {
+  coreSchemaNeedsMigration,
+  hasPendingCoreSchemaIndexes,
+  migrateCoreSchemaIndexes,
+} from './schema-migrations.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
 import type { NodeSqliteDb, SqliteDb } from './sqlite-types.ts';
@@ -67,8 +74,14 @@ interface BuildIndexOptions {
   // daemon and CLI cursors in index_state stay consistent. force does NOT
   // imply this; the carve-out is always explicit (ADR 0006 amendment).
   ignoreDaemonOwnership?: boolean;
+  // When false (used by the invocation-nonce incremental recovery build while a
+  // daemon owns index writes), do not escalate a missing provider version marker
+  // into a synchronous provider-wide full replay or write pending markers.
+  allowMarkerReplay?: boolean;
   providerRegistry?: ProviderRegistry;
   sessionStorageMode?: SessionStorageMode;
+  localMachine?: LocalMachineStamp;
+  changedPaths?: string[];
   // 'strict' disables cooperative append: a full-inventory refresh that acts
   // as its caller's reconciliation verifies prefixes instead of trusting
   // append-only growth (RFC #172). Defaults to 'normal'; force builds are
@@ -168,8 +181,10 @@ const APP_HEARTBEAT_FRESH_MS = 60000;
 
 function shouldSkipBuild(db: NodeSqliteDb, { now = Date.now(), ignoreRecentBuild = false, ignoreDaemonOwnership = false }: BuildCheckOptions = {}) {
   if (!ignoreDaemonOwnership) {
-    const appHeartbeat = db.prepare("SELECT mtime FROM index_state WHERE jsonl_path='__app_heartbeat__'").get();
-    if (appHeartbeat && now - appHeartbeat.mtime < APP_HEARTBEAT_FRESH_MS) {
+    const daemonHeartbeat = db.prepare(
+      "SELECT MAX(mtime) AS mtime FROM index_state WHERE jsonl_path IN ('__app_heartbeat__', '__serve_heartbeat__')",
+    ).get();
+    if (daemonHeartbeat && typeof daemonHeartbeat.mtime === 'number' && now - daemonHeartbeat.mtime < APP_HEARTBEAT_FRESH_MS) {
       return { skip: true, reason: 'daemon_active' };
     }
   }
@@ -180,6 +195,24 @@ function shouldSkipBuild(db: NodeSqliteDb, { now = Date.now(), ignoreRecentBuild
     }
   }
   return { skip: false };
+}
+
+function isDesktopAppHeartbeatFresh(dbPath = DB_PATH, now = Date.now()): boolean {
+  if (!existsSync(dbPath)) return false;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout=250');
+    const row = db
+      .prepare("SELECT mtime FROM index_state WHERE jsonl_path='__app_heartbeat__'")
+      .get();
+    return Boolean(row && typeof row.mtime === 'number' && now - row.mtime < APP_HEARTBEAT_FRESH_MS);
+  } catch (error) {
+    if (isMissingIndexStateTable(error)) return false;
+    return false;
+  } finally {
+    db?.close();
+  }
 }
 
 function isMissingIndexStateTable(error: unknown): boolean {
@@ -193,7 +226,7 @@ function readBuildOwnership({ force = false, ignoreRecentBuild = false, ignoreDa
   try {
     const ownership = shouldSkipBuild(db, { ignoreRecentBuild: force || ignoreRecentBuild, ignoreDaemonOwnership });
     if (!ownership.skip || ownership.reason === 'daemon_active') return ownership;
-    return coreSchemaNeedsMigration(db) ? { skip: false } : ownership;
+    return coreSchemaNeedsMigration(db) || hasPendingCoreSchemaIndexes(db) ? { skip: false } : ownership;
   } catch (error) {
     // A missing table means the write path must initialize a new/legacy index.
     // Any other read failure leaves daemon ownership unknown, so fail closed.
@@ -250,7 +283,7 @@ function ensureReadableSchema(): { ready: boolean; reason?: string } {
   }
 }
 
-function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, providerRegistry, sessionStorageMode, readMode = 'normal' }: BuildIndexOptions = {}) {
+function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwnership = false, allowMarkerReplay = true, providerRegistry, sessionStorageMode, localMachine, changedPaths, readMode = 'normal' }: BuildIndexOptions = {}) {
   const ownership = inspectBuildOwnership({ force, ignoreRecentBuild, ignoreDaemonOwnership });
   if (ownership.skip) return ownership;
   let lease;
@@ -291,7 +324,21 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
 
     let db;
     try {
-      db = openDb();
+      db = openDb({ skipSchemaInstall: ignoreDaemonOwnership && existsSync(DB_PATH) });
+      if (ignoreDaemonOwnership && coreSchemaNeedsMigration(db)) {
+        try {
+          if (shouldSkipBuild(db, { ignoreRecentBuild: true }).reason === 'daemon_active') {
+            db.close();
+            return { skip: true, reason: 'daemon_active' };
+          }
+        } catch (err) {
+          if (!isMissingIndexStateTable(err)) {
+            db.close();
+            throw err;
+          }
+        }
+        installSchema(db);
+      }
     } catch (error) {
       throw indexAccessFailure(error);
     }
@@ -308,7 +355,8 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
         throw indexAccessFailure(error);
       }
       const claudeProvider = registry.get('claude');
-      const shouldReconcileClaude = !claudeProvider?.retired
+      const shouldReconcileClaude = allowMarkerReplay
+        && !claudeProvider?.retired
         && claudeProvider?.indexVersionMarker === CLAUDE_CANONICAL_TRANSCRIPT_MARKER
         && !db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get(CLAUDE_CANONICAL_TRANSCRIPT_MARKER);
       const claudeMigration = shouldReconcileClaude
@@ -339,10 +387,14 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           throw indexAccessFailure(error);
         }
       }
+      const effectiveLocalMachine = localMachine ?? readExistingMachineStamp(dirname(DB_PATH));
       const providerPlan = createProviderIndexPlan(db, registry, {
         force,
+        allowMarkerReplay,
+        ...(changedPaths ? { changedPaths } : {}),
         readMode,
         sessionStorageMode: effectiveStorageMode,
+        ...(effectiveLocalMachine ? { localMachine: effectiveLocalMachine } : {}),
       });
       const incompleteProviders = [...providerPlan.incompleteProviders].sort();
       const inventoryIssues = [...providerPlan.inventoryIssues];
@@ -393,6 +445,10 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           // tables. A failed staging cleanup must not replace the primary
           // publication/rollback error before it can be attributed below.
           snapshot.close();
+          if (!ignoreDaemonOwnership) {
+            migrateCoreSchemaIndexes(db);
+            refreshAllPlannerStats(db);
+          }
         } catch (error) {
           if (error instanceof ProviderIndexFailure) {
             rethrowIfIndexWriterReadOnly(db, error);
@@ -517,6 +573,16 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
         }
         throw indexAccessFailure(error);
       }
+      if (!ignoreDaemonOwnership) {
+        try {
+          migrateCoreSchemaIndexes(db, { budgetMs: 3_000 });
+          if (!hasPendingCoreSchemaIndexes(db)) {
+            runIdleMaintenanceSlice(db);
+          }
+        } catch (error) {
+          if (!isBeginBusyFailure(error)) throw indexAccessFailure(error);
+        }
+      }
       return {
         skip: false,
         complete: providerResult.complete,
@@ -534,4 +600,4 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
   }
 }
 
-export { buildIndex, ensureReadableSchema, healWorkflowParentLinks, inferProjectPath, refreshSessionProjectPaths, shouldSkipBuild };
+export { buildIndex, ensureReadableSchema, healWorkflowParentLinks, inferProjectPath, isDesktopAppHeartbeatFresh, refreshSessionProjectPaths, shouldSkipBuild };

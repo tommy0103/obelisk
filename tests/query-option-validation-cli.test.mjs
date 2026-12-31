@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { QUERY_CONTRACT } from '../packages/core/src/query-contract.ts';
 import { runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -47,7 +48,9 @@ for (const [helper, call] of Object.entries(calls)) {
       const result = runCli(['--query', script], { home });
       assert.equal(result.status, 1, result.stdout + result.stderr);
       const envelope = JSON.parse(result.stdout);
-      assert.equal(envelope.error, `${helper}() does not support option unsupported; see help('${helper}') for supported options`);
+      const allowed = QUERY_CONTRACT[helper].options;
+      const supported = allowed.length ? ` (supported: ${allowed.join(', ')})` : ' (takes no options)';
+      assert.equal(envelope.error, `${helper}() does not support option unsupported${supported}; see help('${helper}') for supported options`);
       assert.match(envelope.stack, /^TypeError:/);
     }
   });
@@ -56,7 +59,9 @@ for (const [helper, call] of Object.entries(calls)) {
     writeFileSync(script, `const opts = []; return ${call};`);
     const result = runCli(['--query', script], { home });
     assert.equal(result.status, 1, result.stdout + result.stderr);
-    assert.equal(JSON.parse(result.stdout).error, `${helper}() does not support array options; see help('${helper}') for supported options`);
+    const allowed = QUERY_CONTRACT[helper].options;
+    const supported = allowed.length ? ` (supported: ${allowed.join(', ')})` : '';
+    assert.equal(JSON.parse(result.stdout).error, `${helper}() does not support array options${supported}; see help('${helper}') for supported options`);
   });
 }
 

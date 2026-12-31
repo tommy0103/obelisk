@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'no
 
 import { codexDbId, isCodexCompressedPath, tryRealpath } from './parsing.ts';
 import { RetryableSourceReadError } from './providers/source-read-error.ts';
+import type { LocalMachineStamp } from './machine-identity.ts';
 import { deleteSession, persist } from './persist.ts';
 import { getSessionStorageMode, type SessionStorageMode } from './persist-usf.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
@@ -77,6 +78,7 @@ export interface ProviderIndexPlan {
     readonly retainedSessionIds: ReadonlySet<string>;
     readonly retainedUnitKeys: ReadonlySet<string>;
   };
+  readonly localMachine?: LocalMachineStamp;
 }
 
 export interface ProviderIndexResult {
@@ -381,6 +383,7 @@ function hasAnyStoredCodexState(db: SqliteDb): boolean {
 export function classifyUsfSessions(
   db: SqliteDb,
   schema: 'main' | 'previous_obelisk' = 'main',
+  options: { readonly localMachineId?: string | null } = {},
 ): {
   readonly fencedRetained: RetainedSession[];
   readonly liveLocalSelfContained: RetainedSession[];
@@ -433,6 +436,8 @@ export function classifyUsfSessions(
     const turnsStored = Number(row.turns_stored) === 1;
     const machineId = typeof row.machine_id === 'string' ? row.machine_id : '';
     const jsonlPath = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';
+    const isForeignMachine =
+      machineId.length > 0 && machineId !== (options.localMachineId ?? '');
 
     if (isLegacyCodexPhantomSession(sessionId, String(row.source), machineId, jsonlPath)) {
       continue;
@@ -441,7 +446,7 @@ export function classifyUsfSessions(
     if (
       !hasSession
       || !turnsStored
-      || machineId.length > 0
+      || isForeignMachine
       || jsonlPath.length === 0
       || isLocalBackingPathMissing(jsonlPath)
     ) {
@@ -457,11 +462,16 @@ export function classifyUsfSessions(
 export function readUsfRetainedSessions(
   db: SqliteDb,
   schema: 'main' | 'previous_obelisk' = 'main',
+  options: { readonly localMachineId?: string | null } = {},
 ): RetainedSession[] {
-  return classifyUsfSessions(db, schema).fencedRetained;
+  return classifyUsfSessions(db, schema, options).fencedRetained;
 }
 
-export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'previous_obelisk' = 'main'): ProviderSessionProvenance[] {
+export function readProviderSessionProvenance(
+  db: SqliteDb,
+  schema: 'main' | 'previous_obelisk' = 'main',
+  options: { readonly localMachineId?: string | null } = {},
+): ProviderSessionProvenance[] {
   const members = new Map<string, string[]>();
   const links = new Map<string, Set<string>>();
   const columns = new Set(db.prepare(`PRAGMA ${schema}.table_info(subagents)`).all().map(row => row.name));
@@ -488,7 +498,7 @@ export function readProviderSessionProvenance(db: SqliteDb, schema: 'main' | 'pr
     }
   }
   const hasSource = db.prepare(`PRAGMA ${schema}.table_info(sessions)`).all().some(column => column.name === 'source');
-  const fencedIds = new Set(readUsfRetainedSessions(db, schema).map((session) => session.sessionId));
+  const fencedIds = new Set(readUsfRetainedSessions(db, schema, options).map((session) => session.sessionId));
   return db.prepare(`
     SELECT id, jsonl_path, ${hasSource ? "COALESCE(source, 'claude')" : "'claude'"} AS source
     FROM ${schema}.sessions
@@ -510,6 +520,7 @@ export function createProviderIndexPlan(
   registry: ProviderRegistry,
   {
     force = false,
+    allowMarkerReplay = true,
     changedPaths,
     priorSessions,
     priorUsfSessions,
@@ -517,8 +528,10 @@ export function createProviderIndexPlan(
     priorIndexState,
     readMode = 'normal',
     sessionStorageMode = 'external',
+    localMachine,
   }: {
     force?: boolean;
+    allowMarkerReplay?: boolean;
     changedPaths?: string[];
     priorSessions?: readonly ProviderSessionProvenance[];
     priorUsfSessions?: readonly RetainedSession[];
@@ -526,6 +539,7 @@ export function createProviderIndexPlan(
     priorIndexState?: ReadonlyMap<string, StoredProviderState>;
     readMode?: ProviderReadMode;
     sessionStorageMode?: SessionStorageMode;
+    localMachine?: LocalMachineStamp;
   } = {},
 ): ProviderIndexPlan {
   const items: ProviderIndexItem[] = [];
@@ -540,7 +554,7 @@ export function createProviderIndexPlan(
         fencedRetained: [...priorUsfSessions],
         liveLocalSelfContained: [...(priorLiveLocalSelfContained ?? [])],
       }
-    : classifyUsfSessions(db);
+    : classifyUsfSessions(db, 'main', { localMachineId: localMachine?.machineId });
   const preExistingSelfContainedIds = new Set<string>([
     ...classifiedUsf.fencedRetained.map((s) => s.sessionId),
     ...classifiedUsf.liveLocalSelfContained.map((s) => s.sessionId),
@@ -550,7 +564,9 @@ export function createProviderIndexPlan(
   if (force) {
     retainedSessions.push(...usfSessions);
   }
-  const provenance = (priorSessions ?? readProviderSessionProvenance(db))
+  const provenance = (
+    priorSessions ?? readProviderSessionProvenance(db, 'main', { localMachineId: localMachine?.machineId })
+  )
     .filter((session) => !usfManagedIds.has(session.sessionId));
   let codexMigrationInfo: {
     provider: ProviderAdapter;
@@ -564,9 +580,10 @@ export function createProviderIndexPlan(
         sessionId, jsonlPath, memberSessionIds, linkOnlyMemberSessionIds,
       }));
     const marker = provider.indexVersionMarker;
-    const markerMissing = marker !== undefined && !db.prepare(
-      'SELECT jsonl_path FROM index_state WHERE jsonl_path = ?',
-    ).get(marker);
+    const markerMissing =
+      allowMarkerReplay
+      && marker !== undefined
+      && !db.prepare('SELECT jsonl_path FROM index_state WHERE jsonl_path = ?').get(marker);
     const hasProviderData = indexedSessions.length > 0
       || (provider.name === 'codex' && markerMissing && hasAnyStoredCodexState(db));
     const fullReindex = force || (markerMissing && hasProviderData);
@@ -720,6 +737,7 @@ export function createProviderIndexPlan(
     sessionStorageMode,
     preExistingSelfContainedIds,
     ...(codexMigrationCleanup ? { codexMigrationCleanup } : {}),
+    ...(localMachine ? { localMachine } : {}),
   };
 }
 
@@ -757,6 +775,7 @@ function purgePreExistingCodexTreeDescendantRows(
   db: SqliteDb,
   unit: IndexUnit,
   retainedSessionIds: ReadonlySet<string>,
+  localMachineId?: string | null,
 ): void {
   const meta = unit.meta as {
     kind?: unknown;
@@ -796,7 +815,7 @@ function purgePreExistingCodexTreeDescendantRows(
       const existingOwner = db.prepare('SELECT jsonl_path, machine_id FROM sessions WHERE id = ?').get(childSid);
       const ownerPath = typeof existingOwner?.jsonl_path === 'string' ? existingOwner.jsonl_path : '';
       const ownerMachine = typeof existingOwner?.machine_id === 'string' ? existingOwner.machine_id : '';
-      if (!ownerPath.startsWith('usf://') && ownerMachine.length === 0) {
+      if (!ownerPath.startsWith('usf://') && (ownerMachine.length === 0 || ownerMachine === (localMachineId ?? ''))) {
         deleteMisparentedCodexHeadlessSession(db, childSid);
       }
     }
@@ -808,6 +827,7 @@ function purgePreExistingCodexTreeDescendantRows(
 function runCodexLegacyMigrationCleanup(
   db: SqliteDb,
   cleanup: NonNullable<ProviderIndexPlan['codexMigrationCleanup']>,
+  localMachineId?: string | null,
 ): void {
   if (!cleanup.inventoryComplete) return;
 
@@ -833,7 +853,7 @@ function runCodexLegacyMigrationCleanup(
       const jpath = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';
       const mid = typeof row.machine_id === 'string' ? row.machine_id : '';
       if (cleanup.liveSessionIds.has(sid) || cleanup.retainedSessionIds.has(sid)) continue;
-      if (jpath.startsWith('usf://') || mid.length > 0) {
+      if (jpath.startsWith('usf://') || (mid.length > 0 && mid !== (localMachineId ?? ''))) {
         protectedOtherRootSessionIds.add(sid);
         continue;
       }
@@ -939,7 +959,7 @@ export function indexProviderPlan({
           writePendingMarkers(db, plan);
         }
         if (!codexCleanupCommitted && batch.some((item) => item.provider.name === 'codex') && plan.codexMigrationCleanup) {
-          runCodexLegacyMigrationCleanup(db, plan.codexMigrationCleanup);
+          runCodexLegacyMigrationCleanup(db, plan.codexMigrationCleanup, plan.localMachine?.machineId);
         }
         return batch.map(item => {
           active = item;
@@ -949,7 +969,7 @@ export function indexProviderPlan({
             }
           }
           if (item.provider.name === 'codex' && item.cursor === null && item.unit.sessionId !== '') {
-            purgePreExistingCodexTreeDescendantRows(db, item.unit, retainedSessionIdSet);
+            purgePreExistingCodexTreeDescendantRows(db, item.unit, retainedSessionIdSet, plan.localMachine?.machineId);
           }
           const preExistingSc = plan.preExistingSelfContainedIds;
           const hasAnySelfContainedContext =
@@ -966,9 +986,43 @@ export function indexProviderPlan({
                     (id) => (preExistingSc?.has(id) ?? false) || getSessionStorageMode(db, id) === 'self-contained',
                   ) ?? false)
                 );
+          // Standalone child sessions can carry a dispatch read from a different
+          // source snapshot. Do not advance their cursor past a failed parent.
+          const child = item.unit.isSubagent && item.unit.agentId === item.unit.sessionId;
+          const previous = child && failedItems.length > 0
+            ? db.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(item.unit.sessionId)
+            : undefined;
           const nextCursor = useSelfContained
-            ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor)
-            : persist(db, item.unit, item.provider.parse(item.unit, item.cursor));
+            ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor, plan.localMachine)
+            : persist(
+                db,
+                item.unit,
+                item.provider.parse(item.unit, item.cursor),
+                plan.localMachine ? { localMachine: plan.localMachine } : {},
+              );
+          if (child) {
+            const link = db.prepare(`
+              SELECT sa.session_id, sa.parent_tool_use_id, tc.id AS committed_call
+              FROM subagents sa LEFT JOIN tool_calls tc
+                ON tc.session_id = sa.session_id AND tc.id = sa.parent_tool_use_id
+              WHERE sa.agent_id = ? AND sa.session_id != sa.agent_id
+            `).get(item.unit.sessionId);
+            // An existing call ID alone doesn't prove ownership: the same call
+            // may have been retargeted in the parent transaction that rolled back.
+            if (link && failedItems.some(f => f.unit.sessionId === link.session_id)
+              && (previous?.parent_tool_use_id != null || link.parent_tool_use_id != null)
+              && (previous?.session_id !== link.session_id || previous?.parent_tool_use_id !== link.parent_tool_use_id)) {
+              throw new RetryableSourceReadError(item.unit.key, 'Parent dispatch change was not committed');
+            }
+            if (link?.parent_tool_use_id != null && link.committed_call == null) {
+              if (plan.items.some(p => p.unit.sessionId === link.session_id)) {
+                throw new RetryableSourceReadError(item.unit.key, 'Parent dispatch moved during indexing');
+              }
+              // A retained parent may never be scheduled again. Its absent call
+              // cannot be recovered by retrying the child; keep only the parent.
+              db.prepare('UPDATE subagents SET parent_tool_use_id = NULL WHERE agent_id = ?').run(item.unit.sessionId);
+            }
+          }
           onPersisted(item, nextCursor);
           return nextCursor;
         });
@@ -998,7 +1052,7 @@ export function indexProviderPlan({
     };
     try {
       runTransaction('provider:codex:v8-cleanup', () => {
-        runCodexLegacyMigrationCleanup(db, plan.codexMigrationCleanup!);
+        runCodexLegacyMigrationCleanup(db, plan.codexMigrationCleanup!, plan.localMachine?.machineId);
         writePendingMarkers(db, plan);
       });
       codexCleanupCommitted = true;

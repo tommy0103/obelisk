@@ -1046,7 +1046,7 @@ test('ordinary Codex forks and saved side chats resolve by their own IDs after v
     write(fork, {}, 'Forkprompt');
     refresh();
     assert.equal(db.prepare('SELECT COUNT(*) n FROM subagents').get().n, 3);
-    db.exec("UPDATE index_state SET jsonl_path='__codex_canonical_transcript_v8__' WHERE jsonl_path='__codex_canonical_transcript_v9__'");
+    db.exec("UPDATE index_state SET jsonl_path='__codex_canonical_transcript_v8__' WHERE jsonl_path='__codex_canonical_transcript_v10__'");
     rmSync(path(chat));
     write(fork, { session_id: fork, source: 'vscode', forked_from_ordinal_exclusive: 12 }, 'Forkprompt');
     refresh();

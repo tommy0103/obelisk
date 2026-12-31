@@ -3,14 +3,18 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, readFileSync, renameSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { installSchema } from '../packages/core/src/db.ts';
 import { persist } from '../packages/core/src/persist.ts';
 import { getSessionStorageMode, persistUsf } from '../packages/core/src/persist-usf.ts';
+import { createProviderIndexPlan, indexProviderPlan } from '../packages/core/src/provider-indexing.ts';
+import { createClaudeProvider } from '../packages/core/src/providers/claude.ts';
+import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
-import { configureConnection } from '../packages/core/src/tx.ts';
+import { configureConnection, nodeSqliteTransactionAdapter, runWriteTransaction } from '../packages/core/src/tx.ts';
 import { USF_VERSION } from '../packages/core/src/usf.ts';
 import { computeUsfTurnId } from '../packages/core/src/usf-codec.ts';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -359,5 +363,63 @@ test('persistUsf: majority observed cwd wins over first-turn subdirectory worksp
     );
   } finally {
     rawDb.close();
+  }
+});
+
+test('self-contained Claude child: a replaced or truncated transcript is re-read, not appended', () => {
+  const { dir, rawDb: db } = openTrackedDb('sc-child-');
+  try {
+    const main = readFileSync(new URL('./fixtures/claude/custom-title-session.jsonl', import.meta.url), 'utf8');
+    const sessionId = JSON.parse(main.split('\n')[0]).sessionId;
+    const rootDir = join(dir, '.claude');
+    const project = join(rootDir, 'projects', '-work-demo');
+    const subDir = join(project, sessionId, 'subagents');
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(project, `${sessionId}.jsonl`), main);
+    const child = join(subDir, 'agent-a1.jsonl');
+    const lines = readFileSync(new URL('./fixtures/claude/mid-turn-interject-redacted.jsonl', import.meta.url), 'utf8')
+      .trimEnd().split('\n').filter((line) => ['user', 'assistant'].includes(JSON.parse(line).type));
+    const prefix = lines.slice(0, 2).join('\n') + '\n';
+    const complete = lines.join('\n') + '\n';
+    const registry = createProviderRegistry([createClaudeProvider({ rootDir })]);
+    const tx = nodeSqliteTransactionAdapter(db);
+    const turnIds = () => db.prepare('SELECT turn_ids_json FROM usf_sessions WHERE session_id = ?').get(sessionId).turn_ids_json;
+    const build = () => {
+      const plan = createProviderIndexPlan(db, registry, { sessionStorageMode: 'self-contained' });
+      const result = indexProviderPlan({
+        db,
+        plan,
+        runTransaction: (label, work) => runWriteTransaction(tx, work, { label }),
+        onError: (err) => { throw err; },
+      });
+      assert.equal(result.complete, true);
+      return turnIds();
+    };
+
+    writeFileSync(child, prefix);
+    const original = build();
+    writeFileSync(child + '.new', complete);
+    renameSync(child + '.new', child);
+    const expanded = build();
+    assert.notEqual(expanded, original);
+    const tail = JSON.parse(lines.at(-1)).uuid;
+    const tailCount = () => db.prepare('SELECT count(*) AS n FROM messages WHERE uuid = ?').get(tail).n;
+    assert.equal(tailCount(), 1);
+    assert.equal(build(), expanded);
+
+    truncateSync(child, Buffer.byteLength(prefix) + 3);
+    assert.throws(build, /Incomplete Claude subagent replacement/);
+    assert.equal(turnIds(), expanded);
+    assert.equal(tailCount(), 1);
+    const metadata = main.split('\n').find((line) => line.includes('"agent-name"'));
+    writeFileSync(child, metadata + '\n');
+    assert.throws(build, /Incomplete Claude subagent replacement/);
+    assert.equal(turnIds(), expanded);
+    writeFileSync(child, prefix);
+    assert.equal(build(), original);
+    assert.equal(tailCount(), 0);
+    assert.equal(build(), original);
+  } finally {
+    db.close();
   }
 });
