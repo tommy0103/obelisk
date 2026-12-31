@@ -371,7 +371,9 @@ function getStatements(db: SqliteDb): PreparedStatements {
     countMainVisible: db.prepare(`
       SELECT COUNT(*) AS n FROM messages
       WHERE session_id = ?
-        AND agent_id IS NULL
+        -- Unary + prevents SQLite from scanning all agent_id IS NULL rows via
+        -- idx_messages_agent when sqlite_stat1 underestimates NULL skew.
+        AND +agent_id IS NULL
         AND COALESCE(visibility, 'visible') = 'visible'
         AND COALESCE(is_meta, 0) = 0
         AND NOT (content_type = 'thinking' AND parent_uuid IS NOT NULL AND uuid = parent_uuid || ':think')

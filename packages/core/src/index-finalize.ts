@@ -163,7 +163,9 @@ export function backfillSessionTitles(db: SqliteDb): number {
       AND role = 'user'
       AND text IS NOT NULL AND trim(text) <> ''
       AND COALESCE(is_meta, 0) = 0
-      AND agent_id IS NULL
+      -- Unary + prevents SQLite from choosing idx_messages_agent when sqlite_stat1
+      -- underestimates NULL skew (most messages have agent_id IS NULL).
+      AND +agent_id IS NULL
       AND COALESCE(visibility, 'visible') = 'visible'
     ORDER BY timestamp IS NULL, timestamp, uuid
     LIMIT ${SESSION_TITLE_CANDIDATES}

@@ -2084,3 +2084,79 @@ test('persistUsf COALESCE preserves subagent/workflow metadata, reconstructs Usf
     try { close(); } catch { /* writeDb already closed before importExternalTraceIntoDb */ }
   }
 });
+
+test('persistUsf countMainVisible avoids idx_messages_agent NULL-skew scans after ANALYZE', () => {
+  const { writeDb, close } = openTestPair('persist-usf-skew-');
+  try {
+    const insertSession = writeDb.prepare(
+      "INSERT INTO sessions (id, title, project, source) VALUES (?, ?, '-p', 'claude')",
+    );
+    const insertMsg = writeDb.prepare(`
+      INSERT INTO messages (uuid, session_id, type, timestamp, role, text, content_type, is_meta, visibility, agent_id, source)
+      VALUES (?, ?, 'user', ?, 'user', ?, 'text', 0, 'visible', ?, 'claude')
+    `);
+    for (let s = 0; s < 10; s++) {
+      const sid = `skew-s-${s}`;
+      insertSession.run(sid, `Session ${s}`);
+      for (let m = 0; m < 200; m++) {
+        const ts = `2026-08-31T00:${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}Z`;
+        insertMsg.run(`${sid}-m-${m}`, sid, ts, `body ${m}`, null);
+      }
+    }
+    for (let a = 0; a < 200; a++) {
+      insertMsg.run(`sub-m-${a}`, `skew-s-${a % 10}`, '2026-08-31T01:00:00Z', `sub ${a}`, `agent-${a}`);
+    }
+    writeDb.exec('ANALYZE');
+
+    const stat = Object.fromEntries(
+      writeDb.prepare("SELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'messages'").all().map((r) => [r.idx, r.stat]),
+    );
+    assert.ok(
+      Number(stat.idx_messages_agent.split(' ')[1]) < Number(stat.idx_messages_ts.split(' ')[1]),
+      `expected skewed stat1: ${JSON.stringify(stat)}`,
+    );
+
+    const statements = [];
+    const recording = new Proxy(writeDb, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql) => {
+            statements.push(sql);
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const turnItems = [
+      { type: 'user', id: 'skew_u1', at: '2026-08-31T02:00:00.000Z', content: 'hello skewed db' },
+      { type: 'assistant', id: 'skew_a1', at: '2026-08-31T02:00:01.000Z', content: 'reply skewed db' },
+    ];
+    const turn = { id: computeUsfTurnId({ items: turnItems }, 'local'), items: turnItems };
+    persistUsf(recording, {
+      origin: { machine_id: 'local', source_ref: '/tmp/skew-usf.jsonl' },
+      workspace: { project: 'proj', cwd: '/tmp/proj' },
+      session: {
+        usf: USF_VERSION,
+        id: 'skew-usf-session',
+        harness: { name: 'claude' },
+        title: 'Skew USF Session',
+        turns: [turn],
+      },
+    });
+
+    assert.equal(
+      writeDb.prepare("SELECT message_count FROM sessions WHERE id = 'skew-usf-session'").get().message_count,
+      2,
+    );
+    const countSql = statements.find((sql) => /SELECT COUNT\(\*\) AS n FROM messages/.test(sql));
+    assert.ok(countSql, 'expected persistUsf to prepare countMainVisible');
+    const plan = writeDb.prepare(`EXPLAIN QUERY PLAN ${countSql}`).all().map((row) => row.detail);
+    assert.ok(plan.some((d) => d.includes('idx_messages_ts (session_id=?)')), plan.join('\n'));
+    assert.ok(!plan.some((d) => d.includes('idx_messages_agent')), plan.join('\n'));
+  } finally {
+    close();
+  }
+});

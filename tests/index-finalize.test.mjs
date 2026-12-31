@@ -10,6 +10,7 @@ import { join, normalize } from 'node:path';
 import {
   FTS_TRIGGERS_READY_MARKER,
   PROJECT_PATH_BACKFILL_MARKER,
+  backfillSessionTitles,
   backfillUnresolvedSessionProjectPathsOnce,
   ensureFtsReady,
   refreshSessionProjectPaths,
@@ -372,5 +373,55 @@ test('orphan repair reads message rows only through the subagent index', () => {
   const messageReads = plan.filter(detail => /^(SCAN|SEARCH) m\b/.test(detail));
   assert.ok(messageReads.length > 0, plan.join('\n'));
   assert.ok(messageReads.every(detail => detail.includes('INDEX idx_messages_agent ')), plan.join('\n'));
+  db.close();
+});
+
+test('backfillSessionTitles seeks untitled sessions by session_id even under idx_messages_agent NULL skew', () => {
+  const db = freshDb();
+  const insertSessionRow = db.prepare(`
+    INSERT INTO sessions (id, title, project, source)
+    VALUES (?, ?, '-p', 'claude')
+  `);
+  const insertMsg = db.prepare(`
+    INSERT INTO messages (uuid, session_id, type, timestamp, role, text, content_type, is_meta, visibility, agent_id, source)
+    VALUES (?, ?, 'user', ?, 'user', ?, 'text', 0, 'visible', ?, 'claude')
+  `);
+  // Create strong NULL skew on idx_messages_agent: 10 sessions x 200 main-agent
+  // (agent_id IS NULL) rows plus 200 distinct 1-row subagent IDs. After ANALYZE,
+  // sqlite_stat1 averages idx_messages_agent across ~201 distinct values (~11 rows)
+  // while idx_messages_ts averages ~220 rows per session.
+  for (let s = 0; s < 10; s++) {
+    const sid = `skew-s-${s}`;
+    insertSessionRow.run(sid, s === 0 ? null : `Titled ${s}`);
+    for (let m = 0; m < 200; m++) {
+      const ts = `2026-08-31T00:${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}Z`;
+      insertMsg.run(`${sid}-m-${m}`, sid, ts, m === 0 ? 'Expected backfilled title' : `body ${m}`, null);
+    }
+  }
+  for (let a = 0; a < 200; a++) {
+    insertMsg.run(`sub-m-${a}`, `skew-s-${a % 10}`, '2026-08-31T01:00:00Z', `sub ${a}`, `agent-${a}`);
+  }
+  db.exec('ANALYZE');
+
+  const stat = Object.fromEntries(
+    db.prepare("SELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'messages'").all().map((r) => [r.idx, r.stat]),
+  );
+  const agentFanout = Number(stat.idx_messages_agent.split(' ')[1]);
+  const tsFanout = Number(stat.idx_messages_ts.split(' ')[1]);
+  assert.ok(agentFanout < tsFanout, `expected skewed stat1 (agent=${agentFanout}, ts=${tsFanout})`);
+
+  const statements = [];
+  const recording = { prepare: (sql) => { statements.push(sql); return db.prepare(sql); } };
+  assert.equal(backfillSessionTitles(recording), 1);
+  assert.equal(
+    db.prepare("SELECT title FROM sessions WHERE id = 'skew-s-0'").get().title,
+    'Expected backfilled title',
+  );
+
+  const openingSql = statements.find((sql) => /FROM messages\b/.test(sql) && /agent_id IS NULL/.test(sql));
+  assert.ok(openingSql, 'expected opening query to filter agent_id IS NULL');
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${openingSql}`).all().map((row) => row.detail);
+  assert.ok(plan.some((d) => d.includes('idx_messages_ts (session_id=?)')), plan.join('\n'));
+  assert.ok(!plan.some((d) => d.includes('idx_messages_agent')), plan.join('\n'));
   db.close();
 });

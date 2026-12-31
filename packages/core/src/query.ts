@@ -216,7 +216,7 @@ function deriveSubagentTokens(db: SqliteDb, agentId: unknown, parentSessionId?: 
   const row = crossSession
     ? db
         .prepare(
-          'SELECT SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) AS t, COUNT(*) AS n FROM messages WHERE (agent_id = ? OR (session_id = ? AND agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ?))) AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)',
+          'SELECT SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) AS t, COUNT(*) AS n FROM messages WHERE (agent_id = ? OR (session_id = ? AND +agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ?))) AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)',
         )
         .get(agentId, agentId, agentId)
     : db
@@ -786,7 +786,9 @@ function createQueryApi(
         clauses.push('m.session_id=?', predicate);
         params.push(locator, ...filterParams);
       } else if (opts.agentId === null) {
-        clauses.push('m.session_id=?', '(m.agent_id IS NULL OR m.agent_id = m.session_id)', predicate);
+        // Unary + keeps SQLite on idx_messages_ts (session_id=?) instead of
+        // scanning all agent_id IS NULL rows via idx_messages_agent under NULL skew.
+        clauses.push('m.session_id=?', '(+m.agent_id IS NULL OR +m.agent_id = m.session_id)', predicate);
         params.push(locator, ...filterParams);
       } else {
         const isCrossChild =
@@ -803,7 +805,7 @@ function createQueryApi(
               );
         if (isCrossChild) {
           clauses.push(
-            '((m.session_id = ? AND m.agent_id = ?) OR (m.session_id = ? AND (m.agent_id = ? OR (m.agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ? AND m2.session_id = ?)))))',
+            '((m.session_id = ? AND m.agent_id = ?) OR (m.session_id = ? AND (m.agent_id = ? OR (+m.agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ? AND m2.session_id = ?)))))',
             predicate,
           );
           params.push(locator, opts.agentId, opts.agentId, opts.agentId, opts.agentId, locator, ...filterParams);
@@ -863,7 +865,8 @@ function createQueryApi(
         if (count === 0) return [];
         const comparison = direction === 'before' ? '<' : '>';
         const order = direction === 'before' ? 'DESC' : 'ASC';
-        const rows = db.prepare(`SELECT m.* FROM messages m WHERE m.session_id=? AND m.agent_id IS ? AND ${predicate}
+        // Unary + prevents idx_messages_agent NULL-skew scans when the anchor is a main message.
+        const rows = db.prepare(`SELECT m.* FROM messages m WHERE m.session_id=? AND +m.agent_id IS ? AND ${predicate}
           AND (COALESCE(m.timestamp,'') ${comparison} ? OR (COALESCE(m.timestamp,'')=? AND m.uuid ${comparison} ?))
           ORDER BY COALESCE(m.timestamp,'') ${order},m.uuid ${order} LIMIT ?`)
           .all(row.session_id, row.agent_id, ...filterParams, row.timestamp ?? '', row.timestamp ?? '', row.uuid, count + 1);
@@ -964,14 +967,14 @@ function createQueryApi(
     // matches agents already started by the bound (earliest message), so
     // combined bounds select every agent active during the window.
     const subagentMsgWhere =
-      'm.agent_id = sa.agent_id OR (sa.agent_id != sa.session_id AND m.session_id = sa.agent_id AND m.agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = sa.agent_id))';
+      'm.agent_id = sa.agent_id OR (sa.agent_id != sa.session_id AND m.session_id = sa.agent_id AND +m.agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = sa.agent_id))';
     const firstMessageAt = `(SELECT MIN(m.timestamp) FROM messages m WHERE ${subagentMsgWhere})`;
     const lastMessageAt = `(SELECT MAX(m.timestamp) FROM messages m WHERE ${subagentMsgWhere})`;
     const { where, params } = buildWhere(opts, { sessionId: 'sa.session_id', project: 's.project', timestamp: firstMessageAt, timestampAfter: lastMessageAt, timestampBefore: firstMessageAt, branch: 's.git_branch', source: 's.source' });
     params.push(limit);
     const join = needsJoin ? 'LEFT JOIN sessions s ON s.id=sa.session_id' : '';
     const countCrossStmt = db.prepare(
-      'SELECT COUNT(*) as c FROM messages WHERE agent_id = ? OR (session_id = ? AND agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ?))',
+      'SELECT COUNT(*) as c FROM messages WHERE agent_id = ? OR (session_id = ? AND +agent_id IS NULL AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.agent_id = ?))',
     );
     const countInlineStmt = db.prepare('SELECT COUNT(*) as c FROM messages WHERE agent_id = ?');
     return db.prepare(`SELECT sa.* FROM subagents sa ${join} WHERE ${where} LIMIT ?`).all(...params).map((r: DbRow) => {
