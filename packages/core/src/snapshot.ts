@@ -1,6 +1,7 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { PENDING_ORIGIN_PARENT_KEY_PREFIX } from './persist-usf.ts';
 import type { RetainedSession } from './provider-indexing.ts';
 import type { SqliteDb } from './sqlite-types.ts';
 
@@ -35,12 +36,29 @@ const ROW_BATCH = 256;
 export function prepareRetainedSnapshot(db: SqliteDb, retained: readonly RetainedSession[], source: SqliteDb = db) {
   const staged: string[] = [];
   const priorUsfStaged: string[] = [];
+  const pendingOriginEntries: Array<readonly [string, string]> = [];
   const clean = () => {
     for (const table of staged) db.exec(`DROP TABLE IF EXISTS temp.obelisk_retained_${table}`);
     for (const name of priorUsfStaged) db.exec(`DROP TABLE IF EXISTS temp.obelisk_prior_usf_${name}`);
   };
   try {
     const ids = [...new Set(retained.map(session => session.sessionId))];
+    const retainedIdSet = new Set(ids);
+    if (
+      retainedIdSet.size > 0
+      && Boolean(source.prepare("SELECT name FROM main.sqlite_master WHERE type='table' AND name='index_state'").get())
+    ) {
+      const upperBound = `${PENDING_ORIGIN_PARENT_KEY_PREFIX.slice(0, -1)};`;
+      const pendingRows = source
+        .prepare('SELECT jsonl_path, cursor FROM main.index_state WHERE jsonl_path >= ? AND jsonl_path < ?')
+        .all(PENDING_ORIGIN_PARENT_KEY_PREFIX, upperBound);
+      for (const row of pendingRows) {
+        const key = typeof row.jsonl_path === 'string' ? row.jsonl_path : '';
+        if (retainedIdSet.has(key.slice(PENDING_ORIGIN_PARENT_KEY_PREFIX.length)) && typeof row.cursor === 'string') {
+          pendingOriginEntries.push([key, row.cursor]);
+        }
+      }
+    }
     for (const table of TABLES) {
       // Identifiers/defaults come from the installed target schema, never from
       // transcripts. Additive fields missing in an old source use that default.
@@ -300,6 +318,14 @@ export function prepareRetainedSnapshot(db: SqliteDb, retained: readonly Retaine
       for (const session of retained) {
         const state = session.checkpoint;
         if (state !== undefined) restore.run(session.unitKey, state.mtime, state.linesProcessed, state.cursor);
+      }
+      if (pendingOriginEntries.length > 0) {
+        const restorePending = db.prepare(
+          'INSERT OR REPLACE INTO index_state (jsonl_path,mtime,lines_processed,cursor,replay_required) VALUES (?,0,0,?,0)',
+        );
+        for (const [key, cursor] of pendingOriginEntries) {
+          restorePending.run(key, cursor);
+        }
       }
     },
     close: clean,

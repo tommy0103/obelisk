@@ -53,7 +53,13 @@ import {
 } from './sync-protocol.ts';
 import { configureConnection, nodeSqliteTransactionAdapter } from './tx.ts';
 import { computeUsfTurnId } from './usf-hash.ts';
-import { validateUsf, type UsfEnvelope, type UsfTurn } from './usf-model.ts';
+import {
+  validateUsf,
+  validateUsfOriginParent,
+  type UsfEnvelope,
+  type UsfOriginParent,
+  type UsfTurn,
+} from './usf-model.ts';
 import { runRetryableWriteTransaction } from './write-coordinator.ts';
 import { acquireWriterLease, writerLockPathFor } from './writer-lease.ts';
 
@@ -505,17 +511,40 @@ function processTraceImport(msg: Extract<ServeWriterRequestMessage, { type: 'tra
           { statusCode: 400 },
         );
       }
-      const machineId = msg.scopeRemote
-        ? msg.authenticatedMachineId
-        : (env.origin?.machine_id ?? msg.authenticatedMachineId);
-      const machineName = msg.scopeRemote
-        ? (env.origin?.machine_name ?? msg.authenticatedMachineName)
-        : (env.origin?.machine_name ?? msg.authenticatedMachineName);
+      let validatedParent: UsfOriginParent | undefined;
+      if (env.origin !== undefined) {
+        if (!env.origin || typeof env.origin !== 'object' || Array.isArray(env.origin)) {
+          throw Object.assign(
+            new Error('Invalid USF envelope.origin: must be an object'),
+            { statusCode: 400 },
+          );
+        }
+        if (Object.hasOwn(env.origin, 'parent') && env.origin.parent !== undefined) {
+          try {
+            validatedParent = validateUsfOriginParent(env.origin.parent, 'envelope.origin.parent');
+          } catch (err) {
+            throw Object.assign(
+              err instanceof Error ? err : new Error(String(err)),
+              { statusCode: 400 },
+            );
+          }
+        }
+      }
+      const isRemoteClient = msg.authenticatedMachineId !== init.serverMachine.machineId;
+      const machineId =
+        msg.scopeRemote || isRemoteClient
+          ? msg.authenticatedMachineId
+          : (env.origin?.machine_id ?? msg.authenticatedMachineId);
+      const machineName =
+        msg.scopeRemote || isRemoteClient
+          ? (env.origin?.machine_name ?? msg.authenticatedMachineName)
+          : (env.origin?.machine_name ?? msg.authenticatedMachineName);
       return {
         origin: {
           machine_id: machineId,
           ...(machineName ? { machine_name: machineName } : {}),
           ...(env.origin?.source_ref ? { source_ref: env.origin.source_ref } : {}),
+          ...(validatedParent ? { parent: validatedParent } : {}),
         },
         ...(env.workspace ? { workspace: env.workspace } : {}),
         session: nextSession,
@@ -547,6 +576,7 @@ function processTraceImport(msg: Extract<ServeWriterRequestMessage, { type: 'tra
         const importedSessions: string[] = [];
         let turnsWritten = 0;
         let turnsReused = 0;
+        const isRemoteClient = msg.authenticatedMachineId !== init.serverMachine.machineId;
         for (const env of normalized) {
           // Guard against cross-machine session overwrite/wipe on `trace-import`:
           // if `env.session.id` already exists under a different owner (`sessions.machine_id`),
@@ -582,6 +612,7 @@ function processTraceImport(msg: Extract<ServeWriterRequestMessage, { type: 'tra
           const res = persistUsf(active, importEnv, {
             storeTurns: true,
             ...(forceScopeRemote ? { scopeSessionId: 'remote-machine' as const } : {}),
+            ...(isRemoteClient ? { scopeOriginParent: 'remote-machine' as const } : {}),
             blobsDir,
           });
           if (!res.ok) {

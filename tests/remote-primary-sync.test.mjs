@@ -4,8 +4,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
 import {
@@ -15,8 +16,11 @@ import {
 } from '../packages/core/src/remote-config.ts';
 import { registerRemoteMachine } from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
+import { encodeSyncPushBody } from '../packages/core/src/sync-protocol.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
+import { openOpencodeDatabaseWithNodeSqlite } from '../packages/core/src/providers/opencode-node.ts';
 import { cliEntry, cliEnv, repoRoot } from './cli-test-helpers.mjs';
+import { upstreamMessage, upstreamSession, upstreamStore } from './opencode-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 function createIsolatedRegistryForHome(home) {
@@ -40,7 +44,7 @@ function createIsolatedRegistryForHome(home) {
       devin: join(home, '.devin'),
       zcode: join(home, '.zcode'),
     },
-    { homeDir: home, cwd: home },
+    { homeDir: home, cwd: home, openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite },
   );
 }
 
@@ -425,4 +429,252 @@ test('multi-machine remote-primary sync, tombstone preservation, CAS spill, Bulk
   const offlineErr = JSON.parse(offlineRes.stdout);
   assert.match(offlineErr.error, /remote|connect|fetch|unreachable|ECONNREFUSED/i);
   assert.equal(typeof offlineErr.stack, 'string');
+});
+
+test('remote sync preserves OpenCode origin.parent across arrival orders, re-syncs parent changes, and rejects malformed sync push origin.parent (#463)', async () => {
+  const serverHome = makeTempDir('obelisk-463-sync-srv-');
+  const serverDataDir = join(serverHome, '.obelisk');
+  const srv = await startObeliskServer({
+    dataDir: serverDataDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+
+  const peerHome = makeTempDir('obelisk-463-sync-peer-');
+  const peerDataDir = join(peerHome, '.obelisk');
+  const opencodeDir = join(peerHome, '.opencode');
+  mkdirSync(opencodeDir, { recursive: true });
+  const store = upstreamStore('v2.0.32', 'opencode.db', opencodeDir);
+  let storeDb = store.db;
+
+  try {
+    const target = {
+      source: 'file',
+      url: srv.baseUrl,
+      authMode: 'private',
+      token: srv.issuedToken,
+      autostart: false,
+    };
+    const reg = await registerRemoteMachine({
+      target,
+      dataDir: peerDataDir,
+      machineName: 'Peer-OC',
+    });
+    const machineId = reg.identity.machine_id;
+    const registry = createIsolatedRegistryForHome(peerHome);
+
+    // 1. Parent-first OpenCode sync
+    upstreamSession(store.db, 'ses_pf', 'session_v2');
+    store.db
+      .prepare('UPDATE session_v2 SET title = ?, time_created = ?, time_updated = ?, agent = ? WHERE id = ?')
+      .run('Parent First', 1000, 3000, 'build', 'ses_pf');
+    upstreamMessage(store.db, 'ses_pf', 'pf_u1', 'user', 1, { text: 'spawn child' });
+    upstreamMessage(store.db, 'ses_pf', 'pf_a1', 'assistant', 2, {
+      content: [{
+        type: 'tool',
+        id: 'call_pf_task',
+        name: 'task',
+        state: {
+          status: 'completed',
+          input: { description: 'Child', subagent_type: 'explore' },
+          output: 'ok',
+          metadata: { sessionId: 'ses_cf' },
+          time: { start: 1500, end: 2500 },
+        },
+      }],
+    });
+    await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+
+    upstreamSession(store.db, 'ses_cf', 'session_v2', 'ses_pf');
+    store.db
+      .prepare('UPDATE session_v2 SET title = ?, time_created = ?, time_updated = ?, agent = ? WHERE id = ?')
+      .run('Child Second', 1600, 2400, 'explore', 'ses_cf');
+    upstreamMessage(store.db, 'ses_cf', 'cf_u1', 'user', 1, { text: 'do work' });
+    upstreamMessage(store.db, 'ses_cf', 'cf_a1', 'assistant', 2, {
+      tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+      content: [{ type: 'text', text: 'done' }],
+    });
+    await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+
+    const discoveredA = store.provider
+      .discover({ lastCursor: () => null, indexedSessions: () => [] })
+      .filter((u) => u.sessionId !== '');
+    const pFirstRawId = discoveredA.find((u) => u.sessionId.includes(':ses_pf:')).sessionId;
+    const cSecondRawId = discoveredA.find((u) => u.sessionId.includes(':ses_cf:')).sessionId;
+
+    const serverDb = new DatabaseSync(join(serverDataDir, 'obelisk.sqlite'));
+    try {
+      const pfSub = serverDb
+        .prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?')
+        .get(`${machineId}@${cSecondRawId}`);
+      assert.equal(pfSub?.session_id, `${machineId}@${pFirstRawId}`);
+      assert.ok(pfSub?.parent_tool_use_id?.endsWith(':call_pf_task'));
+      assert.equal(
+        serverDb.prepare('SELECT session_id FROM tool_calls WHERE id = ?').get(pfSub.parent_tool_use_id)?.session_id,
+        `${machineId}@${pFirstRawId}`,
+      );
+
+      // 2. Child-first OpenCode sync (sync child while parent is hidden)
+      upstreamSession(store.db, 'ses_p_late', 'session_v2');
+      store.db
+        .prepare('UPDATE session_v2 SET title = ?, time_created = ?, time_updated = ?, agent = ? WHERE id = ?')
+        .run('Parent Late', 4000, 6000, 'build', 'ses_p_late');
+      upstreamMessage(store.db, 'ses_p_late', 'pl_u1', 'user', 1, { text: 'late parent' });
+      upstreamMessage(store.db, 'ses_p_late', 'pl_a1', 'assistant', 2, {
+        content: [{
+          type: 'tool',
+          id: 'call_pl_task',
+          name: 'task',
+          state: {
+            status: 'completed',
+            input: { description: 'Early Child', subagent_type: 'explore' },
+            output: 'ok',
+            metadata: { sessionId: 'ses_c_early' },
+            time: { start: 4200, end: 4800 },
+          },
+        }],
+      });
+      upstreamSession(store.db, 'ses_c_early', 'session_v2', 'ses_p_late');
+      store.db
+        .prepare('UPDATE session_v2 SET title = ?, time_created = ?, time_updated = ?, agent = ? WHERE id = ?')
+        .run('Child Early', 4300, 4700, 'explore', 'ses_c_early');
+      upstreamMessage(store.db, 'ses_c_early', 'ce_u1', 'user', 1, { text: 'early' });
+      upstreamMessage(store.db, 'ses_c_early', 'ce_a1', 'assistant', 2, {
+        tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+        content: [{ type: 'text', text: 'done' }],
+      });
+
+      const discoveredAfter = store.provider
+        .discover({ lastCursor: () => null, indexedSessions: () => [] })
+        .filter((u) => u.sessionId !== '');
+      const pLateRawId = discoveredAfter.find((u) => u.sessionId.includes(':ses_p_late:')).sessionId;
+      const cEarlyRawId = discoveredAfter.find((u) => u.sessionId.includes(':ses_c_early:')).sessionId;
+
+      const childOnlyRegistry = {
+        list: () => registry.list().map((p) => (
+          p.name !== 'opencode'
+            ? p
+            : {
+                ...p,
+                discover: (ctx) => p.discover(ctx).filter((u) => !u.sessionId.includes(':ses_p_late:')),
+              }
+        )),
+      };
+      await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: childOnlyRegistry });
+      assert.equal(
+        serverDb.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get(`${machineId}@${cEarlyRawId}`)?.session_id,
+        `${machineId}@${pLateRawId}`,
+      );
+
+      // Now let parent arrive
+      await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      const cfSub = serverDb
+        .prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?')
+        .get(`${machineId}@${cEarlyRawId}`);
+      assert.equal(cfSub?.session_id, `${machineId}@${pLateRawId}`);
+      assert.ok(cfSub?.parent_tool_use_id?.endsWith(':call_pl_task'));
+      assert.equal(
+        serverDb.prepare('SELECT session_id FROM tool_calls WHERE id = ?').get(cfSub.parent_tool_use_id)?.session_id,
+        `${machineId}@${pLateRawId}`,
+      );
+
+      // 2b. Simulate baseline upgrade (child already synced with parent_id on disk; source DB untouched)
+      const syncStateDb = new DatabaseSync(join(peerDataDir, 'sync-state.sqlite'));
+      try {
+        syncStateDb.exec('ALTER TABLE synced_sessions DROP COLUMN origin_parent_json');
+        syncStateDb.prepare("DELETE FROM sync_meta WHERE key = 'origin_parent_marker:opencode'").run();
+      } finally {
+        syncStateDb.close();
+      }
+      serverDb.prepare('DELETE FROM subagents WHERE agent_id = ?').run(`${machineId}@${cEarlyRawId}`);
+      const upgradeStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      assert.ok(upgradeStats.chunksPushed >= 1, 'upgrade sync must backfill previously synced OpenCode child');
+      assert.equal(
+        serverDb.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get(`${machineId}@${cEarlyRawId}`)?.session_id,
+        `${machineId}@${pLateRawId}`,
+      );
+      const noopStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      assert.equal(noopStats.chunksPushed, 0, 'subsequent unchanged sync must push 0 chunks');
+
+      // 2c. Review R3 #3: unavailable OpenCode source dir during upgrade must NOT commit origin_parent_marker
+      const ocMovedDir = join(peerHome, '.opencode-moved');
+      const syncStateDb2 = new DatabaseSync(join(peerDataDir, 'sync-state.sqlite'));
+      try {
+        syncStateDb2.exec('ALTER TABLE synced_sessions DROP COLUMN origin_parent_json');
+        syncStateDb2.prepare("DELETE FROM sync_meta WHERE key = 'origin_parent_marker:opencode'").run();
+      } finally {
+        syncStateDb2.close();
+      }
+      serverDb.prepare('DELETE FROM subagents WHERE agent_id = ?').run(`${machineId}@${cEarlyRawId}`);
+      storeDb?.close();
+      storeDb = null;
+      renameSync(opencodeDir, ocMovedDir);
+      try {
+        const missingStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+        assert.equal(missingStats.chunksPushed, 0);
+        const checkMetaDb = new DatabaseSync(join(peerDataDir, 'sync-state.sqlite'), { readOnly: true });
+        try {
+          assert.equal(
+            checkMetaDb.prepare("SELECT value FROM sync_meta WHERE key = 'origin_parent_marker:opencode'").get(),
+            undefined,
+            'must not persist origin_parent_marker when provider inventory is incomplete',
+          );
+        } finally {
+          checkMetaDb.close();
+        }
+      } finally {
+        renameSync(ocMovedDir, opencodeDir);
+      }
+      const restoredStats = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      assert.ok(restoredStats.chunksPushed >= 1, 'restoring OpenCode source dir must backfill child on plain sync');
+      assert.equal(
+        serverDb.prepare('SELECT session_id FROM subagents WHERE agent_id = ?').get(`${machineId}@${cEarlyRawId}`)?.session_id,
+        `${machineId}@${pLateRawId}`,
+      );
+      const afterRestoreNoop = await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      assert.equal(afterRestoreNoop.chunksPushed, 0);
+
+      // 3. Clearing parent_id without changing turns triggers re-sync and clears stale subagents row
+      storeDb = new DatabaseSync(store.path);
+      storeDb.prepare('UPDATE session_v2 SET parent_id = NULL, time_updated = 9999 WHERE id = ?').run('ses_c_early');
+      await runRemoteSyncOnce({ target, dataDir: peerDataDir, homeDir: peerHome, providerRegistry: registry });
+      assert.equal(
+        serverDb.prepare('SELECT * FROM subagents WHERE agent_id = ?').get(`${machineId}@${cEarlyRawId}`),
+        undefined,
+      );
+    } finally {
+      serverDb.close();
+    }
+
+    // 4. /v1/sync/push rejects malformed origin.parent with HTTP 400
+    const badPush = encodeSyncPushBody({
+      patches: [{
+        mode: 'envelope',
+        session_id: 'bad-sync-parent',
+        origin: { parent: { session_id: '   ' } },
+        harness: { name: 'opencode' },
+        turns: [],
+      }],
+    }, 'identity');
+    const badRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${srv.issuedToken}`,
+        'x-obelisk-machine-id': machineId,
+        'x-obelisk-machine-secret': reg.identity.machine_secret,
+        'content-type': 'application/json',
+        'content-encoding': 'identity',
+      },
+      body: Buffer.from(badPush.buffer),
+    });
+    assert.equal(badRes.status, 400);
+  } finally {
+    try {
+      storeDb?.close();
+      storeDb = null;
+    } finally {
+      await srv.close();
+    }
+  }
 });

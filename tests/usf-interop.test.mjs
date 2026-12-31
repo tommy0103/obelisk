@@ -1046,8 +1046,17 @@ test('UsfOrigin.parent round-trips across USF, ATIF 1.8, and HF STS in local pro
     [],
     {},
     { session_id: '' },
+    { session_id: '   ' },
+    { session_id: `bad\nparent` },
+    { session_id: 'x'.repeat(513) },
     { tool_call_id: 'call-without-session' },
     { session_id: 'parent-1', tool_call_id: '' },
+    { session_id: 'parent-1', tool_call_id: '   ' },
+    { session_id: 'parent-1', tool_call_id: 'tc\x00bad' },
+    { session_id: 'parent\u0085c1' },
+    { session_id: 'parent-1', tool_call_id: 'tc\u0085c1' },
+    { session_id: `m_${'a'.repeat(32)}@m_${'a'.repeat(32)}@x` },
+    { session_id: 'parent-1', tool_call_id: 't'.repeat(513) },
     { session_id: 'parent-1', tool_call_id: 123 },
     { session_id: 'parent-1', extra_field: true },
   ]) {
@@ -1060,4 +1069,18 @@ test('UsfOrigin.parent round-trips across USF, ATIF 1.8, and HF STS in local pro
       `parseTraceText must reject malformed origin.parent: ${JSON.stringify(badParent)}`,
     );
   }
+
+  const scopedMaxParent = `m_${'a'.repeat(32)}@${'p'.repeat(512)}`;
+  const scopedEnv = {
+    origin: {
+      machine_id: `m_${'a'.repeat(32)}`,
+      parent: { session_id: scopedMaxParent, tool_call_id: `m_${'a'.repeat(32)}@p:task@1` },
+    },
+    session: childSession,
+  };
+  const roundTripped = parseTraceText(serializeTrace([scopedEnv], { format: 'usf', profile: 'local' }), 'usf');
+  assert.deepEqual(roundTripped.envelopes[0].origin?.parent, {
+    session_id: scopedMaxParent,
+    tool_call_id: `m_${'a'.repeat(32)}@p:task@1`,
+  });
 });

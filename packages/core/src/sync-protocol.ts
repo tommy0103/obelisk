@@ -22,7 +22,9 @@ import {
 import { computeUsfTurnId, sha256Hex } from './usf-hash.ts';
 import {
   USF_VERSION,
+  validateUsfOriginParent,
   type UsfEnvelope,
+  type UsfOriginParent,
   type UsfTurn,
   type UsfTurnInput,
   type UsfWorkspace,
@@ -52,6 +54,7 @@ export interface SyncSessionPatchBase {
   readonly origin?: {
     readonly machine_name?: string;
     readonly source_ref?: string;
+    readonly parent?: UsfOriginParent;
   };
   readonly workspace?: UsfWorkspace;
   readonly harness: {
@@ -261,6 +264,29 @@ export function decodeSyncPushBody(
     throw Object.assign(new Error('Sync push "deletions" must be an array of session ID strings'), {
       statusCode: 400,
     });
+  }
+  for (let i = 0; i < obj.patches.length; i++) {
+    const patch = obj.patches[i];
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) continue;
+    const rawOrigin = (patch as { origin?: unknown }).origin;
+    if (rawOrigin === undefined) continue;
+    if (!rawOrigin || typeof rawOrigin !== 'object' || Array.isArray(rawOrigin)) {
+      throw Object.assign(
+        new Error(`Invalid sync push patches[${i}].origin: must be an object`),
+        { statusCode: 400 },
+      );
+    }
+    const originObj = rawOrigin as Record<string, unknown>;
+    if (Object.hasOwn(originObj, 'parent') && originObj.parent !== undefined) {
+      try {
+        validateUsfOriginParent(originObj.parent, `patches[${i}].origin.parent`);
+      } catch (err) {
+        throw Object.assign(
+          err instanceof Error ? err : new Error(String(err)),
+          { statusCode: 400 },
+        );
+      }
+    }
   }
   return {
     patches: obj.patches as SyncSessionPatch[],
@@ -516,6 +542,32 @@ export function applySyncPushBatchInTransaction(
       continue;
     }
 
+    let validatedParent: UsfOriginParent | undefined;
+    if (patch.origin !== undefined) {
+      if (!patch.origin || typeof patch.origin !== 'object' || Array.isArray(patch.origin)) {
+        results.push({
+          session_id: patch.session_id,
+          ok: false,
+          code: 'invalid_patch',
+          message: 'Invalid patch.origin: must be an object',
+        });
+        continue;
+      }
+      if (Object.hasOwn(patch.origin, 'parent') && patch.origin.parent !== undefined) {
+        try {
+          validatedParent = validateUsfOriginParent(patch.origin.parent, 'patch.origin.parent');
+        } catch (err) {
+          results.push({
+            session_id: patch.session_id,
+            ok: false,
+            code: 'invalid_patch',
+            message: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
+      }
+    }
+
     const fullTurns: UsfTurnInput[] =
       patch.mode === 'patch'
         ? [
@@ -529,6 +581,7 @@ export function applySyncPushBatchInTransaction(
         machine_id: context.authenticatedMachineId,
         machine_name: patch.origin?.machine_name?.trim() || context.authenticatedMachineName,
         ...(patch.origin?.source_ref ? { source_ref: patch.origin.source_ref } : {}),
+        ...(validatedParent ? { parent: validatedParent } : {}),
       },
       ...(patch.workspace ? { workspace: patch.workspace } : {}),
       session: {

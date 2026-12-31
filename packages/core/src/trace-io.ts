@@ -26,7 +26,12 @@ import { DB_PATH, openDb, openReadDb, openWriterLeaseDb } from './db.ts';
 import { backfillSessionTitles } from './index-finalize.ts';
 import { buildIndex } from './indexer.ts';
 import { withTextLimit } from './parsing.ts';
-import { getSessionStorageMode, persistUsf } from './persist-usf.ts';
+import {
+  PENDING_ORIGIN_PARENT_KEY_PREFIX,
+  getSessionStorageMode,
+  parsePendingOriginParent,
+  persistUsf,
+} from './persist-usf.ts';
 import { readProviderSessionProvenance, storedRawCursor } from './provider-indexing.ts';
 import {
   createConfiguredBuiltinProviderRuntime,
@@ -57,6 +62,7 @@ import {
   type UsfTraceFormat,
 } from './usf-interop.ts';
 import {
+  TraceInputError,
   USF_VERSION,
   normalizeUsfCwd,
   validateUsf,
@@ -150,11 +156,11 @@ export function parseTraceInputFormatFlag(raw: string, flagName: string): TraceI
     return raw as StandaloneTraceProviderId;
   }
   if (SQLITE_ONLY_TRACE_PROVIDER_SET.has(raw)) {
-    throw new Error(
+    throw new TraceInputError(
       `Provider "${raw}" stores multi-session history in a SQLite database rather than standalone transcript files; index it and run "obelisk trace export --source ${raw}" instead`,
     );
   }
-  throw new Error(
+  throw new TraceInputError(
     `Invalid ${flagName} "${raw}"; expected auto, usf, atif, sts, or a standalone provider ID (${STANDALONE_TRACE_PROVIDER_IDS.join(', ')})`,
   );
 }
@@ -815,6 +821,7 @@ function resolveOriginParent(
   );
   let parentSessionId: string | null = null;
   let rawToolCallId: string | null = null;
+  let fromDetachedPending = false;
 
   if (hasSubagents) {
     const subRow = db
@@ -826,6 +833,22 @@ function resolveOriginParent(
         typeof subRow.parent_tool_use_id === 'string' && subRow.parent_tool_use_id.length > 0
           ? subRow.parent_tool_use_id
           : null;
+    }
+  }
+  if (!parentSessionId) {
+    const hasIndexState = Boolean(
+      db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'index_state'").get(),
+    );
+    if (hasIndexState) {
+      const pendingRow = db
+        .prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?')
+        .get(`${PENDING_ORIGIN_PARENT_KEY_PREFIX}${row.id}`);
+      const rec = parsePendingOriginParent(pendingRow?.cursor);
+      if (rec && rec.machineId === (row.machine_id ?? '') && rec.source === row.source && rec.parentSessionId !== row.id) {
+        parentSessionId = rec.parentSessionId;
+        rawToolCallId = rec.toolCallId ?? null;
+        fromDetachedPending = true;
+      }
     }
   }
   if (!parentSessionId && fallbackSubagent && fallbackSubagent.session_id && fallbackSubagent.session_id !== row.id) {
@@ -860,18 +883,34 @@ function resolveOriginParent(
     db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'tool_calls'").get(),
   );
 
+  const isOwnedElsewhere = () => (
+    rawToolCallId && hasToolCalls
+      ? (sessionColumns.has('machine_id')
+          ? db
+              .prepare(
+                "SELECT 1 FROM tool_calls tc JOIN sessions ps ON ps.id = tc.session_id WHERE tc.id = ? AND tc.session_id != ? AND COALESCE(ps.machine_id, '') = ?",
+              )
+              .get(rawToolCallId, parentSessionId, row.machine_id ?? '')
+          : db
+              .prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id != ?')
+              .get(rawToolCallId, parentSessionId))
+      : undefined
+  );
+
   let verifiedToolCallId: string | undefined;
-  if (parentRow) {
+  if (!fromDetachedPending && parentRow) {
     const parentSource = typeof parentRow.source === 'string' && parentRow.source ? parentRow.source : 'claude';
     const parentMachine = typeof parentRow.machine_id === 'string' ? parentRow.machine_id : '';
     const childMachine = row.machine_id ?? '';
     if (parentSource !== row.source || parentMachine !== childMachine) {
       return undefined;
     }
-    if (rawToolCallId && hasToolCalls) {
-      const owned = db
-        .prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id = ?')
-        .get(rawToolCallId, parentSessionId);
+    if (rawToolCallId) {
+      const owned = hasToolCalls
+        ? db
+            .prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id = ?')
+            .get(rawToolCallId, parentSessionId)
+        : undefined;
       if (owned) {
         verifiedToolCallId = rawToolCallId;
         const parentPrefix = `${parentSessionId}:`;
@@ -882,13 +921,17 @@ function resolveOriginParent(
             verifiedToolCallId = unprefixed;
           }
         }
+      } else if (!isOwnedElsewhere()) {
+        const parentHasToolCalls = hasToolCalls
+          ? Boolean(db.prepare('SELECT 1 FROM tool_calls WHERE session_id = ? LIMIT 1').get(parentSessionId))
+          : false;
+        if (!parentHasToolCalls) {
+          verifiedToolCallId = rawToolCallId;
+        }
       }
     }
-  } else if (rawToolCallId) {
-    const ownedElsewhere = hasToolCalls
-      ? db.prepare('SELECT 1 FROM tool_calls WHERE id = ? AND session_id != ?').get(rawToolCallId, parentSessionId)
-      : undefined;
-    if (!ownedElsewhere) verifiedToolCallId = rawToolCallId;
+  } else if (rawToolCallId && !isOwnedElsewhere()) {
+    verifiedToolCallId = rawToolCallId;
   }
 
   return {

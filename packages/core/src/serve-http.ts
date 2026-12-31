@@ -88,7 +88,12 @@ import {
 } from './trace-io.ts';
 import { parseTraceText } from './usf-interop.ts';
 import { preferredUsfCodec, type UsfCompressionCodec } from './usf-codec.ts';
-import type { UsfEnvelope } from './usf-model.ts';
+import {
+  TraceInputError,
+  validateUsfOriginParent,
+  type UsfEnvelope,
+  type UsfOriginParent,
+} from './usf-model.ts';
 import { createWatchRunner, type WatchRunner } from './watch-runner.ts';
 
 export const DEFAULT_SERVE_HOST = '127.0.0.1';
@@ -925,24 +930,41 @@ export async function startObeliskServer(
         envelopes = body.envelopes as UsfEnvelope[];
         if (typeof body.format === 'string') detectedFormat = body.format;
       } else if (typeof body.text === 'string') {
-        const fmt =
-          typeof body.format === 'string'
-            ? parseTraceInputFormatFlag(body.format, '--from')
-            : 'auto';
+        let fmt: ReturnType<typeof parseTraceInputFormatFlag>;
+        try {
+          fmt =
+            typeof body.format === 'string'
+              ? parseTraceInputFormatFlag(body.format, '--from')
+              : 'auto';
+        } catch (err) {
+          if (err instanceof TraceInputError) {
+            sendJson(res, 400, { error: err.message });
+            return;
+          }
+          throw err;
+        }
         if (fmt !== 'auto' && fmt !== 'usf' && fmt !== 'atif' && fmt !== 'sts') {
           sendJson(res, 400, {
             error: `Standalone provider format "${fmt}" must be parsed to USF envelopes before RPC upload`,
           });
           return;
         }
-        const parsed = parseTraceText(body.text, {
-          ...(fmt !== 'auto' ? { format: fmt } : {}),
-          ...(typeof body.filenameHint === 'string' ? { filenameHint: body.filenameHint } : {}),
-        });
-        envelopes = parsed.envelopes;
-        detectedFormat = parsed.report.format;
-        warnings = parsed.report.warnings;
-        droppedFields = parsed.report.droppedFields;
+        try {
+          const parsed = parseTraceText(body.text, {
+            ...(fmt !== 'auto' ? { format: fmt } : {}),
+            ...(typeof body.filenameHint === 'string' ? { filenameHint: body.filenameHint } : {}),
+          });
+          envelopes = parsed.envelopes;
+          detectedFormat = parsed.report.format;
+          warnings = parsed.report.warnings;
+          droppedFields = parsed.report.droppedFields;
+        } catch (err) {
+          if (err instanceof TraceInputError) {
+            sendJson(res, 400, { error: err.message });
+            return;
+          }
+          throw err;
+        }
       } else {
         sendJson(res, 400, {
           error: 'trace-import requires an "envelopes" array or serialized trace "text"',
@@ -973,6 +995,40 @@ export async function startObeliskServer(
         return false;
       };
 
+      const validatedParents: (UsfOriginParent | undefined)[] = [];
+      for (let i = 0; i < envelopes.length; i++) {
+        const env = envelopes[i];
+        if (!env || typeof env !== 'object' || Array.isArray(env)) {
+          sendJson(res, 400, {
+            error: `Invalid trace-import envelopes[${i}]: must be an object`,
+          });
+          return;
+        }
+        let validatedParent: UsfOriginParent | undefined;
+        if (env.origin !== undefined) {
+          if (!env.origin || typeof env.origin !== 'object' || Array.isArray(env.origin)) {
+            sendJson(res, 400, {
+              error: `Invalid trace-import envelopes[${i}].origin: must be an object`,
+            });
+            return;
+          }
+          if (Object.hasOwn(env.origin, 'parent') && env.origin.parent !== undefined) {
+            try {
+              validatedParent = validateUsfOriginParent(
+                env.origin.parent,
+                `envelopes[${i}].origin.parent`,
+              );
+            } catch (err) {
+              sendJson(res, 400, {
+                error: err instanceof Error ? err.message : String(err),
+              });
+              return;
+            }
+          }
+        }
+        validatedParents.push(validatedParent);
+      }
+
       if (role === 'full') {
         if (isForgedMachineId(overrideMachineId)) {
           sendJson(res, 403, {
@@ -995,19 +1051,24 @@ export async function startObeliskServer(
         }
       }
 
-      const prepared = envelopes.map((env) => ({
-        ...env,
-        origin: {
-          machine_id:
-            role === 'ingest-only'
-              ? authenticatedMachineId
-              : (overrideMachineId ?? env.origin?.machine_id ?? 'imported'),
-          ...(overrideMachineName ?? env.origin?.machine_name
-            ? { machine_name: overrideMachineName ?? env.origin?.machine_name }
-            : {}),
-          ...(env.origin?.source_ref ? { source_ref: env.origin.source_ref } : {}),
-        },
-      }));
+      const isRemoteClient = authenticatedMachineId !== serverMachine.machine_id;
+      const prepared = envelopes.map((env, idx) => {
+        const validatedParent = validatedParents[idx];
+        return {
+          ...env,
+          origin: {
+            machine_id:
+              role === 'ingest-only' || isRemoteClient
+                ? authenticatedMachineId
+                : (overrideMachineId ?? env.origin?.machine_id ?? 'imported'),
+            ...(overrideMachineName ?? env.origin?.machine_name
+              ? { machine_name: overrideMachineName ?? env.origin?.machine_name }
+              : {}),
+            ...(env.origin?.source_ref ? { source_ref: env.origin.source_ref } : {}),
+            ...(validatedParent ? { parent: validatedParent } : {}),
+          },
+        };
+      });
 
       const committed = await writer!.importTraces({
         envelopes: prepared,
