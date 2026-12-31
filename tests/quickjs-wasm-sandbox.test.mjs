@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -15,6 +15,7 @@ import { createQuickJsWasmScriptRunner } from '../packages/core/src/quickjs-runn
 import { registerRemoteMachine, remoteAttune, remoteQuery } from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
+import { configureConnection } from '../packages/core/src/tx.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
 import { seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -822,4 +823,48 @@ test('Live-Test Fix 4: QueryPool retains 1 warm resident query-worker across idl
   }
 
   assert.deepEqual(pool.workerPids(), []);
+});
+
+// A cleanly closed WAL database has no sidecars, and the sandboxed worker cannot create
+// them. Node 22 lets SQLite bypass `--permission`, so assert the parent's side of the
+// contract directly: that fails on every supported Node version, not only on 26.
+test('QueryPool holds the WAL sidecars open from the parent for the length of a query', async () => {
+  const dbPath = join(makeTempDir('obelisk-qpool-wal-'), 'obelisk.sqlite');
+  const db = new DatabaseSync(dbPath);
+  configureConnection(db);
+  installSchema(db);
+  db.close();
+
+  // True when this writer was the last connection, so SQLite removed both sidecars.
+  const closesAsLastConnection = () => {
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.prepare('SELECT COUNT(*) FROM sessions').get();
+    } finally {
+      writer.close();
+    }
+    return !existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`);
+  };
+  assert.equal(closesAsLastConnection(), true, 'precondition: no sidecars before the query');
+
+  const pool = createQueryPool({ dbPath, concurrency: 1 });
+  try {
+    const query = pool.runQuery({ script: 'return sessions().length;' });
+    query.catch(() => {}); // Awaited below; an earlier failed assertion reports alone.
+    // Same tick as the dispatch: the worker has not booted, so only the parent made these.
+    assert.equal(existsSync(`${dbPath}-wal`), true);
+    assert.equal(existsSync(`${dbPath}-shm`), true);
+    assert.equal(await query, 0);
+    await assert.rejects(pool.runQuery({ script: "throw new Error('boom');" }), /boom/);
+  } finally {
+    await pool.close();
+  }
+
+  // Settled jobs must leave the parent holding nothing, or Desktop could not replace the
+  // database on Windows. The killed worker takes a moment to release its own handle.
+  const deadline = Date.now() + 5000;
+  while (!closesAsLastConnection()) {
+    assert.ok(Date.now() < deadline, 'database still held after every query settled');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 });

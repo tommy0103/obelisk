@@ -12,6 +12,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { isPathWithin } from '../../adaptive-watcher/src/index.ts';
@@ -147,7 +148,31 @@ interface ActivePoolTask {
   inStep: boolean;
   totalTimer: NodeJS.Timeout | null;
   watchdogTimer: NodeJS.Timeout | null;
+  releaseSidecars: (() => void) | null;
   settled: boolean;
+}
+
+/**
+ * Creates `<db>-wal` / `<db>-shm` from the unsandboxed parent and returns the release.
+ * The worker may read them but not create them (since Node 26 `--permission` also
+ * covers SQLite's own file access), and a cleanly closed WAL database has neither.
+ * Holding the handle for the job stops a writer that closes mid-query from deleting
+ * them; releasing it with the job keeps Desktop's `replaceDbWithTemp` unblocked
+ * between queries (ADR-0022 §4).
+ */
+function holdWalSidecars(dbPath: string): () => void {
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout=250');
+    db.prepare('PRAGMA schema_version').get();
+  } catch {
+    // Best effort: the worker opens the same file and reports the authoritative error.
+  }
+  return () => {
+    db?.close();
+    db = null;
+  };
 }
 
 function resolveQueryWorkerPath(): { readonly path: string; readonly isTs: boolean } {
@@ -445,7 +470,8 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
   let nextTaskId = 1;
   let closed = false;
 
-  const clearTaskTimers = (task: ActivePoolTask) => {
+  const releaseTaskResources = (task: ActivePoolTask) => {
+    task.releaseSidecars?.();
     if (task.totalTimer !== null) {
       clearTimeout(task.totalTimer);
       task.totalTimer = null;
@@ -473,7 +499,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     }
     if (task && !task.settled) {
       task.settled = true;
-      clearTaskTimers(task);
+      releaseTaskResources(task);
       task.reject(reason ?? new QueryExecutionError('Query worker terminated unexpectedly'));
     }
     scheduleNext();
@@ -547,7 +573,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
 
     if (frame.kind === 'result') {
       task.settled = true;
-      clearTaskTimers(task);
+      releaseTaskResources(task);
       let parsed: unknown;
       try {
         parsed = JSON.parse(frame.resultJson);
@@ -563,7 +589,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
 
     if (frame.kind === 'error') {
       task.settled = true;
-      clearTaskTimers(task);
+      releaseTaskResources(task);
       markWorkerIdle(worker);
       task.reject(new QueryExecutionError(frame.error, frame.stack));
     }
@@ -716,6 +742,9 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     }, pollInterval);
     task.watchdogTimer.unref?.();
 
+    // Attune jobs send their writes back to the parent; their worker never opens the database.
+    if (task.kind === 'query') task.releaseSidecars = holdWalSidecars(options.dbPath);
+
     const msg = {
       ...task.payload,
       id: task.id,
@@ -776,6 +805,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
         inStep: false,
         totalTimer: null,
         watchdogTimer: null,
+        releaseSidecars: null,
         settled: false,
       };
       waitQueue.push(task);
@@ -829,7 +859,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
         const queued = waitQueue.shift()!;
         if (!queued.settled) {
           queued.settled = true;
-          clearTaskTimers(queued);
+          releaseTaskResources(queued);
           queued.reject(new QueryExecutionError('Query pool shutting down'));
         }
       }
