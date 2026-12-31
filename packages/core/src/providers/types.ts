@@ -38,6 +38,8 @@ export interface IndexUnit {
   /** Set for subagent transcripts, whose messages carry an agent id. */
   isSubagent?: boolean;
   agentId?: string;
+  /** Parse-time notification when a child transcript restarts from the beginning despite a saved cursor. */
+  onFullRead?: () => void;
   /** Optional aggregate mtime (ms) written to index_state.mtime when descendants are newer than the root file. */
   indexMtime?: number;
   /** Adapter-private payload, opaque to the orchestration. */

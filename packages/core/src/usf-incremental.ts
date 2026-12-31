@@ -800,10 +800,10 @@ function harvestPreservedSelfContainedRuns(
   db: SqliteDb,
   sessionId: string,
   initialTurns: UsfTurn[],
-  sources: readonly {
-    readonly kind: 'main' | 'staged';
-    readonly turnIds: readonly string[];
-  }[],
+  sources: readonly (
+    | { readonly kind: 'main' | 'staged'; readonly turnIds: readonly string[] }
+    | { readonly kind: 'main'; readonly agent: UsfAgentRun }
+  )[],
   retractedIds: ReadonlySet<string>,
   liveWorkflowRecordIds: ReadonlySet<string>,
 ): UsfTurn[] {
@@ -855,20 +855,24 @@ function harvestPreservedSelfContainedRuns(
     return -1;
   };
 
-  for (const src of sources) {
-    if (src.turnIds.length === 0) continue;
-    for (const turnId of src.turnIds) {
+  function* readTurns(kind: 'main' | 'staged', turnIds: readonly string[]) {
+    for (const turnId of turnIds) {
       let prevTurn: UsfTurn | null;
       try {
-        prevTurn = src.kind === 'main'
+        prevTurn = kind === 'main'
           ? decodeStoredTurn(db, sessionId, turnId)
           : decodePriorStagedTurn(db, sessionId, turnId);
       } catch {
-        prevTurn = null;
+        continue;
       }
-      if (!prevTurn) continue;
+      if (prevTurn) yield prevTurn;
+    }
+  }
 
-      const prevTurnCausalIds = collectTopLevelCausalItemIds(prevTurn.items);
+  for (const src of sources) {
+    const previous = 'agent' in src ? [src.agent] : readTurns(src.kind, src.turnIds);
+    for (const prior of previous) {
+      const prevTurnCausalIds = collectTopLevelCausalItemIds(prior.items);
 
       const processPrevRun = (
         prevRun: UsfRun,
@@ -980,7 +984,7 @@ function harvestPreservedSelfContainedRuns(
         }
       };
 
-      visitPrevItems(prevTurn.items, null);
+      visitPrevItems(prior.items, 'agent' in src ? src.agent.id : null);
     }
   }
 
@@ -2320,6 +2324,7 @@ function foldSameSessionChildUnit(
   prevSession: SqliteRow | undefined,
   prevTurnIds: readonly string[],
   localMachine?: LocalMachineStamp,
+  retractedIds?: ReadonlySet<string>,
 ): void {
   const targetSessionId = unit.sessionId;
   const sessionRec = records.find(
@@ -2601,7 +2606,7 @@ function foldSameSessionChildUnit(
     || records.some((r) => r.kind === 'delete-session')
     || (sessionRec !== null && sessionRec.countMode === 'total');
 
-  let existingAgentRun: UsfAgentRun | null = null;
+  let priorAgentRun: UsfAgentRun | null = null;
   let owningWorkflowRunId: string | null = null;
   let targetTurnIndex = 0;
   let targetTurn: UsfTurn | null = null;
@@ -2771,18 +2776,16 @@ function foldSameSessionChildUnit(
 
     const inTarget = findAndStripInTurn(targetTurn, Boolean(parentToolUseId || parentAgentId));
     if (inTarget.stripped) targetTurn = inTarget.stripped;
-    if (!isSnapshotReplace && inTarget.found) {
-      existingAgentRun = inTarget.found;
-    }
+    priorAgentRun = inTarget.found;
 
-    if (!existingAgentRun && !owningWorkflowRunId) {
+    if (!priorAgentRun && !owningWorkflowRunId) {
       // Check other turns in case an unlinked UsfRunItem landed in T_k before `.meta.json` supplied `parent_tool_use_id` in T_j
       for (let idx = 0; idx < prevTurnIds.length; idx++) {
         if (idx === targetTurnIndex) continue;
         const otherTurn = decodeStoredTurn(db, targetSessionId, prevTurnIds[idx]!);
         const res = findAndStripInTurn(otherTurn, true);
         if (res.found) {
-          if (!isSnapshotReplace) existingAgentRun = res.found;
+          priorAgentRun = res.found;
           if (owningWorkflowRunId) {
             targetTurnIndex = idx;
             targetTurn = otherTurn;
@@ -2797,8 +2800,9 @@ function foldSameSessionChildUnit(
     }
   }
 
+  const existingAgentRun = isSnapshotReplace ? null : priorAgentRun;
   let nextAgentItems: UsfItem[];
-  if (existingAgentRun && !isSnapshotReplace) {
+  if (existingAgentRun) {
     const checkpoint = readUnitTailCheckpoint(db, unit.key, targetSessionId);
     const lastSubCwd = [...existingAgentRun.items]
       .reverse()
@@ -3015,6 +3019,17 @@ function foldSameSessionChildUnit(
     patchedTurn = attachRunIntoTurns([targetTurn], wf, wfParentTc, targetTurnIndex, null)[0]!;
   } else {
     patchedTurn = attachRunIntoTurns([targetTurn], agentRun, parentToolUseId, targetTurnIndex, parentAgentId)[0]!;
+  }
+  if (isSnapshotReplace && priorAgentRun) {
+    // ADR-0024: the fresh child owns its items, but nested runs may have lost their source files.
+    patchedTurn = harvestPreservedSelfContainedRuns(
+      db,
+      targetSessionId,
+      [patchedTurn],
+      [{ kind: 'main', agent: priorAgentRun }],
+      retractedIds ?? new Set(),
+      new Set(),
+    )[0]!;
   }
   const turnsInput: UsfTurnInput[] = prevTurnIds.map((tid, idx) => {
     if (idx === targetTurnIndex) return patchedTurn;
@@ -3454,9 +3469,11 @@ export function persistSelfContainedUnit(
   // If an earlier sibling unit in the same batch upgraded the whole family at `cursor = null`,
   // advance `effectiveCursor` to the freshly committed checkpoint so delta lines are never replayed twice.
   const storedNow = cursor !== null ? readStoredProviderCursor(db, unit.key) : null;
-  const effectiveCursor = cursor !== null && storedNow !== null ? storedNow : cursor;
-
-  const { records, nextCursor } = drainParse(provider, unit, effectiveCursor);
+  let effectiveCursor = cursor !== null && storedNow !== null ? storedNow : cursor;
+  const parseUnit = unit.isSubagent && effectiveCursor !== null
+    ? { ...unit, onFullRead: () => { effectiveCursor = null; } }
+    : unit;
+  const { records, nextCursor } = drainParse(provider, parseUnit, effectiveCursor);
 
   const retractedIds = new Set<string>(unit.retractSessionIds ?? []);
   for (const r of records) {
@@ -3528,7 +3545,9 @@ export function persistSelfContainedUnit(
 
   // 5. Case C: Same-session child subagent / workflow unit -> O(delta + |T_j|), single-turn patch!
   if (classification.kind === 'same-session-child') {
-    foldSameSessionChildUnit(db, provider, unit, effectiveCursor, records, prevSession, prevTurnIds, localMachine);
+    foldSameSessionChildUnit(
+      db, provider, unit, effectiveCursor, records, prevSession, prevTurnIds, localMachine, retractedIds,
+    );
     applyMemoryRedirectsAndRetractions(
       db,
       unit,
