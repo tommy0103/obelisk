@@ -25,29 +25,9 @@ import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts
 import { createQueryApi } from './query.ts';
 import { QUERY_CONTRACT } from './query-contract.ts';
 import { createQuickJsWasmScriptRunner } from './quickjs-runner.ts';
+import { MAX_QUERY_RESPONSE_BYTES, type ScriptRunner } from './script-runner.ts';
 import { configureReadConnection } from './tx.ts';
 import { syncSleep } from './writer-lease.ts';
-
-export const MAX_QUERY_RESPONSE_BYTES = 16 * 1024 * 1024;
-
-export interface ScriptRunner {
-  readonly kind: 'quickjs-wasm';
-  warmup(): Promise<void>;
-  runScriptJson(params: {
-    readonly api: Record<string, unknown>;
-    readonly script: string;
-    readonly stepTimeoutMs: number;
-    readonly totalTimeoutMs: number;
-    readonly onScriptStart?: () => void;
-  }): Promise<string>;
-  runScript(params: {
-    readonly api: Record<string, unknown>;
-    readonly script: string;
-    readonly stepTimeoutMs: number;
-    readonly totalTimeoutMs: number;
-    readonly onScriptStart?: () => void;
-  }): Promise<unknown>;
-}
 
 export type QueryWorkerJobMessage =
   | {
@@ -172,7 +152,12 @@ function enrichQueryTypoHint(scriptContent: string, error: unknown): void {
   }
 }
 
-const activeRunner = createQuickJsWasmScriptRunner();
+let activeRunner: ScriptRunner | null = null;
+
+function getActiveRunner(): ScriptRunner {
+  activeRunner ??= createQuickJsWasmScriptRunner();
+  return activeRunner;
+}
 
 let cachedRuntime: {
   readonly settingsKey: string;
@@ -427,7 +412,7 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
         }
 
         try {
-          return await activeRunner.runScriptJson({
+          return await getActiveRunner().runScriptJson({
             api: instrumentedApi,
             script: job.script,
             stepTimeoutMs: job.stepTimeoutMs,
@@ -472,7 +457,7 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
         forget: (input: unknown) => callHostAttune('forget', input),
       };
 
-      const resultJson = await activeRunner.runScriptJson({
+      const resultJson = await getActiveRunner().runScriptJson({
         api: attuneApi,
         script: job.script,
         stepTimeoutMs: job.stepTimeoutMs,
@@ -497,7 +482,7 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
 }
 
 if (typeof process.send === 'function') {
-  void activeRunner.warmup().catch(() => {});
+  void getActiveRunner().warmup().catch(() => {});
   process.on('disconnect', () => {
     residentReadDbPool.close();
   });

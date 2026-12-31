@@ -20,6 +20,7 @@ import {
   parseTraceInputFormatFlag,
   parseTraceInputSource,
   readPersistedProviderSettings,
+  registerRemoteMachine,
   remoteAttune,
   remoteQuery,
   remoteSearch,
@@ -685,6 +686,9 @@ async function main() {
       await maybeReviveLocalServe();
       const remoteTarget = resolveTargetOrNull();
       if (remoteTarget !== null) {
+        // Verify active non-revoked registration before scanning local provider trees so
+        // revoked credentials or unreachable endpoints fail closed even when 0 files changed.
+        await registerRemoteMachine({ target: remoteTarget });
         const stats = await runRemoteSyncOnce({ target: remoteTarget, full: true });
         maybeReviveBackgroundSync(remoteTarget);
         process.stdout.write(
