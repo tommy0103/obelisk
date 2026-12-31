@@ -34,7 +34,6 @@ function filesUnder(dir, extension) {
 const syncIoBudget = {
   'index.ts': 11,
   'rebuild-db-files.ts': 6,
-  'file-reference.ts': 2,
   'indexer.ts': 8,
 };
 const workerModules = new Set(['indexer-worker.ts']);
