@@ -4,17 +4,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import { installSchema } from '../packages/core/src/db.ts';
 import { QUERY_CONTRACT } from '../packages/core/src/query-contract.ts';
 import { buildQueryWorkerPermissionArgs, createQueryPool } from '../packages/core/src/query-pool.ts';
 import { createQuickJsWasmScriptRunner } from '../packages/core/src/quickjs-runner.ts';
+import { formatQueryTimeoutDuration } from '../packages/core/src/script-runner.ts';
 import { registerRemoteMachine, remoteAttune, remoteQuery } from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
+import { configureConnection } from '../packages/core/src/tx.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
 import { seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -617,7 +620,7 @@ test('Review regressions #2, #4, #5, #6: XDG & symlinked dataDir stay carved out
   mkdirSync(join(homeReal, '.local', 'share', 'obelisk', 'tls'), { recursive: true });
   mkdirSync(join(homeReal, 'custom-claude'), { recursive: true });
   mkdirSync(join(homeReal, 'custom-codex'), { recursive: true });
-  symlinkSync(homeReal, homeLink);
+  symlinkSync(homeReal, homeLink, process.platform === 'win32' ? 'junction' : 'dir');
 
   const xdgDataDirLink = join(homeLink, '.local', 'share', 'obelisk');
   const serverJsonLink = join(xdgDataDirLink, 'server.json');
@@ -822,4 +825,303 @@ test('Live-Test Fix 4: QueryPool retains 1 warm resident query-worker across idl
   }
 
   assert.deepEqual(pool.workerPids(), []);
+});
+
+// A cleanly closed WAL database has no sidecars, and the sandboxed worker cannot create
+// them. Node 22 lets SQLite bypass `--permission`, so assert the parent's side of the
+// contract directly: that fails on every supported Node version, not only on 26.
+test('QueryPool holds the WAL sidecars open from the parent for the length of a query', async () => {
+  const dbPath = join(makeTempDir('obelisk-qpool-wal-'), 'obelisk.sqlite');
+  const db = new DatabaseSync(dbPath);
+  configureConnection(db);
+  installSchema(db);
+  db.close();
+
+  // True when this writer was the last connection, so SQLite removed both sidecars.
+  const closesAsLastConnection = () => {
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.prepare('SELECT COUNT(*) FROM sessions').get();
+    } finally {
+      writer.close();
+    }
+    return !existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`);
+  };
+  assert.equal(closesAsLastConnection(), true, 'precondition: no sidecars before the query');
+
+  const pool = createQueryPool({ dbPath, concurrency: 1 });
+  try {
+    const query = pool.runQuery({ script: 'return sessions().length;' });
+    query.catch(() => {}); // Awaited below; an earlier failed assertion reports alone.
+    // Same tick as the dispatch: the worker has not booted, so only the parent made these.
+    assert.equal(existsSync(`${dbPath}-wal`), true);
+    assert.equal(existsSync(`${dbPath}-shm`), true);
+    assert.equal(await query, 0);
+    await assert.rejects(pool.runQuery({ script: "throw new Error('boom');" }), /boom/);
+  } finally {
+    await pool.close();
+  }
+
+  // Settled jobs must leave the parent holding nothing, or Desktop could not replace the
+  // database on Windows. The killed worker takes a moment to release its own handle.
+  const deadline = Date.now() + 5000;
+  while (!closesAsLastConnection()) {
+    assert.ok(Date.now() < deadline, 'database still held after every query settled');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+});
+
+test('Issue #464: --query-timeout < 30s clamps stepTimeoutMs down to totalTimeoutMs across QuickJS runner, QueryPool, and serve HTTP', async () => {
+  // 0. Duration formatter preserves whole-second labels (1s/2s/30s/120s) and never rounds sub-second values to 0s.
+  assert.equal(formatQueryTimeoutDuration(50), '50ms');
+  assert.equal(formatQueryTimeoutDuration(200), '200ms');
+  assert.equal(formatQueryTimeoutDuration(999), '999ms');
+  assert.equal(formatQueryTimeoutDuration(1_000), '1s');
+  assert.equal(formatQueryTimeoutDuration(1_500), '1500ms');
+  assert.equal(formatQueryTimeoutDuration(2_000), '2s');
+  assert.equal(formatQueryTimeoutDuration(30_000), '30s');
+  assert.equal(formatQueryTimeoutDuration(120_000), '120s');
+
+  // 1. Direct QuickJS runner: totalTimeoutMs < stepTimeoutMs must honor totalTimeoutMs, not inflate to stepTimeoutMs.
+  const runner = createQuickJsWasmScriptRunner();
+  const runnerStart = performance.now();
+  await assert.rejects(
+    () =>
+      runner.runScript({
+        api: {},
+        script: 'while (true) {}',
+        stepTimeoutMs: 30_000,
+        totalTimeoutMs: 400,
+      }),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.doesNotMatch(err.message, /\b0s\b/);
+      assert.match(err.message, /400ms/);
+      return true;
+    },
+  );
+  const runnerElapsed = performance.now() - runnerStart;
+  assert.ok(
+    runnerElapsed < 3_000,
+    `Expected QuickJS runner to honor totalTimeoutMs=400ms (< 3000ms), took ${runnerElapsed.toFixed(1)}ms`,
+  );
+
+  // 1b. Sub-second totalTimeoutMs (50ms) in QuickJS runner reports exact milliseconds (never "0s")
+  //     across both synchronous interrupt handler and async timer deadline checks.
+  for (const [label, script] of [
+    ['sync spin', 'while (true) {}'],
+    ['async timer', 'await new Promise((r) => setTimeout(r, 5_000)); return 1;'],
+  ]) {
+    await assert.rejects(
+      () =>
+        runner.runScript({
+          api: {},
+          script,
+          stepTimeoutMs: 30_000,
+          totalTimeoutMs: 50,
+        }),
+      (err) => {
+        assert.ok(err instanceof Error, `Expected Error for ${label}`);
+        assert.doesNotMatch(err.message, /\b0s\b/, `${label} must not report 0s: ${err.message}`);
+        assert.match(
+          err.message,
+          /timed out after 50ms total execution limit/,
+          `${label} should report exact 50ms timeout, got: ${err.message}`,
+        );
+        return true;
+      },
+    );
+  }
+
+  // 2. QueryPool with default 30s stepTimeoutMs and totalTimeoutMs=1000ms must time out in ~1s, not 30s.
+  const tmp = makeTempDir('obelisk-464-timeout-pool-');
+  const dataDir = join(tmp, '.obelisk');
+  mkdirSync(dataDir, { recursive: true });
+  const dbPath = join(dataDir, 'obelisk.sqlite');
+  const settingsPath = join(dataDir, 'settings.json');
+  writeFileSync(settingsPath, '{}\n', 'utf8');
+  const db = new DatabaseSync(dbPath);
+  try {
+    installSchema(db);
+  } finally {
+    db.close();
+  }
+
+  const pool = createQueryPool({
+    dbPath,
+    settingsPath,
+    concurrency: 1,
+    totalTimeoutMs: 1_000,
+  });
+  try {
+    const poolStart = performance.now();
+    await assert.rejects(
+      () => pool.runQuery({ script: 'while (true) {}' }),
+      /timed out after 1s|stalled|interrupted/i,
+    );
+    const poolElapsed = performance.now() - poolStart;
+    assert.ok(
+      poolElapsed < 5_000,
+      `Expected QueryPool totalTimeoutMs=1000ms to interrupt well under 5000ms, took ${poolElapsed.toFixed(1)}ms`,
+    );
+  } finally {
+    await pool.close();
+  }
+
+  // 2b. QueryPool with sub-second totalTimeoutMs (200ms) reports exact milliseconds (never "0s").
+  const subSecondPool = createQueryPool({
+    dbPath,
+    settingsPath,
+    concurrency: 1,
+    totalTimeoutMs: 200,
+  });
+  try {
+    const subStart = performance.now();
+    await assert.rejects(
+      () => subSecondPool.runQuery({ script: 'while (true) {}' }),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.doesNotMatch(err.message, /\b0s\b/, `QueryPool must not report 0s: ${err.message}`);
+        assert.match(
+          err.message,
+          /timed out after 200ms total execution limit/,
+          `Expected QueryPool to report 200ms timeout, got: ${err.message}`,
+        );
+        return true;
+      },
+    );
+    const subElapsed = performance.now() - subStart;
+    assert.ok(
+      subElapsed < 3_000,
+      `Expected QueryPool totalTimeoutMs=200ms to fail quickly (< 3000ms), took ${subElapsed.toFixed(1)}ms`,
+    );
+  } finally {
+    await subSecondPool.close();
+  }
+
+  // 3. Full `startObeliskServer({ queryTimeoutSec: 2 })` + `/v1/rpc/query` honors 2s timeout end-to-end.
+  const srvDir = makeTempDir('obelisk-464-timeout-srv-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+    queryTimeoutSec: 2,
+  });
+  const cliDataDir = makeTempDir('obelisk-464-timeout-cli-');
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: false,
+  };
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Timeout-Peer' });
+    const httpStart = performance.now();
+    await assert.rejects(
+      () => remoteQuery({ target, dataDir: cliDataDir, script: 'while (true) {}' }),
+      /timed out after 2s|stalled|interrupted/i,
+    );
+    const httpElapsed = performance.now() - httpStart;
+    assert.ok(
+      httpElapsed < 6_000,
+      `Expected queryTimeoutSec=2 HTTP query to fail well under 6000ms, took ${httpElapsed.toFixed(1)}ms`,
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Issue #464: direct ESM import of quickjs-runner exits cleanly without circular TDZ ReferenceError', () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const targets = [
+    { path: join(repoRoot, 'packages', 'core', 'src', 'quickjs-runner.ts'), required: true, stripTypes: true },
+    { path: join(repoRoot, 'packages', 'cli', 'dist', 'core', 'src', 'quickjs-runner.js'), required: true, stripTypes: false },
+    { path: join(repoRoot, 'packages', 'core', 'dist', 'quickjs-runner.js'), required: false, stripTypes: false },
+  ];
+
+  for (const target of targets) {
+    if (!target.required && !existsSync(target.path)) continue;
+    assert.ok(existsSync(target.path), `Expected runner module to exist at ${target.path}`);
+    const url = pathToFileURL(target.path).href;
+    const nodeArgs = [
+      ...(target.stripTypes ? ['--experimental-strip-types'] : []),
+      '--disable-warning=ExperimentalWarning',
+      '-e',
+      `import(${JSON.stringify(url)}).then((m) => { if (typeof m.createQuickJsWasmScriptRunner !== 'function') process.exit(2); })`,
+    ];
+    const res = spawnSync(process.execPath, nodeArgs, {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    assert.equal(
+      res.status,
+      0,
+      `Direct ESM import of ${target.path} failed (status=${res.status}):\n${res.stderr || res.stdout}`,
+    );
+  }
+});
+
+test('Issue #464: non-finite or non-positive stepTimeoutMs / totalTimeoutMs fall back to default timeouts in QuickJS runner and QueryPool', async () => {
+  const runner = createQuickJsWasmScriptRunner();
+  for (const [stepTimeoutMs, totalTimeoutMs] of [
+    [Number.NaN, Number.NaN],
+    [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
+    [Number.NEGATIVE_INFINITY, 0],
+    [-50, -100],
+    [Number.NaN, 2_000],
+    [500, Number.NaN],
+  ]) {
+    const out = await runner.runScript({
+      api: {},
+      script: 'await new Promise((r) => setTimeout(r, 30)); return 42;',
+      stepTimeoutMs,
+      totalTimeoutMs,
+    });
+    assert.equal(
+      out,
+      42,
+      `Expected runner to fall back to defaults for stepTimeoutMs=${String(stepTimeoutMs)}, totalTimeoutMs=${String(totalTimeoutMs)}`,
+    );
+  }
+
+  const tmp = makeTempDir('obelisk-464-nan-timeout-pool-');
+  const dataDir = join(tmp, '.obelisk');
+  mkdirSync(dataDir, { recursive: true });
+  const dbPath = join(dataDir, 'obelisk.sqlite');
+  const settingsPath = join(dataDir, 'settings.json');
+  writeFileSync(settingsPath, '{}\n', 'utf8');
+  const db = new DatabaseSync(dbPath);
+  try {
+    installSchema(db);
+  } finally {
+    db.close();
+  }
+
+  for (const [stepTimeoutMs, totalTimeoutMs] of [
+    [Number.NaN, Number.NaN],
+    [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
+    [0, -1],
+  ]) {
+    const pool = createQueryPool({
+      dbPath,
+      settingsPath,
+      concurrency: 1,
+      stepTimeoutMs,
+      totalTimeoutMs,
+    });
+    try {
+      const result = await pool.runQuery({
+        script: 'await new Promise((r) => setTimeout(r, 30)); return sessions().length + 7;',
+      });
+      assert.equal(
+        result,
+        7,
+        `Expected QueryPool to fall back to defaults for stepTimeoutMs=${String(stepTimeoutMs)}, totalTimeoutMs=${String(totalTimeoutMs)}`,
+      );
+    } finally {
+      await pool.close();
+    }
+  }
 });

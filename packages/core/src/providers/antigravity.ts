@@ -44,11 +44,11 @@ interface Product {
 
 const DESKTOP: Product = {
   name: 'antigravity', label: 'Antigravity', dataDir: 'antigravity', cursorTag: 'antigravity-snapshot-v1',
-  indexVersionMarker: '__antigravity_canonical_transcript_v1__', color: '#1a73e8',
+  indexVersionMarker: '__antigravity_canonical_transcript_v2__', color: '#1a73e8',
 };
 const CLI: Product = {
   name: 'antigravity-cli', label: 'Antigravity CLI', dataDir: 'antigravity-cli', cursorTag: 'antigravity-cli-snapshot-v1',
-  indexVersionMarker: '__antigravity_cli_canonical_transcript_v1__', color: '#4f8cff',
+  indexVersionMarker: '__antigravity_cli_canonical_transcript_v2__', color: '#4f8cff',
 };
 
 const BRAIN_DIR = 'brain';
@@ -89,6 +89,7 @@ interface MessageOptions {
   harnessKind?: HarnessKind | null;
   model?: string | null;
   usage?: UsageFields;
+  callId?: string;
 }
 
 type SummariesReadResult =
@@ -305,8 +306,10 @@ type TranscriptValidation =
   | { readonly ok: true; readonly lines: string[] }
   | { readonly ok: false; readonly reason: string };
 
-// Reject empty, truncated, or malformed transcripts before replacing indexed
-// history or certifying an empty inventory.
+// Reject empty or truncated transcripts, and those without a single readable
+// step, before replacing indexed history or certifying an empty inventory.
+// A newline-terminated line that is not JSON will not be completed by a later
+// append, so it costs only itself: the other steps keep their line numbers.
 function validateTranscriptBuffer(buffer: Buffer): TranscriptValidation {
   if (buffer.length === 0) {
     return { ok: false, reason: 'Antigravity transcript is empty' };
@@ -321,15 +324,18 @@ function validateTranscriptBuffer(buffer: Buffer): TranscriptValidation {
   let validSteps = 0;
   for (const line of lines) {
     if (!line.trim()) continue;
+    let value: unknown;
     try {
-      const step = object(JSON.parse(line));
-      if (step === null || typeof step.type !== 'string') {
-        return { ok: false, reason: 'Antigravity transcript contains a non-step JSON line' };
-      }
-      validSteps++;
+      value = JSON.parse(line);
     } catch {
-      return { ok: false, reason: 'Antigravity transcript contains invalid JSON' };
+      // parsedLines() skips the same line when the transcript is projected.
+      continue;
     }
+    const step = object(value);
+    if (step === null || typeof step.type !== 'string') {
+      return { ok: false, reason: 'Antigravity transcript contains a non-step JSON line' };
+    }
+    validSteps++;
   }
   if (validSteps === 0) {
     return { ok: false, reason: 'Antigravity transcript has no steps' };
@@ -436,21 +442,28 @@ const HARNESS_STEPS: Readonly<Record<string, HarnessKind>> = {
 interface ParsedLine {
   readonly lineIndex: number;
   readonly step: JsonObject;
+  /** An unreadable line, which may have held any step, precedes this one. */
+  readonly afterGap: boolean;
 }
 
 interface ToolOutput {
   readonly content: string;
   readonly failed: boolean;
+  readonly at: string | null;
 }
 
 function parsedLines(lines: readonly string[]): ParsedLine[] {
   const out: ParsedLine[] = [];
+  let afterGap = false;
   for (const [lineIndex, line] of lines.entries()) {
     if (!line.trim()) continue;
     try {
       const step = object(JSON.parse(line));
-      if (step !== null) out.push({ lineIndex, step });
+      if (step === null) continue;
+      out.push({ lineIndex, step, afterGap });
+      afterGap = false;
     } catch {
+      afterGap = true;
       // A malformed line cannot be projected; raw() still serves it by line number.
     }
   }
@@ -480,8 +493,10 @@ function pairOutputs(steps: readonly ParsedLine[], id: string): Map<number, stri
   const answered = new Set<string>();
   const outputs = new Map<number, string>();
   let pending: string[] = [];
-  for (const { lineIndex, step } of steps) {
-    if (step.type === 'USER_INPUT') pending = [];
+  for (const { lineIndex, step, afterGap } of steps) {
+    // The unreadable line may have been a newer response, so log order no longer
+    // says which call the next output answers. Step indexes still do.
+    if (afterGap || step.type === 'USER_INPUT') pending = [];
     if (step.type === 'PLANNER_RESPONSE') {
       pending = Array.isArray(step.tool_calls)
         ? step.tool_calls.map((_: unknown, callIndex: number) => callIdOf(toolsUuid(id, lineIndex), callIndex))
@@ -526,6 +541,7 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
     outputs.set(callId, {
       content: text(step.content) ?? text(step.error) ?? '',
       failed: Boolean(step.error) || step.status === 'ERROR' || step.status === 'INVALID',
+      at: normalizeTranscriptTimestamp(step.created_at),
     });
   }
 
@@ -535,7 +551,7 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
     body: string | null,
     contentType: string,
     timestamp: string | null,
-    { harnessKind = null, model = null, usage = { input_tokens: null, output_tokens: null } }: MessageOptions = {},
+    { harnessKind = null, model = null, usage = { input_tokens: null, output_tokens: null }, callId }: MessageOptions = {},
   ): void => {
     const isMeta: 0 | 1 = harnessKind === null || (role === 'user' && harnessKind === 'task') ? 0 : 1;
     const message: MessageRecord = {
@@ -544,6 +560,7 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
       is_meta: isMeta, harness_kind: harnessKind, visibility: 'visible',
       model, is_sidechain: 0, agent_id: null, ...usage,
       cwd, skill: null, source,
+      ...(callId !== undefined ? { call_id: callId } : {}),
     };
     out.push(message);
     parent = uuid;
@@ -576,10 +593,12 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
       // Suffixes sort in the order the parts are emitted.
       let usage: UsageFields = usageOf(step);
       const model = text(step.model) || null;
+      // Parts split from one step share a line-scoped call_id so USF keeps them in
+      // one ordered assistant item, even across repeated step_index or timestamps.
       const takeUsage = (): MessageOptions => {
         const current = usage;
         usage = { input_tokens: null, output_tokens: null };
-        return { model, usage: current };
+        return { model, usage: current, callId: base };
       };
       const thinking = text(step.thinking);
       if (thinking) addMessage(`${base}:1-thinking`, 'assistant', thinking, 'thinking', at, takeUsage());
@@ -609,6 +628,7 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
           out.push({
             kind: 'tool_result', tool_use_id: callId, message_uuid: uuid,
             session_id: id, content: trunc(escapeNul(output.content)), file_path: null, is_error: output.failed ? 1 : 0,
+            timestamp: output.at,
           });
         }
       }

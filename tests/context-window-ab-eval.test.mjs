@@ -135,7 +135,7 @@ test('shared DSH session storage reports only the current eval workspace', () =>
     writeSession('other', otherWorkspace, 900);
     const metrics = sessionMetrics(root, currentWorkspace);
     assert.equal(metrics.files.length, 1);
-    assert.match(metrics.files[0], /current\/session\.jsonl\.zstd$/u);
+    assert.match(metrics.files[0], /current[\\/]session\.jsonl\.zstd$/u);
     assert.equal(metrics.usage.outputTokens, 20);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -180,9 +180,11 @@ test('CLI dry-run materializes an auditable plan without invoking a model', () =
     assert.equal(plan.fairness.globalObeliskHistoryUnavailable, undefined);
     assert.equal(plan.fairness.agentRunsWaitForNaturalCompletion, true);
     const rolloverPatch = readFileSync(join(output, 'rollover.patch.yml'), 'utf8');
-    assert.match(
+    // A literal match: the patch quotes the path, so a Windows path has doubled
+    // backslashes that a pattern built from the same string would not match.
+    assert.ok(
+      rolloverPatch.includes(`root: ${JSON.stringify(join(homedir(), '.dsh', 'sessions'))}`),
       rolloverPatch,
-      new RegExp(`root: ${JSON.stringify(join(homedir(), '.dsh', 'sessions'))}`),
     );
     const resumed = spawnSync(process.execPath, [
       'scripts/context-window-ab-eval.mjs',

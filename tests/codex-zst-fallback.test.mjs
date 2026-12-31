@@ -14,12 +14,13 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { makeTempDir } from './temp-dirs.mjs';
+import { namedExportsOf } from './module-namespace.mjs';
 
 test('the one-shot fallback reads the same lines when the private handle is unavailable', async (t) => {
   const decoded = [];
   t.mock.module('node:zlib', {
     namedExports: {
-      ...zlib,
+      ...namedExportsOf(zlib),
       createZstdDecompress: (options) => {
         const stream = zlib.createZstdDecompress(options);
         Object.defineProperty(stream, '_handle', { value: undefined, configurable: true });

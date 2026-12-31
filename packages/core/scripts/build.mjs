@@ -8,8 +8,12 @@ import { fileURLToPath } from 'node:url';
 
 const coreRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(coreRoot, '../..');
-const outDir = resolve(coreRoot, 'dist');
-const stagingDir = resolve(coreRoot, '.build-tmp');
+// The build deletes `dist` before refilling it, so it must not target a `dist`
+// that someone is reading. The package build test runs beside test files that
+// import this package, and builds under a directory of its own instead.
+const buildRoot = resolve(process.env.OBELISK_CORE_BUILD_ROOT || coreRoot);
+const outDir = resolve(buildRoot, 'dist');
+const stagingDir = resolve(buildRoot, '.build-tmp');
 const tsc = resolve(repoRoot, 'node_modules/typescript/bin/tsc');
 
 function rewriteAdaptiveWatcherImports(dir) {

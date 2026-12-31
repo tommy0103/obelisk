@@ -27,6 +27,8 @@ const COLUMN_MIGRATIONS = [
   ['sessions', 'repo', 'TEXT'],
 ] as const;
 
+const REQUIRED_TABLES = ['tool_errors_fts'] as const;
+
 type IndexMigrationStep =
   | {
       readonly kind: 'drop';
@@ -258,6 +260,9 @@ export function coreSchemaNeedsMigration(db: SqliteDb): boolean {
       columnsByTable.set(table, columns);
     }
     if (!columns.has(column)) return true;
+  }
+  for (const table of REQUIRED_TABLES) {
+    if (!tableExists(db, table)) return true;
   }
   return false;
 }

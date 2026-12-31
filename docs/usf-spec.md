@@ -139,7 +139,7 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 - `{ type: 'reasoning', text: string }`：模型思维链 / 推理块。
 - `{ type: 'tool_call', id: string, name: string, input: unknown, raw?: true, file?: string, skill?: true, result?: { at?: string, content: UsfContent, error?: true }, runs?: UsfRun[] }`：
   - **工具入参单射保真：** 当原始 `input_json` 是合法 JSON 时，`input` 存放解析后的 JSON 值（允许有限浮点数）并省略 `raw`；当流式生成中断留下半截未闭合 JSON 文本时，写 `input: "<原始未闭合文本>", raw: true`，杜绝解析崩溃与往返二次转义。
-  - **配对结果与子执行内联：** 配对工具结果内联在 `result`（成功时省略 `error`，失败时写 `error: true`）；该次工具调用派生的 1..N 个并行子 Agent 或 Workflow 按顺序挂入 `runs`。
+  - **配对结果与子执行内联：** 配对工具结果内联在 `result`（成功时省略 `error`，失败时写 `error: true`）；`result.at` 优先使用提供方给出的结果事件时间，提供方显式标记结果时间未知时省略，不用调用消息的时间代替；未提供独立结果时间字段的记录仍沿用其承载消息的时间；该次工具调用派生的 1..N 个并行子 Agent 或 Workflow 按顺序挂入 `runs`。
 
 #### B. 三类非因果结构条目
 
@@ -150,6 +150,10 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 | `'summary'` | `id`, `at?`, `state?`, `kind: string`, `usage?: UsfUsage`, `content: UsfContent` | 独立摘要检查点（如 `compaction`、`branch_summary`、`away_summary`），保留生成摘要时的可选模型用量 `usage` |
 | `'run'` | `id`, `at?`, `state?`, `run: UsfRun` | 源数据未指明父 `tool_call` 的独立子执行（按子执行首个有效时间定位，不打乱既有消息相对顺序） |
 | `'tool_result'` | `id`, `at?`, `state?`, `error?: true`, `file?: string`, `content: UsfContent` | 仅当记录中完全不存在对应 `tool_call` 时产出的孤儿工具结果（`id` 为 `tool_use_id`） |
+
+Codex 的 `compacted` 记录在所属执行中形成 `kind: 'compaction'` 的检查点。`content` 取自 `payload.message`，空字符串只表示此处没有明文摘要。`context_compacted` 通知不另计一次。检查点本身不能证明模型实际看到了哪些消息。
+
+需要核对 `replacement_history` 时，使用原始本地导出中的检查点 ID `codex:[根作用域:]线程 ID:行序号` 定位同一版本的线程归档。解压后按换行符分隔，从 1 起计数，跳过长度为零的行。核对线程、`compacted` 类型、时间与摘要后，直接读取该行的 `payload.replacement_history`。子执行使用子线程的归档。USF 不复制替换列表或密文，`raw()` 查询也不保证返回源行。源档缺失或版本不可核实时，无法仅凭该坐标恢复替换历史。
 
 #### C. 子执行树 `UsfRun`（`agent | workflow`）
 

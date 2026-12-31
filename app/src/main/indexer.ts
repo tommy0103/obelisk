@@ -15,6 +15,7 @@ import {
   backfillSessionTitles,
   backfillUnresolvedSessionProjectPathsOnce,
   dropMessageFtsTriggers,
+  dropToolErrorsFtsTriggers,
   ensureFtsReady,
   refreshSessionProjectPaths,
   repairOrphanedSessionMetadata,
@@ -573,8 +574,9 @@ function buildIndex({
             affectedSessionIds.clear();
             skipped.splice(0, skipped.length, ...providerPlan.skippedArtifacts);
             ftsRebuilt = false;
-            dropMessageFtsTriggers(db);
             messageFtsTriggersDropped = true;
+            dropMessageFtsTriggers(db);
+            dropToolErrorsFtsTriggers(db);
             retainedSnapshot.reset();
             reconcileLegacyClaudeRootIdentities(db, claudeMigration);
             const providerResult = indexProviderPlanStrict({
@@ -729,7 +731,7 @@ function buildIndex({
         try {
           installSchema(db, schemaPath);
         } catch (error) {
-          console.warn(`Warning: failed to restore message FTS triggers: ${(error as Error).message}`);
+          console.warn(`Warning: failed to restore FTS triggers: ${(error as Error).message}`);
         }
       }
       checkpointDb(db);

@@ -12,6 +12,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { isPathWithin } from '../../adaptive-watcher/src/index.ts';
@@ -22,16 +23,20 @@ import {
   resolveCodexConfiguredRoots,
   resolveConfiguredClaudeRoots,
 } from './provider-settings.ts';
-import {
-  MAX_QUERY_RESPONSE_BYTES,
-  type AttuneOpReplyFrame,
-  type QueryWorkerJobMessage,
-  type QueryWorkerOutboundFrame,
+import type {
+  AttuneOpReplyFrame,
+  QueryWorkerJobMessage,
+  QueryWorkerOutboundFrame,
 } from './query-worker.ts';
+import {
+  DEFAULT_QUERY_TOTAL_TIMEOUT_SEC,
+  formatQueryTimeoutDuration,
+  MAX_QUERY_RESPONSE_BYTES,
+  normalizeQueryTimeouts,
+} from './script-runner.ts';
 
 export const DEFAULT_QUERY_CONCURRENCY = 4;
-const DEFAULT_QUERY_STEP_TIMEOUT_MS = 30_000;
-export const DEFAULT_QUERY_TOTAL_TIMEOUT_SEC = 120;
+export { DEFAULT_QUERY_TOTAL_TIMEOUT_SEC };
 const DEFAULT_QUERY_IDLE_REAP_MS = 60_000;
 
 export function parseQueryConcurrency(value: string | number | undefined): number {
@@ -147,7 +152,31 @@ interface ActivePoolTask {
   inStep: boolean;
   totalTimer: NodeJS.Timeout | null;
   watchdogTimer: NodeJS.Timeout | null;
+  releaseSidecars: (() => void) | null;
   settled: boolean;
+}
+
+/**
+ * Creates `<db>-wal` / `<db>-shm` from the unsandboxed parent and returns the release.
+ * The worker may read them but not create them (since Node 26 `--permission` also
+ * covers SQLite's own file access), and a cleanly closed WAL database has neither.
+ * Holding the handle for the job stops a writer that closes mid-query from deleting
+ * them; releasing it with the job keeps Desktop's `replaceDbWithTemp` unblocked
+ * between queries (ADR-0022 §4).
+ */
+function holdWalSidecars(dbPath: string): () => void {
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout=250');
+    db.prepare('PRAGMA schema_version').get();
+  } catch {
+    // Best effort: the worker opens the same file and reports the authoritative error.
+  }
+  return () => {
+    db?.close();
+    db = null;
+  };
 }
 
 function resolveQueryWorkerPath(): { readonly path: string; readonly isTs: boolean } {
@@ -423,11 +452,11 @@ function encodeStdinReplyFrame(reply: AttuneOpReplyFrame): Buffer {
 
 export function createQueryPool(options: QueryPoolOptions): QueryPool {
   const concurrency = parseQueryConcurrency(options.concurrency);
-  const stepTimeoutMs = Math.max(100, options.stepTimeoutMs ?? DEFAULT_QUERY_STEP_TIMEOUT_MS);
-  const totalTimeoutMs = Math.max(
-    stepTimeoutMs,
-    options.totalTimeoutMs ?? DEFAULT_QUERY_TOTAL_TIMEOUT_SEC * 1000,
-  );
+  const { stepTimeoutMs, totalTimeoutMs } = normalizeQueryTimeouts({
+    stepTimeoutMs: options.stepTimeoutMs,
+    totalTimeoutMs: options.totalTimeoutMs,
+    minTimeoutMs: 100,
+  });
   const idleReapMs = Math.max(50, options.idleReapMs ?? DEFAULT_QUERY_IDLE_REAP_MS);
   const minIdleWorkers = Math.min(concurrency, Math.max(0, Math.trunc(options.minIdleWorkers ?? 1)));
   const workerSpec = resolveQueryWorkerPath();
@@ -445,7 +474,8 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
   let nextTaskId = 1;
   let closed = false;
 
-  const clearTaskTimers = (task: ActivePoolTask) => {
+  const releaseTaskResources = (task: ActivePoolTask) => {
+    task.releaseSidecars?.();
     if (task.totalTimer !== null) {
       clearTimeout(task.totalTimer);
       task.totalTimer = null;
@@ -473,7 +503,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
     }
     if (task && !task.settled) {
       task.settled = true;
-      clearTaskTimers(task);
+      releaseTaskResources(task);
       task.reject(reason ?? new QueryExecutionError('Query worker terminated unexpectedly'));
     }
     scheduleNext();
@@ -547,7 +577,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
 
     if (frame.kind === 'result') {
       task.settled = true;
-      clearTaskTimers(task);
+      releaseTaskResources(task);
       let parsed: unknown;
       try {
         parsed = JSON.parse(frame.resultJson);
@@ -563,7 +593,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
 
     if (frame.kind === 'error') {
       task.settled = true;
-      clearTaskTimers(task);
+      releaseTaskResources(task);
       markWorkerIdle(worker);
       task.reject(new QueryExecutionError(frame.error, frame.stack));
     }
@@ -697,7 +727,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
       destroyWorker(
         worker,
         new QueryExecutionError(
-          `Query script timed out after ${Math.round(totalTimeoutMs / 1000)}s total execution limit`,
+          `Query script timed out after ${formatQueryTimeoutDuration(totalTimeoutMs)} total execution limit`,
         ),
       );
     }, totalTimeoutMs);
@@ -715,6 +745,9 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
       }
     }, pollInterval);
     task.watchdogTimer.unref?.();
+
+    // Attune jobs send their writes back to the parent; their worker never opens the database.
+    if (task.kind === 'query') task.releaseSidecars = holdWalSidecars(options.dbPath);
 
     const msg = {
       ...task.payload,
@@ -776,6 +809,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
         inStep: false,
         totalTimer: null,
         watchdogTimer: null,
+        releaseSidecars: null,
         settled: false,
       };
       waitQueue.push(task);
@@ -829,7 +863,7 @@ export function createQueryPool(options: QueryPoolOptions): QueryPool {
         const queued = waitQueue.shift()!;
         if (!queued.settled) {
           queued.settled = true;
-          clearTaskTimers(queued);
+          releaseTaskResources(queued);
           queued.reject(new QueryExecutionError('Query pool shutting down'));
         }
       }

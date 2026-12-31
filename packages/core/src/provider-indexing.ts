@@ -22,6 +22,7 @@ import {
   isLocalBackingPathMissing,
   isProviderTombstoneUnit,
   persistSelfContainedUnit,
+  retractNestedRunFromSelfContainedSessions,
 } from './usf-incremental.ts';
 
 export interface ProviderSessionProvenance extends IndexedSession {
@@ -567,6 +568,27 @@ export function createProviderIndexPlan(
     priorSessions ?? readProviderSessionProvenance(db, 'main', { localMachineId: localMachine?.machineId })
   )
     .filter((session) => !usfManagedIds.has(session.sessionId));
+  // Cache index_state checkpoints for the lifetime of this read-only planning
+  // pass: full-inventory scans load the table once instead of issuing tens of
+  // thousands of point queries across multi-pass discovery, while incremental
+  // changedPaths ticks memoize only the keys actually touched.
+  const eagerIndexState = changedPaths === undefined && priorIndexState === undefined
+    ? readProviderIndexState(db)
+    : undefined;
+  const lazyIndexState = eagerIndexState === undefined
+    ? new Map<string, StoredProviderState | undefined>()
+    : undefined;
+  const cachedCheckpoint = (key: string): StoredProviderState | undefined => {
+    if (eagerIndexState !== undefined) return eagerIndexState.get(key);
+    if (lazyIndexState!.has(key)) return lazyIndexState!.get(key);
+    const state = storedCheckpoint(db, key);
+    lazyIndexState!.set(key, state);
+    return state;
+  };
+  const cachedProviderCursor = (key: string): Cursor => {
+    const state = cachedCheckpoint(key);
+    return state?.replayRequired ? null : checkpointCursor(state);
+  };
   let codexMigrationInfo: {
     provider: ProviderAdapter;
     inventoryComplete: boolean;
@@ -582,7 +604,7 @@ export function createProviderIndexPlan(
     const markerMissing =
       allowMarkerReplay
       && marker !== undefined
-      && !db.prepare('SELECT jsonl_path FROM index_state WHERE jsonl_path = ?').get(marker);
+      && cachedCheckpoint(marker) === undefined;
     const hasProviderData = indexedSessions.length > 0
       || (provider.name === 'codex' && markerMissing && hasAnyStoredCodexState(db));
     const fullReindex = force || (markerMissing && hasProviderData);
@@ -594,14 +616,14 @@ export function createProviderIndexPlan(
     let inventoryComplete = true;
     let reportedIssue: InventoryIssue | undefined;
     const retainedIds = new Set<string>();
-    const previousState = (key: string) => priorIndexState?.get(key) ?? storedCheckpoint(db, key);
+    const previousState = (key: string) => priorIndexState?.get(key) ?? cachedCheckpoint(key);
     const units = provider.discover({
       force,
       readMode,
       snapshotRequired: fullReindex,
       previousCursor: key => checkpointCursor(previousState(key)),
       retainSession: id => retainedIds.add(id),
-      lastCursor: fullReindex ? () => null : (key) => storedProviderCursor(db, key),
+      lastCursor: fullReindex ? () => null : cachedProviderCursor,
       changedPaths: fullReindex ? undefined : changedPaths,
       indexedSessions: () => indexedSessions,
       reportIncompleteInventory: (issue) => {
@@ -688,7 +710,7 @@ export function createProviderIndexPlan(
               readMode,
             },
           },
-        cursor: fullReindex ? null : storedProviderCursor(db, unit.key),
+        cursor: fullReindex ? null : cachedProviderCursor(unit.key),
       });
     }
   }
@@ -779,9 +801,32 @@ function purgePreExistingCodexTreeDescendantRows(
   const meta = unit.meta as {
     kind?: unknown;
     rootScope?: string | null;
+    userFork?: boolean;
     members?: readonly { path: string; threadRawId: string }[];
   } | undefined;
   if (meta?.kind !== 'codex-root-tree' || !Array.isArray(meta.members)) return;
+  // Before v9 a user fork could be stored as a run in its source session.
+  // Retract only the stale run, in the same transaction as the new root.
+  if (meta.userFork) {
+    const owner = db.prepare(`
+      SELECT a.session_id FROM subagents a JOIN sessions s ON s.id = a.session_id
+      WHERE a.agent_id = ? AND a.session_id != ? AND s.source = 'codex'
+        AND COALESCE(s.machine_id, '') = '' AND s.jsonl_path NOT LIKE 'usf://%'
+    `).get(unit.sessionId, unit.sessionId);
+    if (typeof owner?.session_id === 'string' && !retainedSessionIds.has(owner.session_id)
+      && !retractNestedRunFromSelfContainedSessions(db, unit.sessionId, 'codex').blockedByFence) {
+      // Replayed UUIDs can differ after a rollback while the fork was offline.
+      const oldMessages = 'SELECT uuid FROM messages WHERE session_id = ? AND agent_id = ?';
+      for (const table of ['tool_results', 'tool_calls']) {
+        db.prepare(`DELETE FROM ${table} WHERE session_id = ? AND message_uuid IN (${oldMessages})`)
+          .run(owner.session_id, owner.session_id, unit.sessionId);
+      }
+      db.prepare('DELETE FROM messages WHERE session_id = ? AND agent_id = ?')
+        .run(owner.session_id, unit.sessionId);
+      db.prepare('DELETE FROM subagents WHERE agent_id = ? AND session_id = ?')
+        .run(unit.sessionId, owner.session_id);
+    }
+  }
   const rootScope = typeof meta.rootScope === 'string' && meta.rootScope.length > 0 ? meta.rootScope : null;
   const delIdx = db.prepare('DELETE FROM index_state WHERE jsonl_path = ?');
   for (let i = 1; i < meta.members.length; i++) {
@@ -962,6 +1007,12 @@ export function indexProviderPlan({
                     (id) => (preExistingSc?.has(id) ?? false) || getSessionStorageMode(db, id) === 'self-contained',
                   ) ?? false)
                 );
+          // Standalone child sessions can carry a dispatch read from a different
+          // source snapshot. Do not advance their cursor past a failed parent.
+          const child = item.unit.isSubagent && item.unit.agentId === item.unit.sessionId;
+          const previous = child && failedItems.length > 0
+            ? db.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(item.unit.sessionId)
+            : undefined;
           const nextCursor = useSelfContained
             ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor, plan.localMachine)
             : persist(
@@ -970,6 +1021,29 @@ export function indexProviderPlan({
                 item.provider.parse(item.unit, item.cursor),
                 plan.localMachine ? { localMachine: plan.localMachine } : {},
               );
+          if (child) {
+            const link = db.prepare(`
+              SELECT sa.session_id, sa.parent_tool_use_id, tc.id AS committed_call
+              FROM subagents sa LEFT JOIN tool_calls tc
+                ON tc.session_id = sa.session_id AND tc.id = sa.parent_tool_use_id
+              WHERE sa.agent_id = ? AND sa.session_id != sa.agent_id
+            `).get(item.unit.sessionId);
+            // An existing call ID alone doesn't prove ownership: the same call
+            // may have been retargeted in the parent transaction that rolled back.
+            if (link && failedItems.some(f => f.unit.sessionId === link.session_id)
+              && (previous?.parent_tool_use_id != null || link.parent_tool_use_id != null)
+              && (previous?.session_id !== link.session_id || previous?.parent_tool_use_id !== link.parent_tool_use_id)) {
+              throw new RetryableSourceReadError(item.unit.key, 'Parent dispatch change was not committed');
+            }
+            if (link?.parent_tool_use_id != null && link.committed_call == null) {
+              if (plan.items.some(p => p.unit.sessionId === link.session_id)) {
+                throw new RetryableSourceReadError(item.unit.key, 'Parent dispatch moved during indexing');
+              }
+              // A retained parent may never be scheduled again. Its absent call
+              // cannot be recovered by retrying the child; keep only the parent.
+              db.prepare('UPDATE subagents SET parent_tool_use_id = NULL WHERE agent_id = ?').run(item.unit.sessionId);
+            }
+          }
           onPersisted(item, nextCursor);
           return nextCursor;
         });

@@ -16,6 +16,7 @@ import { assembleUsf } from '../packages/core/src/usf.ts';
 import { buildIndex as buildAppIndex } from '../app/src/main/indexer.ts';
 import { runCli } from './cli-test-helpers.mjs';
 import { assertHarnessConformance } from './harness-conformance.mjs';
+import { fileSymlinkSkip } from './file-symlinks.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const require = createRequire(import.meta.url);
@@ -939,8 +940,11 @@ test('manifest/history_artifact gating, corrupt manifest resilience, symlinks, l
 
   const symDir = join(root, 'v2/sessions/2026/11/27/10-00-00-000-session_sym');
   mkdirSync(symDir, { recursive: true });
-  symlinkSync(join(outsideDir, 'manifest.json'), join(symDir, 'manifest.json'));
-  symlinkSync(join(outsideDir, 'messages.jsonl'), join(symDir, 'messages.jsonl'));
+  // Without file links this directory stays empty; the rejection also has its own test.
+  if (!fileSymlinkSkip) {
+    symlinkSync(join(outsideDir, 'manifest.json'), join(symDir, 'manifest.json'));
+    symlinkSync(join(outsideDir, 'messages.jsonl'), join(symDir, 'messages.jsonl'));
+  }
 
   const artV2Dir = writeSessionFiles(root, '2026/11/27/10-00-00-000-session_artv2', {
     sessionId: 'mvs_artv2',
@@ -990,7 +994,7 @@ test('manifest/history_artifact gating, corrupt manifest resilience, symlinks, l
   const realRoot = makeTempDir('obelisk-minimax-realroot-');
   const linkHolder = makeTempDir('obelisk-minimax-linkholder-');
   const linkRoot = join(linkHolder, 'mm-link');
-  symlinkSync(realRoot, linkRoot);
+  symlinkSync(realRoot, linkRoot, process.platform === 'win32' ? 'junction' : 'dir');
   const symSessDir = writeSessionFiles(realRoot, '2026/11/27/10-00-00-000-session_link', {
     sessionId: 'mvs_link',
     messages: [{ message_id: 'u1', turn_id: 't1', message: { role: 'user', content: 'hi', timestamp: 1795810000000 } }],
@@ -1001,6 +1005,18 @@ test('manifest/history_artifact gating, corrupt manifest resilience, symlinks, l
     changedPaths: [join(symSessDir, 'messages.jsonl')],
   });
   assert.equal(changedUnits.length, 1);
+});
+
+test('discovery skips a session whose manifest and messages are file symlinks', { skip: fileSymlinkSkip }, () => {
+  const root = makeTempDir('obelisk-minimax-filelink-');
+  const outsideDir = makeTempDir('obelisk-minimax-outside-');
+  writeFileSync(join(outsideDir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, sessionId: 'mvs_outside' }));
+  writeFileSync(join(outsideDir, 'messages.jsonl'), JSON.stringify({ message_id: 'u0', turn_id: 't0', message: { role: 'user', content: 'SECRET', timestamp: 1795810000000 } }) + '\n');
+  const symDir = join(root, 'v2/sessions/2026/11/27/10-00-00-000-session_sym');
+  mkdirSync(symDir, { recursive: true });
+  symlinkSync(join(outsideDir, 'manifest.json'), join(symDir, 'manifest.json'));
+  symlinkSync(join(outsideDir, 'messages.jsonl'), join(symDir, 'messages.jsonl'));
+  assert.deepEqual(collectAll(createMinimaxProvider({ rootDir: root })).units, []);
 });
 
 test('Round 2 fixes: edit file_path, skill presentation, snapshots symlink/EACCES, 0-byte/legacy SQLite, >10k dedup, >64MiB head, strict prefixVerified, surrogates, and rawBlockText', () => {
@@ -1043,7 +1059,7 @@ test('Round 2 fixes: edit file_path, skill presentation, snapshots symlink/EACCE
   writeFileSync(join(outsideSnap, 'g000000000000--sec1.jsonl'), JSON.stringify({ message_id: 'exfil', turn_id: 't0', message: { role: 'user', content: 'EXFIL', timestamp: 1795810000000 } }) + '\n');
   const symSnapDir = join(snapRoot, 'v2/sessions/2026/11/27/10-00-00-000-session_symsnap');
   mkdirSync(symSnapDir, { recursive: true });
-  symlinkSync(outsideSnap, join(symSnapDir, 'snapshots'));
+  symlinkSync(outsideSnap, join(symSnapDir, 'snapshots'), process.platform === 'win32' ? 'junction' : 'dir');
   writeFileSync(join(symSnapDir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, sessionId: 'mvs_symsnap', createdAtMs: 1795810000000 }));
   const symMsgPath = join(symSnapDir, 'messages.jsonl');
   writeFileSync(symMsgPath, JSON.stringify({
@@ -1226,7 +1242,7 @@ test('Round 2 fixes: edit file_path, skill presentation, snapshots symlink/EACCE
   const symReal = makeTempDir('obelisk-minimax-symreal-');
   const symHolder = makeTempDir('obelisk-minimax-symholder-');
   const symLink = join(symHolder, 'link');
-  symlinkSync(symReal, symLink);
+  symlinkSync(symReal, symLink, process.platform === 'win32' ? 'junction' : 'dir');
   const symSess = writeSessionFiles(symLink, '2026/11/27/10-00-00-000-session_s', {
     sessionId: 'mvs_symalias',
     messages: [{ message_id: 'msg-3', turn_id: 't1', message: { role: 'user', content: [{ type: 'text', text: 'first' }, { type: 'text', text: 'second' }], genuineUserQueryText: 'canonical1', timestamp: 1795810000000 } }],

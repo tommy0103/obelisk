@@ -12,6 +12,8 @@ import { zstdCompressSync } from 'node:zlib';
 
 import { runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
+import { upstreamMessage, upstreamSession, upstreamStore } from './opencode-test-helpers.mjs';
+import { opencodeSessionId } from '../packages/core/src/providers/opencode-identity.ts';
 
 function runQueryJson(home, scriptBody) {
   const scriptPath = join(home, `q-raw-${Date.now()}-${Math.random().toString(16).slice(2)}.mjs`);
@@ -20,6 +22,25 @@ function runQueryJson(home, scriptBody) {
   assert.equal(res.status, 0, res.stderr || res.stdout);
   return JSON.parse(res.stdout);
 }
+
+test('Antigravity trace convert keeps one generation and dates its result at the output step', () => {
+  // Two adjacent Desktop transcript_full.jsonl rows. Replaced text, arguments,
+  // model, counts and step numbers; shifted both times by the same amount.
+  const input = readFileSync(new URL('./fixtures/antigravity/planner-response.jsonl', import.meta.url), 'utf8');
+  const home = makeTempDir('obelisk-planner-response-');
+  for (const source of ['antigravity', 'antigravity-cli']) {
+    const res = runCli(['trace', 'convert', '-', '--from', source, '--to', 'usf', '--profile', 'local'], { home, input });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const items = JSON.parse(res.stdout).session.turns.flatMap(turn => turn.items);
+    assert.deepEqual(items.map(item => item.type), ['assistant'], source);
+    const [step] = items;
+    assert.equal(step.at, '2026-01-01T00:00:02.000Z');
+    assert.equal(step.model, 'sample-model');
+    assert.deepEqual(step.usage, { input: 100, cached: 90, output: 5 });
+    assert.deepEqual(step.content.map(part => part.type), ['reasoning', 'text', 'tool_call']);
+    assert.deepEqual(step.content[2].result, { at: '2026-01-01T00:00:15.000Z', content: 'sample' });
+  }
+});
 
 test('obelisk trace import ingests relocated Claude session + sibling subagents/workflows as self-contained and survives source deletion & --build', () => {
   const home = makeTempDir('obelisk-raw-claude-home-');
@@ -526,4 +547,32 @@ test('SQLite-only providers (opencode, hermes, devin, zcode) and invalid formats
   assert.equal(bogus.status, 1);
   assert.equal(bogus.stdout, '');
   assert.match(bogus.stderr, /Invalid --from "not-a-provider"/);
+});
+
+test('OpenCode CLI trace export keeps native result times in external and self-contained modes', () => {
+  const oc = upstreamStore('v2.0.32', 'opencode.db', makeTempDir('obelisk-oc-rt-store-'));
+  upstreamSession(oc.db, 'ses_cli_rt', 'session_v2');
+  const end = 1_781_730_001_000;
+  upstreamMessage(oc.db, 'ses_cli_rt', 'a1', 'assistant', 1, {
+    content: [
+      { type: 'tool', id: 'c1', name: 'bash', state: { status: 'completed', input: { command: 'build' }, content: 'ok' }, time: { created: end - 100, completed: end } },
+      { type: 'tool', id: 'c2', name: 'bash', state: { status: 'completed', input: { command: 'legacy' }, content: 'old' } },
+    ],
+  });
+  upstreamMessage(oc.db, 'ses_cli_rt', 'sh1', 'shell', 2, { shellID: 'sh1', command: 'git status', status: 'exited', exit: 0, output: 'clean', time: { created: end, completed: end + 500 } });
+  oc.db.close();
+  const home = makeTempDir('obelisk-oc-rt-cli-home-');
+  const env = { OPENCODE_DB: oc.path };
+  const sessionId = opencodeSessionId('ses_cli_rt', oc.path);
+  const expected = { build: new Date(end).toISOString(), legacy: undefined, 'git status': new Date(end + 500).toISOString() };
+  for (const mode of ['external', 'self-contained']) {
+    assert.equal(runCli(['config', 'session-storage-mode', mode], { home, env }).status, 0);
+    assert.equal(runCli(['--build'], { home, env }).status, 0);
+    const res = runCli(['trace', 'export', '--session-id', sessionId, '--format', 'usf', '--profile', 'local'], { home, env });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const ats = Object.fromEntries(JSON.parse(res.stdout).session.turns.flatMap(t => t.items)
+      .filter(i => i.type === 'assistant' && Array.isArray(i.content)).flatMap(i => i.content)
+      .filter(p => p.type === 'tool_call').map(p => [p.input.command, 'at' in p.result ? p.result.at : undefined]));
+    assert.deepEqual(ats, expected);
+  }
 });

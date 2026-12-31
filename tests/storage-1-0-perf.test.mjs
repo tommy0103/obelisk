@@ -24,7 +24,7 @@ import { configureConnection, configureReadConnection } from '../packages/core/s
 import { isBeginBusyFailure } from '../packages/core/src/write-coordinator.ts';
 import { runIdleMaintenanceSlice } from '../packages/core/src/index-maintenance.ts';
 import { buildIndex as buildAppIndex, runMaintenanceSlice as runAppMaintenanceSlice } from '../app/src/main/indexer.ts';
-import { runCli } from './cli-test-helpers.mjs';
+import { cliEnv, runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 function runNodeEval(moduleCode, { home }) {
@@ -33,12 +33,7 @@ function runNodeEval(moduleCode, { home }) {
     ['--no-warnings', '--experimental-strip-types', '--input-type=module', '-e', moduleCode],
     {
       encoding: 'utf8',
-      env: {
-        ...process.env,
-        HOME: home,
-        USERPROFILE: home,
-        OBELISK_HOME: join(home, '.obelisk'),
-      },
+      env: cliEnv({ home, env: { OBELISK_HOME: join(home, '.obelisk') } }),
     },
   );
 }

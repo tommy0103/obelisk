@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 
-import { repoRoot, runCli } from './cli-test-helpers.mjs';
+import { cliEnv, repoRoot, runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -213,12 +213,7 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
     encoding: 'utf8',
     shell: process.platform === 'win32',
     timeout: 30_000,
-    env: {
-      ...process.env,
-      HOME: home, USERPROFILE: home,
-      APPDATA: join(home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(home, '.config'),
-      CODEX_HOME: join(home, '.codex'), CODEXHOST_DATA_DIR: hostRoot, DSH_HOME: join(home, '.dsh'), HERMES_HOME: join(home, '.hermes'),
-    },
+    env: cliEnv({ home }),
   });
   assert.equal(indexed.status, 0, indexed.stderr || indexed.stdout);
   const evidence = JSON.parse(indexed.stdout);
@@ -233,18 +228,8 @@ test('npm pack installs one platform-neutral CLI with its schema resource', () =
   const remoteCliHome = join(root, 'remote-cli-home');
   mkdirSync(srvHome, { recursive: true });
   mkdirSync(remoteCliHome, { recursive: true });
-  const srvEnv = {
-    ...process.env,
-    HOME: srvHome,
-    USERPROFILE: srvHome,
-    OBELISK_HOME: join(srvHome, '.obelisk'),
-  };
-  const remoteCliEnv = {
-    ...process.env,
-    HOME: remoteCliHome,
-    USERPROFILE: remoteCliHome,
-    OBELISK_HOME: join(remoteCliHome, '.obelisk'),
-  };
+  const srvEnv = cliEnv({ home: srvHome, env: { OBELISK_HOME: join(srvHome, '.obelisk') } });
+  const remoteCliEnv = cliEnv({ home: remoteCliHome, env: { OBELISK_HOME: join(remoteCliHome, '.obelisk') } });
   try {
     const started = spawnSync(
       installedBin,

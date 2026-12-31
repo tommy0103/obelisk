@@ -12,13 +12,8 @@ test('canonical transcript persistence schema changes only by explicit decision'
   const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url));
   assert.equal(
     createHash('sha256').update(schema).digest('hex'),
-    // 2026-12-26: 1.0 storage/query covering index suite — drop redundant
-    // idx_messages_session; upgrade idx_messages_ts (chronological ASC for 0.x
-    // session compatibility + forward/reverse B-tree covering), idx_messages_time,
-    // idx_messages_main_timeline, idx_sessions_project_start, and
-    // idx_tr_failure_session to covering; add partial covering idx_messages_cwd.
-    // Zero table or column changes.
-    '22fa27d1047e0170b7daa5bf754503fafee22a9a056db07fc40decb823574448',
+    // 2026-12-26: 1.0 storage/query covering index suite + tool_errors_fts (#256).
+    '9eb396686b16bed93639c35cd2ccc965a1733b22a2a8988324eb97ac4841a250',
   );
 });
 

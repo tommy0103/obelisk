@@ -33,6 +33,29 @@ export const MAX_SYNC_INFLIGHT_CONCURRENT = 2;
 export const MAX_SYNC_INFLIGHT_COMPRESSED_BYTES = 16 * 1024 * 1024;
 const DEFAULT_ACTIVE_SESSION_HEADS_CAPACITY = 512;
 
+// Explicit client payload format/corruption error codes that map to HTTP 400.
+// Memory/decoder-state/internal failures (e.g. Z_MEM_ERROR, Z_STREAM_ERROR,
+// ZSTD_error_memory_allocation, ZSTD_error_parameter_unsupported,
+// ERR_OUT_OF_MEMORY) are intentionally excluded so they propagate as HTTP 500.
+const DEFLATE_CLIENT_ERROR_CODES = new Set<string>([
+  'Z_DATA_ERROR',
+  'Z_BUF_ERROR',
+  'Z_NEED_DICT',
+]);
+
+const ZSTD_CLIENT_ERROR_CODES = new Set<string>([
+  'ZSTD_error_prefix_unknown',
+  'ZSTD_error_version_unsupported',
+  'ZSTD_error_frameParameter_unsupported',
+  'ZSTD_error_frameParameter_windowTooLarge',
+  'ZSTD_error_corruption_detected',
+  'ZSTD_error_checksum_wrong',
+  'ZSTD_error_literals_headerWrong',
+  'ZSTD_error_dictionary_corrupted',
+  'ZSTD_error_dictionary_wrong',
+  'ZSTD_error_srcSize_wrong',
+]);
+
 export type SyncWireEncoding = 'identity' | 'deflate' | 'zstd';
 
 export interface SyncCasTurnRef {
@@ -206,6 +229,14 @@ export function decodeSyncPushBody(
           { statusCode: 413, cause: err },
         );
       }
+      if (typeof code === 'string' && DEFLATE_CLIENT_ERROR_CODES.has(code)) {
+        throw Object.assign(
+          new Error(
+            `Invalid deflate sync push payload: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+          { statusCode: 400, cause: err },
+        );
+      }
       throw err;
     }
   } else if (encoding === 'zstd') {
@@ -229,6 +260,14 @@ export function decodeSyncPushBody(
           { statusCode: 413, cause: err },
         );
       }
+      if (typeof code === 'string' && ZSTD_CLIENT_ERROR_CODES.has(code)) {
+        throw Object.assign(
+          new Error(
+            `Invalid zstd sync push payload: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+          { statusCode: 400, cause: err },
+        );
+      }
       throw err;
     }
   } else {
@@ -244,7 +283,18 @@ export function decodeSyncPushBody(
     );
   }
 
-  const parsed = JSON.parse(inflated.toString('utf8')) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(inflated.toString('utf8')) as unknown;
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw Object.assign(
+        new SyntaxError(`Invalid JSON in sync push payload: ${err.message}`),
+        { statusCode: 400, cause: err },
+      );
+    }
+    throw err;
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw Object.assign(new Error('Sync push payload must be a JSON object'), { statusCode: 400 });
   }

@@ -20,6 +20,7 @@ import {
   parseTraceInputFormatFlag,
   parseTraceInputSource,
   readPersistedProviderSettings,
+  registerRemoteMachine,
   remoteAttune,
   remoteQuery,
   remoteSearch,
@@ -52,6 +53,7 @@ import { runCompactCommand } from './compact-cli.ts';
 import {
   CONFIG_HELP,
   CONFIG_SESSION_STORAGE_MODE_HELP,
+  QUERY_HELP,
   SHORT_USAGE,
   TOP_LEVEL_HELP,
   TRACE_CONVERT_HELP,
@@ -684,6 +686,9 @@ async function main() {
       await maybeReviveLocalServe();
       const remoteTarget = resolveTargetOrNull();
       if (remoteTarget !== null) {
+        // Verify active non-revoked registration before scanning local provider trees so
+        // revoked credentials or unreachable endpoints fail closed even when 0 files changed.
+        await registerRemoteMachine({ target: remoteTarget });
         const stats = await runRemoteSyncOnce({ target: remoteTarget, full: true });
         maybeReviveBackgroundSync(remoteTarget);
         process.stdout.write(
@@ -790,7 +795,7 @@ async function main() {
       return;
     }
     if (isHelpFlag(args[1])) {
-      process.stdout.write(TOP_LEVEL_HELP);
+      process.stdout.write(QUERY_HELP);
       return;
     }
     if (args.length > 2) {

@@ -374,7 +374,7 @@ function isSessionFencedOrForeign(
   return false;
 }
 
-function retractNestedRunFromSelfContainedSessions(
+export function retractNestedRunFromSelfContainedSessions(
   db: SqliteDb,
   retractedId: string,
   providerName?: string,
@@ -467,14 +467,15 @@ function retractNestedRunFromSelfContainedSessions(
   return { blockedByFence };
 }
 
-function upsertCrossSessionSubagents(db: SqliteDb, subagents: readonly SubagentRecord[]): void {
+function upsertCrossSessionSubagents(db: SqliteDb, subagents: readonly SubagentRecord[], snapshotId?: string): void {
   if (subagents.length === 0) return;
   const stmt = db.prepare(`
     INSERT INTO subagents (agent_id, session_id, parent_tool_use_id, agent_type, description, duration_ms, total_tokens)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(agent_id) DO UPDATE SET
       session_id = excluded.session_id,
-      parent_tool_use_id = COALESCE(excluded.parent_tool_use_id, subagents.parent_tool_use_id),
+      parent_tool_use_id = CASE WHEN excluded.agent_id = ? THEN excluded.parent_tool_use_id
+        ELSE COALESCE(excluded.parent_tool_use_id, subagents.parent_tool_use_id) END,
       agent_type = COALESCE(excluded.agent_type, subagents.agent_type),
       description = COALESCE(excluded.description, subagents.description),
       duration_ms = COALESCE(excluded.duration_ms, subagents.duration_ms),
@@ -489,6 +490,9 @@ function upsertCrossSessionSubagents(db: SqliteDb, subagents: readonly SubagentR
       r.description ?? null,
       r.duration_ms ?? null,
       r.total_tokens ?? null,
+      // Only the child's own complete snapshot can withdraw its dispatch.
+      // Retained children and partial records still contribute fields additively.
+      r.parent_tool_use_id === null ? snapshotId ?? null : null,
     );
   }
 }
@@ -800,10 +804,10 @@ function harvestPreservedSelfContainedRuns(
   db: SqliteDb,
   sessionId: string,
   initialTurns: UsfTurn[],
-  sources: readonly {
-    readonly kind: 'main' | 'staged';
-    readonly turnIds: readonly string[];
-  }[],
+  sources: readonly (
+    | { readonly kind: 'main' | 'staged'; readonly turnIds: readonly string[] }
+    | { readonly kind: 'main'; readonly agent: UsfAgentRun }
+  )[],
   retractedIds: ReadonlySet<string>,
   liveWorkflowRecordIds: ReadonlySet<string>,
 ): UsfTurn[] {
@@ -855,20 +859,24 @@ function harvestPreservedSelfContainedRuns(
     return -1;
   };
 
-  for (const src of sources) {
-    if (src.turnIds.length === 0) continue;
-    for (const turnId of src.turnIds) {
+  function* readTurns(kind: 'main' | 'staged', turnIds: readonly string[]) {
+    for (const turnId of turnIds) {
       let prevTurn: UsfTurn | null;
       try {
-        prevTurn = src.kind === 'main'
+        prevTurn = kind === 'main'
           ? decodeStoredTurn(db, sessionId, turnId)
           : decodePriorStagedTurn(db, sessionId, turnId);
       } catch {
-        prevTurn = null;
+        continue;
       }
-      if (!prevTurn) continue;
+      if (prevTurn) yield prevTurn;
+    }
+  }
 
-      const prevTurnCausalIds = collectTopLevelCausalItemIds(prevTurn.items);
+  for (const src of sources) {
+    const previous = 'agent' in src ? [src.agent] : readTurns(src.kind, src.turnIds);
+    for (const prior of previous) {
+      const prevTurnCausalIds = collectTopLevelCausalItemIds(prior.items);
 
       const processPrevRun = (
         prevRun: UsfRun,
@@ -980,7 +988,7 @@ function harvestPreservedSelfContainedRuns(
         }
       };
 
-      visitPrevItems(prevTurn.items, null);
+      visitPrevItems(prior.items, 'agent' in src ? src.agent.id : null);
     }
   }
 
@@ -1272,12 +1280,10 @@ function computeCheckpointFromMainRecords(
   for (const r of records) {
     if (r.kind === 'session' && r.id === sessionId && r.started_by === 'agent') {
       agentStarted = true;
-    } else if (r.kind === 'message') {
+    } else if (r.kind === 'message' || (r.kind === 'summary' && r.session_id === sessionId)) {
       if (!r.agent_id || r.agent_id === sessionId) mainListed.push(r);
     } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
       if (r.session_id === sessionId && !childMsgUuids.has(r.message_uuid)) mainListed.push(r);
-    } else if (r.kind === 'summary') {
-      if (r.session_id === sessionId) mainListed.push(r);
     }
   }
   const initialCwd = mainListed.find(
@@ -1318,7 +1324,7 @@ function writeChildTailCheckpointsFromRecords(
   }
   const byAgent = new Map<string, UsfListedRecord[]>();
   for (const r of records) {
-    if (r.kind === 'message') {
+    if (r.kind === 'message' || r.kind === 'summary') {
       if (r.agent_id && r.agent_id !== sessionId && !workflowAgentIds.has(r.agent_id)) {
         const list = byAgent.get(r.agent_id) ?? [];
         list.push(r);
@@ -1390,7 +1396,7 @@ function computeAllUuidAliases(
     }
   }
   for (const r of records) {
-    if (r.kind === 'message') {
+    if (r.kind === 'message' || (r.kind === 'summary' && r.session_id === sessionId)) {
       if (r.agent_id && r.agent_id !== sessionId) {
         const list = childByAgent.get(r.agent_id) ?? [];
         list.push(r);
@@ -1407,8 +1413,6 @@ function computeAllUuidAliases(
       } else if (r.session_id === sessionId) {
         mainListed.push(r);
       }
-    } else if (r.kind === 'summary' && r.session_id === sessionId) {
-      mainListed.push(r);
     }
   }
 
@@ -1545,7 +1549,7 @@ function upgradeExternalSessionToSelfContained(
     });
   }
 
-  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents]);
+  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents], targetSessionId);
 
   const retracted = new Set<string>(triggerUnit.retractSessionIds ?? []);
   for (const r of allRecords) {
@@ -1645,10 +1649,10 @@ function classifyUnitRecords(
       }
     } else if (r.kind === 'workflow' || r.kind === 'workflow_agent') {
       hasChildContent = true;
-    } else if (r.kind === 'message') {
+    } else if (r.kind === 'message' || r.kind === 'summary') {
       if (r.agent_id && r.agent_id !== targetSessionId) hasChildContent = true;
       else hasMainContent = true;
-    } else if (r.kind === 'summary' || r.kind === 'message-turn-duration') {
+    } else if (r.kind === 'message-turn-duration') {
       hasMainContent = true;
     } else if (r.kind === 'tool_call' || r.kind === 'tool_result') {
       // Check if its message belongs to a child agent (in this batch or persisted in an earlier delta phase)
@@ -1662,6 +1666,9 @@ function classifyUnitRecords(
   }
 
   if (hasSessionRec && !hasMainContent && !hasChildContent && !hasSelfDelete) {
+    // An empty child transcript can still replace its cross-session dispatch.
+    if (hasTotalCountMode && nonDelete.some(r => r.kind === 'subagent' && r.agent_id === targetSessionId
+      && r.session_id !== targetSessionId)) return { kind: 'full-snapshot' };
     return { kind: 'metadata-only', sessionRecord: hasSessionRec };
   }
   if (hasSessionRec === null && hasChildContent && !hasMainContent && !hasSelfDelete) {
@@ -2054,8 +2061,8 @@ function foldItemSequenceOntoOpenList(
     const targetCall = existingToolCalls.get(rec.tool_use_id);
     if (!targetCall) return;
     const carrier = messagesInDelta.get(rec.message_uuid);
-    let rawResAt: string | null = carrier?.timestamp ?? null;
-    if (rawResAt == null && rec.message_uuid) {
+    let rawResAt = rec.timestamp !== undefined ? rec.timestamp : carrier?.timestamp ?? null;
+    if (rec.timestamp === undefined && rawResAt == null && rec.message_uuid) {
       const storedCarrier = db
         .prepare('SELECT timestamp FROM messages WHERE session_id = ? AND uuid = ?')
         .get(sessionId, rec.message_uuid);
@@ -2320,6 +2327,7 @@ function foldSameSessionChildUnit(
   prevSession: SqliteRow | undefined,
   prevTurnIds: readonly string[],
   localMachine?: LocalMachineStamp,
+  retractedIds?: ReadonlySet<string>,
 ): void {
   const targetSessionId = unit.sessionId;
   const sessionRec = records.find(
@@ -2601,7 +2609,7 @@ function foldSameSessionChildUnit(
     || records.some((r) => r.kind === 'delete-session')
     || (sessionRec !== null && sessionRec.countMode === 'total');
 
-  let existingAgentRun: UsfAgentRun | null = null;
+  let priorAgentRun: UsfAgentRun | null = null;
   let owningWorkflowRunId: string | null = null;
   let targetTurnIndex = 0;
   let targetTurn: UsfTurn | null = null;
@@ -2771,18 +2779,16 @@ function foldSameSessionChildUnit(
 
     const inTarget = findAndStripInTurn(targetTurn, Boolean(parentToolUseId || parentAgentId));
     if (inTarget.stripped) targetTurn = inTarget.stripped;
-    if (!isSnapshotReplace && inTarget.found) {
-      existingAgentRun = inTarget.found;
-    }
+    priorAgentRun = inTarget.found;
 
-    if (!existingAgentRun && !owningWorkflowRunId) {
+    if (!priorAgentRun && !owningWorkflowRunId) {
       // Check other turns in case an unlinked UsfRunItem landed in T_k before `.meta.json` supplied `parent_tool_use_id` in T_j
       for (let idx = 0; idx < prevTurnIds.length; idx++) {
         if (idx === targetTurnIndex) continue;
         const otherTurn = decodeStoredTurn(db, targetSessionId, prevTurnIds[idx]!);
         const res = findAndStripInTurn(otherTurn, true);
         if (res.found) {
-          if (!isSnapshotReplace) existingAgentRun = res.found;
+          priorAgentRun = res.found;
           if (owningWorkflowRunId) {
             targetTurnIndex = idx;
             targetTurn = otherTurn;
@@ -2797,8 +2803,9 @@ function foldSameSessionChildUnit(
     }
   }
 
+  const existingAgentRun = isSnapshotReplace ? null : priorAgentRun;
   let nextAgentItems: UsfItem[];
-  if (existingAgentRun && !isSnapshotReplace) {
+  if (existingAgentRun) {
     const checkpoint = readUnitTailCheckpoint(db, unit.key, targetSessionId);
     const lastSubCwd = [...existingAgentRun.items]
       .reverse()
@@ -3016,6 +3023,17 @@ function foldSameSessionChildUnit(
   } else {
     patchedTurn = attachRunIntoTurns([targetTurn], agentRun, parentToolUseId, targetTurnIndex, parentAgentId)[0]!;
   }
+  if (isSnapshotReplace && priorAgentRun) {
+    // ADR-0024: the fresh child owns its items, but nested runs may have lost their source files.
+    patchedTurn = harvestPreservedSelfContainedRuns(
+      db,
+      targetSessionId,
+      [patchedTurn],
+      [{ kind: 'main', agent: priorAgentRun }],
+      retractedIds ?? new Set(),
+      new Set(),
+    )[0]!;
+  }
   const turnsInput: UsfTurnInput[] = prevTurnIds.map((tid, idx) => {
     if (idx === targetTurnIndex) return patchedTurn;
     const cleaned = cleanedOtherTurns.get(idx);
@@ -3067,7 +3085,7 @@ function foldMainTranscriptDelta(
   }
 
   for (const r of records) {
-    if (r.kind === 'message') {
+    if (r.kind === 'message' || r.kind === 'summary') {
       if (!r.agent_id || r.agent_id === targetSessionId) {
         deltaListed.push(r);
       } else {
@@ -3092,8 +3110,6 @@ function foldMainTranscriptDelta(
       } else {
         deltaListed.push(r);
       }
-    } else if (r.kind === 'summary') {
-      deltaListed.push(r);
     } else if (r.kind === 'message-turn-duration') {
       durations.push(r);
     } else if (r.kind === 'subagent') {
@@ -3454,9 +3470,11 @@ export function persistSelfContainedUnit(
   // If an earlier sibling unit in the same batch upgraded the whole family at `cursor = null`,
   // advance `effectiveCursor` to the freshly committed checkpoint so delta lines are never replayed twice.
   const storedNow = cursor !== null ? readStoredProviderCursor(db, unit.key) : null;
-  const effectiveCursor = cursor !== null && storedNow !== null ? storedNow : cursor;
-
-  const { records, nextCursor } = drainParse(provider, unit, effectiveCursor);
+  let effectiveCursor = cursor !== null && storedNow !== null ? storedNow : cursor;
+  const parseUnit = unit.isSubagent && effectiveCursor !== null
+    ? { ...unit, onFullRead: () => { effectiveCursor = null; } }
+    : unit;
+  const { records, nextCursor } = drainParse(provider, parseUnit, effectiveCursor);
 
   const retractedIds = new Set<string>(unit.retractSessionIds ?? []);
   for (const r of records) {
@@ -3528,7 +3546,9 @@ export function persistSelfContainedUnit(
 
   // 5. Case C: Same-session child subagent / workflow unit -> O(delta + |T_j|), single-turn patch!
   if (classification.kind === 'same-session-child') {
-    foldSameSessionChildUnit(db, provider, unit, effectiveCursor, records, prevSession, prevTurnIds, localMachine);
+    foldSameSessionChildUnit(
+      db, provider, unit, effectiveCursor, records, prevSession, prevTurnIds, localMachine, retractedIds,
+    );
     applyMemoryRedirectsAndRetractions(
       db,
       unit,
@@ -3640,7 +3660,7 @@ export function persistSelfContainedUnit(
     });
   }
 
-  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents]);
+  upsertCrossSessionSubagents(db, [...preservedCrossLinks, ...crossSubagents], targetSessionId);
 
   const checkpoint = computeCheckpointFromMainRecords(targetSessionId, ownRecords);
   writeUnitTailCheckpoint(

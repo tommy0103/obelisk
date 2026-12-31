@@ -1,0 +1,2 @@
+{"type":"session","version":4,"id":"im-relay-fixture","createdAt":1767000000000,"cwd":"/dsh-fixtures","isSeeded":false,"delegationDepth":0,"agentPreset":"standard"}
+{"type":"user/message","seq":8,"time":1767000000766,"data":{"id":"im-fixture-1","role":"user","content":[{"type":"text","text":"<im-chat key=\"lark:cli_fixture|oc_fixture\" source=\"im-connector:bot-fixture\" type=\"direct\" />\n<im-message seq=\"1\" from=\"ou_fixture\" time=\"22:07\">hi</im-message>"}],"source":{"kind":"im","form":"relay"}},"surfaceOp":"append"}
