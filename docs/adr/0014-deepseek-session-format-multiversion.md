@@ -235,3 +235,23 @@ cacheReadTokens + cacheWriteTokens`; cache writes were missing before. The
 markers advance to `__deepseek_canonical_transcript_v7__` and
 `__dsbot_canonical_transcript_v2__` so stored totals are replayed. The records
 also carry `cached_tokens` and `reasoning_tokens` when the session has them.
+
+**Amendment (2026-12-31): official DSH IM-host relays are visible (v8).**
+DSH 0.4.0-rc.2's platform-neutral `@deepseek-ai/dsh-im`
+`ctx.im.sessions.deliver` path stamps every admitted chat delivery with
+`role: 'user'` and `source: { kind: 'im', form: 'relay' }` for Lark, QQ, and
+other IM channels. For the shared DSH-family parser, the exact
+`user/message` pair `kind === 'im' && form === 'relay'` is a visible external
+relay (`is_meta: 0, harness_kind: 'other'`) and keeps its complete model-facing
+text unchanged. This matches the existing visible bot-relay convention without
+changing its `kickoff` / `silent` / `secret` exclusions. IM rows missing
+`form`, or carrying a form other than `relay`, remain conservative meta
+`reminder` rows until that shape is explicitly supported; XML text and
+`role: 'user'` are not used for classification.
+`DEEPSEEK_CANONICAL_TRANSCRIPT_MARKER` advances from
+`__deepseek_canonical_transcript_v7__` to
+`__deepseek_canonical_transcript_v8__` because this moves already-stored rows
+from `is_meta: 1` into default retrieval. The cursor encoding is unchanged.
+`__dsbot_canonical_transcript_v2__` does not advance: the DS Bot producer
+identified in #347 emits `kind: 'bot'`, which the existing rule already
+handles, and no stored `dsbot` rows are reclassified by this amendment.
