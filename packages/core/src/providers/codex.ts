@@ -30,6 +30,7 @@ import {
 } from '../parsing.ts';
 
 import { RetryableSourceReadError } from './source-read-error.ts';
+import { ZstdUnavailableError } from '../vendor/dsh-zstd.ts';
 
 import type {
   Cursor,
@@ -6990,7 +6991,8 @@ function readStandaloneCodexEntry(filePath: string): StandaloneCodexFileEntry | 
   let info: ReturnType<typeof readCodexRolloutInfo>;
   try {
     info = readCodexRolloutInfo(normPath);
-  } catch {
+  } catch (error) {
+    if (error instanceof ZstdUnavailableError) throw error;
     return null;
   }
   if (info.meta === null || info.guardian !== null) return null;

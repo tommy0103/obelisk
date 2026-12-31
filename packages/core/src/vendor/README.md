@@ -25,6 +25,8 @@ Obelisk:
   `decompressZstdPrefix`) are omitted — Obelisk never writes
   DeepSeek Harness session logs.
 - **Self-contained**: Obelisk must not depend on `@deepseek-ai/*` packages.
+- **Optional Zstd**: keep the `node:zlib` namespace import and check decoder
+  availability at use time so Node 22.13 and 22.14 can read plain transcripts.
 - **Bounded reads**: `ZstdFrameScanner` and `ZstdFrameDecoder.streamFrame()` are local
   additions that let the transcript reader scan and decode a frame from a file in pieces
   instead of materializing it (ADR 0018). Upstream has no equivalent; a future port keeps

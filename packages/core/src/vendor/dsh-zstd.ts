@@ -19,7 +19,7 @@
 // the structural frame ranges first, then decode each complete frame.
 
 import { constants as bufferConstants } from 'node:buffer';
-import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
+import * as zlib from 'node:zlib';
 
 const ZSTD_MAGIC = 0xFD2FB528;
 
@@ -233,6 +233,18 @@ export interface ZstdFrameDecoder {
   close(): void;
 }
 
+/** A missing runtime capability is neither a corrupt frame nor a format mismatch. */
+export class ZstdUnavailableError extends Error {}
+
+function requireZstdDecompressSync(): typeof zlib.zstdDecompressSync {
+  if (typeof zlib.zstdDecompressSync !== 'function') {
+    throw new ZstdUnavailableError(
+      'Zstd support is unavailable. To read .jsonl.zst or .jsonl.zstd archives, use Node.js 22.15.0 or later.',
+    );
+  }
+  return zlib.zstdDecompressSync;
+}
+
 /** Multi-frame adapter built exclusively from Node's supported one-shot API. */
 class PublicZstdFrameDecoder implements ZstdFrameDecoder {
   private started = false;
@@ -245,9 +257,10 @@ class PublicZstdFrameDecoder implements ZstdFrameDecoder {
     this.started = true;
     try {
       for (const { start, end } of frames) {
+        const decompress = requireZstdDecompressSync();
         let decoded: Buffer;
         try {
-          decoded = zstdDecompressSync(source.subarray(start, end));
+          decoded = decompress(source.subarray(start, end));
         } catch (error) {
           throw new Error(`corrupt Zstandard session log: frame at byte ${start} failed validation`, {
             cause: error,
@@ -266,6 +279,7 @@ class PublicZstdFrameDecoder implements ZstdFrameDecoder {
    */
   public streamFrame(frame: ZstdFrameRange, read: ZstdFrameSource, onChunk: (chunk: Buffer) => void): void {
     if (this.closed) throw new Error('cannot start a closed Zstandard frame decoder');
+    const decompress = requireZstdDecompressSync();
     const parts: Buffer[] = [];
     let offset = frame.start;
     while (offset < frame.end) {
@@ -276,7 +290,7 @@ class PublicZstdFrameDecoder implements ZstdFrameDecoder {
     }
     let decoded: Buffer;
     try {
-      decoded = zstdDecompressSync(Buffer.concat(parts));
+      decoded = decompress(Buffer.concat(parts));
     } catch (error) {
       throw new Error(`corrupt Zstandard session log: frame at byte ${frame.start} failed validation`, {
         cause: error,
@@ -320,11 +334,11 @@ interface NodeZstdPrivateState {
   reset?: () => void;
 }
 
-type NodeZstdPrivateStream = ReturnType<typeof createZstdDecompress> & NodeZstdPrivateState;
+type NodeZstdPrivateStream = ReturnType<typeof zlib.createZstdDecompress> & NodeZstdPrivateState;
 
 /** Return the stream with its observed private Node contract, or reject that optimization. */
 function privateZstdStream(
-  stream: ReturnType<typeof createZstdDecompress>,
+  stream: ReturnType<typeof zlib.createZstdDecompress>,
 ): { stream: NodeZstdPrivateStream; errorKey: symbol } | undefined {
   const candidate = stream as unknown as Partial<NodeZstdPrivateState>;
   const handle = candidate._handle;
@@ -372,7 +386,8 @@ class NodePrivateZstdFrameDecoder implements ZstdFrameDecoder {
    * @returns a shared decoder, or `undefined` when callers must use the public fallback.
    */
   static create(): NodePrivateZstdFrameDecoder | undefined {
-    const stream = createZstdDecompress({ chunkSize: DECODE_CHUNK_SIZE });
+    if (typeof zlib.createZstdDecompress !== 'function') return undefined;
+    const stream = zlib.createZstdDecompress({ chunkSize: DECODE_CHUNK_SIZE });
     const privateAccess = privateZstdStream(stream);
     /* v8 ignore next -- reached only when a supported Node release changes its private stream shape. */
     if (privateAccess !== undefined) {

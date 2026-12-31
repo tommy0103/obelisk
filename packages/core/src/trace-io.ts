@@ -1219,6 +1219,7 @@ export function exportIndexedSessionsAsUsf(
         group.map((r) => r.jsonl_path).filter((p): p is string => typeof p === 'string' && p.length > 0),
       );
 
+      const inventoryErrors = new Map<string, string>();
       let units;
       try {
         units = provider.discover({
@@ -1228,6 +1229,9 @@ export function exportIndexedSessionsAsUsf(
           lastCursor: () => null,
           previousCursor: (key) => storedRawCursor(db, key),
           indexedSessions: () => indexedSessions,
+          reportIncompleteInventory: (issue) => {
+            if (issue && neededPaths.has(issue.path)) inventoryErrors.set(issue.path, issue.error);
+          },
         });
       } catch (err) {
         for (const row of group) unavailable(row, err);
@@ -1295,7 +1299,7 @@ export function exportIndexedSessionsAsUsf(
           }
         }
         if (!hit) {
-          unavailable(row);
+          unavailable(row, row.jsonl_path ? inventoryErrors.get(row.jsonl_path) : undefined);
           continue;
         }
         const parsedSubagent = allRecords.find(
