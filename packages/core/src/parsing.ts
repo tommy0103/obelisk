@@ -664,9 +664,17 @@ function tryRealpath(path: string): string | null {
 
 function codexParentThreadId(meta: JsonRecord): string | null {
   const subagent = meta?.source?.subagent;
+  // A fork records shared history. User forks (including attached chats)
+  // own their session. Keep the legacy fork-only fallback for ambiguous
+  // rollouts, and prefer explicit agent evidence even with a synthetic ID.
+  const userFork = !subagent && meta?.thread_source !== 'subagent'
+    && (meta?.attached_thread === true || meta?.thread_source === 'user'
+      || meta?.thread_source === 'tui_side_chat'
+      || (typeof meta?.id === 'string' && meta.session_id === meta.id)
+      || meta?.source === 'vscode' || meta?.source === 'cli');
   const rawParent = subagent?.thread_spawn?.parent_thread_id
-    ?? meta?.forked_from_id
     ?? subagent?.parent_thread_id
+    ?? (userFork ? null : meta?.forked_from_id)
     ?? null;
   return typeof rawParent === 'string' && rawParent.trim().length > 0
     ? codexRawId(rawParent.trim())

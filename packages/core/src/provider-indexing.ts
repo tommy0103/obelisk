@@ -22,6 +22,7 @@ import {
   isLocalBackingPathMissing,
   isProviderTombstoneUnit,
   persistSelfContainedUnit,
+  retractNestedRunFromSelfContainedSessions,
 } from './usf-incremental.ts';
 
 export interface ProviderSessionProvenance extends IndexedSession {
@@ -779,9 +780,32 @@ function purgePreExistingCodexTreeDescendantRows(
   const meta = unit.meta as {
     kind?: unknown;
     rootScope?: string | null;
+    userFork?: boolean;
     members?: readonly { path: string; threadRawId: string }[];
   } | undefined;
   if (meta?.kind !== 'codex-root-tree' || !Array.isArray(meta.members)) return;
+  // Before v9 a user fork could be stored as a run in its source session.
+  // Retract only the stale run, in the same transaction as the new root.
+  if (meta.userFork) {
+    const owner = db.prepare(`
+      SELECT a.session_id FROM subagents a JOIN sessions s ON s.id = a.session_id
+      WHERE a.agent_id = ? AND a.session_id != ? AND s.source = 'codex'
+        AND COALESCE(s.machine_id, '') = '' AND s.jsonl_path NOT LIKE 'usf://%'
+    `).get(unit.sessionId, unit.sessionId);
+    if (typeof owner?.session_id === 'string' && !retainedSessionIds.has(owner.session_id)
+      && !retractNestedRunFromSelfContainedSessions(db, unit.sessionId, 'codex').blockedByFence) {
+      // Replayed UUIDs can differ after a rollback while the fork was offline.
+      const oldMessages = 'SELECT uuid FROM messages WHERE session_id = ? AND agent_id = ?';
+      for (const table of ['tool_results', 'tool_calls']) {
+        db.prepare(`DELETE FROM ${table} WHERE session_id = ? AND message_uuid IN (${oldMessages})`)
+          .run(owner.session_id, owner.session_id, unit.sessionId);
+      }
+      db.prepare('DELETE FROM messages WHERE session_id = ? AND agent_id = ?')
+        .run(owner.session_id, unit.sessionId);
+      db.prepare('DELETE FROM subagents WHERE agent_id = ? AND session_id = ?')
+        .run(unit.sessionId, owner.session_id);
+    }
+  }
   const rootScope = typeof meta.rootScope === 'string' && meta.rootScope.length > 0 ? meta.rootScope : null;
   const delIdx = db.prepare('DELETE FROM index_state WHERE jsonl_path = ?');
   for (let i = 1; i < meta.members.length; i++) {
