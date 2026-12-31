@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import { piSessionId } from '../packages/core/src/providers/pi.ts';
-import { runCli } from './cli-test-helpers.mjs';
+import { cliEnv, runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 test('passive-pull runtime indexes Pi sessions from the default home', () => {
@@ -35,9 +35,7 @@ test('passive-pull runtime indexes Pi sessions from the default home', () => {
     const result = await executeQuery("return sessions({ source: 'pi', limit: 5 });");
     process.stdout.write(JSON.stringify(result));
   `;
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  delete env.PI_CODING_AGENT_DIR;
-  delete env.PI_CODING_AGENT_SESSION_DIR;
+  const env = cliEnv({ home });
   const run = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script], {
     cwd: process.cwd(),
     env,
@@ -80,9 +78,7 @@ test('passive-pull runtime honors the same persisted Pi root as the app', () => 
     const result = await executeQuery("return sessions({ source: 'pi', limit: 5 });");
     process.stdout.write(JSON.stringify(result));
   `;
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  delete env.PI_CODING_AGENT_DIR;
-  delete env.PI_CODING_AGENT_SESSION_DIR;
+  const env = cliEnv({ home });
   const run = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script], {
     cwd: process.cwd(),
     env,
@@ -110,10 +106,7 @@ test('passive CLI operations report an incomplete Pi inventory without hiding pa
       ? ['--search', 'partial-probe']
       : [`--${command}`, queryPath];
 
-    const result = runCli(args, {
-      home,
-      env: { PI_CODING_AGENT_DIR: '', PI_CODING_AGENT_SESSION_DIR: '' },
-    });
+    const result = runCli(args, { home });
 
     assert.equal(result.status, 0, result.stderr || result.stdout);
     assert.deepEqual(JSON.parse(result.stdout), []);
@@ -132,9 +125,8 @@ test('CLI force rebuild rejects a structurally invalid Pi snapshot and preserves
   mkdirSync(dirname(sessionPath), { recursive: true });
   const fixture = readFileSync(new URL('./fixtures/pi/tool-session.jsonl', import.meta.url), 'utf8');
   writeFileSync(sessionPath, fixture);
-  const env = { PI_CODING_AGENT_DIR: '', PI_CODING_AGENT_SESSION_DIR: '' };
 
-  const first = runCli(['--build'], { home, env });
+  const first = runCli(['--build'], { home });
   assert.equal(first.status, 0, first.stderr || first.stdout);
   const dbPath = join(home, '.obelisk', 'obelisk.sqlite');
   let db = new DatabaseSync(dbPath, { readOnly: true });
@@ -157,7 +149,7 @@ test('CLI force rebuild rejects a structurally invalid Pi snapshot and preserves
     }),
     '',
   ].join('\n'));
-  const failed = runCli(['--build'], { home, env });
+  const failed = runCli(['--build'], { home });
   assert.equal(failed.status, 1, failed.stderr || failed.stdout);
   assert.match(JSON.parse(failed.stdout).error, /provider_failure/);
 
@@ -181,8 +173,7 @@ test('CLI force rebuild rejects an incomplete provider inventory and preserves t
     sessionPath,
     readFileSync(new URL('./fixtures/pi/tool-session.jsonl', import.meta.url)),
   );
-  const env = { PI_CODING_AGENT_DIR: '', PI_CODING_AGENT_SESSION_DIR: '' };
-  const first = runCli(['--build'], { home, env });
+  const first = runCli(['--build'], { home });
   assert.equal(first.status, 0, first.stderr || first.stdout);
 
   const dbPath = join(home, '.obelisk', 'obelisk.sqlite');
@@ -197,7 +188,7 @@ test('CLI force rebuild rejects an incomplete provider inventory and preserves t
 
   rmSync(piRoot, { recursive: true, force: true });
   writeFileSync(piRoot, 'not a directory');
-  const failed = runCli(['--build'], { home, env });
+  const failed = runCli(['--build'], { home });
   assert.equal(failed.status, 1, failed.stderr || failed.stdout);
   assert.match(JSON.parse(failed.stdout).error, /incomplete_snapshot/);
 
@@ -224,14 +215,13 @@ test('malformed official Pi settings use Pi 0.83 default-root fallback', () => {
   mkdirSync(dirname(defaultPath), { recursive: true });
   writeFileSync(customPath, fixture);
   writeFileSync(settingsPath, JSON.stringify({ sessionDir: customRoot }));
-  const env = { PI_CODING_AGENT_DIR: '', PI_CODING_AGENT_SESSION_DIR: '' };
-  assert.equal(runCli(['--build'], { home, env }).status, 0);
+  assert.equal(runCli(['--build'], { home }).status, 0);
 
   const lure = fixture.trim().split('\n').map(line => JSON.parse(line));
   lure[0] = { ...lure[0], id: 'default-lure', cwd: '/tmp/default-lure' };
   writeFileSync(defaultPath, `${lure.map(record => JSON.stringify(record)).join('\n')}\n`);
   writeFileSync(settingsPath, '{broken');
-  const rebuilt = runCli(['--build'], { home, env });
+  const rebuilt = runCli(['--build'], { home });
   assert.equal(rebuilt.status, 0, rebuilt.stderr || rebuilt.stdout);
 
   const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'), { readOnly: true });
