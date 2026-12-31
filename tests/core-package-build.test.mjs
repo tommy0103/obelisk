@@ -155,4 +155,16 @@ test('build:core emits an importable package with its schema resource', async ()
     const expectedHex = createHash('sha256').update(text, 'utf8').digest('hex');
     assert.equal(usfHash.sha256Hex(text), expectedHex);
   }
+
+  // Issue #464: directly importing built dist/quickjs-runner.js in a fresh process must not hit circular TDZ.
+  const distQuickJsRunner = join(coreDist, 'quickjs-runner.js');
+  assert.ok(existsSync(distQuickJsRunner), 'compiled Core is missing dist/quickjs-runner.js');
+  execFileSync(
+    process.execPath,
+    [
+      '-e',
+      `import(${JSON.stringify(pathToFileURL(distQuickJsRunner).href)}).then((m) => { if (typeof m.createQuickJsWasmScriptRunner !== 'function') process.exit(2); })`,
+    ],
+    { cwd: repoRoot, encoding: 'utf8', stdio: 'pipe' },
+  );
 });

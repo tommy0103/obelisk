@@ -7,13 +7,17 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import * as zlib from 'node:zlib';
 
 import { parseQueryConcurrency } from '../packages/core/src/query-pool.ts';
 import {
   ObeliskServerAlreadyRunningError,
   startObeliskServer,
 } from '../packages/core/src/serve-http.ts';
-import { encodeSyncPushBody } from '../packages/core/src/sync-protocol.ts';
+import {
+  decodeSyncPushBody,
+  encodeSyncPushBody,
+} from '../packages/core/src/sync-protocol.ts';
 import { encodeUsfTurnPayload, preferredUsfCodec } from '../packages/core/src/usf-codec.ts';
 import { computeUsfTurnId } from '../packages/core/src/usf.ts';
 import { makeTempDir } from './temp-dirs.mjs';
@@ -389,4 +393,239 @@ test('ObeliskServer enforces header-first auth, anti-browser headers, EADDRINUSE
   } finally {
     await srv.close();
   }
+});
+
+test('Issue #464: POST /v1/sync/push and decodeSyncPushBody return HTTP 400 on malformed JSON or corrupt compressed payloads while preserving 413 on >32 MiB overflow', async () => {
+  const toArrayBuffer = (buf) => {
+    const ab = new ArrayBuffer(buf.byteLength);
+    new Uint8Array(ab).set(buf);
+    return ab;
+  };
+
+  // 1. Direct `decodeSyncPushBody` contract assertions.
+  assert.throws(
+    () => decodeSyncPushBody(toArrayBuffer(Buffer.from('{corrupt json', 'utf8')), 'identity'),
+    (err) => err instanceof Error && err.statusCode === 400,
+  );
+  assert.throws(
+    () => decodeSyncPushBody(toArrayBuffer(Buffer.from('not-valid-deflate-stream', 'utf8')), 'deflate'),
+    (err) => err instanceof Error && err.statusCode === 400,
+  );
+  if (typeof zlib.zstdDecompressSync === 'function') {
+    assert.throws(
+      () => decodeSyncPushBody(toArrayBuffer(Buffer.from('not-valid-zstd-stream', 'utf8')), 'zstd'),
+      (err) => err instanceof Error && err.statusCode === 400,
+    );
+  }
+  // > 32 MiB decompressed zip-bomb MUST still return statusCode 413 (not downgraded to 400).
+  const zipBomb = zlib.deflateSync(
+    Buffer.from(JSON.stringify({ patches: [], pad: 'A'.repeat(33 * 1024 * 1024) }), 'utf8'),
+  );
+  assert.throws(
+    () => decodeSyncPushBody(toArrayBuffer(zipBomb), 'deflate'),
+    (err) => err instanceof Error && err.statusCode === 413,
+  );
+
+  // 2. HTTP end-to-end against `startObeliskServer` (`POST /v1/sync/push`).
+  const dataDir = makeTempDir('obelisk-464-push-400-');
+  const srv = await startObeliskServer({
+    dataDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  try {
+    const machine = {
+      machine_id: 'm_46446446446446446446446446446446',
+      machine_secret: 'machine_464_high_entropy_secret_value_0123456789abcdef',
+      machine_name: 'Push-400-Peer',
+    };
+    const regRes = await fetch(`${srv.baseUrl}/v1/machines/register`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${srv.issuedToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(machine),
+    });
+    assert.equal(regRes.status, 200);
+
+    const machineHeaders = {
+      authorization: `Bearer ${srv.issuedToken}`,
+      'x-obelisk-machine-id': machine.machine_id,
+      'x-obelisk-machine-secret': machine.machine_secret,
+      'content-type': 'application/json',
+    };
+
+    const badJsonRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: { ...machineHeaders, 'content-encoding': 'identity' },
+      body: '{corrupt json',
+    });
+    assert.equal(badJsonRes.status, 400, `Expected 400 for malformed JSON, got ${badJsonRes.status}`);
+
+    const badDeflateRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: { ...machineHeaders, 'content-encoding': 'deflate' },
+      body: Buffer.from('not-valid-deflate-stream', 'utf8'),
+    });
+    assert.equal(
+      badDeflateRes.status,
+      400,
+      `Expected 400 for corrupt deflate payload, got ${badDeflateRes.status}`,
+    );
+
+    if (typeof zlib.zstdDecompressSync === 'function') {
+      const badZstdRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+        method: 'POST',
+        headers: { ...machineHeaders, 'content-encoding': 'zstd' },
+        body: Buffer.from('not-valid-zstd-stream', 'utf8'),
+      });
+      assert.equal(
+        badZstdRes.status,
+        400,
+        `Expected 400 for corrupt zstd payload, got ${badZstdRes.status}`,
+      );
+    }
+
+    const zipBombRes = await fetch(`${srv.baseUrl}/v1/sync/push`, {
+      method: 'POST',
+      headers: { ...machineHeaders, 'content-encoding': 'deflate' },
+      body: zipBomb,
+    });
+    assert.equal(
+      zipBombRes.status,
+      413,
+      `Expected 413 for >32 MiB zip-bomb payload, got ${zipBombRes.status}`,
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Issue #464: decodeSyncPushBody classifies only known client format/corruption errors as 400 and preserves 500 for Z_MEM_ERROR / ZSTD_error_memory_allocation / internal errors', async (t) => {
+  let inflateErrorToThrow = null;
+  let zstdErrorToThrow = null;
+
+  t.mock.module('node:zlib', {
+    namedExports: {
+      inflateSync: (input, options) => {
+        if (inflateErrorToThrow) throw inflateErrorToThrow;
+        return zlib.inflateSync(input, options);
+      },
+      zstdDecompressSync: (input, options) => {
+        if (zstdErrorToThrow) throw zstdErrorToThrow;
+        return zlib.zstdDecompressSync(input, options);
+      },
+    },
+  });
+
+  const { decodeSyncPushBody: mockedDecode } = await import(
+    `../packages/core/src/sync-protocol.ts?issue464-err-class=${Date.now()}`
+  );
+
+  const sampleAb = () => {
+    const buf = Buffer.from('payload', 'utf8');
+    const ab = new ArrayBuffer(buf.byteLength);
+    new Uint8Array(ab).set(buf);
+    return ab;
+  };
+
+  // 1. Server-side memory / decoder-state / internal errors MUST NOT be downgraded to 400 (no statusCode -> HTTP 500).
+  for (const code of ['Z_MEM_ERROR', 'ERR_OUT_OF_MEMORY', 'Z_STREAM_ERROR']) {
+    inflateErrorToThrow = Object.assign(new Error(`server deflate error (${code})`), { code });
+    assert.throws(
+      () => mockedDecode(sampleAb(), 'deflate'),
+      (err) => err instanceof Error && err.code === code && err.statusCode === undefined,
+      `Expected ${code} to remain unmapped (HTTP 500)`,
+    );
+  }
+
+  inflateErrorToThrow = new Error('unexpected internal zlib failure');
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'deflate'),
+    (err) => err instanceof Error && err.statusCode === undefined,
+  );
+  inflateErrorToThrow = null;
+
+  for (const code of [
+    'ZSTD_error_memory_allocation',
+    'ZSTD_error_parameter_unsupported',
+    'ZSTD_error_dstSize_tooSmall',
+  ]) {
+    zstdErrorToThrow = Object.assign(new Error(`server zstd error (${code})`), { code });
+    assert.throws(
+      () => mockedDecode(sampleAb(), 'zstd'),
+      (err) => err instanceof Error && err.code === code && err.statusCode === undefined,
+      `Expected ${code} to remain unmapped (HTTP 500)`,
+    );
+  }
+
+  zstdErrorToThrow = new Error('unexpected internal zstd failure');
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'zstd'),
+    (err) => err instanceof Error && err.statusCode === undefined,
+  );
+  zstdErrorToThrow = null;
+
+  // 2. Oversized decompressed outputs stay 413 for both deflate and zstd.
+  inflateErrorToThrow = Object.assign(new RangeError('Cannot create a Buffer larger than limit'), {
+    code: 'ERR_BUFFER_TOO_LARGE',
+  });
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'deflate'),
+    (err) => err instanceof Error && err.statusCode === 413,
+  );
+  inflateErrorToThrow = null;
+
+  zstdErrorToThrow = Object.assign(new RangeError('Cannot create a Buffer larger than limit'), {
+    code: 'ERR_BUFFER_TOO_LARGE',
+  });
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'zstd'),
+    (err) => err instanceof Error && err.statusCode === 413,
+  );
+  zstdErrorToThrow = null;
+
+  // 3. Strictly client payload format/corruption error codes map to 400.
+  for (const code of ['Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_NEED_DICT']) {
+    inflateErrorToThrow = Object.assign(new Error(`bad deflate (${code})`), { code });
+    assert.throws(
+      () => mockedDecode(sampleAb(), 'deflate'),
+      (err) => err instanceof Error && err.statusCode === 400,
+      `Expected ${code} to map to statusCode 400`,
+    );
+  }
+  inflateErrorToThrow = null;
+
+  for (const code of [
+    'ZSTD_error_prefix_unknown',
+    'ZSTD_error_version_unsupported',
+    'ZSTD_error_corruption_detected',
+    'ZSTD_error_checksum_wrong',
+    'ZSTD_error_literals_headerWrong',
+    'ZSTD_error_srcSize_wrong',
+    'ZSTD_error_frameParameter_unsupported',
+    'ZSTD_error_frameParameter_windowTooLarge',
+    'ZSTD_error_dictionary_corrupted',
+    'ZSTD_error_dictionary_wrong',
+  ]) {
+    zstdErrorToThrow = Object.assign(new Error(`bad zstd (${code})`), { code });
+    assert.throws(
+      () => mockedDecode(sampleAb(), 'zstd'),
+      (err) => err instanceof Error && err.statusCode === 400,
+      `Expected ${code} to map to statusCode 400`,
+    );
+  }
+  zstdErrorToThrow = null;
+
+  // 4. Malformed JSON maps to 400 (SyntaxError) and unsupported encoding stays 415.
+  assert.throws(
+    () => mockedDecode(sampleAb(), 'identity'),
+    (err) => err instanceof SyntaxError && err.statusCode === 400,
+  );
+  assert.throws(
+    () => mockedDecode(sampleAb(), /** @type {any} */ ('br')),
+    (err) => err instanceof Error && err.statusCode === 415,
+  );
 });
