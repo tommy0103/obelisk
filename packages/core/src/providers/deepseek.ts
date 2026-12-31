@@ -82,7 +82,7 @@ import { homedir } from 'node:os';
 import { dirname, basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 
 import { TRANSCRIPT_FILE_FILTER, filePath, normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
-import { createZstdFrameDecoder, scanZstdFrames } from '../vendor/dsh-zstd.ts';
+import { createZstdFrameDecoder, scanZstdFrames, ZstdUnavailableError } from '../vendor/dsh-zstd.ts';
 import {
   canonicalDeepseekAssistantMessageUuid,
   canonicalDeepseekTreeSessionId,
@@ -214,8 +214,8 @@ function firstNonEmptyLine(text: string): string | null {
   return null;
 }
 
-/** Read just the immutable header frame (or the first line for plaintext). */
-function readDshHeader(path: string): DshHeader | null {
+/** Keep missing Zstd support distinct from an unreadable header for inventory and optional probes. */
+function readDshHeader(path: string): DshHeader | ZstdUnavailableError | null {
   try {
     let text: string;
     if (path.endsWith('.jsonl.zstd')) {
@@ -236,8 +236,8 @@ function readDshHeader(path: string): DshHeader | null {
     if (line === null) return null;
     const value: unknown = JSON.parse(line);
     return isRecord(value) ? value : null;
-  } catch {
-    return null;
+  } catch (error) {
+    return error instanceof ZstdUnavailableError ? error : null;
   }
 }
 
@@ -428,14 +428,21 @@ function collectSessionFiles(sessionsDir: string, reportIssue: ((issue: { path: 
 
 function findSessionFile(rootDir: string, rawSessionId: string, scope: string | null): string | null {
   const files = collectSessionFiles(rootDir, undefined);
+  let unavailable: ZstdUnavailableError | undefined;
   for (const file of files) {
+    const matchesDir = file.sessionDir.endsWith(sep + rawSessionId);
     const header = readDshHeader(file.path);
-    if (file.sessionDir.endsWith(sep + rawSessionId) || header?.id === rawSessionId) {
+    if (header instanceof ZstdUnavailableError) {
+      if (matchesDir) unavailable ??= header;
+      continue;
+    }
+    if (matchesDir || header?.id === rawSessionId) {
       // Raw ids may collide across projects: disambiguate by scope (cwd hash)
       // when the caller's identity carries one.
       if (scope === null || projectScope(header?.cwd) === scope) return file.path;
     }
   }
+  if (unavailable) throw unavailable;
   return null;
 }
 
@@ -614,8 +621,11 @@ function discoverAt(rootDir: string, ctx: DiscoverContext, sourceName: string): 
     // directory's tree below so parse can fail closed, and always record the
     // inventory issue (CONTRIBUTING: skip and record, fail closed).
     const header = readDshHeader(file.path);
-    if (header === null || typeof header.id !== 'string' || header.id.length === 0) {
-      reportIssue({ path: file.path, error: 'Session artifact has no readable header' });
+    if (header instanceof ZstdUnavailableError || header === null || typeof header.id !== 'string' || header.id.length === 0) {
+      reportIssue({
+        path: file.path,
+        error: header instanceof ZstdUnavailableError ? header.message : 'Session artifact has no readable header',
+      });
       unreadable.push(file);
       fileByPath.set(file.path, file);
       continue;
@@ -1143,7 +1153,8 @@ function headerFromBuffer(path: string, buffer: Buffer): DshHeader | null {
     if (firstLine === null) return null;
     const value: unknown = JSON.parse(firstLine);
     return isRecord(value) ? value : null;
-  } catch {
+  } catch (error) {
+    if (error instanceof ZstdUnavailableError) throw error;
     return null;
   }
 }
@@ -1199,7 +1210,8 @@ function snapshotMember(path: string): MemberSnapshot | null {
     };
     snap.prefixHash = prefixHashOf(snap, snap.count);
     return snap;
-  } catch {
+  } catch (error) {
+    if (error instanceof ZstdUnavailableError) throw error;
     return null;
   }
 }
@@ -1840,7 +1852,7 @@ const PI_ONLY_BODY_TYPES = new Set([
   'branch_summary',
 ]);
 
-function inspectStandaloneDshFile(filePath: string): DshHeader | null {
+function inspectStandaloneDshFile(filePath: string, { sibling = false } = {}): DshHeader | null {
   const lower = filePath.toLowerCase();
   const isZstd = lower.endsWith('.jsonl.zstd');
   if (!isZstd && !lower.endsWith('.jsonl')) return null;
@@ -1852,11 +1864,10 @@ function inspectStandaloneDshFile(filePath: string): DshHeader | null {
   }
   if (!st.isFile()) return null;
 
-  let header: DshHeader | null;
-  try {
-    header = readDshHeader(filePath);
-  } catch {
-    return null;
+  const header = readDshHeader(filePath);
+  if (header instanceof ZstdUnavailableError) {
+    if (sibling) return null;
+    throw header;
   }
   if (!header || typeof header.id !== 'string' || header.id.length === 0) return null;
   if (typeof (header as Record<string, unknown>).harness === 'string') return null;
@@ -1936,7 +1947,7 @@ function discoverStandaloneDsh(targetPath: string, sourceName: string): IndexUni
         if (entry.isSymbolicLink() || !entry.isFile()) continue;
         const sib = normalize(join(dirname(resolved), entry.name));
         if (sib === resolved) continue;
-        const sibHeader = inspectStandaloneDshFile(sib);
+        const sibHeader = inspectStandaloneDshFile(sib, { sibling: true });
         if (
           sibHeader
           && (sibHeader.parentSession === mainHeader.id
