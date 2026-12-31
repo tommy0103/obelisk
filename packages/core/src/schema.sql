@@ -62,17 +62,22 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
   INSERT INTO messages_fts(rowid, uuid, session_id, text)
   VALUES (new.rowid, new.uuid, new.session_id, new.text);
 END;
-CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_messages_agent ON messages(agent_id);
-CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(session_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_messages_ts
+  ON messages(session_id, timestamp, role, is_meta, visibility, agent_id, uuid);
 CREATE INDEX IF NOT EXISTS idx_messages_main_timeline
-  ON messages(session_id, timestamp, uuid)
+  ON messages(session_id, timestamp, uuid, visibility, agent_id)
   WHERE agent_id IS NULL AND COALESCE(visibility, 'visible') = 'visible';
-CREATE INDEX IF NOT EXISTS idx_messages_time ON messages(timestamp);
+CREATE INDEX IF NOT EXISTS idx_messages_time
+  ON messages(timestamp DESC, session_id, role, is_meta, visibility, uuid);
+CREATE INDEX IF NOT EXISTS idx_messages_cwd
+  ON messages(cwd, session_id, timestamp DESC)
+  WHERE cwd IS NOT NULL AND cwd != '';
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_catalogue_order
   ON sessions(COALESCE(ended_at, started_at) DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_sessions_project_start ON sessions(project, started_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_project_start
+  ON sessions(project, started_at DESC, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_repo ON sessions(repo) WHERE repo IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_source ON messages(source);
 CREATE INDEX IF NOT EXISTS idx_messages_usage_day
@@ -86,8 +91,35 @@ CREATE INDEX IF NOT EXISTS idx_tc_message ON tool_calls(message_uuid);
 CREATE INDEX IF NOT EXISTS idx_tc_file ON tool_calls(file_path);
 CREATE INDEX IF NOT EXISTS idx_tr_session ON tool_results(session_id);
 CREATE INDEX IF NOT EXISTS idx_tr_message ON tool_results(message_uuid);
-CREATE INDEX IF NOT EXISTS idx_tr_failure_session ON tool_results(session_id)
+CREATE INDEX IF NOT EXISTS idx_tr_failure_session
+  ON tool_results(session_id, message_uuid, tool_use_id)
   WHERE is_error = 1 OR content LIKE 'Exit code %';
+CREATE VIRTUAL TABLE IF NOT EXISTS tool_errors_fts USING fts5(
+  tool_use_id UNINDEXED, session_id UNINDEXED, content);
+CREATE TRIGGER IF NOT EXISTS tool_errors_fts_ai AFTER INSERT ON tool_results
+WHEN new.is_error = 1 BEGIN
+  INSERT INTO tool_errors_fts(rowid, tool_use_id, session_id, content)
+  VALUES (new.rowid, new.tool_use_id, new.session_id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_errors_fts_ad AFTER DELETE ON tool_results
+WHEN old.is_error = 1 BEGIN
+  DELETE FROM tool_errors_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS tool_errors_fts_au AFTER UPDATE ON tool_results
+WHEN (old.is_error = 1 OR new.is_error = 1)
+  AND (
+    old.is_error IS NOT new.is_error
+    OR old.content IS NOT new.content
+    OR old.tool_use_id IS NOT new.tool_use_id
+    OR old.session_id IS NOT new.session_id
+    OR old.rowid IS NOT new.rowid
+  )
+BEGIN
+  DELETE FROM tool_errors_fts WHERE rowid = old.rowid;
+  INSERT INTO tool_errors_fts(rowid, tool_use_id, session_id, content)
+  SELECT new.rowid, new.tool_use_id, new.session_id, new.content
+  WHERE new.is_error = 1;
+END;
 CREATE INDEX IF NOT EXISTS idx_sa_session ON subagents(session_id);
 CREATE INDEX IF NOT EXISTS idx_wf_session ON workflows(session_id);
 CREATE INDEX IF NOT EXISTS idx_wa_run ON workflow_agents(run_id);

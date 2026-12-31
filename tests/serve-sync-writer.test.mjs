@@ -28,6 +28,8 @@ import {
 } from '../packages/core/src/sync-protocol.ts';
 import { createServeWriterClient } from '../packages/core/src/serve-writer-client.ts';
 import { isDesktopAppHeartbeatFresh, shouldSkipBuild } from '../packages/core/src/indexer.ts';
+import { openWriterLeaseDb } from '../packages/core/src/db.ts';
+import { acquireWriterLease, writerLockPathFor } from '../packages/core/src/writer-lease.ts';
 import { writeCasBlobFromBuffer } from '../packages/core/src/cas-blobs.ts';
 import { encodeUsfTurnPayload, preferredUsfCodec } from '../packages/core/src/usf-codec.ts';
 import { computeUsfTurnId } from '../packages/core/src/usf.ts';
@@ -368,10 +370,18 @@ test('Writer Worker executes Group Commit with SAVEPOINT isolation, previous_hea
       .prepare("INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__app_heartbeat__', ?, 0)")
       .run(Date.now());
     replacementDb.close();
-    for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
-      rmSync(sidecar, { force: true });
+    // The Desktop app replaces the store while it holds the writer lease. Without
+    // it, the writer may still have the sidecars open, which Windows cannot unlink.
+    const lease = acquireWriterLease({ lockPath: writerLockPathFor(dbPath), openDb: openWriterLeaseDb, waitMs: 5000 });
+    assert.ok(lease);
+    try {
+      for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+        rmSync(sidecar, { force: true });
+      }
+      renameSync(replacementDbPath, dbPath);
+    } finally {
+      lease.release();
     }
-    renameSync(replacementDbPath, dbPath);
 
     assert.equal(isDesktopAppHeartbeatFresh(dbPath), true);
 

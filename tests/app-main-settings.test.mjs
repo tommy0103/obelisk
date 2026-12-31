@@ -1785,7 +1785,8 @@ test('settings rebuild cancels an in-flight background build instead of waiting 
     restore();
     restoreEnvVar('HOME', originalHome);
     restoreEnvVar('USERPROFILE', originalProfile);
-    rmSync(home, { recursive: true, force: true });
+    // `makeTempDir` owns cleanup at process exit. Do not race the main process,
+    // which can still hold the writer lock database open here.
   }
 });
 

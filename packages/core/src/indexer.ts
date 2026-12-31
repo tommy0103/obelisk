@@ -12,7 +12,9 @@ import {
   backfillSessionTitles,
   backfillUnresolvedSessionProjectPathsOnce,
   dropMessageFtsTriggers,
+  dropToolErrorsFtsTriggers,
   ensureFtsReady,
+  ensureToolErrorsFtsReady,
   refreshSessionProjectPaths,
   repairOrphanedSessionMetadata,
 } from './index-finalize.ts';
@@ -37,7 +39,12 @@ import {
 } from './provider-settings.ts';
 import type { SessionStorageMode } from './persist-usf.ts';
 import { readExistingMachineStamp, type LocalMachineStamp } from './machine-identity.ts';
-import { coreSchemaNeedsMigration } from './schema-migrations.ts';
+import { runIdleMaintenanceSlice, refreshAllPlannerStats } from './index-maintenance.ts';
+import {
+  coreSchemaNeedsMigration,
+  hasPendingCoreSchemaIndexes,
+  migrateCoreSchemaIndexes,
+} from './schema-migrations.ts';
 import type { ProviderRegistry } from './providers/registry.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
 import type { NodeSqliteDb, SqliteDb } from './sqlite-types.ts';
@@ -221,7 +228,7 @@ function readBuildOwnership({ force = false, ignoreRecentBuild = false, ignoreDa
   try {
     const ownership = shouldSkipBuild(db, { ignoreRecentBuild: force || ignoreRecentBuild, ignoreDaemonOwnership });
     if (!ownership.skip || ownership.reason === 'daemon_active') return ownership;
-    return coreSchemaNeedsMigration(db) ? { skip: false } : ownership;
+    return coreSchemaNeedsMigration(db) || hasPendingCoreSchemaIndexes(db) ? { skip: false } : ownership;
   } catch (error) {
     // A missing table means the write path must initialize a new/legacy index.
     // Any other read failure leaves daemon ownership unknown, so fail closed.
@@ -271,7 +278,18 @@ function ensureReadableSchema(): { ready: boolean; reason?: string } {
     state = inspect();
     if (state.ready || state.reason) return state;
     const db = openDb();
-    db.close();
+    try {
+      runRetryableWriteTransaction(
+        nodeSqliteTransactionAdapter(db),
+        () => ensureToolErrorsFtsReady(db),
+        { label: 'schema-upgrade-tool-errors-fts' },
+      );
+    } catch (error) {
+      if (isBeginBusyFailure(error)) return { ready: false, reason: 'database_busy' };
+      throw error;
+    } finally {
+      db.close();
+    }
     return { ready: true };
   } finally {
     lease.release();
@@ -319,7 +337,21 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
 
     let db;
     try {
-      db = openDb();
+      db = openDb({ skipSchemaInstall: ignoreDaemonOwnership && existsSync(DB_PATH) });
+      if (ignoreDaemonOwnership && coreSchemaNeedsMigration(db)) {
+        try {
+          if (shouldSkipBuild(db, { ignoreRecentBuild: true }).reason === 'daemon_active') {
+            db.close();
+            return { skip: true, reason: 'daemon_active' };
+          }
+        } catch (err) {
+          if (!isMissingIndexStateTable(err)) {
+            db.close();
+            throw err;
+          }
+        }
+        installSchema(db);
+      }
     } catch (error) {
       throw indexAccessFailure(error);
     }
@@ -406,6 +438,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           runRetryableWriteTransaction(txDb, () => {
             // The forced FTS rebuild below replaces per-row trigger work.
             dropMessageFtsTriggers(db);
+            dropToolErrorsFtsTriggers(db);
             snapshot.reset();
             reconcileLegacyClaudeRootIdentities(db, claudeMigration);
             const providerResult = indexProviderPlanStrict({
@@ -426,6 +459,10 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           // tables. A failed staging cleanup must not replace the primary
           // publication/rollback error before it can be attributed below.
           snapshot.close();
+          if (!ignoreDaemonOwnership) {
+            migrateCoreSchemaIndexes(db);
+            refreshAllPlannerStats(db);
+          }
         } catch (error) {
           if (error instanceof ProviderIndexFailure) {
             rethrowIfIndexWriterReadOnly(db, error);
@@ -549,6 +586,16 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           };
         }
         throw indexAccessFailure(error);
+      }
+      if (!ignoreDaemonOwnership) {
+        try {
+          migrateCoreSchemaIndexes(db, { budgetMs: 3_000 });
+          if (!hasPendingCoreSchemaIndexes(db)) {
+            runIdleMaintenanceSlice(db);
+          }
+        } catch (error) {
+          if (!isBeginBusyFailure(error)) throw indexAccessFailure(error);
+        }
       }
       return {
         skip: false,

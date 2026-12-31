@@ -21,6 +21,7 @@ import {
   ensureFtsReady,
   refreshSessionProjectPaths,
 } from './index-finalize.ts';
+import { runIdleMaintenanceSlice } from './index-maintenance.ts';
 import type { LocalMachineStamp } from './machine-identity.ts';
 import { persistUsf, type SessionStorageMode } from './persist-usf.ts';
 import {
@@ -1012,9 +1013,68 @@ function clearServeHeartbeatOnShutdown(): void {
 }
 
 let drainScheduled = false;
+let idleMaintTimer: NodeJS.Timeout | null = null;
 let portClosed = false;
 
+function clearIdleMaintTimer(): void {
+  if (idleMaintTimer !== null) {
+    clearTimeout(idleMaintTimer);
+    idleMaintTimer = null;
+  }
+}
+
+function scheduleIdleMaintenance(delayMs = 200): void {
+  if (portClosed || draining || queue.length > 0 || idleMaintTimer !== null) return;
+  idleMaintTimer = setTimeout(runServeIdleMaintenanceTick, delayMs);
+  idleMaintTimer.unref?.();
+}
+
+function runServeIdleMaintenanceTick(): void {
+  idleMaintTimer = null;
+  if (portClosed || draining || queue.length > 0 || !existsSync(init.dbPath)) return;
+  const lease = acquireWriterLease({
+    lockPath,
+    openDb: openWriterLeaseDb,
+    waitMs: 100,
+    retryDelayMs: 20,
+  });
+  if (!lease) {
+    scheduleIdleMaintenance(500);
+    return;
+  }
+  draining = true;
+  let hasMore = false;
+  let db: NodeSqliteDb | null = null;
+  try {
+    db = openFreshDbUnderLease();
+    const appHb = db
+      .prepare("SELECT mtime FROM index_state WHERE jsonl_path = '__app_heartbeat__'")
+      .get();
+    const desktopActive =
+      Boolean(appHb && typeof appHb.mtime === 'number' && Date.now() - appHb.mtime < 60_000);
+    if (!desktopActive) {
+      const res = runIdleMaintenanceSlice(db);
+      hasMore = res.hasMore;
+    }
+  } catch {
+    // Non-fatal background optimization; next idle pass retries safely.
+  } finally {
+    db?.close();
+    lease.release();
+    draining = false;
+  }
+
+  if (!portClosed) {
+    if (queue.length > 0) {
+      scheduleDrain();
+    } else if (hasMore) {
+      scheduleIdleMaintenance(50);
+    }
+  }
+}
+
 function scheduleDrain(): void {
+  clearIdleMaintTimer();
   if (drainScheduled || draining || portClosed || queue.length === 0) return;
   drainScheduled = true;
   setImmediate(drainQueue);
@@ -1069,6 +1129,7 @@ function drainQueue(): void {
       } else if (foreground.type === 'attune_op') {
         processAttuneOp(foreground);
       } else if (foreground.type === 'shutdown') {
+        clearIdleMaintTimer();
         clearServeHeartbeatOnShutdown();
         sendOk(foreground.id, { closed: true });
         portClosed = true;
@@ -1093,11 +1154,17 @@ function drainQueue(): void {
     draining = false;
     // Yield one event-loop turn between batches so newly arrived `push` messages
     // on `port` enter `queue` and preempt any queued background `local_index`!
-    if (!portClosed && queue.length > 0) {
-      scheduleDrain();
+    if (!portClosed) {
+      if (queue.length > 0) {
+        scheduleDrain();
+      } else {
+        scheduleIdleMaintenance(200);
+      }
     }
   }
 }
+
+scheduleIdleMaintenance(200);
 
 port.on('message', (msg: ServeWriterRequestMessage) => {
   queue.push(msg);

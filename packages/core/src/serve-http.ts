@@ -139,6 +139,7 @@ export interface StartObeliskServerOptions {
   readonly queryConcurrency?: number | string;
   readonly queryTimeoutSec?: number | string;
   readonly queryStepTimeoutMs?: number;
+  readonly prewarmQueryPool?: boolean;
   readonly disableRemoteQuery?: boolean;
   readonly machineName?: string;
   readonly localWatch?: boolean;
@@ -176,7 +177,7 @@ function readPackageVersion(): string {
   } catch {
     // Ignore
   }
-  return '0.5.0';
+  return '1.0.0-rc.1';
 }
 
 function writeLockAtomic(lockPath: string, lock: ServerLockRecord): void {
@@ -1048,6 +1049,7 @@ export async function startObeliskServer(
       ...(options.queryStepTimeoutMs !== undefined
         ? { stepTimeoutMs: options.queryStepTimeoutMs }
         : {}),
+      ...(options.prewarmQueryPool === true && !disableRemoteQuery ? { prewarm: true } : {}),
     });
 
     httpServer = createServer((req, res) => {

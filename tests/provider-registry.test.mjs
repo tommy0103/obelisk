@@ -186,7 +186,7 @@ test('createBuiltinProviderRegistry disables dsbot when it resolves to the same 
   const realSessions = join(dir, 'real-sessions');
   const linkSessions = join(dir, 'link-sessions');
   mkdirSync(realSessions, { recursive: true });
-  symlinkSync(realSessions, linkSessions, 'dir');
+  symlinkSync(realSessions, linkSessions, process.platform === 'win32' ? 'junction' : 'dir');
 
   const registry = createBuiltinProviderRegistry({
     deepseek: realSessions,

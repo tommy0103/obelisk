@@ -4,12 +4,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { resolveObeliskPaths, warnLegacyStorageIgnored } from '../packages/core/src/paths.ts';
 import { runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
+// Expected paths go through resolve(), which adds the drive and separators on Windows.
 test('OBELISK_HOME has highest precedence and expands a leading tilde', () => {
   const paths = resolveObeliskPaths({
     homeDir: '/home/probe',
@@ -19,16 +20,16 @@ test('OBELISK_HOME has highest precedence and expands a leading tilde', () => {
       XDG_CONFIG_HOME: '/xdg/config',
       XDG_DATA_HOME: '/xdg/data',
     },
-    pathExists: path => path === '/home/probe/.obelisk',
+    pathExists: path => path === resolve('/home/probe/.obelisk'),
   });
 
   assert.equal(paths.layout, 'custom');
-  assert.equal(paths.configDir, '/home/probe/portable/obelisk');
-  assert.equal(paths.dataDir, '/home/probe/portable/obelisk');
-  assert.equal(paths.settingsPath, '/home/probe/portable/obelisk/settings.json');
-  assert.equal(paths.dbPath, '/home/probe/portable/obelisk/obelisk.sqlite');
-  assert.equal(paths.writerLockPath, '/home/probe/portable/obelisk/writer.lock.sqlite');
-  assert.equal(paths.recapDir, '/home/probe/portable/obelisk/recap');
+  assert.equal(paths.configDir, resolve('/home/probe/portable/obelisk'));
+  assert.equal(paths.dataDir, resolve('/home/probe/portable/obelisk'));
+  assert.equal(paths.settingsPath, resolve('/home/probe/portable/obelisk/settings.json'));
+  assert.equal(paths.dbPath, resolve('/home/probe/portable/obelisk/obelisk.sqlite'));
+  assert.equal(paths.writerLockPath, resolve('/home/probe/portable/obelisk/writer.lock.sqlite'));
+  assert.equal(paths.recapDir, resolve('/home/probe/portable/obelisk/recap'));
 });
 
 test('OBELISK_HOME must resolve to an absolute path', () => {
@@ -49,12 +50,12 @@ test('an existing legacy directory wins over opt-in XDG paths', () => {
       XDG_CONFIG_HOME: '/xdg/config',
       XDG_DATA_HOME: '/xdg/data',
     },
-    pathExists: path => path === '/home/probe/.obelisk',
+    pathExists: path => path === resolve('/home/probe/.obelisk'),
   });
 
   assert.equal(paths.layout, 'legacy');
-  assert.equal(paths.configDir, '/home/probe/.obelisk');
-  assert.equal(paths.dataDir, '/home/probe/.obelisk');
+  assert.equal(paths.configDir, resolve('/home/probe/.obelisk'));
+  assert.equal(paths.dataDir, resolve('/home/probe/.obelisk'));
 });
 
 test('OBELISK_USE_XDG splits settings from index data', () => {
@@ -69,12 +70,12 @@ test('OBELISK_USE_XDG splits settings from index data', () => {
   });
 
   assert.equal(paths.layout, 'xdg');
-  assert.equal(paths.configDir, '/xdg/config/obelisk');
-  assert.equal(paths.dataDir, '/xdg/data/obelisk');
-  assert.equal(paths.settingsPath, '/xdg/config/obelisk/settings.json');
-  assert.equal(paths.dbPath, '/xdg/data/obelisk/obelisk.sqlite');
-  assert.equal(paths.writerLockPath, '/xdg/data/obelisk/writer.lock.sqlite');
-  assert.equal(paths.recapDir, '/xdg/data/obelisk/recap');
+  assert.equal(paths.configDir, resolve('/xdg/config/obelisk'));
+  assert.equal(paths.dataDir, resolve('/xdg/data/obelisk'));
+  assert.equal(paths.settingsPath, resolve('/xdg/config/obelisk/settings.json'));
+  assert.equal(paths.dbPath, resolve('/xdg/data/obelisk/obelisk.sqlite'));
+  assert.equal(paths.writerLockPath, resolve('/xdg/data/obelisk/writer.lock.sqlite'));
+  assert.equal(paths.recapDir, resolve('/xdg/data/obelisk/recap'));
 });
 
 test('missing or relative XDG directories fall back to per-user defaults', () => {
@@ -88,8 +89,8 @@ test('missing or relative XDG directories fall back to per-user defaults', () =>
     pathExists: () => false,
   });
 
-  assert.equal(paths.configDir, '/home/probe/.config/obelisk');
-  assert.equal(paths.dataDir, '/home/probe/.local/share/obelisk');
+  assert.equal(paths.configDir, resolve('/home/probe/.config/obelisk'));
+  assert.equal(paths.dataDir, resolve('/home/probe/.local/share/obelisk'));
 });
 
 test('XDG is opt-in and other flag values keep the legacy default', () => {
@@ -100,8 +101,8 @@ test('XDG is opt-in and other flag values keep the legacy default', () => {
   });
 
   assert.equal(paths.layout, 'legacy');
-  assert.equal(paths.configDir, '/home/probe/.obelisk');
-  assert.equal(paths.dataDir, '/home/probe/.obelisk');
+  assert.equal(paths.configDir, resolve('/home/probe/.obelisk'));
+  assert.equal(paths.dataDir, resolve('/home/probe/.obelisk'));
 });
 
 test('custom layouts warn instead of copying an old Claude database', () => {
@@ -140,7 +141,7 @@ test('legacy storage warning reports the advanced configuration documentation', 
   const paths = resolveObeliskPaths({
     homeDir: '/home/probe',
     env: { OBELISK_HOME: '/portable/obelisk' },
-    pathExists: path => path === '/home/probe/.claude/obelisk.sqlite',
+    pathExists: path => path === resolve('/home/probe/.claude/obelisk.sqlite'),
   });
   const warnings = [];
 
@@ -176,9 +177,9 @@ test('an existing legacy directory alone does not trigger a Claude database warn
 test('storage environment paths preserve whitespace in actual directory names', () => {
   const paths = resolveObeliskPaths({ homeDir: '/home/probe',
     env: { OBELISK_HOME: '/portable/obelisk ' }, pathExists: () => false });
-  assert.equal(paths.dataDir, '/portable/obelisk ');
+  assert.equal(paths.dataDir, resolve('/portable/obelisk '));
   const xdg = resolveObeliskPaths({ homeDir: '/home/probe', pathExists: () => false,
     env: { OBELISK_USE_XDG: '1', XDG_CONFIG_HOME: '/xdg/config ', XDG_DATA_HOME: '/xdg/data ' } });
-  assert.equal(xdg.configDir, '/xdg/config /obelisk');
-  assert.equal(xdg.dataDir, '/xdg/data /obelisk');
+  assert.equal(xdg.configDir, resolve('/xdg/config /obelisk'));
+  assert.equal(xdg.dataDir, resolve('/xdg/data /obelisk'));
 });

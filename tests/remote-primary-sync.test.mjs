@@ -15,7 +15,12 @@ import {
   resolveActiveRemoteTarget,
   writePersistedRemoteConfig,
 } from '../packages/core/src/remote-config.ts';
-import { registerRemoteMachine } from '../packages/core/src/remote-client.ts';
+import {
+  collectClientAttuneFiles,
+  registerRemoteMachine,
+  remoteAttune,
+  remoteQuery,
+} from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
 import { decodeSyncPushBody } from '../packages/core/src/sync-protocol.ts';
 import { createBuiltinProviderRegistry } from '../packages/core/src/providers/builtins.ts';
@@ -428,6 +433,63 @@ test('multi-machine remote-primary sync, tombstone preservation, CAS spill, Bulk
   const offlineErr = JSON.parse(offlineRes.stdout);
   assert.match(offlineErr.error, /remote|connect|fetch|unreachable|ECONNREFUSED/i);
   assert.equal(typeof offlineErr.stack, 'string');
+});
+
+test('Issue #464: remote --attune bundles dynamic remember({ path }) files when script ends with a // comment', async () => {
+  const workDir = makeTempDir('obelisk-464-attune-work-');
+  const noteContent = '# Issue 464 Trailing Comment Memory\n\nBundled dynamically despite trailing `//` comment.\n';
+  const notePath = join(workDir, 'dynamic-note.md');
+  writeFileSync(notePath, noteContent, 'utf8');
+
+  const script = [
+    `const dir = ${JSON.stringify(workDir)};`,
+    `const p = dir + '/dynamic-note.md';`,
+    `return remember({ path: p, project: 'demo-464', summary: 'trailing comment memory' }); // trailing comment`,
+  ].join('\n');
+
+  // 1. Unit level: dry-run probe must not swallow `})()` into the trailing `//` comment.
+  const bundled = await collectClientAttuneFiles(script, workDir);
+  assert.equal(
+    bundled[notePath.replace(/\\/g, '/')],
+    noteContent,
+    `Expected collectClientAttuneFiles to bundle ${notePath}, got keys: ${JSON.stringify(Object.keys(bundled))}`,
+  );
+
+  // 2. End-to-end: remoteAttune persists the dynamically resolved file and raw(id) reads it back verbatim.
+  const srvDir = makeTempDir('obelisk-464-attune-srv-');
+  const cliDataDir = makeTempDir('obelisk-464-attune-cli-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  const target = {
+    source: 'file',
+    url: srv.baseUrl,
+    authMode: 'private',
+    token: srv.issuedToken,
+    autostart: false,
+  };
+  try {
+    await registerRemoteMachine({ target, dataDir: cliDataDir, machineName: 'Attune-Comment-Peer' });
+    const remembered = await remoteAttune({
+      target,
+      dataDir: cliDataDir,
+      script,
+      cwd: workDir,
+    });
+    assert.ok(remembered && typeof remembered === 'object' && typeof remembered.id === 'string');
+
+    const rawResult = await remoteQuery({
+      target,
+      dataDir: cliDataDir,
+      script: `return raw(${JSON.stringify(remembered.id)});`,
+    });
+    assert.equal(rawResult.text, noteContent);
+  } finally {
+    await srv.close();
+  }
 });
 
 function claudeTranscript(sessionId, turnCount, replyBytes) {

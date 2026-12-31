@@ -7,6 +7,7 @@ import * as fs from 'node:fs';
 import { join } from 'node:path';
 
 import { makeTempDir } from './temp-dirs.mjs';
+import { namedExportsOf } from './module-namespace.mjs';
 
 const REAL_STATE = fs.readFileSync(new URL('./fixtures/kimi/manifest-session/state.json', import.meta.url), 'utf8');
 const REAL_WIRE = fs.readFileSync(new URL('./fixtures/kimi/manifest-session/agents/main/wire.jsonl', import.meta.url), 'utf8');
@@ -26,7 +27,7 @@ let mutateAfterReadPath = null;
 let mutatedAfterRead = false;
 const fsMock = mock.module('node:fs', {
   namedExports: {
-    ...fs,
+    ...namedExportsOf(fs),
     readdirSync(path, ...args) {
       if (addWireOnSecondInventory !== null && String(path) === addWireOnSecondInventory.sessionsDir) {
         inventoryReadCount += 1;

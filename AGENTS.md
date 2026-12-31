@@ -23,7 +23,7 @@ before making a decision that depends on it.
 | Area | Guidance |
 | --- | --- |
 | Architecture and shared boundaries | Applicable [ADRs](docs/adr/); for indexing and canonical session IR, start with [provider and persistence layers](docs/adr/0001-parse-core-and-persist-layers.md), [USF v1 specification](docs/usf-spec.md), [USF waist and lossless turn persistence](docs/adr/0019-usf-canonical-waist-and-lossless-turn-persistence.md), and [headless stateful serve and multi-machine sync](docs/adr/0022-headless-stateful-serve-and-multi-machine-sync.md) |
-| Provider discovery, source roots, parsing, and history | [Provider requirements](CONTRIBUTING.md#provider-adapters), [indexing requirements](CONTRIBUTING.md#indexing-daemon-and-write-ownership), [canonical transcript contract](docs/adr/0007-canonical-transcript-session-detail-seam.md), [USF v1 specification](docs/usf-spec.md), and [retrieval semantics](skill-doc/references/retrieval-semantics.md) |
+| Provider discovery, source roots, parsing, and history | [Provider requirements](CONTRIBUTING.md#provider-adapters), [indexing requirements](CONTRIBUTING.md#indexing-daemon-and-write-ownership), [canonical transcript contract](docs/adr/0007-canonical-transcript-session-detail-seam.md), [USF v1 specification](docs/usf-spec.md), and [retrieval boundaries](skill-doc/SKILL.md#1-core-boundaries--semantics) |
 | Renderer and Electron | [Renderer requirements](CONTRIBUTING.md#renderer--electron-ui-changes), [main process and untrusted input](CONTRIBUTING.md#main-process-and-untrusted-input), and [Electron source/build decision](docs/adr/0005-app-electron-vite-ts-esm.md), and [desktop update decision](docs/adr/0015-desktop-sparkle-and-electron-updater.md) |
 | Schema, indexing, and write ownership | [Schema requirements](CONTRIBUTING.md#schema-and-migrations), [indexing requirements](CONTRIBUTING.md#indexing-daemon-and-write-ownership), [transaction and concurrency contract](docs/adr/0006-write-transaction-rollback-and-concurrency.md), and [USF lossless turn persistence](docs/adr/0019-usf-canonical-waist-and-lossless-turn-persistence.md) |
 | CLI and query/tool interfaces | [Runtime contract](docs/adr/0002-two-tier-runtime-contract.md), [bounded retrieval decision](docs/adr/0017-bounded-messages-and-default-retrieval-surface.md), [headless stateful serve and multi-machine sync](docs/adr/0022-headless-stateful-serve-and-multi-machine-sync.md), authoritative [API reference](skill-doc/references/api-reference.md), [error message requirements](CONTRIBUTING.md#cli-and-tool-error-messages), and [CLI package guidance](packages/cli/README.md) |
@@ -57,9 +57,11 @@ in production mode (`!` entries in [knip.jsonc](knip.jsonc), tests excluded).
 | No new synchronous IO in main-process modules, no new `v-html` | Budgets in `tests/app-source-budgets.test.mjs`; lower them when you remove a use |
 | USF Viewer corners, margins, paddings and gaps use the `--radius-*` and `--space-*` tokens, never a pixel value | `tests/usf-viewer.test.mjs` |
 | Tests make temp directories with `makeTempDir()` (realpath, removed on exit), never `os.tmpdir()` | ESLint `no-restricted-imports`/`no-restricted-properties` on `tests/**`; `tests/temp-dirs.test.mjs` |
+| Tests never read the developer's own sessions: `npm test` preloads `tests/setup-env.mjs`, and `cliEnv({ home })` builds the environment of a process a test spawns | `tests/isolated-env.test.mjs` |
 | Every `app/tests/electron-*.mjs` suite runs in `test:electron:all` | `app/tests/run-electron-suites.mjs` discovers suites by name |
 | `schema.sql` changes are deliberate | sha256 pin in `tests/provider-schema-stability.test.mjs` |
 | Every built-in provider checks that its records say who wrote each message (`assertHarnessConformance()`) | `tests/provider-harness-conformance.test.mjs` |
+| Each step of the `package` job in `cli.yml` runs one command: on Windows, PowerShell reports only the last command's exit code | `tests/cli-workflow.test.mjs` |
 
 An exception goes on the offending line as an `eslint-disable-next-line` with
 the reason above it. When a review catches a mistake that a check could catch,

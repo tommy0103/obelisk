@@ -20,7 +20,7 @@ test('makeTempDir returns the realpath when TMPDIR is a symlink, and removes it 
   // macOS: $TMPDIR is under /var, a symlink to /private/var.
   const target = makeTempDir('obelisk-real-tmp-');
   const link = join(makeTempDir('obelisk-link-parent-'), 'tmp');
-  symlinkSync(target, link, 'dir');
+  symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
   const child = spawnSync(process.execPath, [
     '--input-type=module', '-e',
     `import { makeTempDir } from ${JSON.stringify(tempDirs)}; process.stdout.write(makeTempDir('probe-'));`,

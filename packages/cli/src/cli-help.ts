@@ -12,6 +12,7 @@ export const SHORT_USAGE = `Usage:
   obelisk config session-storage-mode [external | self-contained]
   obelisk serve [start | stop | status | revoke] [options]
   obelisk remote <set | status | clear | sync> [options]
+  obelisk compact [--incremental] [--json]
   obelisk trace <export | convert | import | view> [--local] [options]
   obelisk [--local] --build
   obelisk [--local] --search "text" [--limit N] [--project-path PATH] [--session-id ID] [--snippet-tokens N] [--context-limit 0..6] [--after ISO] [--before ISO] [--source ID] [--nonce TOKEN] [-- literal text...]
@@ -33,6 +34,8 @@ Commands & Options:
                            Run "obelisk serve --help" for server options and autostart commands
   remote <subcommand>      Connect this machine to a remote Obelisk server with automatic background sync
                            Run "obelisk remote --help" for remote primary configuration
+  compact [options]        Defragment local obelisk.sqlite, reclaim freelist pages, and enable incremental auto-vacuum
+                           Run "obelisk compact --help" for options
   trace <subcommand>       Export, convert, import, or view agent traces (USF v1, ATIF 1.8, HF STS,
                            or standalone raw provider transcripts)
                            Run "obelisk trace --help" or "obelisk trace <subcommand> --help"
@@ -51,7 +54,31 @@ Retrieval & Index Runtime:
     --nonce <token>        Invocation nonce for self-session detection
     -- <text...>           Treat remaining tokens as literal search text
   --query <file.js>        Execute a read-only Obelisk query script (emits JSON)
+                           "return help()" in the script lists the helpers it can call;
+                           run "obelisk --query --help" for details and an example
   --attune <file.js>       Execute a memory mutation script (remember / forget; emits JSON)
+`;
+
+export const QUERY_HELP = `Usage:
+  obelisk [--local] --query <file.js>
+
+Run a JavaScript file against the index. The file is the body of an async
+function, and its return value is printed as JSON. The helpers only read the
+index, but a local script runs with your privileges, so run only scripts you
+trust.
+
+To see what a script can call, run one of these as the script:
+  return help();                  List the helpers
+  return help('search');          Show one helper's signature, options and result
+  return help('tables');          List the public tables
+  return help('table:messages');  Show one table's columns
+
+Example (tools.js, run with "obelisk --query tools.js"):
+  return sql('SELECT name, COUNT(*) AS calls FROM tool_calls GROUP BY name ORDER BY calls DESC LIMIT 3');
+
+Options:
+  --local     Query local ~/.obelisk/obelisk.sqlite even when a remote server is configured
+  --help, -h  Show this help message and exit
 `;
 
 export const TRACE_HELP = `Usage:
@@ -267,6 +294,24 @@ Options for "remote set":
   --no-autostart           Do not register/start the background sync watcher daemon
   --allow-insecure-http    Permit plaintext http:// to a non-private hostname (testing/tunnels only)
   --help, -h               Show this help message and exit
+`;
+
+export const COMPACT_HELP = `Usage:
+  obelisk compact [--incremental] [--json]
+
+Defragment the local obelisk.sqlite database, reclaim unused freelist pages,
+refresh planner statistics, and permanently enable SQLite incremental auto-vacuum
+on existing 0.x databases.
+
+Always operates on this machine's local database (even when "obelisk remote" is
+configured). Refuses to run while Desktop Obelisk.app owns writes.
+
+Options:
+  --incremental  Reclaim freelist pages in bounded zero-copy slices without a full
+                 table rewrite (requires auto_vacuum=INCREMENTAL from a fresh 1.0
+                 database or one prior full "obelisk compact")
+  --json         Emit machine-readable JSON summary
+  --help, -h     Show this help message and exit
 `;
 
 

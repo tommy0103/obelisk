@@ -5,17 +5,37 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
+import { makeTempDir } from './temp-dirs.mjs';
+
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const coreDist = join(repoRoot, 'packages', 'core', 'dist');
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
 test('build:core emits an importable package with its schema resource', async () => {
+  // Other test files import packages/core/dist while this one runs, and a build
+  // starts by deleting it. Build a copy of the package that only this test reads.
+  const consumerRoot = makeTempDir('obelisk-core-build-');
+  const packageRoot = join(consumerRoot, 'node_modules', '@obelisk', 'core');
+  const coreDist = join(packageRoot, 'dist');
+  mkdirSync(packageRoot, { recursive: true });
+  copyFileSync(join(repoRoot, 'packages', 'core', 'package.json'), join(packageRoot, 'package.json'));
+  // Resolve the package specifiers below as a module beside that copy would, so
+  // they go through its `exports` map. The specifiers stay literal for knip.
+  const parentURL = pathToFileURL(join(consumerRoot, 'consumer.mjs')).href;
+  registerHooks({
+    resolve: (specifier, context, nextResolve) => nextResolve(
+      specifier,
+      specifier.startsWith('@obelisk/core') ? { ...context, parentURL } : context,
+    ),
+  });
+
   execFileSync(npmCommand, ['run', 'build:core'], {
     cwd: repoRoot,
+    env: { ...process.env, OBELISK_CORE_BUILD_ROOT: packageRoot },
     encoding: 'utf8',
     shell: process.platform === 'win32',
     stdio: 'pipe',
@@ -135,4 +155,16 @@ test('build:core emits an importable package with its schema resource', async ()
     const expectedHex = createHash('sha256').update(text, 'utf8').digest('hex');
     assert.equal(usfHash.sha256Hex(text), expectedHex);
   }
+
+  // Issue #464: directly importing built dist/quickjs-runner.js in a fresh process must not hit circular TDZ.
+  const distQuickJsRunner = join(coreDist, 'quickjs-runner.js');
+  assert.ok(existsSync(distQuickJsRunner), 'compiled Core is missing dist/quickjs-runner.js');
+  execFileSync(
+    process.execPath,
+    [
+      '-e',
+      `import(${JSON.stringify(pathToFileURL(distQuickJsRunner).href)}).then((m) => { if (typeof m.createQuickJsWasmScriptRunner !== 'function') process.exit(2); })`,
+    ],
+    { cwd: repoRoot, encoding: 'utf8', stdio: 'pipe' },
+  );
 });

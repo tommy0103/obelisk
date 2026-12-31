@@ -114,7 +114,7 @@ export async function runRemoteCommand(
         if (rawUrl !== undefined) throw new Error(`Unexpected extra argument "${arg}"`);
         rawUrl = arg;
       } else {
-        throw new Error(`Unknown remote set option: ${arg}`);
+        throw new Error(`Unknown remote set option: ${arg}; run "obelisk remote --help"`);
       }
     }
 
@@ -197,7 +197,7 @@ export async function runRemoteCommand(
     let json = false;
     for (let i = 1; i < subArgs.length; i++) {
       if (subArgs[i] === '--json') json = true;
-      else throw new Error(`Unknown remote status option: ${subArgs[i]}`);
+      else throw new Error(`Unknown remote status option: ${subArgs[i]}; run "obelisk remote --help"`);
     }
 
     const identity = loadOrCreateMachineIdentity({ dataDir });
@@ -277,7 +277,7 @@ export async function runRemoteCommand(
     let full = false;
     for (let i = 1; i < subArgs.length; i++) {
       if (subArgs[i] === '--full') full = true;
-      else throw new Error(`Unknown remote sync option: ${subArgs[i]}`);
+      else throw new Error(`Unknown remote sync option: ${subArgs[i]}; run "obelisk remote --help"`);
     }
     const target = resolveActiveRemoteTarget({ dataDir });
     if (!target) {

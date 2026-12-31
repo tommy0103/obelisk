@@ -44,6 +44,7 @@ import { prepareRetainedSnapshot } from '../packages/core/src/snapshot.ts';
 import { registerSessionQueryHandlers } from '../app/src/main/session-queries.ts';
 import { runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
+import { namedExportsOf } from './module-namespace.mjs';
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('node:sqlite');
@@ -1507,7 +1508,7 @@ test('Windows path casing preserves distinct unverified roots and scopes', async
   const path = await import('node:path');
   const pathMock = t.mock.module('node:path', {
     namedExports: {
-      ...path,
+      ...namedExportsOf(path),
       isAbsolute: (p) => path.win32.isAbsolute(p),
     },
   });

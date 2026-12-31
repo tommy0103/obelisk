@@ -770,7 +770,7 @@ test('parent-child and symlink tree roots subsume into one native subscription a
   const childRoot = join(parentRoot, 'sessions');
   const symlinkRoot = join(base, 'sessions-link');
   fs.mkdirSync(childRoot, { recursive: true });
-  fs.symlinkSync(childRoot, symlinkRoot, 'dir');
+  fs.symlinkSync(childRoot, symlinkRoot, process.platform === 'win32' ? 'junction' : 'dir');
 
   const timers = fakeTimers();
   const invalidations = [];

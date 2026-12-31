@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs, { appendFileSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -25,7 +25,10 @@ import { RetryableSourceReadError } from '../packages/core/src/providers/source-
 import { createProviderIndexPlan, indexProviderPlan } from '../packages/core/src/provider-indexing.ts';
 import { ensureFtsReady, refreshSessionProjectPaths } from '../packages/core/src/index-finalize.ts';
 import { exportIndexedSessionsAsUsf, selectIndexedSessions } from '../packages/core/src/trace-io.ts';
+import { getSessionStorageMode } from '../packages/core/src/persist-usf.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
+import { assembleUsf, validateUsf } from '../packages/core/src/usf.ts';
+import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { assertHarnessConformance } from './harness-conformance.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
@@ -67,8 +70,8 @@ function writeTranscript(rootDir, conversationId, request) {
   return transcript;
 }
 
-function runIndex(db, providers) {
-  const plan = createProviderIndexPlan(db, createProviderRegistry(providers), {});
+function runIndex(db, providers, options = {}) {
+  const plan = createProviderIndexPlan(db, createProviderRegistry(providers), options);
   publishPlan(db, plan);
   return plan;
 }
@@ -244,7 +247,7 @@ test('a locked desktop summary database keeps the indexed title and project unti
   db.close();
 });
 
-test('antigravity-cli keeps the cursor and marker it persisted before the parser was shared', () => {
+test('antigravity-cli keeps its pre-merge cursor format and writes the current index marker', () => {
   const rootDir = makeTempDir('obelisk-ag-cli-upgrade-');
   const convId = '0d0d0d0d-1111-4222-8333-444444444444';
   createSummaryDb(rootDir, [{ id: convId, title: 'CLI title' }]);
@@ -259,10 +262,156 @@ test('antigravity-cli keeps the cursor and marker it persisted before the parser
   const provider = createAntigravityCliProvider({ rootDir });
   runIndex(db, [provider]);
   assert.equal(db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(transcript).cursor, legacyCursor);
-  assert.ok(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__antigravity_cli_canonical_transcript_v1__'));
+  assert.ok(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get('__antigravity_cli_canonical_transcript_v2__'));
   assert.equal(runIndex(db, [provider]).items.length, 0);
   db.close();
 });
+
+for (const [source, createProvider, legacyMarker, v2Marker] of [
+  ['antigravity', createAntigravityProvider, '__antigravity_canonical_transcript_v1__', '__antigravity_canonical_transcript_v2__'],
+  ['antigravity-cli', createAntigravityCliProvider, '__antigravity_cli_canonical_transcript_v1__', '__antigravity_cli_canonical_transcript_v2__'],
+]) {
+  const multiPartSteps = () => [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-01T10:00:00.000Z', content: '<USER_REQUEST>\nInspect files\n</USER_REQUEST>' },
+    {
+      step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T10:00:02.000Z',
+      thinking: 'first thought', content: 'first reply', model: 'gemini-4-neon-xhigh',
+      input_tokens: 10, cache_read_tokens: 5, output_tokens: 3,
+      tool_calls: [
+        { name: 'view_file', args: { AbsolutePath: '/repo/a.ts' } },
+        { name: 'view_file', args: { AbsolutePath: '/repo/b.ts' } },
+      ],
+    },
+    { step_index: 3, source: 'MODEL', type: 'VIEW_FILE', status: 'DONE', created_at: '2026-12-01T10:00:05.000Z', content: 'contents of a' },
+    // Paired second tool output has no timestamp of its own: result.at must be omitted.
+    { step_index: 4, source: 'MODEL', type: 'VIEW_FILE', status: 'DONE', content: 'contents of b' },
+    {
+      // Repeated step_index and identical timestamp belong to a distinct step line.
+      step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T10:00:02.000Z',
+      thinking: 'second thought', content: 'second reply', model: 'gemini-4-neon-xhigh',
+      input_tokens: 20, output_tokens: 4,
+      tool_calls: [{ name: 'view_file', args: { AbsolutePath: '/repo/c.ts' } }],
+    },
+    { step_index: 3, source: 'MODEL', type: 'VIEW_FILE', status: 'DONE', created_at: '2026-12-01T10:00:08.000Z', content: 'contents of c' },
+  ];
+
+  const writeRawSteps = (rootDir, convId, steps) => {
+    const logsDir = join(rootDir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const file = join(logsDir, 'transcript_full.jsonl');
+    writeFileSync(file, steps.map((s) => JSON.stringify(s)).join('\n') + '\n');
+    return file;
+  };
+
+  const assertGroupedUsf = (usf) => {
+    const items = usf.turns.flatMap((turn) => turn.items);
+    assert.deepEqual(items.map((item) => item.type), ['user', 'assistant', 'assistant']);
+    const [first, second] = items.slice(1);
+    assert.deepEqual(first.usage, { input: 15, cached: 5, output: 3 });
+    assert.deepEqual(second.usage, { input: 20, output: 4 });
+
+    assert.deepEqual(first.content.map((p) => p.type), ['reasoning', 'text', 'tool_call', 'tool_call']);
+    assert.equal(first.content[0].text, 'first thought');
+    assert.equal(first.content[1].text, 'first reply');
+    assert.deepEqual(first.content[2].result, { at: '2026-12-01T10:00:05.000Z', content: 'contents of a' });
+    assert.deepEqual(first.content[3].result, { content: 'contents of b' });
+
+    assert.deepEqual(second.content.map((p) => p.type), ['reasoning', 'text', 'tool_call']);
+    assert.equal(second.content[0].text, 'second thought');
+    assert.equal(second.content[1].text, 'second reply');
+    assert.deepEqual(second.content[2].result, { at: '2026-12-01T10:00:08.000Z', content: 'contents of c' });
+    assert.deepEqual(validateUsf(usf, { verifyTurnIds: true }), []);
+  };
+
+  test(`${source} keeps one PLANNER_RESPONSE's parts and usage together and stamps results at return events`, () => {
+    const rootDir = makeTempDir(`obelisk-${source}-parts-`);
+    const convId = '0b0b0b0b-2222-4333-8444-555555555555';
+    const path = writeRawSteps(rootDir, convId, multiPartSteps());
+    const provider = createProvider({ rootDir });
+
+    // Standalone path used by `trace convert --profile local`.
+    const [standaloneUnit] = provider.discoverStandalone(path);
+    const standaloneRecords = [...provider.parse(standaloneUnit, null)];
+    assertHarnessConformance(standaloneRecords);
+    assertGroupedUsf(assembleUsf(standaloneRecords).sessions[0].session);
+
+    // Session detail API shape stays unchanged: internal tool_result.timestamp is not exposed.
+    const detail = assembleSessionDetail(standaloneRecords);
+    const results = detail.messages.flatMap((m) => (m.tool_calls ?? []).map((tc) => tc.result).filter(Boolean));
+    assert.equal(results.length, 3);
+    assert.ok(results.every((r) => !('timestamp' in r)));
+
+    // Indexed external session export re-parses losslessly and agrees.
+    const db = new DatabaseSync(':memory:');
+    db.exec(INDEX_SCHEMA);
+    runIndex(db, [provider]);
+    const selected = selectIndexedSessions(db, { sessionIds: [`${source}:${convId}`] });
+    const [env] = exportIndexedSessionsAsUsf(db, selected, { providerRegistry: createProviderRegistry([provider]) });
+    assertGroupedUsf(env.session);
+    db.close();
+  });
+
+  test(`${source} v2 marker replay refreshes existing self-contained USF turns and retains deleted-source sessions`, () => {
+    const rootDir = makeTempDir(`obelisk-${source}-sc-marker-`);
+    const liveConvId = '0b0b0b0b-2222-4333-8444-666666666666';
+    const goneConvId = '0b0b0b0b-2222-4333-8444-777777777777';
+    const livePath = writeRawSteps(rootDir, liveConvId, multiPartSteps());
+    const goneFile = writeTranscript(rootDir, goneConvId, 'Keep me cached');
+    const db = new DatabaseSync(':memory:');
+    db.exec(INDEX_SCHEMA);
+
+    const provider = createProvider({ rootDir });
+    // Reconstruct the pre-fix self-contained store: v1 marker, split assistants, carrier-time results.
+    const legacyProvider = {
+      ...provider,
+      indexVersionMarker: legacyMarker,
+      *parse(unit, cursor) {
+        const inner = provider.parse(unit, cursor);
+        for (let step = inner.next(); ; step = inner.next()) {
+          if (step.done) return step.value;
+          const r = step.value;
+          if (r.kind === 'message') delete r.call_id;
+          if (r.kind === 'tool_result') delete r.timestamp;
+          yield r;
+        }
+      },
+    };
+
+    runIndex(db, [legacyProvider], { sessionStorageMode: 'self-contained' });
+    const liveId = `${source}:${liveConvId}`;
+    const goneId = `${source}:${goneConvId}`;
+    assert.equal(getSessionStorageMode(db, liveId), 'self-contained');
+    const exportOne = (sessionId) => exportIndexedSessionsAsUsf(
+      db, selectIndexedSessions(db, { sessionIds: [sessionId] }), { providerRegistry: createProviderRegistry([provider]) },
+    )[0].session;
+    const legacyUsf = exportOne(liveId);
+    const legacyAssistants = legacyUsf.turns.flatMap((t) => t.items).filter((i) => i.type === 'assistant');
+    assert.equal(legacyAssistants.length, 6);
+    const legacyCall = legacyAssistants.flatMap((a) => Array.isArray(a.content) ? a.content : []).find((p) => p.type === 'tool_call');
+    assert.equal(legacyCall.result.at, '2026-12-01T10:00:02.000Z');
+
+    const retained = exportOne(goneId);
+    rmSync(goneFile);
+    // Global mode switched back to external: pre-existing self-contained sessions still refresh self-contained.
+    const upgradePlan = runIndex(db, [provider], { sessionStorageMode: 'external' });
+    assert.equal(upgradePlan.items.length, 1);
+    assert.equal(upgradePlan.pendingMarkers.get(source), v2Marker);
+    assert.equal(getSessionStorageMode(db, liveId), 'self-contained');
+    assertGroupedUsf(exportOne(liveId));
+
+    const transcriptRow = db.prepare('SELECT replay_required FROM index_state WHERE jsonl_path = ?').get(livePath);
+    assert.equal(transcriptRow.replay_required, 0);
+    assert.ok(db.prepare('SELECT 1 FROM index_state WHERE jsonl_path = ?').get(v2Marker));
+
+    // Deleted-source self-contained session survived the marker replay untouched.
+    assert.equal(getSessionStorageMode(db, goneId), 'self-contained');
+    assert.deepEqual(exportOne(goneId), retained);
+
+    // Next incremental refresh is idle once replay converges.
+    assert.equal(runIndex(db, [provider]).items.length, 0);
+    db.close();
+  });
+}
 
 test('Antigravity preserves cache_read_tokens as cached_tokens through USF export and handles edge cases', () => {
   const rootDir = makeTempDir('obelisk-ag-cache-tokens-');

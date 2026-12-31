@@ -821,7 +821,7 @@ test('discovery finds subagent and workflow transcripts under session directorie
   writeFileSync(join(project, 's1', 'subagents', 'a1.jsonl'), '');
   writeFileSync(join(project, 's1', 'subagents', 'workflows', 'run1', 'w1.jsonl'), '');
   writeFileSync(join(outside, 'subagents', 'a2.jsonl'), '');
-  symlinkSync(outside, join(project, 's2'), 'dir');
+  symlinkSync(outside, join(project, 's2'), process.platform === 'win32' ? 'junction' : 'dir');
 
   const found = discoverJsonlFiles(join(root, 'projects'))
     .map(({ path, ...rest }) => ({ path: path.slice(project.length + 1), ...rest }))

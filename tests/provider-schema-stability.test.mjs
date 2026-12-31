@@ -12,10 +12,8 @@ test('canonical transcript persistence schema changes only by explicit decision'
   const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url));
   assert.equal(
     createHash('sha256').update(schema).digest('hex'),
-    // 2026-12-21: sessions.{machine_id,machine_name,repo} + idx_sessions_repo,
-    // and internal USF snapshot/turn tables usf_sessions and usf_turns (ADR-0019).
-    // All sessions additions are nullable; existing local rows stay valid.
-    '27440598dde009d5a75f9ca1cd522669547be834851ba1606378f565b1fe7db4',
+    // 2026-12-26: 1.0 storage/query covering index suite + tool_errors_fts (#256).
+    '9eb396686b16bed93639c35cd2ccc965a1733b22a2a8988324eb97ac4841a250',
   );
 });
 

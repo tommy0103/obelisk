@@ -376,6 +376,39 @@ test('watch-triggered path builds stay targeted without cancelling an active inc
   await runner.stop();
 });
 
+test('a busy paths build retries only its paths without cancelling the original full inventory recovery', async () => {
+  const timers = manualTimers();
+  const batches = [];
+  const runner = createWatchRunner({
+    runBatch({ batch }) {
+      batches.push(batch);
+      if (batches.length === 1) {
+        return {
+          complete: false,
+          inventoryIssues: [{ provider: 'pi', path: '/tmp/pi/locked', error: 'EACCES' }],
+        };
+      }
+      if (batches.length === 2) return { deferred: true, complete: false, inventoryIssues: [] };
+      return { complete: true };
+    },
+    logger: { warn() {} },
+    timers,
+  });
+
+  await runner.runBuildNow('startup');
+  timers.tick(10_000);
+  const paths = ['/tmp/other/live.jsonl'];
+  await runner.runBuildNow('watch', paths);
+  timers.tick(250);
+  await runner.idle();
+  assert.deepEqual(batches, [{ kind: 'full' }, { kind: 'paths', paths }, { kind: 'paths', paths }]);
+
+  timers.tick(30_000 - 10_000 - 250);
+  await runner.idle();
+  assert.deepEqual(batches.slice(3), [{ kind: 'full' }]);
+  await runner.stop();
+});
+
 test('a failed unit does not promote its changed-path build to a full retry', async () => {
   const timers = manualTimers();
   const calls = [];

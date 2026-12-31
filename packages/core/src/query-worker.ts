@@ -1,17 +1,17 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Read-only query & attune child-process worker with pluggable `ScriptRunner`.
-// PR 1 uses the native `node:vm` ScriptRunner (strictly gated to Layer 1 private
-// binds); PR 2 swaps in the 4-layer QuickJS-NG WASM ScriptRunner behind the same
-// `ScriptRunner` seam. All output frames stream over `fd 1` (stdout), while
-// synchronous `--attune` mutations bridge through `fd 0` (stdin) so this worker
-// never opens `obelisk.sqlite` for writes and never writes to disk.
+// Read-only query & attune child-process worker executing user CodeAct scripts
+// strictly inside the 4-layer QuickJS-NG WASM ScriptRunner (per-request 32 MiB
+// linear memory ceiling, zero host V8 `node:vm` execution). All output frames
+// stream over `fd 1` (stdout), while synchronous `--attune` mutations bridge
+// through `fd 0` (stdin) so this worker never opens `obelisk.sqlite` for writes
+// and never writes to disk.
 
-import { readSync, writeSync } from 'node:fs';
+import { readSync, statSync, writeSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { types as utilTypes } from 'node:util';
-import { createContext, runInNewContext } from 'node:vm';
 
 import { resolveInvokingSessionId } from './core.ts';
 import {
@@ -19,23 +19,15 @@ import {
   readPersistedProviderSettings,
 } from './provider-settings.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
+import { exactStatSync } from './providers/exact-stat.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
 import { createQueryApi } from './query.ts';
 import { QUERY_CONTRACT } from './query-contract.ts';
+import { createQuickJsWasmScriptRunner } from './quickjs-runner.ts';
+import { MAX_QUERY_RESPONSE_BYTES, type ScriptRunner } from './script-runner.ts';
+import { configureReadConnection } from './tx.ts';
 import { syncSleep } from './writer-lease.ts';
-
-export const MAX_QUERY_RESPONSE_BYTES = 16 * 1024 * 1024;
-
-export interface ScriptRunner {
-  readonly kind: 'native-vm' | 'quickjs-wasm';
-  runScript(params: {
-    readonly api: Record<string, unknown>;
-    readonly script: string;
-    readonly stepTimeoutMs: number;
-    readonly totalTimeoutMs: number;
-  }): Promise<unknown>;
-}
 
 export type QueryWorkerJobMessage =
   | {
@@ -124,46 +116,6 @@ function readStdinFrameSync(): AttuneOpReplyFrame {
   return JSON.parse(payload.toString('utf8')) as AttuneOpReplyFrame;
 }
 
-function createSilentConsole() {
-  const noop = () => {};
-  return { log: noop, info: noop, warn: noop, error: noop, debug: noop };
-}
-
-export function createNativeVmScriptRunner(): ScriptRunner {
-  return {
-    kind: 'native-vm',
-    async runScript({ api, script, totalTimeoutMs }) {
-      const sandbox = {
-        ...api,
-        JSON,
-        Math,
-        Array,
-        Object,
-        Set,
-        Map,
-        Date,
-        RegExp,
-        parseInt,
-        parseFloat,
-        String,
-        Number,
-        Boolean,
-        Error,
-        TypeError,
-        RangeError,
-        Promise,
-        console: createSilentConsole(),
-        setTimeout,
-        clearTimeout,
-      };
-      const ctx = createContext(sandbox);
-      return await runInNewContext(`(async()=>{${script}})()`, ctx, {
-        timeout: Math.max(50, totalTimeoutMs),
-      });
-    },
-  };
-}
-
 function enrichQueryTypoHint(scriptContent: string, error: unknown): void {
   const directCall = /^\s*(?:await\s+Promise\.resolve\(\)\s*;\s*)?return\s+([A-Za-z_$][\w$]*)\s*\((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^()'"`;])*\)\s*;?\s*$/s.exec(
     scriptContent,
@@ -173,7 +125,7 @@ function enrichQueryTypoHint(scriptContent: string, error: unknown): void {
   );
   const calledName = directCall?.[1] ?? assignedCall?.[2];
   if (calledName && utilTypes.isNativeError(error) && error.name === 'ReferenceError') {
-    const missing = /^([A-Za-z_$][\w$]*) is not defined$/.exec(error.message)?.[1];
+    const missing = /^'?([A-Za-z_$][\w$]*)'? is not defined$/.exec(error.message)?.[1];
     if (missing && missing === calledName && missing.length >= 3) {
       const candidates = Object.keys(QUERY_CONTRACT).filter((name) => {
         if (Math.abs(name.length - missing.length) > 1) return false;
@@ -200,76 +152,279 @@ function enrichQueryTypoHint(scriptContent: string, error: unknown): void {
   }
 }
 
-function serializeBoundedResult(value: unknown): string {
-  const json = JSON.stringify(value === undefined ? null : value);
-  const bytes = Buffer.byteLength(json, 'utf8');
-  if (bytes > MAX_QUERY_RESPONSE_BYTES) {
-    throw new Error(
-      `Query result (${bytes} bytes) exceeds 16 MiB response limit; narrow your query with limit, messages(), or snippetTokens`,
-    );
-  }
-  return json;
+let activeRunner: ScriptRunner | null = null;
+
+function getActiveRunner(): ScriptRunner {
+  activeRunner ??= createQuickJsWasmScriptRunner();
+  return activeRunner;
 }
 
-const activeRunner = createNativeVmScriptRunner();
+let cachedRuntime: {
+  readonly settingsKey: string;
+  readonly mtimeMs: number;
+  readonly registry: ReturnType<typeof createConfiguredBuiltinProviderRuntime>['registry'];
+} | null = null;
+
+function getCachedProviderRegistry(settingsPath?: string) {
+  const settingsKey = settingsPath ?? '';
+  let mtimeMs = -1;
+  if (settingsPath) {
+    try {
+      mtimeMs = statSync(settingsPath).mtimeMs;
+    } catch {
+      mtimeMs = -1;
+    }
+  }
+  if (
+    cachedRuntime !== null
+    && cachedRuntime.settingsKey === settingsKey
+    && cachedRuntime.mtimeMs === mtimeMs
+  ) {
+    return cachedRuntime.registry;
+  }
+  const settingsRead = readPersistedProviderSettings(settingsPath);
+  const { registry } = createConfiguredBuiltinProviderRuntime(
+    settingsRead.ok ? settingsRead.settings : {},
+    {
+      openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
+      openHermesStore: openHermesStoreWithNodeSqlite,
+      openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
+    },
+  );
+  cachedRuntime = { settingsKey, mtimeMs, registry };
+  return registry;
+}
+
+const DEFAULT_WIN32_IDLE_CLOSE_MS = 1500;
+const DESKTOP_HEARTBEAT_FRESH_MS = 60_000;
+const FATAL_SQLITE_READ_ERROR_RE =
+  /SQLITE_CORRUPT|SQLITE_IOERR|SQLITE_NOTADB|disk I\/O error|database disk image is malformed/i;
+
+interface ResidentReadDbPoolOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly winIdleCloseMs?: number;
+  readonly totalMemBytes?: number;
+  readonly statFile?: typeof exactStatSync;
+}
+
+interface ResidentReadDbPool {
+  withReadDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T;
+  hasOpenHandle(): boolean;
+  close(): void;
+}
+
+function isFatalSqliteError(err: unknown): boolean {
+  const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+  const code = String((err as { code?: unknown; errstr?: unknown } | null)?.code ?? '');
+  const errstr = String((err as { errstr?: unknown } | null)?.errstr ?? '');
+  return (
+    FATAL_SQLITE_READ_ERROR_RE.test(msg)
+    || FATAL_SQLITE_READ_ERROR_RE.test(code)
+    || FATAL_SQLITE_READ_ERROR_RE.test(errstr)
+  );
+}
+
+function isDesktopHeartbeatFreshOnHandle(db: DatabaseSync): boolean {
+  try {
+    const row = db
+      .prepare("SELECT mtime FROM index_state WHERE jsonl_path = '__app_heartbeat__'")
+      .get();
+    return Boolean(
+      row && typeof row.mtime === 'number' && Date.now() - row.mtime < DESKTOP_HEARTBEAT_FRESH_MS,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Keeps a single prewarmed read-only `DatabaseSync` handle alive per `query-worker`
+ * process on POSIX (rotating automatically when `(dev, ino)` changes after an
+ * atomic rebuild), while bounding Windows handle retention to active burst windows
+ * (`1,500 ms` idle close + immediate release when `Obelisk.app` is active) so
+ * SQLite's Win32 VFS (`!FILE_SHARE_DELETE`) never blocks `replaceDbWithTemp` (ADR-0022 §4).
+ *
+ * @internal Exported for tests.
+ */
+export function createResidentReadDbPool(
+  options: ResidentReadDbPoolOptions = {},
+): ResidentReadDbPool {
+  const platform = options.platform ?? process.platform;
+  const winIdleCloseMs = Math.max(10, options.winIdleCloseMs ?? DEFAULT_WIN32_IDLE_CLOSE_MS);
+  const statFile = options.statFile ?? exactStatSync;
+
+  let cached: {
+    readonly dbPath: string;
+    readonly dev: string;
+    readonly ino: string;
+    readonly db: DatabaseSync;
+  } | null = null;
+  let winIdleTimer: NodeJS.Timeout | null = null;
+
+  const clearWinIdleTimer = () => {
+    if (winIdleTimer !== null) {
+      clearTimeout(winIdleTimer);
+      winIdleTimer = null;
+    }
+  };
+
+  const closeCached = () => {
+    clearWinIdleTimer();
+    if (cached !== null) {
+      const toClose = cached.db;
+      cached = null;
+      try {
+        toClose.close();
+      } catch {
+        // Ignore close failures on evicted read-only handle.
+      }
+    }
+  };
+
+  const acquire = (rawDbPath: string): DatabaseSync => {
+    clearWinIdleTimer();
+    const resolvedPath = resolve(rawDbPath);
+    let disk;
+    try {
+      disk = statFile(resolvedPath);
+    } catch (err) {
+      closeCached();
+      throw err;
+    }
+    if (
+      cached !== null
+      && (cached.dbPath !== resolvedPath || cached.dev !== disk.dev || cached.ino !== disk.ino)
+    ) {
+      closeCached();
+    }
+    if (cached === null) {
+      const db = new DatabaseSync(resolvedPath, { readOnly: true });
+      try {
+        configureReadConnection(db, {
+          busyTimeoutMs: 250,
+          platform,
+          ...(options.totalMemBytes !== undefined ? { totalMemBytes: options.totalMemBytes } : {}),
+        });
+        if (
+          typeof (db as unknown as { enableDefensive?: (v: boolean) => void }).enableDefensive
+          === 'function'
+        ) {
+          (db as unknown as { enableDefensive: (v: boolean) => void }).enableDefensive(true);
+        }
+      } catch (err) {
+        try {
+          db.close();
+        } catch {
+          // Preserve primary configuration failure.
+        }
+        throw err;
+      }
+      cached = {
+        dbPath: resolvedPath,
+        dev: disk.dev,
+        ino: disk.ino,
+        db,
+      };
+    }
+    return cached.db;
+  };
+
+  const releaseAfterUse = (usedDb: DatabaseSync, err?: unknown) => {
+    if (err !== undefined && isFatalSqliteError(err)) {
+      if (cached?.db === usedDb) closeCached();
+      return;
+    }
+    if (platform === 'win32' && cached?.db === usedDb) {
+      if (isDesktopHeartbeatFreshOnHandle(usedDb)) {
+        closeCached();
+        return;
+      }
+      clearWinIdleTimer();
+      winIdleTimer = setTimeout(() => {
+        winIdleTimer = null;
+        closeCached();
+      }, winIdleCloseMs);
+      winIdleTimer.unref?.();
+    }
+  };
+
+  return {
+    withReadDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
+      const db = acquire(dbPath);
+      try {
+        const out = fn(db);
+        if (out !== null && typeof (out as { then?: unknown })?.then === 'function') {
+          return (out as unknown as Promise<unknown>).then(
+            (val) => {
+              releaseAfterUse(db);
+              return val;
+            },
+            (err) => {
+              releaseAfterUse(db, err);
+              throw err;
+            },
+          ) as unknown as T;
+        }
+        releaseAfterUse(db);
+        return out;
+      } catch (err) {
+        releaseAfterUse(db, err);
+        throw err;
+      }
+    },
+    hasOpenHandle() {
+      return cached !== null;
+    },
+    close() {
+      closeCached();
+    },
+  };
+}
+
+const residentReadDbPool = createResidentReadDbPool();
 
 async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
   if (job.type === 'query') {
-    let db: DatabaseSync | null = null;
     try {
-      const settingsRead = readPersistedProviderSettings(job.settingsPath);
-      const { registry } = createConfiguredBuiltinProviderRuntime(
-        settingsRead.ok ? settingsRead.settings : {},
-        {
-          openCopilotChronicle: openCopilotChronicleWithNodeSqlite,
-          openHermesStore: openHermesStoreWithNodeSqlite,
-          openOpencodeDatabase: openOpencodeDatabaseWithNodeSqlite,
-        },
-      );
-      db = new DatabaseSync(job.dbPath, { readOnly: true });
-      db.exec('PRAGMA busy_timeout=250');
-      if (typeof (db as unknown as { enableDefensive?: (v: boolean) => void }).enableDefensive === 'function') {
-        (db as unknown as { enableDefensive: (v: boolean) => void }).enableDefensive(true);
-      }
+      const registry = getCachedProviderRegistry(job.settingsPath);
+      const resultJson = await residentReadDbPool.withReadDb(job.dbPath, async (db) => {
+        const invokingSessionId = resolveInvokingSessionId(db, job.invocationNonce);
+        const rawApi = createQueryApi(db, {
+          providerRegistry: registry,
+          invokingSessionId,
+          ...(job.cwd ? { cwd: job.cwd } : {}),
+        });
 
-      const invokingSessionId = resolveInvokingSessionId(db, job.invocationNonce);
-      const rawApi = createQueryApi(db, {
-        providerRegistry: registry,
-        invokingSessionId,
-        ...(job.cwd ? { cwd: job.cwd } : {}),
+        const instrumentedApi: Record<string, unknown> = {};
+        for (const [key, fn] of Object.entries(rawApi)) {
+          if (typeof fn === 'function') {
+            instrumentedApi[key] = (...args: unknown[]) => {
+              writeStdoutFrame({ id: job.id, kind: 'step_start' });
+              try {
+                return (fn as (...a: unknown[]) => unknown)(...args);
+              } finally {
+                writeStdoutFrame({ id: job.id, kind: 'step_end' });
+              }
+            };
+          } else {
+            instrumentedApi[key] = fn;
+          }
+        }
+
+        try {
+          return await getActiveRunner().runScriptJson({
+            api: instrumentedApi,
+            script: job.script,
+            stepTimeoutMs: job.stepTimeoutMs,
+            totalTimeoutMs: job.totalTimeoutMs,
+            onScriptStart: () => writeStdoutFrame({ id: job.id, kind: 'step_end' }),
+          });
+        } catch (err) {
+          enrichQueryTypoHint(job.script, err);
+          throw err;
+        }
       });
 
-      const instrumentedApi: Record<string, unknown> = {};
-      for (const [key, fn] of Object.entries(rawApi)) {
-        if (typeof fn === 'function') {
-          instrumentedApi[key] = (...args: unknown[]) => {
-            writeStdoutFrame({ id: job.id, kind: 'step_start' });
-            try {
-              return (fn as (...a: unknown[]) => unknown)(...args);
-            } finally {
-              writeStdoutFrame({ id: job.id, kind: 'step_end' });
-            }
-          };
-        } else {
-          instrumentedApi[key] = fn;
-        }
-      }
-
-      let value: unknown;
-      try {
-        writeStdoutFrame({ id: job.id, kind: 'step_end' });
-        value = await activeRunner.runScript({
-          api: instrumentedApi,
-          script: job.script,
-          stepTimeoutMs: job.stepTimeoutMs,
-          totalTimeoutMs: job.totalTimeoutMs,
-        });
-      } catch (err) {
-        enrichQueryTypoHint(job.script, err);
-        throw err;
-      }
-
-      const resultJson = serializeBoundedResult(value);
       writeStdoutFrame({ id: job.id, kind: 'result', resultJson });
     } catch (err) {
       const errorObj =
@@ -282,8 +437,6 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
         error: errorObj.message,
         ...(errorObj.stack ? { stack: errorObj.stack } : {}),
       });
-    } finally {
-      db?.close();
     }
     return;
   }
@@ -304,15 +457,14 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
         forget: (input: unknown) => callHostAttune('forget', input),
       };
 
-      writeStdoutFrame({ id: job.id, kind: 'step_end' });
-      const value = await activeRunner.runScript({
+      const resultJson = await getActiveRunner().runScriptJson({
         api: attuneApi,
         script: job.script,
         stepTimeoutMs: job.stepTimeoutMs,
         totalTimeoutMs: job.totalTimeoutMs,
+        onScriptStart: () => writeStdoutFrame({ id: job.id, kind: 'step_end' }),
       });
 
-      const resultJson = serializeBoundedResult(value);
       writeStdoutFrame({ id: job.id, kind: 'result', resultJson });
     } catch (err) {
       const errorObj =
@@ -330,6 +482,13 @@ async function handleJob(job: QueryWorkerJobMessage): Promise<void> {
 }
 
 if (typeof process.send === 'function') {
+  void getActiveRunner().warmup().catch(() => {});
+  process.on('disconnect', () => {
+    residentReadDbPool.close();
+  });
+  process.on('exit', () => {
+    residentReadDbPool.close();
+  });
   process.on('message', (msg: QueryWorkerJobMessage) => {
     void handleJob(msg);
   });

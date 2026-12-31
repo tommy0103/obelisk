@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, posix, relative, resolve, win32 } from 'node:path';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 import {
   TRANSCRIPT_FILE_FILTER, trunc, truncJson, readLines, readLinesIter, tryRealpath, extractHarnessKind,
@@ -57,7 +58,11 @@ export const name = 'codex';
 // attribution (including tool-only and silent encrypted-reasoning steps),
 // duplicate `total_token_usage` suppression, and subagent cumulative totals.
 // v5 normalized transcript timestamps and session bounds to canonical UTC ms.
-const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v8__';
+// v9 preserves `compacted` checkpoints as non-causal summaries keyed by source
+// line coordinate (plaintext or empty for opaque checkpoints), attributed to the
+// owning subagent run and excluding inherited fork prefixes.
+// v10 indexes ordinary user forks and saved side chats as independent sessions.
+const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v10__';
 const CODEX_SESSIONS_DIR = 'sessions';
 const CODEX_ARCHIVED_SESSIONS_DIR = 'archived_sessions';
 
@@ -362,14 +367,46 @@ function decodeStrictBase64Url(payload: unknown): Buffer | null {
   return decoded.toString('base64url') === payload ? decoded : null;
 }
 
+interface CodexCursorDecodeCache {
+  readonly storeBySuffix: Map<string, CodexStoreParseResult>;
+  readonly zstMetaByCursor: Map<string, CodexZstMetaParseResult>;
+  readonly cursorByValue: Map<string, DecodedCodexCursor | null>;
+}
+
+let activeCodexDecodeCache: CodexCursorDecodeCache | null = null;
+
+function withCodexCursorDecodeCache<T>(work: () => T): T {
+  if (activeCodexDecodeCache !== null) return work();
+  activeCodexDecodeCache = {
+    storeBySuffix: new Map(),
+    zstMetaByCursor: new Map(),
+    cursorByValue: new Map(),
+  };
+  try {
+    return work();
+  } finally {
+    activeCodexDecodeCache = null;
+  }
+}
+
 function parseCodexZstMeta(cursor: Cursor): CodexZstMetaParseResult {
   if (cursor === null) return { status: 'absent' };
+  const cached = activeCodexDecodeCache?.zstMetaByCursor.get(cursor);
+  if (cached !== undefined) return cached;
+  const result = parseCodexZstMetaUncached(cursor);
+  activeCodexDecodeCache?.zstMetaByCursor.set(cursor, result);
+  return result;
+}
+
+function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
   if (parseCodexStore(cursor).status === 'invalid') return { status: 'invalid' };
-  const withoutStore = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!;
-  if (!withoutStore.includes(CODEX_ZST_META_CURSOR_TAG)) return { status: 'absent' };
-  const parts = withoutStore.split(CODEX_ZST_META_CURSOR_TAG);
-  if (parts.length !== 2 || parts[1]!.length === 0) return { status: 'invalid' };
-  const decoded = decodeStrictBase64Url(parts[1]!);
+  const storeIdx = cursor.indexOf(CODEX_STORE_CURSOR_TAG);
+  const withoutStore = storeIdx === -1 ? cursor : cursor.slice(0, storeIdx);
+  const metaIdx = withoutStore.indexOf(CODEX_ZST_META_CURSOR_TAG);
+  if (metaIdx === -1) return { status: 'absent' };
+  const payload = withoutStore.slice(metaIdx + CODEX_ZST_META_CURSOR_TAG.length);
+  if (payload.length === 0 || payload.includes(CODEX_ZST_META_CURSOR_TAG)) return { status: 'invalid' };
+  const decoded = decodeStrictBase64Url(payload);
   if (decoded === null) return { status: 'invalid' };
   try {
     const value: unknown = JSON.parse(decoded.toString('utf8'));
@@ -462,10 +499,20 @@ function decodeCodexZstMeta(cursor: Cursor): CodexZstCursorMeta | null {
 }
 
 function parseCodexStore(cursor: Cursor): CodexStoreParseResult {
-  if (cursor === null || !cursor.includes(CODEX_STORE_CURSOR_TAG)) return { status: 'absent' };
-  const parts = cursor.split(CODEX_STORE_CURSOR_TAG);
-  if (parts.length !== 2 || parts[1]!.length === 0) return { status: 'invalid' };
-  const decoded = decodeStrictBase64Url(parts[1]!);
+  if (cursor === null) return { status: 'absent' };
+  const idx = cursor.indexOf(CODEX_STORE_CURSOR_TAG);
+  if (idx === -1) return { status: 'absent' };
+  const suffix = cursor.slice(idx + CODEX_STORE_CURSOR_TAG.length);
+  if (suffix.length === 0 || suffix.includes(CODEX_STORE_CURSOR_TAG)) return { status: 'invalid' };
+  const cached = activeCodexDecodeCache?.storeBySuffix.get(suffix);
+  if (cached !== undefined) return cached;
+  const result = parseCodexStoreSuffix(suffix);
+  activeCodexDecodeCache?.storeBySuffix.set(suffix, result);
+  return result;
+}
+
+function parseCodexStoreSuffix(suffix: string): CodexStoreParseResult {
+  const decoded = decodeStrictBase64Url(suffix);
   if (decoded === null) return { status: 'invalid' };
   try {
     const value: unknown = JSON.parse(decoded.toString('utf8'));
@@ -579,31 +626,51 @@ function codexCursorSignatureDiffers(cursor: string, filePath: string, expectedR
       || !cursorIntegerMatches(parts[4]!, stat.inoExact);
   }
   if (parts.length < 5) return true;
+  if (Number(parts[0]) !== stat.mtimeMs
+    || Number(parts[3]) !== stat.ctimeMs
+    || !cursorIntegerMatches(parts[4]!, stat.inoExact)) {
+    return true;
+  }
   let sourceSize = Number(parts[2]);
   let cursorRootScope: string | null = null;
   let sourceBirthtimeNs: string | null = null;
   let sourceDev: string | null = null;
   let legacyUnsafeIdentity = true;
-  try {
-    const decodedState = decodeStrictBase64Url(parts[5]!);
-    if (decodedState !== null) {
-      const state = JSON.parse(decodedState.toString('utf8'));
-      if (Number.isSafeInteger(state?.sourceSize) && state.sourceSize >= 0) sourceSize = state.sourceSize;
-      if (typeof state?.rootScope === 'string' && state.rootScope.length > 0) cursorRootScope = state.rootScope;
-      if (usableBirthtimeNs(state?.sourceBirthtimeNs)) sourceBirthtimeNs = state.sourceBirthtimeNs;
-      if (typeof state?.dev === 'string') sourceDev = state.dev;
-      legacyUnsafeIdentity = state?.sourceIdentityEncoding !== 'uint64-decimal-v1'
-        && (!safeLegacyIdentity(state?.dev) || !safeLegacyIdentity(state?.sourceInode ?? parts[4]!));
+  const cachedDecoded = activeCodexDecodeCache !== null ? decodeCodexCursor(cursor) : null;
+  if (cachedDecoded !== null) {
+    if (Number.isSafeInteger(cachedDecoded.sourceSize) && (cachedDecoded.sourceSize as number) >= 0) {
+      sourceSize = cachedDecoded.sourceSize as number;
     }
-  } catch { /* legacy or malformed cursor: force replay */ }
+    if (typeof cachedDecoded.rootScope === 'string' && cachedDecoded.rootScope.length > 0) {
+      cursorRootScope = cachedDecoded.rootScope;
+    }
+    if (usableBirthtimeNs(cachedDecoded.sourceBirthtimeNs)) {
+      sourceBirthtimeNs = cachedDecoded.sourceBirthtimeNs;
+    }
+    if (typeof cachedDecoded.dev === 'string') {
+      sourceDev = cachedDecoded.dev;
+    }
+    legacyUnsafeIdentity = cachedDecoded.sourceIdentityEncoding !== 'uint64-decimal-v1'
+      && (!safeLegacyIdentity(cachedDecoded.dev ?? '') || !safeLegacyIdentity(cachedDecoded.sourceInode ?? parts[4]!));
+  } else {
+    try {
+      const decodedState = decodeStrictBase64Url(parts[5]!);
+      if (decodedState !== null) {
+        const state = JSON.parse(decodedState.toString('utf8'));
+        if (Number.isSafeInteger(state?.sourceSize) && state.sourceSize >= 0) sourceSize = state.sourceSize;
+        if (typeof state?.rootScope === 'string' && state.rootScope.length > 0) cursorRootScope = state.rootScope;
+        if (usableBirthtimeNs(state?.sourceBirthtimeNs)) sourceBirthtimeNs = state.sourceBirthtimeNs;
+        if (typeof state?.dev === 'string') sourceDev = state.dev;
+        legacyUnsafeIdentity = state?.sourceIdentityEncoding !== 'uint64-decimal-v1'
+          && (!safeLegacyIdentity(state?.dev) || !safeLegacyIdentity(state?.sourceInode ?? parts[4]!));
+      }
+    } catch { /* legacy or malformed cursor: force replay */ }
+  }
   return cursorRootScope !== expectedRootScope
     || legacyUnsafeIdentity
     || sourceDev === null
     || !cursorIntegerMatches(sourceDev, stat.devExact)
-    || Number(parts[0]) !== stat.mtimeMs
     || sourceSize !== stat.size
-    || Number(parts[3]) !== stat.ctimeMs
-    || !cursorIntegerMatches(parts[4]!, stat.inoExact)
     || (sourceBirthtimeNs !== null && !cursorIntegerMatches(sourceBirthtimeNs, stat.birthtimeNsExact));
 }
 
@@ -1537,14 +1604,18 @@ function discoverAtRoot(
   const treeOwnerRootByMemberPath = new Map<string, string>();
   const rootsNeedingTreeUpgrade = new Set<string>();
 
+  const seenCandidateRoots = new Set<string>();
   const registerCandidateRootCursors = (candidateRootPath: string): void => {
+    if (seenCandidateRoots.has(candidateRootPath)) return;
+    seenCandidateRoots.add(candidateRootPath);
     const normRoot = normalize(candidateRootPath);
     const lastCur = ctx.lastCursor(candidateRootPath);
+    let lastTree: CodexTreeCursorState | null = null;
     if (lastCur !== null) {
-      const tree = extractCodexTreeState(lastCur);
-      if (tree !== null) {
-        priorTreeByRootPath.set(normRoot, tree);
-        for (const [mp, mCur] of Object.entries(tree.treeMembers)) {
+      lastTree = extractCodexTreeState(lastCur);
+      if (lastTree !== null) {
+        priorTreeByRootPath.set(normRoot, lastTree);
+        for (const [mp, mCur] of Object.entries(lastTree.treeMembers)) {
           const normMp = normalize(mp);
           embeddedLastCursor.set(normMp, withInheritedStoreSuffix(mCur, lastCur));
           treeOwnerRootByMemberPath.set(normMp, normRoot);
@@ -1563,7 +1634,7 @@ function discoverAtRoot(
     }
     if (!isCensusPass) {
       const prevCur = ctx.previousCursor?.(candidateRootPath) ?? null;
-      const treePrev = extractCodexTreeState(prevCur);
+      const treePrev = prevCur === lastCur ? lastTree : extractCodexTreeState(prevCur);
       if (treePrev !== null) {
         for (const [mp, mCur] of Object.entries(treePrev.treeMembers)) {
           embeddedPreviousCursor.set(normalize(mp), withInheritedStoreSuffix(mCur, prevCur));
@@ -1661,6 +1732,7 @@ function discoverAtRoot(
     } = {},
   ): IndexUnit => {
     const rootMeta = rootUnit.meta as {
+      userFork?: boolean;
       threadRawId: string;
       indexedTitle?: string;
       indexedUpdatedAt?: string | null;
@@ -1794,6 +1866,7 @@ function discoverAtRoot(
         guardian: false,
         parentThreadId: null,
         threadRawId: rootMeta.threadRawId,
+        ...(rootMeta.userFork ? { userFork: true } : {}),
         rootScope,
         storeSuffix,
         indexedTitle: rootMeta.indexedTitle,
@@ -2290,6 +2363,7 @@ function discoverAtRoot(
         source: 'codex',
         guardian: guardian !== null,
         guardianThreadRawId: guardian?.threadRawId ?? rawId,
+        ...(!parentId && meta?.forked_from_id ? { userFork: true } : {}),
         parentThreadId: parentId,
         threadRawId: rawId,
         agentPath,
@@ -3284,6 +3358,14 @@ function checkpointMeta(meta: Record<string, any>): Record<string, any> {
     cli_version: boundedString(meta.cli_version),
     thread_source: boundedString(meta.thread_source),
     forked_from_id: boundedString(meta.forked_from_id),
+    ...(Number.isSafeInteger(meta.subagent_history_start_ordinal) && meta.subagent_history_start_ordinal >= 0
+      ? { subagent_history_start_ordinal: meta.subagent_history_start_ordinal }
+      : {}),
+    ...(meta.forked_from_id ? {
+      session_id: boundedString(meta.session_id),
+      attached_thread: meta.attached_thread === true,
+    } : {}),
+
     agent_nickname: boundedString(meta.agent_nickname),
     agent_role: boundedString(meta.agent_role),
     ...(typeof meta.agent_path === 'string' ? { agent_path: boundedString(meta.agent_path) } : {}),
@@ -3300,7 +3382,7 @@ function checkpointMeta(meta: Record<string, any>): Record<string, any> {
           ...(spawnDepth !== null ? { depth: spawnDepth } : {}),
         } : null,
       },
-    } : null,
+    } : meta.forked_from_id && (meta.source === 'cli' || meta.source === 'vscode') ? meta.source : null,
   };
 }
 
@@ -3313,7 +3395,47 @@ function usableSourceIdentity(stat: CodexStats): boolean {
     && /^\d+$/.test(stat.inoExact) && BigInt(stat.inoExact) > 0n;
 }
 
+const CODEX_BLOOM_ZLIB_PREFIX = 'z:';
+const EMPTY_BLOOM = Buffer.alloc(CODEX_DEDUP_BLOOM_BYTES);
+const CODEX_DEDUP_BLOOM_RAW_B64_LEN = EMPTY_BLOOM.toString('base64url').length;
+const EMPTY_BLOOM_ENCODED = `${CODEX_BLOOM_ZLIB_PREFIX}${deflateSync(EMPTY_BLOOM).toString('base64url')}`;
+
+function encodeBloom(filter: Buffer): string {
+  if (filter.equals(EMPTY_BLOOM)) return EMPTY_BLOOM_ENCODED;
+  const compressed = deflateSync(filter);
+  const compressedValue = `${CODEX_BLOOM_ZLIB_PREFIX}${compressed.toString('base64url')}`;
+  return compressedValue.length < CODEX_DEDUP_BLOOM_RAW_B64_LEN
+    ? compressedValue
+    : filter.toString('base64url');
+}
+
 function decodeBloom(value: unknown): Buffer | null {
+  if (value === EMPTY_BLOOM_ENCODED) return emptyBloom();
+  if (typeof value === 'string' && value.startsWith(CODEX_BLOOM_ZLIB_PREFIX)) {
+    // Reject compressed payloads that are not strictly smaller than raw
+    // base64url before decoding/inflating (blocks empty-stored-block bombs).
+    if (value.length >= CODEX_DEDUP_BLOOM_RAW_B64_LEN) return null;
+    const compressed = decodeStrictBase64Url(value.slice(CODEX_BLOOM_ZLIB_PREFIX.length));
+    if (compressed === null) return null;
+    try {
+      const inflated: unknown = inflateSync(compressed, {
+        maxOutputLength: CODEX_DEDUP_BLOOM_BYTES,
+        info: true,
+      });
+      if (
+        !isRecord(inflated)
+        || !Buffer.isBuffer(inflated.buffer)
+        || !isRecord(inflated.engine)
+        || typeof inflated.engine.bytesWritten !== 'number'
+      ) {
+        return null;
+      }
+      if (inflated.engine.bytesWritten !== compressed.length) return null;
+      return inflated.buffer.length === CODEX_DEDUP_BLOOM_BYTES ? inflated.buffer : null;
+    } catch {
+      return null;
+    }
+  }
   const filter = decodeStrictBase64Url(value);
   return filter !== null && filter.length === CODEX_DEDUP_BLOOM_BYTES ? filter : null;
 }
@@ -3611,7 +3733,18 @@ function isPendingSilentReasoning(value: unknown): value is CodexPendingSilentRe
 
 function decodeCodexCursor(cursor: Cursor): DecodedCodexCursor | null {
   if (cursor === null) return null;
-  const parts = cursor.split(CODEX_STORE_CURSOR_TAG)[0]!.split(':');
+  const storeIdx = cursor.indexOf(CODEX_STORE_CURSOR_TAG);
+  const base = storeIdx === -1 ? cursor : cursor.slice(0, storeIdx);
+  if (activeCodexDecodeCache !== null && activeCodexDecodeCache.cursorByValue.has(base)) {
+    return activeCodexDecodeCache.cursorByValue.get(base)!;
+  }
+  const result = decodeCodexCursorUncached(base);
+  activeCodexDecodeCache?.cursorByValue.set(base, result);
+  return result;
+}
+
+function decodeCodexCursorUncached(base: string): DecodedCodexCursor | null {
+  const parts = base.split(':');
   if (parts.length < 6) return null;
   const mtimeMs = Number(parts[0]);
   const lineCount = Number(parts[1]);
@@ -5450,21 +5583,40 @@ function* parseSingleCodexFile(
       const isReasoningItem = obj.type === 'response_item' && payload.type === 'reasoning';
       const isAgentMessageItem = obj.type === 'response_item' && payload.type === 'agent_message';
       if (obj.type !== 'session_meta' && obj.type !== 'turn_context'
+        && obj.type !== 'compacted'
         && !(obj.type === 'event_msg' && CODEX_PROJECTED_EVENT_TYPES.includes(payload.type))
         && !(obj.type === 'response_item' && (resultType !== undefined || isReasoningItem || isAgentMessageItem || isProjectedResponseMessage(payload)
           || CODEX_TOOL_CALL_TYPES.includes(payload.type)))) return;
 
+      const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
       let stagedRecord = obj;
       let stagedReasoning: StagedReasoning | undefined;
       let estimatedBytes = 256 + line.length * 2;
       const inheritedMeta = obj.metadata?.inherited_user_message === true
         ? { metadata: { inherited_user_message: true } }
         : {};
-      if (isReasoningItem && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
+      if (obj.type === 'compacted') {
+        // Stage only the plaintext summary; never retain replacement_history or
+        // encrypted_content blobs. Non-string timestamps stay absent so the
+        // projector normalizes staged and unstaged records identically.
+        if (typeof payload.message !== 'string') return;
+        const messageText = copy(trunc(payload.message));
+        const timestamp = typeof obj.timestamp === 'string' ? copy(obj.timestamp) : undefined;
+        const ownerThreadId = checkpointThreadIdOf(payload);
+        stagedRecord = {
+          type: 'compacted',
+          timestamp,
+          ordinal: typeof obj.ordinal === 'number' ? obj.ordinal : undefined,
+          payload: {
+            message: messageText,
+            ...(ownerThreadId ? { resume_metadata: { dynamic_tools: { thread_id: copy(ownerThreadId) } } } : {}),
+          },
+        };
+        estimatedBytes = 256 + ((timestamp?.length ?? 0) + messageText.length + (ownerThreadId?.length ?? 0)) * 2;
+      } else if (isReasoningItem && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
         // Drop large `encrypted_content` blobs from the snapshot staging buffer
         // while computing the dedup/Bloom digest on the full untruncated summary
         // and owning only the truncated UTF-16 summary text in memory.
-        const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
         const rawSummary = codexReasoningText(payload);
         const digest = rawSummary === null ? null : copy(visibleMessageDigest('thinking', rawSummary));
         const summaryText = rawSummary === null ? null : copy(trunc(rawSummary));
@@ -5479,7 +5631,6 @@ function* parseSingleCodexFile(
         estimatedBytes = 256 + ((timestamp?.length ?? 0) + (summaryText?.length ?? 0) + (digest?.length ?? 0)) * 2;
       } else if (isAgentMessageItem && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
         // Drop large `encrypted_content` payloads from the snapshot staging buffer.
-        const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
         const rawText = codexMessagePayloadText(payload);
         const messageText = rawText === null ? null : copy(trunc(rawText));
         const timestamp = obj.timestamp === undefined ? undefined : copy(obj.timestamp);
@@ -5497,7 +5648,6 @@ function* parseSingleCodexFile(
         && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
         // V8 slices can retain the full line or result. Own the retained
         // strings in the staging buffer and preserve their UTF-16 code units.
-        const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
         let content: string;
         try {
           content = copy(trunc(codexToolOutput(payload) || ''));
@@ -5959,6 +6109,13 @@ function* parseSingleCodexFile(
     return rec;
   }
 
+  function checkpointThreadIdOf(payload: Record<string, any>): string | undefined {
+    const tid = isRecord(payload.resume_metadata) && isRecord(payload.resume_metadata.dynamic_tools)
+      ? payload.resume_metadata.dynamic_tools.thread_id
+      : undefined;
+    return typeof tid === 'string' && tid !== '' ? tid : undefined;
+  }
+
   function* processRecord(currentLine: number, obj: unknown, stagedReasoning?: StagedReasoning): Generator<TranscriptRecord> {
     if (!isRecord(obj)) return;
     const ts = normalizeTranscriptTimestamp(obj.timestamp);
@@ -5980,6 +6137,36 @@ function* parseSingleCodexFile(
       pendingSilentReasoning = null;
       activeTokenAnchor = null;
       sawTurnAborted = false;
+      updateBounds(ts);
+      return;
+    }
+    if (obj.type === 'compacted') {
+      if (!isRecord(obj.payload) || typeof obj.payload.message !== 'string') return;
+      // Copied parent checkpoints before the child boundary are inherited model context,
+      // not a checkpoint of this execution (`subagent_history_start_ordinal`).
+      if (meta.subagent_history_start_ordinal !== undefined
+        && typeof obj.ordinal === 'number'
+        && obj.ordinal < meta.subagent_history_start_ordinal) return;
+      // Native compaction resume metadata records the owning thread explicitly;
+      // a checkpoint stamped by an ancestor thread is inherited even without ordinals.
+      const checkpointThreadId = checkpointThreadIdOf(obj.payload);
+      if (checkpointThreadId !== undefined && checkpointThreadId !== threadRawId) return;
+      // `id` is the stable source line coordinate so consumers can look up ordered
+      // replacement_history from the raw line; ciphertext and retained items stay in source.
+      // Codex permits empty summaries and replacement lists. Keep the checkpoint
+      // even if the source timestamp is missing; in that case USF omits `at`.
+      // `context_compacted` notifications are intentionally not projected again.
+      if (metrics && countDuringProcess) metrics.emittedRecords++;
+      yield {
+        kind: 'summary',
+        id: lineUuid(currentLine),
+        session_id: sessionId,
+        ...(agentId !== null ? { agent_id: agentId } : {}),
+        timestamp: ts,
+        source: 'compaction',
+        content: trunc(obj.payload.message),
+        visibility: 'visible',
+      };
       updateBounds(ts);
       return;
     }
@@ -6316,7 +6503,7 @@ function* parseSingleCodexFile(
       // call. An empty anchor is explicit evidence of the missing association;
       // silently dropping the source record would create a timeline hole.
       if (metrics && countDuringProcess) metrics.emittedRecords++;
-      yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(rawToolOutput || ''), file_path: null, is_error: payload.is_error ? 1 : 0 };
+      yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(rawToolOutput || ''), file_path: null, is_error: payload.is_error ? 1 : 0, timestamp: ts };
       openCallMessageUuids.delete(toolId);
       const spawnCall = openSpawnCalls.get(toolId);
       openSpawnCalls.delete(toolId);
@@ -6560,8 +6747,8 @@ function* parseSingleCodexFile(
         indexedTitle: indexedMeta?.indexedTitle,
         indexedUpdatedAt: indexedMeta?.indexedUpdatedAt ?? undefined,
         chunkHashes: checkpointFingerprint.chunkHashes,
-        eventMessageBloom: eventMessageBloom.toString('base64url'),
-        responseMessageBloom: responseMessageBloom.toString('base64url'),
+        eventMessageBloom: encodeBloom(eventMessageBloom),
+        responseMessageBloom: encodeBloom(responseMessageBloom),
         openCallMessageUuids: Object.fromEntries(openCallMessageUuids),
         ...(openSpawnCalls.size > 0 ? { openSpawnCalls: Object.fromEntries(openSpawnCalls) } : {}),
         terminated,
@@ -7285,7 +7472,7 @@ export function createCodexProvider({
       ...codexTranscriptDirs(root).map((dir) => ({ kind: 'tree' as const, path: dir, filter: TRANSCRIPT_FILE_FILTER })),
       { kind: 'file' as const, path: join(root, 'session_index.jsonl') },
     ]),
-    discover: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => {
+    discover: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => withCodexCursorDecodeCache(() => {
       const retained = new Set<string>();
       const ctx: DiscoverContext = {
         ...input,
@@ -7916,7 +8103,7 @@ export function createCodexProvider({
         const bIsChild = (b.meta as { parentThreadId?: string | null } | undefined)?.parentThreadId ? 1 : 0;
         return aIsChild - bIsChild;
       }));
-    }),
+    })),
     discoverStandalone: discoverStandaloneCodex,
     *parse(unit, cursor, metrics?: CodexParseMetrics, testHooks?: CodexParseTestHooks) {
       if (parseCodexStore(cursor).status === 'invalid') {
