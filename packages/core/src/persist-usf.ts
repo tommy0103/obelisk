@@ -1086,6 +1086,7 @@ function combineUsfState(
           kind: 'summary',
           id: scoper.scopeSummary(item.id),
           session_id: storedSessionId,
+          ...(agentId !== null ? { agent_id: agentId } : {}),
           timestamp,
           source: item.kind,
           content: flattenContentString(item.content, textLimit),

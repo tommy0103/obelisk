@@ -34,36 +34,52 @@ test('candidates cover absolute, cwd-relative and project-relative shapes', () =
   assert.ok(rooted.includes(path.join('/tmp/proj', 'src/app.ts')));
 });
 
-test('resolves a relative reference against the message cwd', () => {
+test('resolves a relative reference against the message cwd asynchronously', async () => {
+  const root = tempProject();
+  const pending = resolveFileReference({ rawPath: 'src/app.ts', cwd: root, roots: [] });
+  assert.ok(pending instanceof Promise);
+  assert.equal(await pending, path.join(root, 'src', 'app.ts'));
+});
+
+test('resolves leading-slash project-relative and absolute references inside roots', async () => {
+  const root = tempProject();
+  const expected = path.join(root, 'src', 'app.ts');
+  // Absolute path /src/app.ts does not exist, so resolution must fall through to the cwd-relative candidate.
+  assert.equal(await resolveFileReference({ rawPath: '/src/app.ts', cwd: root, roots: [] }), expected);
+  assert.equal(await resolveFileReference({ rawPath: expected, cwd: null, roots: [root] }), expected);
+});
+
+test('falls through when an earlier candidate root is missing', async () => {
+  const missingRoot = path.join(makeTempDir('obelisk-missing-root-'), 'absent');
   const root = tempProject();
   assert.equal(
-    resolveFileReference({ rawPath: 'src/app.ts', cwd: root, roots: [] }),
+    await resolveFileReference({ rawPath: 'src/app.ts', cwd: missingRoot, roots: [root] }),
     path.join(root, 'src', 'app.ts'),
   );
 });
 
-test('refuses paths outside the session roots', () => {
+test('refuses paths outside the session roots', async () => {
   const root = tempProject();
   const outside = makeTempDir('obelisk-outside-');
   fs.writeFileSync(path.join(outside, 'secret.txt'), 'nope\n');
-  assert.equal(resolveFileReference({ rawPath: path.join(outside, 'secret.txt'), cwd: root }), null);
-  assert.equal(resolveFileReference({ rawPath: '../../etc/hosts', cwd: root }), null);
+  assert.equal(await resolveFileReference({ rawPath: path.join(outside, 'secret.txt'), cwd: root }), null);
+  assert.equal(await resolveFileReference({ rawPath: '../../etc/hosts', cwd: root }), null);
 });
 
-test('refuses a symlink that escapes the session roots', () => {
+test('refuses a symlink that escapes the session roots', async () => {
   const root = tempProject();
   const outside = makeTempDir('obelisk-outside-');
   const secret = path.join(outside, 'secret.txt');
   fs.writeFileSync(secret, 'nope\n');
   fs.symlinkSync(secret, path.join(root, 'escape.txt'));
-  assert.equal(resolveFileReference({ rawPath: 'escape.txt', cwd: root }), null);
+  assert.equal(await resolveFileReference({ rawPath: 'escape.txt', cwd: root }), null);
 });
 
-test('refuses directories, missing files and rootless queries', () => {
+test('refuses directories, missing files and rootless queries', async () => {
   const root = tempProject();
-  assert.equal(resolveFileReference({ rawPath: 'src', cwd: root }), null);
-  assert.equal(resolveFileReference({ rawPath: 'src/nope.ts', cwd: root }), null);
-  assert.equal(resolveFileReference({ rawPath: 'src/app.ts', cwd: null, roots: [] }), null);
+  assert.equal(await resolveFileReference({ rawPath: 'src', cwd: root }), null);
+  assert.equal(await resolveFileReference({ rawPath: 'src/nope.ts', cwd: root }), null);
+  assert.equal(await resolveFileReference({ rawPath: 'src/app.ts', cwd: null, roots: [] }), null);
 });
 
 test('builds editor URLs with line and column', () => {

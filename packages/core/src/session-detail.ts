@@ -475,11 +475,13 @@ function assembleTranscriptRecords(records: Iterable<TranscriptRecord>): Session
         if (canonicalVisibility(record.visibility) !== 'visible') break;
         const {
           kind: _kind,
+          agent_id: _agentId,
           cached_tokens: _cachedTokens,
           reasoning_tokens: _reasoningTokens,
           ...summaryRest
         } = record;
         void _kind;
+        void _agentId;
         void _cachedTokens;
         void _reasoningTokens;
         summaries.push({

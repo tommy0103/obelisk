@@ -57,7 +57,10 @@ export const name = 'codex';
 // attribution (including tool-only and silent encrypted-reasoning steps),
 // duplicate `total_token_usage` suppression, and subagent cumulative totals.
 // v5 normalized transcript timestamps and session bounds to canonical UTC ms.
-const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v8__';
+// v9 preserves `compacted` checkpoints as non-causal summaries keyed by source
+// line coordinate (plaintext or empty for opaque checkpoints), attributed to the
+// owning subagent run and excluding inherited fork prefixes.
+const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v9__';
 const CODEX_SESSIONS_DIR = 'sessions';
 const CODEX_ARCHIVED_SESSIONS_DIR = 'archived_sessions';
 
@@ -3284,6 +3287,9 @@ function checkpointMeta(meta: Record<string, any>): Record<string, any> {
     cli_version: boundedString(meta.cli_version),
     thread_source: boundedString(meta.thread_source),
     forked_from_id: boundedString(meta.forked_from_id),
+    ...(Number.isSafeInteger(meta.subagent_history_start_ordinal) && meta.subagent_history_start_ordinal >= 0
+      ? { subagent_history_start_ordinal: meta.subagent_history_start_ordinal }
+      : {}),
     agent_nickname: boundedString(meta.agent_nickname),
     agent_role: boundedString(meta.agent_role),
     ...(typeof meta.agent_path === 'string' ? { agent_path: boundedString(meta.agent_path) } : {}),
@@ -5450,21 +5456,40 @@ function* parseSingleCodexFile(
       const isReasoningItem = obj.type === 'response_item' && payload.type === 'reasoning';
       const isAgentMessageItem = obj.type === 'response_item' && payload.type === 'agent_message';
       if (obj.type !== 'session_meta' && obj.type !== 'turn_context'
+        && obj.type !== 'compacted'
         && !(obj.type === 'event_msg' && CODEX_PROJECTED_EVENT_TYPES.includes(payload.type))
         && !(obj.type === 'response_item' && (resultType !== undefined || isReasoningItem || isAgentMessageItem || isProjectedResponseMessage(payload)
           || CODEX_TOOL_CALL_TYPES.includes(payload.type)))) return;
 
+      const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
       let stagedRecord = obj;
       let stagedReasoning: StagedReasoning | undefined;
       let estimatedBytes = 256 + line.length * 2;
       const inheritedMeta = obj.metadata?.inherited_user_message === true
         ? { metadata: { inherited_user_message: true } }
         : {};
-      if (isReasoningItem && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
+      if (obj.type === 'compacted') {
+        // Stage only the plaintext summary; never retain replacement_history or
+        // encrypted_content blobs. Non-string timestamps stay absent so the
+        // projector normalizes staged and unstaged records identically.
+        if (typeof payload.message !== 'string') return;
+        const messageText = copy(trunc(payload.message));
+        const timestamp = typeof obj.timestamp === 'string' ? copy(obj.timestamp) : undefined;
+        const ownerThreadId = checkpointThreadIdOf(payload);
+        stagedRecord = {
+          type: 'compacted',
+          timestamp,
+          ordinal: typeof obj.ordinal === 'number' ? obj.ordinal : undefined,
+          payload: {
+            message: messageText,
+            ...(ownerThreadId ? { resume_metadata: { dynamic_tools: { thread_id: copy(ownerThreadId) } } } : {}),
+          },
+        };
+        estimatedBytes = 256 + ((timestamp?.length ?? 0) + messageText.length + (ownerThreadId?.length ?? 0)) * 2;
+      } else if (isReasoningItem && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
         // Drop large `encrypted_content` blobs from the snapshot staging buffer
         // while computing the dedup/Bloom digest on the full untruncated summary
         // and owning only the truncated UTF-16 summary text in memory.
-        const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
         const rawSummary = codexReasoningText(payload);
         const digest = rawSummary === null ? null : copy(visibleMessageDigest('thinking', rawSummary));
         const summaryText = rawSummary === null ? null : copy(trunc(rawSummary));
@@ -5479,7 +5504,6 @@ function* parseSingleCodexFile(
         estimatedBytes = 256 + ((timestamp?.length ?? 0) + (summaryText?.length ?? 0) + (digest?.length ?? 0)) * 2;
       } else if (isAgentMessageItem && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
         // Drop large `encrypted_content` payloads from the snapshot staging buffer.
-        const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
         const rawText = codexMessagePayloadText(payload);
         const messageText = rawText === null ? null : copy(trunc(rawText));
         const timestamp = obj.timestamp === undefined ? undefined : copy(obj.timestamp);
@@ -5497,7 +5521,6 @@ function* parseSingleCodexFile(
         && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
         // V8 slices can retain the full line or result. Own the retained
         // strings in the staging buffer and preserve their UTF-16 code units.
-        const copy = (text: string) => Buffer.from(text, 'utf16le').toString('utf16le');
         let content: string;
         try {
           content = copy(trunc(codexToolOutput(payload) || ''));
@@ -5959,6 +5982,13 @@ function* parseSingleCodexFile(
     return rec;
   }
 
+  function checkpointThreadIdOf(payload: Record<string, any>): string | undefined {
+    const tid = isRecord(payload.resume_metadata) && isRecord(payload.resume_metadata.dynamic_tools)
+      ? payload.resume_metadata.dynamic_tools.thread_id
+      : undefined;
+    return typeof tid === 'string' && tid !== '' ? tid : undefined;
+  }
+
   function* processRecord(currentLine: number, obj: unknown, stagedReasoning?: StagedReasoning): Generator<TranscriptRecord> {
     if (!isRecord(obj)) return;
     const ts = normalizeTranscriptTimestamp(obj.timestamp);
@@ -5980,6 +6010,36 @@ function* parseSingleCodexFile(
       pendingSilentReasoning = null;
       activeTokenAnchor = null;
       sawTurnAborted = false;
+      updateBounds(ts);
+      return;
+    }
+    if (obj.type === 'compacted') {
+      if (!isRecord(obj.payload) || typeof obj.payload.message !== 'string') return;
+      // Copied parent checkpoints before the child boundary are inherited model context,
+      // not a checkpoint of this execution (`subagent_history_start_ordinal`).
+      if (meta.subagent_history_start_ordinal !== undefined
+        && typeof obj.ordinal === 'number'
+        && obj.ordinal < meta.subagent_history_start_ordinal) return;
+      // Native compaction resume metadata records the owning thread explicitly;
+      // a checkpoint stamped by an ancestor thread is inherited even without ordinals.
+      const checkpointThreadId = checkpointThreadIdOf(obj.payload);
+      if (checkpointThreadId !== undefined && checkpointThreadId !== threadRawId) return;
+      // `id` is the stable source line coordinate so consumers can look up ordered
+      // replacement_history from the raw line; ciphertext and retained items stay in source.
+      // Codex permits empty summaries and replacement lists. Keep the checkpoint
+      // even if the source timestamp is missing; in that case USF omits `at`.
+      // `context_compacted` notifications are intentionally not projected again.
+      if (metrics && countDuringProcess) metrics.emittedRecords++;
+      yield {
+        kind: 'summary',
+        id: lineUuid(currentLine),
+        session_id: sessionId,
+        ...(agentId !== null ? { agent_id: agentId } : {}),
+        timestamp: ts,
+        source: 'compaction',
+        content: trunc(obj.payload.message),
+        visibility: 'visible',
+      };
       updateBounds(ts);
       return;
     }

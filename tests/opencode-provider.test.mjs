@@ -1920,14 +1920,14 @@ test('review regression: marker upgrade repairs existing canonical rows atomical
     assert.throws(() => idx.run(), /invalid JSON payload/);
     assert.deepEqual(idx.db.prepare('SELECT * FROM messages').all(), before);
     assert.equal(idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(key).cursor, '1000:0:v1:old-empty-fingerprint');
-    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v9__'), undefined);
+    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v13__'), undefined);
     db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'native modern prompt' }));
     const replay = idx.run();
     assert.equal(replay.result.complete, true);
     assert.ok(replay.plan.replayKeys.has('opencode'));
     assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'native modern prompt');
     assert.equal(idx.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 1);
-    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v9__'));
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v13__'));
     assert.equal(idx.run().plan.items.length, 0, 'the upgrade converges rather than replaying forever');
   } finally { db.close(); idx.close(); }
 });
@@ -2260,6 +2260,100 @@ test('a failed known head change cannot hide a later separate body-only sibling 
   } finally { source.db.close(); idx.close(); }
 });
 
+for (const sessionStorageMode of ['external', 'self-contained']) {
+  test(`a child dispatch follows the committed parent across rollback, retarget and retry (${sessionStorageMode})`, () => {
+    const { db: src, provider, path } = upstreamStore('v2.0.32');
+    const idx = indexFixture(provider);
+    const cold = indexFixture(provider);
+    const options = { sessionStorageMode };
+    const task = sessionId => ({ type: 'tool', name: 'task', id: 'A', state: {
+      status: 'completed', input: {}, output: 'done', metadata: { sessionId },
+    } });
+    const text = { type: 'text', text: 'ok' };
+    for (const id of ['P', 'C', 'D', 'independent']) {
+      upstreamSession(src, id, 'session_v2', ['C', 'D'].includes(id) ? 'P' : null);
+      // D is an empty child. Its dispatch still changes on a parent-only edit.
+      if (id !== 'D') upstreamMessage(src, id, `u${id}`, 'user', 1, { text: 'go' });
+    }
+    upstreamMessage(src, 'P', 'a', 'assistant', 2, { content: [task('C')] });
+    upstreamMessage(src, 'P', 'b', 'assistant', 3, { content: [text] });
+    const edit = (id, content, time) => src.prepare('UPDATE session_message SET data=?, time_updated=? WHERE id=?')
+      .run(JSON.stringify({ content }), time, id);
+    const links = db => db.prepare(`
+      SELECT sa.agent_id, sa.parent_tool_use_id, tc.id AS committed FROM subagents sa
+      LEFT JOIN tool_calls tc ON tc.id=sa.parent_tool_use_id AND tc.session_id=sa.session_id
+      ORDER BY sa.agent_id
+    `).all().map(row => {
+      assert.equal(row.parent_tool_use_id, row.committed, 'no dangling dispatch');
+      return row.parent_tool_use_id;
+    });
+    const run = (hooks = {}) => indexProviderPlan({ db: idx.db,
+      plan: createProviderIndexPlan(idx.db, createProviderRegistry([provider]), options),
+      runTransaction: (_label, work) => runWriteTransaction(idx.db, work), onError: () => 'skip', ...hooks });
+    const call = block => `${opencodeSessionId('P', path)}:m:000002:a:c:${block}:tool:call:A`;
+    try {
+      idx.run(options);
+      assert.deepEqual(links(idx.db), [call('0000'), null]);
+      edit('b', [{ type: 'text', text: 42 }], 1500);
+      upstreamMessage(src, 'C', 'progress', 'user', 2, { text: 'child progress' });
+      assert.deepEqual(run().failedItems.map(i => i.unit.meta.rawSessionId), ['P']);
+      assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='child progress'").get());
+      const cursor = () => idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(opencodeUnitKey(path, 'C')).cursor;
+      const lastGood = cursor();
+      edit('a', [text, task('C')], 2000);
+      edit('b', [{ type: 'text', text: 42 }], 2000);
+      upstreamMessage(src, 'independent', 'more', 'assistant', 2, { content: [text] });
+      for (let i = 0; i < 2; i++) {
+        const broken = run();
+        assert.equal(broken.complete, false);
+        assert.ok(broken.failedItems.some(i => i.unit.meta.rawSessionId === 'P'));
+        assert.equal(cursor(), lastGood);
+        assert.deepEqual(links(idx.db), [call('0000'), null]);
+      }
+      assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='ok' AND session_id=?").get(opencodeSessionId('independent', path)));
+      edit('b', [text], 3000);
+      idx.run(options);
+      assert.deepEqual(links(idx.db), [call('0001'), null]);
+
+      // A committed call with the same ID exists, but the new target is not committed.
+      edit('a', [text, task('D')], 4000);
+      const failed = run({ onPersisted: item => {
+        if (item.unit.meta.rawSessionId === 'P') throw new Error('parent write failed');
+      } });
+      assert.equal(failed.complete, false);
+      assert.deepEqual(links(idx.db), [call('0001'), null]);
+      idx.run(options);
+      assert.deepEqual(links(idx.db), [null, call('0001')]);
+
+      // A later source write moves the call again between parent and child reads.
+      edit('a', [task('D')], 5000);
+      const shifted = run({ onCommitted: item => {
+        if (item.unit.meta.rawSessionId === 'P') edit('a', [text, text, task('D')], 6000);
+      } });
+      assert.ok(shifted.failedItems.some(i => i.unit.meta.rawSessionId === 'D'));
+      idx.run(options);
+      cold.run(options);
+      assert.deepEqual(links(idx.db), [null, call('0002')]);
+      assert.deepEqual(links(idx.db), links(cold.db));
+      assert.equal(idx.run(options).plan.items.length, 0);
+
+      if (sessionStorageMode === 'self-contained') {
+        // A retained parent is fenced from re-indexing even if its source reappears.
+        src.exec("DELETE FROM session_v2 WHERE id='P'");
+        idx.run(options);
+        upstreamSession(src, 'P', 'session_v2');
+        upstreamMessage(src, 'P', 'a', 'assistant', 2, { content: [task('C')] });
+        upstreamMessage(src, 'C', 'later', 'user', 3, { text: 'after restore' });
+        assert.equal(idx.run(options).result.complete, true);
+        assert.ok(idx.db.prepare("SELECT 1 FROM messages WHERE text='after restore'").get());
+        // Discovery can reschedule C and D because the fenced parent has no live cursor.
+        assert.equal(idx.run(options).result.complete, true);
+        assert.deepEqual(links(idx.db), [null, null]);
+      }
+    } finally { idx.close(); cold.close(); src.close(); }
+  });
+}
+
 test('pending child and grandchild replays survive destination failure, observation failure and restart', () => {
   const source = upstreamStore('v2.0.32');
   for (const [id, parent] of [['parent', null], ['child', 'parent'], ['grandchild', 'child']]) {
@@ -2469,6 +2563,84 @@ test('a session restored while its tombstone is being verified keeps its last-go
     assert.equal(result.complete, false);
     assert.equal(idx.db.prepare('SELECT text FROM messages').get()?.text, 'last-good');
   } finally { source.db.close(); idx.close(); }
+});
+
+for (const sessionStorageMode of ['external', 'self-contained']) {
+  test(`V2 subagent exports name the launch, never a follow-up that echoes sessionID (${sessionStorageMode})`, () => {
+    const { db, path, provider } = upstreamStore('v2.0.32');
+    const idxPath = join(makeTempDir('opencode-v2-launch-'), 'index.sqlite');
+    const idx = indexFixture(provider, idxPath);
+    try {
+      upstreamSession(db, 'parent', 'session_v2');
+      for (const id of ['launched', 'resumed', 'empty']) {
+        upstreamSession(db, id, 'session_v2', 'parent');
+        upstreamMessage(db, id, `u_${id}`, 'user', 1, { text: 'child task' });
+      }
+      // OpenCode v2.0.32 packages/core/src/tool/plugin/subagent.ts: background
+      // launches report running in metadata even though the tool call completed.
+      const call = (id, sessionID, input) => ({ type: 'tool', name: 'subagent', id, state: {
+        status: 'completed', input, output: 'started', metadata: { sessionID, status: 'running' },
+      } });
+      upstreamMessage(db, 'parent', 'm', 'assistant', 1, { content: [
+        call('launch', 'launched', { agent: 'explore', prompt: 'Inspect' }),
+        call('follow', 'resumed', { sessionID: 'resumed', prompt: 'Continue' }),
+        { ...call('decoy', 'resumed', {}), name: 'read' },
+        call('blank', 'empty', { sessionID: '', prompt: 'Inspect' }),
+      ] });
+      const providerRegistry = createProviderRegistry([provider]);
+      const parent = opencodeSessionId('parent', path);
+      const child = opencodeSessionId('launched', path);
+      const resumed = opencodeSessionId('resumed', path);
+      const { plan } = idx.run({ sessionStorageMode });
+      assert.ok(plan.items.some(i => i.unit.sessionId === child));
+      const getParent = id => exportIndexedSessionsAsUsf(idx.db,
+        selectIndexedSessions(idx.db, { sessionIds: [id] }), { providerRegistry })[0].origin.parent;
+      const expected = { session_id: parent, tool_call_id: `${parent}:m:000001:m:c:0000:tool:call:launch` };
+      assert.deepEqual(getParent(child), expected);
+      assert.deepEqual(getParent(resumed), { session_id: parent });
+      assert.equal(getParent(opencodeSessionId('empty', path)).tool_call_id, `${parent}:m:000001:m:c:0003:tool:call:blank`);
+      const { uuid } = idx.db.prepare('SELECT uuid FROM messages WHERE session_id=?').get(child);
+      const readDb = new DatabaseSync(idxPath, { readOnly: true });
+      try {
+        assert.ok(createQueryApi(readDb, { providerRegistry }).raw(uuid));
+      } finally {
+        readDb.close();
+      }
+
+      // Recreate the missing launch on an otherwise current, idle index.
+      idx.db.exec("UPDATE subagents SET parent_tool_use_id=NULL; UPDATE index_state SET jsonl_path='__opencode_canonical_transcript_v4__' WHERE jsonl_path='__opencode_canonical_transcript_v13__'");
+      assert.ok(idx.run({ sessionStorageMode }).plan.replayKeys.has('opencode'));
+      assert.equal(idx.db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id=?').get(child).parent_tool_use_id, expected.tool_call_id);
+      assert.equal(idx.run({ sessionStorageMode }).plan.items.length, 0);
+    } finally { db.close(); idx.close(); }
+  });
+}
+
+test('V1 task_id is a resume request, but a missing target can cause creation of a different child', () => {
+  const { db, path, provider } = upstreamStore('v1.19.3');
+  const idx = indexFixture(provider);
+  try {
+    upstreamSession(db, 'parent');
+    db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run('m', 'parent', 1000, 1000, JSON.stringify({ role: 'assistant' }));
+    for (const [id, input, metadata] of [
+      ['only', { task_id: 'only' }, {}],
+      ['echo', { task_id: 'echo' }, { sessionId: 'echo' }],
+      ['new', { task_id: 'gone' }, { sessionId: 'new' }],
+    ]) {
+      upstreamSession(db, id, 'session', 'parent');
+      db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run(`u_${id}`, id, 1000, 1000, JSON.stringify({ role: 'user' }));
+      db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run(id, 'm', 'parent', 1000, 1000, JSON.stringify({
+        type: 'tool', tool: 'task', callID: id, state: { status: 'completed', input, metadata, output: 'done' },
+      }));
+    }
+    idx.run();
+    const parent = opencodeSessionId('parent', path);
+    for (const id of ['only', 'echo', 'new']) {
+      const row = idx.db.prepare('SELECT * FROM subagents WHERE agent_id=?').get(opencodeSessionId(id, path));
+      assert.equal(row.session_id, parent);
+      assert.equal(row.parent_tool_use_id, id === 'new' ? `${parent}:m:000000:m:p:new:tool:call:new` : null);
+    }
+  } finally { db.close(); idx.close(); }
 });
 
 test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id, survive child-only updates, respect revert visibility, and backfill from v3 marker', () => {
@@ -2778,7 +2950,7 @@ test('OpenCode V2 session_v2 external/self-contained exports and non-forced v4->
         })).sessions[0].session.turns;
         storedUsf.persistUsf(idx.db, { session: { ...exportUsf(), turns: staleTurns } }, { storeTurns: true, localSourceRef: unit.key });
         assert.notEqual(resultAts(exportUsf()).build, expected.build, 'precondition: stored USF holds stale carrier time');
-        idx.db.prepare("DELETE FROM index_state WHERE jsonl_path='__opencode_canonical_transcript_v9__'").run();
+        idx.db.prepare("DELETE FROM index_state WHERE jsonl_path='__opencode_canonical_transcript_v13__'").run();
         idx.db.prepare("INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__opencode_canonical_transcript_v4__', 1, 0)").run();
         const up = idx.run({ sessionStorageMode: mode });
         assert.ok(up.plan.replayKeys.has('opencode') && up.result.complete, 'v4 marker replays unchanged source');

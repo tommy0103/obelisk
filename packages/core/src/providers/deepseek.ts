@@ -112,7 +112,8 @@ export interface DshFamilyConfig {
 // v6 replays stored DSH sessions whose bot relay rows became default-searchable;
 // without the bump the mtime short-circuit leaves those rows hidden (ADR-0014).
 // v7 replays usage: cache writes were missing from `input_tokens`.
-const DEEPSEEK_CANONICAL_TRANSCRIPT_MARKER = '__deepseek_canonical_transcript_v7__';
+// v8 replays official DSH IM-host relays that were misclassified as reminders.
+const DEEPSEEK_CANONICAL_TRANSCRIPT_MARKER = '__deepseek_canonical_transcript_v8__';
 
 // Upstream canonical artifact basename (DSH session-format/src/filename.ts):
 // v0 is `session.jsonl`, generation N≥1 is `session.vN.jsonl`; the default
@@ -1476,17 +1477,23 @@ function* parse(unit: IndexUnit, cursor: Cursor, sourceName: string): Generator<
             && messageSource?.role !== 'kickoff'
             && messageSource?.silent !== true
             && messageSource?.role !== 'secret';
-          // A user/message whose producer is not the person or a visible bot
-          // relay is context the harness or a plugin put in. Visible bot relays
-          // stay in default retrieval (is_meta: 0) while still naming themselves
-          // as non-human input (harness_kind: 'other'). Two producers write the
-          // summary that stands in for history: DSH's own compaction and
-          // Obelisk's handoff.
+          // Official DSH IM deliveries use dsh-im's sessions.deliver(), which
+          // stamps this exact pair for every channel (Lark, QQ, ...). Match the
+          // declared source, not user-visible XML or role alone. Unknown/new
+          // IM forms stay conservative until explicitly supported.
+          const isVisibleImRelay = messageSource?.kind === 'im'
+            && messageSource?.form === 'relay';
+          const isVisibleRelay = isVisibleBotRelay || isVisibleImRelay;
+          // A user/message whose producer is not the person or a visible relay
+          // is context the harness or a plugin put in. Visible relays stay in
+          // default retrieval (is_meta: 0) while naming themselves as external
+          // input (harness_kind: 'other'). Two producers write the summary that
+          // stands in for history: DSH's own compaction and Obelisk's handoff.
           const harnessKind: HarnessKind | null = sourceKind === 'user' ? null
-            : isVisibleBotRelay ? 'other'
+            : isVisibleRelay ? 'other'
               : sourceKind === 'compact-checkpoint' || sourceKind === 'obelisk-context-handoff' ? 'compaction'
                 : typeof sourceKind === 'string' ? 'reminder' : 'other';
-          const isMeta: 0 | 1 = sourceKind === 'user' || isVisibleBotRelay ? 0 : 1;
+          const isMeta: 0 | 1 = sourceKind === 'user' || isVisibleRelay ? 0 : 1;
           pushMessage({
             kind: 'message', uuid: userMessageUuid(dbId, record.data.id, record.seq),
             session_id: sessionId, type: 'user', parent_uuid: lastMessageUuid,

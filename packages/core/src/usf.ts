@@ -307,7 +307,11 @@ function groupRecords(records: Iterable<TranscriptRecord>) {
         list(home.get(record.message_uuid) ?? sessionKey(record.session_id)).push(record);
         break;
       case 'summary':
-        list(sessionKey(record.session_id)).push(record);
+        list(
+          record.agent_id && record.agent_id !== record.session_id
+            ? agentKey(record.session_id, record.agent_id)
+            : sessionKey(record.session_id),
+        ).push(record);
         break;
       case 'session': {
         if (record.countMode === 'delta') {
