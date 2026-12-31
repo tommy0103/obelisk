@@ -1,7 +1,8 @@
 # Obelisk Skill
 
 Explicit memory infrastructure for coding agents — a queryable SQLite evidence
-layer over local Claude Code, Codex, Kimi Code, and Pi session history.
+layer over local and remote-synced coding-agent session history across 17
+harnesses.
 
 ## Install with your agent (recommended)
 
@@ -17,15 +18,22 @@ should be installed for the current project or globally.
 
 ## Install manually
 
+Requires **Node.js 22.13+**:
+
 ```bash
 npm install --global @obelisk-apps/cli
 obelisk install
 ```
 
+On npm 11+, you can safely ignore the `allowScripts` warning for
+`@parcel/watcher` (`build-from-source.js`): prebuilt native binaries are
+already installed for common platforms, so no `--allow-scripts` override is
+needed.
+
 The CLI is the executable runtime. This repository contains only the agent
 instructions and progressive-disclosure references.
 
-Then in any Claude Code session:
+Then in any coding-agent session:
 
 ```
 /obelisk <your question>

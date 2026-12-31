@@ -25,10 +25,13 @@ folded into input usage by the provider, as it is for messages. Visibility does
 not erase accounting: aggregate usage includes model calls that were later
 abandoned.
 
-Provider capability determines whether `inactive` is meaningful. Pi attests
-supersession through branch, leaf, and compaction state. Kimi undo/clear can
-attest it, but preserving that history is separate work. Claude transcripts do
-not attest rewind or current-leaf state, and Codex sessions do not branch.
+Provider capability determines whether `inactive` is meaningful. Pi and OMP
+attest supersession through branch and leaf state; compaction trims future model
+context without superseding earlier turns on the active branch (and
+retained-tail checkpoints materialize their embedded tail only when forked
+without physical ancestor entries). Kimi undo/clear can attest supersession, but
+preserving that history is separate work. Claude transcripts do not attest
+rewind or current-leaf state, and Codex sessions do not branch.
 
 The Core `assembleSessionDetail(input)` module is the only session-detail seam.
 It accepts either a provider's complete transcript stream from a fresh parse

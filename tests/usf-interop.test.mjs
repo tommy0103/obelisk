@@ -987,3 +987,77 @@ test('UsfUsage.reasoning round-trips through ATIF 1.8 and HF STS and normalizes 
   });
   assert.ok(extStsRes.report.warnings.length >= 1, 'additive external usage normalization records a warning');
 });
+
+test('UsfOrigin.parent round-trips across USF, ATIF 1.8, and HF STS in local profile, strips in published profile, and rejects malformed shapes', () => {
+  const childItems = [
+    { type: 'system', id: 'c_task_1', at: '2026-06-15T10:00:00.000Z', kind: 'task', content: 'Audit auth module' },
+    { type: 'assistant', id: 'c_ans_1', at: '2026-06-15T10:00:02.000Z', content: 'Auth module verified.' },
+  ];
+  const childSession = {
+    usf: USF_VERSION,
+    id: 'child-ses-434',
+    harness: { name: 'opencode', version: '2.0.32' },
+    title: 'Explore Auth',
+    started_by: 'agent',
+    turns: [{ id: computeUsfTurnId({ items: childItems }, 'local'), items: childItems }],
+  };
+  const withToolEnvelope = {
+    origin: {
+      machine_id: 'm_serve01',
+      machine_name: 'Studio',
+      source_ref: '/data/opencode.db#ses:child-ses-434',
+      parent: { session_id: 'parent-ses-434', tool_call_id: 'call-task-434' },
+    },
+    workspace: { project: 'quiet-zero', cwd: '/work/quiet-zero' },
+    session: childSession,
+  };
+  const sessionOnlyEnvelope = {
+    origin: {
+      machine_id: 'local',
+      parent: { session_id: 'parent-ses-only-434' },
+    },
+    session: childSession,
+  };
+
+  for (const format of ['usf', 'atif', 'sts']) {
+    const localWithTool = serializeTrace([withToolEnvelope], { format, profile: 'local' });
+    const parsedWithTool = parseTraceText(localWithTool, format);
+    assert.deepEqual(parsedWithTool.envelopes[0].origin?.parent, {
+      session_id: 'parent-ses-434',
+      tool_call_id: 'call-task-434',
+    }, `${format} local round-trip must preserve parent session_id and tool_call_id`);
+
+    const localSessionOnly = serializeTrace([sessionOnlyEnvelope], { format, profile: 'local' });
+    const parsedSessionOnly = parseTraceText(localSessionOnly, format);
+    assert.deepEqual(parsedSessionOnly.envelopes[0].origin?.parent, {
+      session_id: 'parent-ses-only-434',
+    }, `${format} local round-trip must preserve session-only parent reference without undefined tool_call_id`);
+    assert.equal(Object.hasOwn(parsedSessionOnly.envelopes[0].origin.parent, 'tool_call_id'), false);
+
+    const publishedText = serializeTrace([withToolEnvelope], { format, profile: 'published' });
+    assert.equal(publishedText.includes('parent-ses-434'), false, `${format} published export must not leak parent session_id`);
+    assert.equal(publishedText.includes('call-task-434'), false, `${format} published export must not leak parent tool_call_id`);
+    const parsedPublished = parseTraceText(publishedText, format);
+    assert.equal(parsedPublished.envelopes[0].origin, undefined);
+  }
+
+  for (const badParent of [
+    'not-an-object',
+    [],
+    {},
+    { session_id: '' },
+    { tool_call_id: 'call-without-session' },
+    { session_id: 'parent-1', tool_call_id: '' },
+    { session_id: 'parent-1', tool_call_id: 123 },
+    { session_id: 'parent-1', extra_field: true },
+  ]) {
+    assert.throws(
+      () => parseTraceText(JSON.stringify({
+        origin: { machine_id: 'local', parent: badParent },
+        session: childSession,
+      }), 'usf'),
+      /origin\.parent/i,
+      `parseTraceText must reject malformed origin.parent: ${JSON.stringify(badParent)}`,
+    );
+  }
+});

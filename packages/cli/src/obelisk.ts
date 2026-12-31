@@ -14,13 +14,21 @@ import {
   searchText,
   executeQuery,
   executeAttune,
+  flushFastLaneBeforeQuery,
   importExternalTraceIntoDb,
   isValidSessionStorageMode,
   parseTraceInputFormatFlag,
   parseTraceInputSource,
   readPersistedProviderSettings,
+  remoteAttune,
+  remoteQuery,
+  remoteSearch,
+  remoteTraceExport,
+  remoteTraceImport,
+  resolveActiveRemoteTarget,
   resolveObeliskPaths,
   resolveSessionStorageMode,
+  runRemoteSyncOnce,
   runTraceExportFromDefaultDb,
   sanitizeTraceFilenameBase,
   serializeTrace,
@@ -28,13 +36,19 @@ import {
   traceFileExtensionForFormat,
   writePersistedSessionStorageMode,
   writeTextFileAtomic,
+  type ResolvedRemoteTarget,
   type TraceInputFormat,
   type TraceInputTarget,
   type UsfTraceFormat,
 } from '../../core/src/core.ts';
 import type { TraceSessionFilter } from '../../core/src/trace-io.ts';
 import type { UsfEnvelope, UsfProfile } from '../../core/src/usf-model.ts';
+import { fileURLToPath } from 'node:url';
 import { checkStaticTarget, exportStaticViewer, serveViewer, tracePreload } from './trace-view.ts';
+import { ensureLazyServeDaemonAlive, ensureLazySyncDaemonAlive } from './autostart.ts';
+import { runDaemonServe, runServeCommand } from './serve-cli.ts';
+import { runDaemonSync, runRemoteCommand } from './remote-cli.ts';
+import { runCompactCommand } from './compact-cli.ts';
 import {
   CONFIG_HELP,
   CONFIG_SESSION_STORAGE_MODE_HELP,
@@ -146,14 +160,67 @@ function emitSerializedTraces(params: {
   }
 }
 
+function extractLocalFlag(rawArgs: readonly string[]): {
+  readonly useLocal: boolean;
+  readonly args: string[];
+} {
+  let useLocal = false;
+  const out: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const token = rawArgs[i]!;
+    if (token === '--') {
+      out.push(...rawArgs.slice(i));
+      break;
+    }
+    if (token === '--local' && !(out.length === 1 && out[0] === '--search')) {
+      useLocal = true;
+      continue;
+    }
+    out.push(token);
+  }
+  return { useLocal, args: out };
+}
+
 const VIEW_DEFAULT_LIMIT = 20;
+const CLI_ENTRY_PATH = resolve(process.argv[1] ?? fileURLToPath(import.meta.url));
+
+function readCliVersion(): string {
+  const packageJson = JSON.parse(
+    readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
+  ) as { version?: string };
+  if (typeof packageJson.version === 'string') return packageJson.version;
+  return '1.0.0-rc.1';
+}
+
+function maybeReviveBackgroundSync(target: ResolvedRemoteTarget | null): void {
+  if (target !== null && target.source === 'file' && target.autostart) {
+    ensureLazySyncDaemonAlive({
+      cliEntryPath: CLI_ENTRY_PATH,
+      version: readCliVersion(),
+    });
+  }
+}
+
+async function maybeReviveLocalServe(): Promise<void> {
+  await ensureLazyServeDaemonAlive({
+    cliEntryPath: CLI_ENTRY_PATH,
+    version: readCliVersion(),
+  });
+}
+
+async function flushAndReviveBeforeRemoteRpc(target: ResolvedRemoteTarget): Promise<void> {
+  await maybeReviveLocalServe();
+  maybeReviveBackgroundSync(target);
+  await flushFastLaneBeforeQuery({ target });
+}
 
 /** The sessions `trace view` was asked for, newest first, with the name and format they came from. */
-function readTracesToView(
+async function readTracesToView(
   inputTarget: string | undefined,
   inputFormat: TraceInputFormat | 'auto',
   filter: SessionFilter,
-): { envelopes: readonly UsfEnvelope[]; filename: string; format: TraceInputFormat } {
+  remoteTarget: ResolvedRemoteTarget | null,
+): Promise<{ envelopes: readonly UsfEnvelope[]; filename: string; format: TraceInputFormat }> {
   if (inputTarget !== undefined) {
     const target = readTraceTarget(inputTarget);
     const parsed = parseTraceInputSource(target, { format: inputFormat });
@@ -163,10 +230,33 @@ function readTracesToView(
     return { envelopes: parsed.envelopes, filename, format: parsed.report.format };
   }
 
+  const effectiveFilter: TraceSessionFilter = {
+    ...filter,
+    order: 'desc',
+    ...(filter.sessionIds || filter.limit !== undefined ? {} : { limit: VIEW_DEFAULT_LIMIT }),
+  };
+
+  if (remoteTarget !== null) {
+    await flushAndReviveBeforeRemoteRpc(remoteTarget);
+    const envelopes = await remoteTraceExport({
+      target: remoteTarget,
+      filter: effectiveFilter,
+      allowUnavailable: !filter.sessionIds,
+    });
+    if (envelopes.length === 0) {
+      throw new Error('No remote indexed session matches; run "obelisk remote sync" or widen the filters');
+    }
+    return {
+      envelopes,
+      filename: envelopes.length === 1 ? `${envelopes[0]!.session.id}.usf.json` : 'recent.usf.jsonl',
+      format: 'usf',
+    };
+  }
+
   // A session asked for by id must be there; one that only came up while browsing may be gone.
   let skipped = 0;
   const envelopes = runTraceExportFromDefaultDb(
-    { ...filter, order: 'desc', ...(filter.sessionIds || filter.limit !== undefined ? {} : { limit: VIEW_DEFAULT_LIMIT }) },
+    effectiveFilter,
     filter.sessionIds ? {} : {
       onUnavailable: (session, reason) => {
         skipped += 1;
@@ -182,7 +272,10 @@ function readTracesToView(
   return { envelopes, filename: envelopes.length === 1 ? `${envelopes[0].session.id}.usf.json` : 'recent.usf.jsonl', format: 'usf' };
 }
 
-async function runTraceView(args: readonly string[]): Promise<void> {
+async function runTraceView(
+  args: readonly string[],
+  remoteTarget: ResolvedRemoteTarget | null,
+): Promise<void> {
   const filter: SessionFilter = {};
   let inputTarget: string | undefined;
   let inputFormat: TraceInputFormat | 'auto' = 'auto';
@@ -216,7 +309,7 @@ async function runTraceView(args: readonly string[]): Promise<void> {
     else if (arg === '-' || !arg.startsWith('--')) {
       if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
       inputTarget = arg;
-    } else throw new Error(`Unknown trace view option: ${arg}`);
+    } else throw new Error(`Unknown trace view option: ${arg}; run "obelisk trace view --help"`);
   }
 
   const filtered = Object.keys(filter).length > 0;
@@ -237,7 +330,12 @@ async function runTraceView(args: readonly string[]): Promise<void> {
     return;
   }
 
-  const { envelopes, filename, format } = readTracesToView(inputTarget, inputFormat, filter);
+  const { envelopes, filename, format } = await readTracesToView(
+    inputTarget,
+    inputFormat,
+    filter,
+    remoteTarget,
+  );
   const label = `${envelopes.length} session${envelopes.length === 1 ? '' : 's'}`;
   // What stays on this computer is shown whole; what is written to be hosted is not, unless asked.
   const preload = tracePreload(envelopes, { filename, format, profile: profile ?? (staticDir === undefined ? 'local' : 'published') });
@@ -247,7 +345,10 @@ async function runTraceView(args: readonly string[]): Promise<void> {
   process.stderr.write('Note: message and tool text is exported as written; check it before publishing\n');
 }
 
-async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
+async function runTraceCommand(
+  subArgs: readonly string[],
+  remoteTarget: ResolvedRemoteTarget | null,
+): Promise<void> {
   const sub = subArgs[0];
   if (isHelpFlag(sub)) {
     process.stdout.write(TRACE_HELP);
@@ -277,11 +378,30 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
       else if (arg === '--profile') profile = parseProfileValue(nextVal());
       else if (arg === '--out') outFile = nextVal();
       else if (arg === '--out-dir') outDir = nextVal();
-      else throw new Error(`Unknown trace export option: ${arg}`);
+      else throw new Error(`Unknown trace export option: ${arg}; run "obelisk trace export --help"`);
     }
 
     const format = formatFlag ?? inferFormatFromPath(outFile);
-    const envelopes = runTraceExportFromDefaultDb(filter);
+    let envelopes: UsfEnvelope[];
+    if (remoteTarget !== null) {
+      if (
+        !filter.all
+        && !filter.sessionIds?.length
+        && !filter.projectPath
+        && !filter.source
+        && !filter.after
+        && !filter.before
+        && filter.limit === undefined
+      ) {
+        throw new Error(
+          'trace export requires at least one filter (--session-id, --project-path, --source, --after, --before, --limit) or --all',
+        );
+      }
+      await flushAndReviveBeforeRemoteRpc(remoteTarget);
+      envelopes = await remoteTraceExport({ target: remoteTarget, filter });
+    } else {
+      envelopes = runTraceExportFromDefaultDb(filter);
+    }
 
     emitSerializedTraces({
       envelopes,
@@ -322,7 +442,7 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
         if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
         inputTarget = arg;
       } else {
-        throw new Error(`Unknown trace convert option: ${arg}`);
+        throw new Error(`Unknown trace convert option: ${arg}; run "obelisk trace convert --help"`);
       }
     }
 
@@ -370,16 +490,28 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
         if (inputTarget !== undefined) throw new Error(`Unexpected extra input argument "${arg}"`);
         inputTarget = arg;
       } else {
-        throw new Error(`Unknown trace import option: ${arg}`);
+        throw new Error(`Unknown trace import option: ${arg}; run "obelisk trace import --help"`);
       }
     }
 
     if (!inputTarget) throw new Error('trace import requires <input-path | ->');
-    const res = importExternalTraceIntoDb(readTraceTarget(inputTarget), {
-      format: fromFormat,
-      ...(machineId !== undefined ? { machineId } : {}),
-      ...(machineName !== undefined ? { machineName } : {}),
-    });
+    if (remoteTarget !== null) {
+      maybeReviveBackgroundSync(remoteTarget);
+    }
+    const res =
+      remoteTarget !== null
+        ? await remoteTraceImport({
+            target: remoteTarget,
+            input: readTraceTarget(inputTarget),
+            format: fromFormat,
+            ...(machineId !== undefined ? { machineId } : {}),
+            ...(machineName !== undefined ? { machineName } : {}),
+          })
+        : importExternalTraceIntoDb(readTraceTarget(inputTarget), {
+            format: fromFormat,
+            ...(machineId !== undefined ? { machineId } : {}),
+            ...(machineName !== undefined ? { machineName } : {}),
+          });
     for (const w of res.warnings) {
       process.stderr.write(`Warning: ${w}\n`);
     }
@@ -387,7 +519,7 @@ async function runTraceCommand(subArgs: readonly string[]): Promise<void> {
     return;
   }
 
-  if (sub === 'view') return runTraceView(subArgs.slice(1));
+  if (sub === 'view') return runTraceView(subArgs.slice(1), remoteTarget);
 
   throw new Error(
     'Usage: obelisk trace <export | convert | import | view> [options]',
@@ -439,10 +571,26 @@ function runConfigCommand(subArgs: readonly string[]): void {
   );
 }
 
+function readScriptFile(verb: '--query' | '--attune', fileArg: string): string {
+  try {
+    return readFileSync(resolve(fileArg), 'utf8');
+  } catch (error) {
+    if (error instanceof Error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      const stack = error.stack;
+      const looksInline = /\s|\(|^(?:SELECT|WITH|return|const|let|var)\b/i.test(fileArg);
+      error.message += looksInline
+        ? `; ${verb} expects a path to a JS script file, not inline code or SQL`
+        : `; ${verb} expects an existing JS script file path`;
+      error.stack = stack;
+    }
+    throw error;
+  }
+}
+
 async function main() {
-  const args = process.argv.slice(2);
+  const { useLocal, args } = extractLocalFlag(process.argv.slice(2));
   const fail = (value: unknown): void => {
-    const error = value instanceof Error || (args[0] === '--query' && utilTypes.isNativeError(value))
+    const error = value instanceof Error || ((args[0] === '--query' || args[0] === '--attune') && utilTypes.isNativeError(value))
       ? value : new Error(String(value));
     process.stdout.write(JSON.stringify({ error: error.message, stack: error.stack }) + '\n');
     process.exitCode = 1;
@@ -450,16 +598,81 @@ async function main() {
   const emit = (value: unknown): void => {
     process.stdout.write(JSON.stringify(value, null, 2) + '\n');
   };
+  const resolveTargetOrNull = (): ResolvedRemoteTarget | null =>
+    useLocal ? null : resolveActiveRemoteTarget();
 
   if (isHelpFlag(args[0])) {
     process.stdout.write(TOP_LEVEL_HELP);
     return;
   }
   if (args[0] === '--version' || args[0] === '-v') {
-    const packageJson = JSON.parse(
-      readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
-    ) as { version: string };
-    process.stdout.write(`${packageJson.version}\n`);
+    process.stdout.write(`${readCliVersion()}\n`);
+    return;
+  }
+  if (args[0] === '__daemon-serve') {
+    try {
+      await runDaemonServe(args.slice(1), {
+        cliEntryPath: CLI_ENTRY_PATH,
+        version: readCliVersion(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args[0] === '__daemon-sync') {
+    try {
+      await runDaemonSync({
+        cliEntryPath: CLI_ENTRY_PATH,
+        version: readCliVersion(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args[0] === 'serve') {
+    try {
+      if (args[1] === 'status' || args[1] === 'revoke') {
+        await maybeReviveLocalServe();
+      }
+      await runServeCommand(args.slice(1), {
+        cliEntryPath: CLI_ENTRY_PATH,
+        version: readCliVersion(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args[0] === 'remote') {
+    try {
+      await maybeReviveLocalServe();
+      await runRemoteCommand(args.slice(1), {
+        cliEntryPath: CLI_ENTRY_PATH,
+        version: readCliVersion(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args[0] === 'compact') {
+    try {
+      runCompactCommand(args.slice(1));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Error: ${msg}\n`);
+      process.exitCode = 1;
+    }
     return;
   }
   if (args[0] === '--build') {
@@ -468,6 +681,21 @@ async function main() {
       return;
     }
     try {
+      await maybeReviveLocalServe();
+      const remoteTarget = resolveTargetOrNull();
+      if (remoteTarget !== null) {
+        const stats = await runRemoteSyncOnce({ target: remoteTarget, full: true });
+        maybeReviveBackgroundSync(remoteTarget);
+        process.stdout.write(
+          JSON.stringify({
+            ok: true,
+            remote: remoteTarget.url,
+            sessionsSynced: stats.sessionsSynced,
+            turnsWritten: stats.turnsWritten,
+          }) + '\n',
+        );
+        return;
+      }
       const result = buildIndex({ force: true });
       if (!('complete' in result) || result.complete !== true) {
         const reason = 'reason' in result && typeof result.reason === 'string'
@@ -498,8 +726,9 @@ async function main() {
     } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === '--search' && args[1]) {
+  if (args[0] === '--search') {
     try {
+      if (!args[1]) throw new Error('--search requires text');
       // --nonce <token> marks this invocation in the transcript so the query
       // layer can identify the invoking session; it is not part of the FTS text.
       let nonce: string | undefined;
@@ -510,6 +739,7 @@ async function main() {
         '--project-path': 'projectPath', '--session-id': 'sessionId',
         '--after': 'after', '--before': 'before', '--source': 'source',
       };
+      const supportedSearchFlags = '--limit, --project-path, --session-id, --snippet-tokens, --context-limit, --after, --before, --source, --nonce';
       const rest = args.slice(1);
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i];
@@ -528,21 +758,47 @@ async function main() {
             if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`${arg} requires a non-negative integer`);
             searchOpts[valueFlags[arg]] = parsed;
           } else searchOpts[valueFlags[arg]] = value;
-        } else if (arg.startsWith('--')) throw new Error(`Unknown --search option: ${arg}`);
-        else textParts.push(arg);
+        } else if (arg.startsWith('--')) {
+          const projectHint = arg === '--project'
+            ? ' (use --project-path for exact path, or --query for fuzzy project slug)'
+            : '';
+          throw new Error(`Unknown --search option: ${arg}${projectHint}; supported: ${supportedSearchFlags}`);
+        } else textParts.push(arg);
       }
       if (!textParts.length) throw new Error('--search requires text');
-      emit(searchText(textParts.join(' '), searchOpts, { invocationNonce: nonce }));
+      const remoteTarget = resolveTargetOrNull();
+      if (remoteTarget !== null) {
+        await flushAndReviveBeforeRemoteRpc(remoteTarget);
+        emit(
+          await remoteSearch({
+            target: remoteTarget,
+            text: textParts.join(' '),
+            opts: searchOpts,
+            ...(nonce !== undefined ? { invocationNonce: nonce } : {}),
+          }),
+        );
+      } else {
+        await maybeReviveLocalServe();
+        emit(searchText(textParts.join(' '), searchOpts, { invocationNonce: nonce }));
+      }
     } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === '--query' && args[1]) {
+  if (args[0] === '--query') {
+    if (!args[1]) {
+      fail(new Error('--query requires a script file path (usage: obelisk --query <file.js>)'));
+      return;
+    }
     if (isHelpFlag(args[1])) {
       process.stdout.write(TOP_LEVEL_HELP);
       return;
     }
+    if (args.length > 2) {
+      fail(new Error(`Unexpected extra argument "${args[2]}" for --query; --query accepts only <file.js> (pass options inside the script)`));
+      return;
+    }
     try {
-      const script = readFileSync(resolve(args[1]), 'utf8');
+      const script = readScriptFile('--query', args[1]);
       // Nonce candidates, tried in order: the file path as typed (not
       // resolved), then the script content itself. The transcript records the
       // content verbatim (Write input, heredoc command text) even when the
@@ -556,16 +812,59 @@ async function main() {
       const nonceCandidates = trimmed.length >= CONTENT_NONCE_MIN_CHARS
         ? [args[1], { value: trimmed, strict: true }]
         : [args[1]];
-      emit(await executeQuery(script, { invocationNonce: nonceCandidates }));
+      const remoteTarget = resolveTargetOrNull();
+      let result: unknown;
+      if (remoteTarget !== null) {
+        await flushAndReviveBeforeRemoteRpc(remoteTarget);
+        result = await remoteQuery({
+          target: remoteTarget,
+          script,
+          cwd: process.cwd(),
+          invocationNonce: nonceCandidates,
+        });
+      } else {
+        await maybeReviveLocalServe();
+        result = await executeQuery(script, { invocationNonce: nonceCandidates });
+      }
+      if (result === undefined) {
+        throw new Error('Query script returned undefined; use "return <value>" to emit JSON (console.log writes to stderr, not the JSON result)');
+      }
+      emit(result);
     } catch (error) { fail(error); }
     return;
   }
-  if (args[0] === '--attune' && args[1]) {
+  if (args[0] === '--attune') {
+    if (!args[1]) {
+      fail(new Error('--attune requires a script file path (usage: obelisk --attune <file.js>)'));
+      return;
+    }
     if (isHelpFlag(args[1])) {
       process.stdout.write(TOP_LEVEL_HELP);
       return;
     }
-    try { emit(await executeAttune(readFileSync(resolve(args[1]), 'utf8'))); } catch (error) { fail(error); }
+    if (args.length > 2) {
+      fail(new Error(`Unexpected extra argument "${args[2]}" for --attune; --attune accepts only <file.js>`));
+      return;
+    }
+    try {
+      const script = readScriptFile('--attune', args[1]);
+      const remoteTarget = resolveTargetOrNull();
+      let result: unknown;
+      if (remoteTarget !== null) {
+        await flushAndReviveBeforeRemoteRpc(remoteTarget);
+        result = await remoteAttune({ target: remoteTarget, script, cwd: process.cwd() });
+      } else {
+        await maybeReviveLocalServe();
+        result = await executeAttune(script);
+      }
+      if (result === undefined) {
+        // Mutations may already have committed; do not fail and trigger duplicate writes.
+        process.stderr.write('Warning: --attune script returned undefined; use "return <value>" to emit JSON results\n');
+        emit(null);
+      } else {
+        emit(result);
+      }
+    } catch (error) { fail(error); }
     return;
   }
   if (args[0] === 'config') {
@@ -580,7 +879,7 @@ async function main() {
   }
   if (args[0] === 'trace') {
     try {
-      await runTraceCommand(args.slice(1));
+      await runTraceCommand(args.slice(1), resolveTargetOrNull());
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       process.stderr.write(`Error: ${msg}\n`);

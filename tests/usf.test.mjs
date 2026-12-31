@@ -748,3 +748,124 @@ test('UsfUsage carries cached and reasoning token subsets across assembleUsf, pr
     assert.ok(validateUsf(broken).length > 0, `expected validateUsf to reject ${JSON.stringify(badUsage)}`);
   }
 });
+
+test('multi-depth subagents (R -> C -> G): linked nesting, unlinked parent_agent_id fallback + projectUsfRecords round-trip, cross-keyed agentsOf, cycle safety, sidechain harness fallback, and detached parent provenance', async () => {
+  const { projectUsfRecords } = await import('../packages/core/src/persist-usf.ts');
+
+  // 1. Linked 3-level tree (R -> C -> G) under root session_id AND cross-keyed under C
+  const linkedCrossKeyed = [
+    session({ id: 'codex:R', source: 'codex' }),
+    message('r-u1', 'user', 'delegate two levels', 1, { session_id: 'codex:R', source: 'codex' }),
+    message('r-tc', 'assistant', null, 2, { session_id: 'codex:R', content_type: 'tool_use', source: 'codex' }),
+    call('codex:R:call_c', 'r-tc', { session_id: 'codex:R', name: 'spawn_agent', input_json: '{"task_name":"c"}' }),
+    { kind: 'subagent', session_id: 'codex:R', agent_id: 'codex:C', parent_tool_use_id: 'codex:R:call_c', agent_type: 'worker', description: 'Child C' },
+    message('c-u1', 'user', 'task for C', 3, { session_id: 'codex:R', agent_id: 'codex:C', is_sidechain: 1, is_meta: 1, harness_kind: 'task', source: 'codex' }),
+    message('c-tc', 'assistant', null, 4, { session_id: 'codex:R', agent_id: 'codex:C', is_sidechain: 1, content_type: 'tool_use', source: 'codex' }),
+    call('codex:C:call_g', 'c-tc', { session_id: 'codex:R', name: 'spawn_agent', input_json: '{"task_name":"g"}' }),
+    // Grandchild cross-keyed under session_id='codex:C' even though C already has own records under ('codex:R', 'codex:C')
+    { kind: 'subagent', session_id: 'codex:C', agent_id: 'codex:G', parent_tool_use_id: 'codex:C:call_g', agent_type: 'explorer', description: 'Grandchild G' },
+    message('g-u1', 'user', 'task for G', 5, { session_id: 'codex:C', agent_id: 'codex:G', is_sidechain: 1, is_meta: 1, harness_kind: 'task', source: 'codex' }),
+    message('g-a1', 'assistant', 'grandchild done', 6, { session_id: 'codex:C', agent_id: 'codex:G', is_sidechain: 1, source: 'codex' }),
+  ];
+  const crossAssembly = assembleUsf(linkedCrossKeyed);
+  assert.equal(crossAssembly.sessions.length, 1, 'grandchild cross-keyed under C must fold into R without emitting a detached session');
+  assert.deepEqual(recordsWithoutAPlace(linkedCrossKeyed, crossAssembly), []);
+  const callCPart = toolCallsOf(crossAssembly.sessions[0].session).find((tc) => tc.id === 'codex:R:call_c');
+  assert.equal(callCPart?.runs?.length, 1);
+  assert.equal(callCPart.runs[0].id, 'codex:C');
+  const callGPart = [...everyItem(callCPart.runs[0].items)]
+    .flatMap((it) => (it.type === 'assistant' && Array.isArray(it.content) ? it.content : []))
+    .find((p) => p.type === 'tool_call' && p.id === 'codex:C:call_g');
+  assert.equal(callGPart?.runs?.length, 1, 'grandchild G must nest inside child C spawn_agent tool_call.runs[]');
+  assert.equal(callGPart.runs[0].id, 'codex:G');
+
+  // 2. Unlinked depth=2 grandchild (parent_tool_use_id: null, parent_agent_id: 'codex:C') nests as UsfRunItem in C.items and round-trips through projectUsfRecords with identical JCS turn ID
+  const unlinkedGrandchildRecords = [
+    session({ id: 'codex:R', source: 'codex' }),
+    message('r2-u1', 'user', 'spawn child whose grandchild call aborted before output', 1, { session_id: 'codex:R', source: 'codex' }),
+    message('r2-tc', 'assistant', null, 2, { session_id: 'codex:R', content_type: 'tool_use', source: 'codex' }),
+    call('codex:R:call_c', 'r2-tc', { session_id: 'codex:R', name: 'spawn_agent', input_json: '{}' }),
+    { kind: 'subagent', session_id: 'codex:R', agent_id: 'codex:C', parent_tool_use_id: 'codex:R:call_c', agent_type: 'worker', description: 'Child C' },
+    message('c2-u1', 'user', 'child prompt', 3, { session_id: 'codex:R', agent_id: 'codex:C', is_sidechain: 1, is_meta: 1, harness_kind: 'task', source: 'codex' }),
+    message('c2-a1', 'assistant', 'child answer', 6, { session_id: 'codex:R', agent_id: 'codex:C', is_sidechain: 1, source: 'codex' }),
+    { kind: 'subagent', session_id: 'codex:R', agent_id: 'codex:G', parent_tool_use_id: null, parent_agent_id: 'codex:C', agent_type: 'explorer', description: 'Unlinked Grandchild G' },
+    message('g2-u1', 'user', 'grandchild prompt', 4, { session_id: 'codex:R', agent_id: 'codex:G', is_sidechain: 1, is_meta: 1, harness_kind: 'task', source: 'codex' }),
+    message('g2-a1', 'assistant', 'grandchild answer', 5, { session_id: 'codex:R', agent_id: 'codex:G', is_sidechain: 1, source: 'codex' }),
+  ];
+  const unlinkedAssembly = assembleUsf(unlinkedGrandchildRecords);
+  assert.deepEqual(recordsWithoutAPlace(unlinkedGrandchildRecords, unlinkedAssembly), []);
+  const unlinkedRoot = unlinkedAssembly.sessions[0];
+  assert.equal(
+    unlinkedRoot.session.turns[0].items.some((it) => it.type === 'run' && it.run.id === 'codex:G'),
+    false,
+    'unlinked grandchild with parent_agent_id must not flatten to root R turn items',
+  );
+  const cRun = unlinkedRoot.session.turns[0].items
+    .flatMap((it) => (it.type === 'assistant' && Array.isArray(it.content) ? it.content : []))
+    .find((p) => p.type === 'tool_call' && p.id === 'codex:R:call_c')?.runs?.[0];
+  assert.ok(cRun && cRun.kind === 'agent');
+  const gRunItem = cRun.items.find((it) => it.type === 'run' && it.run.id === 'codex:G');
+  assert.ok(gRunItem, 'unlinked grandchild G must appear as a UsfRunItem inside C.items');
+  assert.deepEqual(validateUsf(unlinkedRoot.session, { verifyTurnIds: true }), []);
+
+  const reprojected = projectUsfRecords({ session: unlinkedRoot.session, workspace: unlinkedRoot.workspace });
+  const roundTripped = assembleUsf(reprojected).sessions[0].session;
+  assert.equal(
+    roundTripped.turns[0].id,
+    unlinkedRoot.session.turns[0].id,
+    'projectUsfRecords -> assembleUsf must preserve nested unlinked grandchild placement and JCS turn digest',
+  );
+
+  // 3. Cyclic parent_agent_id metadata cannot drop unlinked agents
+  const cyclicAgentRecords = [
+    session({ id: 'codex:R', source: 'codex' }),
+    message('rc-u1', 'user', 'hi', 1, { session_id: 'codex:R', source: 'codex' }),
+    { kind: 'subagent', session_id: 'codex:R', agent_id: 'codex:A', parent_agent_id: 'codex:B' },
+    { kind: 'subagent', session_id: 'codex:R', agent_id: 'codex:B', parent_agent_id: 'codex:A' },
+    message('ca-1', 'assistant', 'a', 2, { session_id: 'codex:R', agent_id: 'codex:A', is_sidechain: 1, source: 'codex' }),
+    message('cb-1', 'assistant', 'b', 3, { session_id: 'codex:R', agent_id: 'codex:B', is_sidechain: 1, source: 'codex' }),
+  ];
+  const cyclicAssembly = assembleUsf(cyclicAgentRecords);
+  assert.deepEqual(recordsWithoutAPlace(cyclicAgentRecords, cyclicAssembly), []);
+
+  // 4. Sidechain-only session without SessionRecord falls back harness.name to sidechain message source rather than 'unknown'
+  const sidechainOnly = assembleUsf([
+    { kind: 'subagent', session_id: 'codex:orphan-root', agent_id: 'codex:child-only' },
+    message('so-1', 'assistant', 'child work', 1, {
+      session_id: 'codex:orphan-root',
+      agent_id: 'codex:child-only',
+      is_sidechain: 1,
+      source: 'codex',
+    }),
+  ]);
+  assert.equal(sidechainOnly.sessions.length, 1);
+  assert.equal(sidechainOnly.sessions[0].session.harness.name, 'codex');
+
+  // 5. Detached standalone child session exposes parent provenance without synthesizing a phantom parent session
+  const detachedChild = assembleUsf([
+    session({ id: 'codex:child-standalone', source: 'codex', started_by: 'agent' }),
+    {
+      kind: 'subagent',
+      session_id: 'codex:missing-parent',
+      agent_id: 'codex:child-standalone',
+      parent_tool_use_id: 'codex:missing-parent:call_99',
+    },
+    message('dc-1', 'user', 'standalone task', 1, {
+      session_id: 'codex:child-standalone',
+      is_meta: 1,
+      harness_kind: 'task',
+      source: 'codex',
+    }),
+    message('dc-2', 'assistant', 'standalone answer', 2, {
+      session_id: 'codex:child-standalone',
+      source: 'codex',
+    }),
+  ]);
+  assert.equal(detachedChild.sessions.length, 1);
+  assert.equal(detachedChild.sessions[0].detached, true);
+  assert.equal(detachedChild.sessions[0].session.started_by, 'agent');
+  assert.deepEqual(detachedChild.sessions[0].parent, {
+    session_id: 'codex:missing-parent',
+    tool_call_id: 'codex:missing-parent:call_99',
+  });
+});

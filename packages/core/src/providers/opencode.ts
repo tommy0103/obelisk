@@ -27,7 +27,7 @@ import { dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { encodeCursor, decodeCursor, encodeStoreCursor, decodeStoreCursor, storePhysicalState, digest } from './opencode-manifest.ts';
 import type { StoreObservation, StoreCursorState, PendingSession } from './opencode-manifest.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
-import { parseV1, parseV2, fingerprintSession } from './opencode-project.ts';
+import { parseV1, parseV2, fingerprintSession, resolveParentTaskLink } from './opencode-project.ts';
 import { checkIsSubagent, sourceTables, readSessionEntry, observeSessions, observeSession, transcriptSchema } from './opencode-source.ts';
 import type { SessionMessageRow, MessageRow, PartRow } from './opencode-source.ts';
 import { isRecord, modernMessageData, legacyMessageData, legacyPartData, str, parseModelRef, completedCompaction } from './opencode-decode.ts';
@@ -48,7 +48,7 @@ import type {
 } from './types.ts';
 
 const name = 'opencode';
-const OPENCODE_CANONICAL_TRANSCRIPT_MARKER = '__opencode_canonical_transcript_v3__';
+const OPENCODE_CANONICAL_TRANSCRIPT_MARKER = '__opencode_canonical_transcript_v4__';
 
 const TOMBSTONE_CURSOR = '0:0:v1:tombstone';
 
@@ -628,12 +628,15 @@ function raw(input: RawLookup, opener: OpencodeDatabaseOpener): RawRecord | null
       if (input.cursor !== undefined && input.cursor !== null) {
         const state = decodeCursor(input.cursor);
         if (state === null) return null;
+        const parentLink = isSubagent && sessionRow.parent_id !== null
+          ? resolveParentTaskLink(db, dbPath, sessionRow.parent_id, rawSessionId)
+          : null;
         let fingerprint: string;
         if (sessionFormat === 'v2') {
           const msgs = db.prepare(
             'SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? ORDER BY seq, time_created, id',
           ).all(rawSessionId) as unknown as SessionMessageRow[];
-          fingerprint = fingerprintSession('v2', sessionRow, isSubagent, msgs);
+          fingerprint = fingerprintSession('v2', sessionRow, isSubagent, msgs, undefined, undefined, parentLink);
         } else {
           const msgs = db.prepare(
             'SELECT id, session_id, time_created, time_updated, data FROM message WHERE session_id = ? ORDER BY time_created, id',
@@ -641,7 +644,7 @@ function raw(input: RawLookup, opener: OpencodeDatabaseOpener): RawRecord | null
           const parts = db.prepare(
             'SELECT id, message_id, session_id, time_created, time_updated, data FROM part WHERE session_id = ? ORDER BY id',
           ).all(rawSessionId) as unknown as PartRow[];
-          fingerprint = fingerprintSession('v1', sessionRow, isSubagent, undefined, msgs, parts);
+          fingerprint = fingerprintSession('v1', sessionRow, isSubagent, undefined, msgs, parts, parentLink);
         }
         if (fingerprint !== state.fingerprint) return null;
       }
