@@ -85,11 +85,11 @@ USF v1 严格遵循**四层正交分层**，杜绝将传输溯源耦合进纯会
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `origin` | `{ machine_id: string; machine_name?: string; source_ref?: string }`（可选） | 产生该会话的宿主机标识、可读机器名与源转录定位符（文件路径或虚拟存储 URI） |
+| `origin` | `{ machine_id: string; machine_name?: string; source_ref?: string; parent?: { session_id: string; tool_call_id?: string } }`（可选） | 产生该会话的宿主机标识、可读机器名、源转录定位符，以及独立子会话（`started_by: 'agent'`）单独导出时的可选父会话/父工具调用溯源引用 `parent` |
 | `workspace` | `{ project?: string; repo?: string; cwd?: string; branch?: string }`（可选） | 会话的工作区环境：项目 slug、归一化远端仓库名、初始工作目录基线 `cwd` 与 Git 分支 `branch` |
 | `session` | `Omit<UsfSession, 'turns'> & { turns: readonly (UsfTurn \| { ref: string })[] }` | 会话头信息与有序回合序列；增量同步或续写时未变更回合可直接写 `{ "ref": "lt1_..." }` |
 
-标准导出文件（单会话 `.usf.json` 与多会话流 `.usf.jsonl`）统一以正交 `UsfEnvelope` 为根对象：`published` 形态自动剥离 `origin` 与 `workspace.cwd`（仅保留可移植的 `project`、`repo`、`branch`），`local` 形态保留完整 `origin` 与 `workspace`；读取端（`parseTraceText`）同时兼容标准 `UsfEnvelope` 与裸 `UsfSession` 输入。
+标准导出文件（单会话 `.usf.json` 与多会话流 `.usf.jsonl`）统一以正交 `UsfEnvelope` 为根对象：`published` 形态自动剥离 `origin`（含 `origin.parent`）与 `workspace.cwd`（仅保留可移植的 `project`、`repo`、`branch`），`local` 形态保留完整 `origin` 与 `workspace`；读取端（`parseTraceText`）同时兼容标准 `UsfEnvelope` 与裸 `UsfSession` 输入。
 
 ### 2.2 第二层：`UsfSession`（纯会话本体，6 字段）
 

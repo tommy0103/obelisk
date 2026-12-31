@@ -248,18 +248,20 @@ test('session detail queries use the visible main timeline index', async () => {
         AND tr.session_id = ?
     `).all('session-1', 'session-1');
 
+    // idx_messages_main_timeline includes (visibility, agent_id) so SQLite
+    // uses it as a COVERING INDEX even before ANALYZE populates sqlite_stat1.
     const details = plan => plan.map(row => String(row.detail));
     assert.ok(
-      details(messagePlan).some(detail => /USING INDEX idx_messages_main_timeline/.test(detail)),
+      details(messagePlan).some(detail => /USING (?:COVERING )?INDEX idx_messages_main_timeline/.test(detail)),
       `expected main timeline index, got: ${details(messagePlan).join('; ')}`,
     );
     assert.ok(
-      /USING INDEX idx_messages_main_timeline/.test(details(toolCallPlan)[0])
+      /USING (?:COVERING )?INDEX idx_messages_main_timeline/.test(details(toolCallPlan)[0])
         && details(toolCallPlan).some(detail => /USING INDEX idx_tc_message/.test(detail)),
       `expected main-timeline-first tool call lookup, got: ${details(toolCallPlan).join('; ')}`,
     );
     assert.ok(
-      /USING INDEX idx_messages_main_timeline/.test(details(toolResultPlan)[0])
+      /USING (?:COVERING )?INDEX idx_messages_main_timeline/.test(details(toolResultPlan)[0])
         && details(toolResultPlan).some(detail => /USING INDEX idx_tr_message/.test(detail)),
       `expected main-timeline-first tool result lookup, got: ${details(toolResultPlan).join('; ')}`,
     );
@@ -368,14 +370,12 @@ test('api reference documents query helpers and current return fields', async ()
 test('skill routes agents to the right reference document', async () => {
   const skill = await readSkill();
 
-  assert.match(skill, /Claude Code, Codex, Kimi Code, Kiro, OMP, and Pi/);
+  assert.match(skill, /`antigravity`.*`claude`.*`codex`.*`deepseek`.*`kimi`.*`kiro`.*`omp`.*`opencode`.*`pi`/);
   assert.doesNotMatch(skill, /\brecent\(/);
   const routes = [
-    ['references/schema.md', /raw SQL/i],
     ['references/api-reference.md', /helper/i],
-    ['references/query-patterns.md', /synthesis/i],
-    ['references/retrieval-semantics.md', /correlation/i],
-    ['references/pitfalls.md', /error/i],
+    ['references/schema.md', /sql\(\)/i],
+    ['references/recap/overview.md', /\/obelisk recap/i],
   ];
   for (const [path, trigger] of routes) {
     const route = skill.split('\n').find(line => line.startsWith('|')
@@ -384,15 +384,26 @@ test('skill routes agents to the right reference document', async () => {
     await readFile(new URL(`../skill-doc/${path}`, import.meta.url), 'utf8');
   }
 
-  // Details belong to the references reached by these routes, not the entry.
+  for (const removed of [
+    'references/query-patterns.md',
+    'references/retrieval-semantics.md',
+    'references/pitfalls.md',
+    'references/memory-workflow.md',
+    'references/advanced-helpers.md',
+  ]) {
+    assert.ok(!skill.includes(removed), `SKILL.md must not reference removed ${removed}`);
+    await assert.rejects(readFile(new URL(`../skill-doc/${removed}`, import.meta.url), 'utf8'));
+  }
+
+  // Core invariants stay in SKILL.md while detailed contracts live in api-reference.md.
   const api = await readApiReference();
-  const semantics = await readFile(new URL('../skill-doc/references/retrieval-semantics.md', import.meta.url), 'utf8');
-  const pitfalls = await readFile(new URL('../skill-doc/references/pitfalls.md', import.meta.url), 'utf8');
   assert.match(api, /'claude'.*'codex'.*'deepseek'.*'kimi'.*'omp'.*'pi'/s);
-  assert.match(semantics, /Pi and OMP can preserve.*visibility='inactive'/s);
-  assert.match(semantics, /build the candidate session set from X first.*Y only inside that\s+set/s);
-  assert.doesNotMatch(pitfalls, /\brecent\(/);
-  assert.match(pitfalls, /unscoped `sessions\(\)`/);
+  assert.match(skill, /is_invoking/);
+  assert.match(skill, /COALESCE\(m\.is_meta, 0\) = 0/);
+  assert.match(skill, /includeInactive: true/);
+  assert.match(skill, /tool_calls.*tool_results.*no timestamp/i);
+  assert.match(skill, /summaries\.source/);
+  assert.match(skill, /\braw\(/);
 });
 
 test('extractContentType maps Claude content blocks to the message evidence type', () => {

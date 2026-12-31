@@ -30,6 +30,10 @@ import {
 } from '../../../packages/core/src/provider-settings.ts';
 import type { SessionStorageMode } from '../../../packages/core/src/persist-usf.ts';
 import {
+  readExistingMachineStamp,
+  type LocalMachineStamp,
+} from '../../../packages/core/src/machine-identity.ts';
+import {
   classifyUsfSessions,
   createProviderIndexPlan,
   indexProviderPlan,
@@ -47,7 +51,14 @@ import {
   type StoredProviderState,
 } from '../../../packages/core/src/provider-indexing.ts';
 import { runWriteTransaction, configureConnection, betterSqliteTransactionAdapter } from '../../../packages/core/src/tx.ts';
-import { migrateCoreSchemaColumns } from '../../../packages/core/src/schema-migrations.ts';
+import { runIdleMaintenanceSlice, refreshAllPlannerStats } from '../../../packages/core/src/index-maintenance.ts';
+import {
+  hasPendingCoreSchemaIndexes,
+  hasPopulatedCoreTables,
+  migrateCoreSchemaColumns,
+  migrateCoreSchemaIndexes,
+  stripDeferredPopulatedIndexes,
+} from '../../../packages/core/src/schema-migrations.ts';
 import { acquireWriterLease, writerLockPathFor } from '../../../packages/core/src/writer-lease.ts';
 import { runRetryableWriteTransaction, isBeginBusyFailure, hasUnusableTransaction } from '../../../packages/core/src/write-coordinator.ts';
 import { resolveObeliskPaths } from '../../../packages/core/src/paths.ts';
@@ -72,7 +83,9 @@ function resolveSchemaPath() {
 }
 
 function installSchema(db: Database.Database, schemaPath = resolveSchemaPath()) {
-  db.exec(fs.readFileSync(schemaPath, 'utf8'));
+  migrateCoreSchemaColumns(db);
+  const rawSchema = fs.readFileSync(schemaPath, 'utf8');
+  db.exec(hasPopulatedCoreTables(db) ? stripDeferredPopulatedIndexes(rawSchema) : rawSchema);
   migrateCoreSchemaColumns(db);
 }
 
@@ -84,7 +97,11 @@ function openIndexDb({ dbPath = DEFAULT_DB_PATH, schemaPath = resolveSchemaPath(
   return db;
 }
 
-function copyPreservedDataFromDb(db: Database.Database, sourceDbPath: string): {
+function copyPreservedDataFromDb(
+  db: Database.Database,
+  sourceDbPath: string,
+  localMachineId?: string | null,
+): {
   sessions: ProviderSessionProvenance[];
   usfSessions: RetainedSession[];
   liveLocalSelfContained: RetainedSession[];
@@ -138,8 +155,8 @@ function copyPreservedDataFromDb(db: Database.Database, sourceDbPath: string): {
     if (!sessionColumns.has('id') || !sessionColumns.has('jsonl_path')) {
       throw new Error(`Preserved Obelisk sessions schema is incomplete: ${sourceDbPath}`);
     }
-    const sessions = readProviderSessionProvenance(db, 'previous_obelisk');
-    const classifiedUsf = classifyUsfSessions(db, 'previous_obelisk');
+    const sessions = readProviderSessionProvenance(db, 'previous_obelisk', { localMachineId });
+    const classifiedUsf = classifyUsfSessions(db, 'previous_obelisk', { localMachineId });
     return {
       sessions,
       usfSessions: classifiedUsf.fencedRetained,
@@ -223,6 +240,7 @@ interface BuildIndexOptions {
   providerSettings?: PersistedProviderSettings;
   providerRegistry?: ProviderRegistry;
   sessionStorageMode?: SessionStorageMode;
+  localMachine?: LocalMachineStamp;
   claudeDir?: string;
   defaultClaudeDir?: string;
   codexDir?: string;
@@ -263,6 +281,7 @@ interface BuildIndexResult {
   inventoryIssues: ProviderInventoryIssue[];
   /** Most recently written transcripts (ADR-0009 hot-set seeding). */
   watchHints?: string[];
+  hasMoreMaintenance?: boolean;
   reason?: string;
 }
 
@@ -291,6 +310,7 @@ function buildIndex({
   providerSettings,
   providerRegistry,
   sessionStorageMode = undefined,
+  localMachine = undefined,
   claudeDir = DEFAULT_CLAUDE_DIR,
   defaultClaudeDir = undefined,
   codexDir = undefined,
@@ -328,12 +348,14 @@ function buildIndex({
     const txDb = betterSqliteTransactionAdapter(db);
     let messageFtsTriggersDropped = false;
     try {
+      const effectiveLocalMachine =
+        localMachine ?? readExistingMachineStamp(path.dirname(preserveDbPath ?? dbPath));
       let priorSessions: ProviderSessionProvenance[] | undefined;
       let priorUsfSessions: RetainedSession[] | undefined;
       let priorLiveLocalSelfContained: RetainedSession[] | undefined;
       let priorIndexState: ReadonlyMap<string, StoredProviderState> | undefined;
       if (preserveDbPath && path.resolve(preserveDbPath) !== path.resolve(dbPath)) {
-        const previous = copyPreservedDataFromDb(db, preserveDbPath);
+        const previous = copyPreservedDataFromDb(db, preserveDbPath, effectiveLocalMachine?.machineId);
         priorSessions = previous.sessions;
         priorUsfSessions = previous.usfSessions;
         priorLiveLocalSelfContained = previous.liveLocalSelfContained;
@@ -454,6 +476,7 @@ function buildIndex({
         priorIndexState,
         readMode,
         sessionStorageMode: sessionStorageMode ?? resolveSessionStorageMode(providerSettings),
+        ...(effectiveLocalMachine ? { localMachine: effectiveLocalMachine } : {}),
       });
       let latestSourceMtime = providerPlan.items.reduce((latest, { unit }) => {
         const providerCursor = (unit.meta as { currentCursor?: unknown } | undefined)?.currentCursor;
@@ -537,7 +560,8 @@ function buildIndex({
       };
 
       if (force) {
-        const previousDb = providerPlan.retainedSessions.length > 0 && preserveDbPath && path.resolve(preserveDbPath) !== path.resolve(dbPath)
+        const hasPriorSelfContained = (providerPlan.preExistingSelfContainedIds?.size ?? 0) > 0;
+        const previousDb = (providerPlan.retainedSessions.length > 0 || hasPriorSelfContained) && preserveDbPath && path.resolve(preserveDbPath) !== path.resolve(dbPath)
           ? new DatabaseImpl(preserveDbPath, { readonly: true, fileMustExist: true })
           : undefined;
         let snapshot: ReturnType<typeof prepareRetainedSnapshot> | undefined;
@@ -605,6 +629,8 @@ function buildIndex({
           try { snapshot?.close(); }
           finally { previousDb?.close(); }
         }
+        migrateCoreSchemaIndexes(db);
+        refreshAllPlannerStats(db);
         for (const sessionId of finalizeAffectedSessionIds) affectedSessionIds.add(sessionId);
         return {
           files,
@@ -670,6 +696,19 @@ function buildIndex({
         }
         throw error;
       }
+      let hasMoreMaintenance = false;
+      try {
+        migrateCoreSchemaIndexes(db, { maxSteps: 1 });
+        if (hasPendingCoreSchemaIndexes(db)) {
+          hasMoreMaintenance = true;
+        } else {
+          const slice = runIdleMaintenanceSlice(db);
+          hasMoreMaintenance = slice.hasMore;
+        }
+      } catch (error) {
+        if (!isBeginBusyFailure(error)) throw error;
+        hasMoreMaintenance = true;
+      }
       for (const sessionId of finalizeAffectedSessionIds) affectedSessionIds.add(sessionId);
       return {
         files,
@@ -682,6 +721,7 @@ function buildIndex({
         complete: providerResult.complete,
         incompleteProviders,
         inventoryIssues,
+        hasMoreMaintenance,
         watchHints: readRecentTranscriptHints(db, undefined, registry),
       };
     } finally {
@@ -700,7 +740,45 @@ function buildIndex({
   }
 }
 
+function runMaintenanceSlice({
+  dbPath = DEFAULT_DB_PATH,
+  schemaPath = resolveSchemaPath(),
+  DatabaseImpl = Database,
+}: {
+  dbPath?: string;
+  schemaPath?: string;
+  DatabaseImpl?: DatabaseConstructor;
+} = {}): { readonly kind: string; readonly hasMore: boolean } {
+  const lease = acquireWriterLease({
+    lockPath: writerLockPathFor(dbPath),
+    openDb: lockPath => new DatabaseImpl(lockPath),
+    waitMs: 100,
+    retryDelayMs: 20,
+  });
+  if (!lease) {
+    return { kind: 'writer_busy', hasMore: true };
+  }
+  let db: Database.Database | null = null;
+  try {
+    db = openIndexDb({ dbPath, schemaPath, DatabaseImpl });
+    const slice = runIdleMaintenanceSlice(db);
+    return { kind: slice.kind, hasMore: slice.hasMore };
+  } catch (error) {
+    if (isBeginBusyFailure(error)) {
+      return { kind: 'database_busy', hasMore: true };
+    }
+    throw error;
+  } finally {
+    if (db) {
+      checkpointDb(db);
+      db.close();
+    }
+    lease.release();
+  }
+}
+
 export {
   buildIndex,
+  runMaintenanceSlice,
   writeHeartbeat,
 };

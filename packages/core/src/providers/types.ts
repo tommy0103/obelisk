@@ -38,6 +38,8 @@ export interface IndexUnit {
   /** Set for subagent transcripts, whose messages carry an agent id. */
   isSubagent?: boolean;
   agentId?: string;
+  /** Optional aggregate mtime (ms) written to index_state.mtime when descendants are newer than the root file. */
+  indexMtime?: number;
   /** Adapter-private payload, opaque to the orchestration. */
   meta?: unknown;
   /** Previously indexed sessions atomically retracted by persist before this unit is written. */
@@ -225,6 +227,8 @@ export interface SubagentRecord {
   agent_id: string;
   session_id: string;
   parent_tool_use_id?: string | null;
+  /** Immediate parent subagent canonical id for nested depth >= 2 runs under root `session_id`. */
+  parent_agent_id?: string | null;
   agent_type?: string | null;
   description?: string | null;
   duration_ms?: number | null;
@@ -400,7 +404,7 @@ export interface ProviderAdapter extends Provider {
    * Called in the indexing worker; no source reads belong in the main process.
    * Files may be absent temporarily (for example, a checkpointed WAL).
    */
-  watchHints?(unitKey: string): readonly string[];
+  watchHints?(unitKey: string, cursor?: Cursor): readonly string[];
   /**
    * Inspect a standalone file or directory outside configured roots and return
    * self-contained `IndexUnit`s ready for `parse(unit, null)` when it matches

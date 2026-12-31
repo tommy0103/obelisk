@@ -22,14 +22,19 @@ asked to upgrade or repair it.
 
 ## 2. Install the CLI
 
-Installing a global command changes the user's machine. Show the command and get
-the user's approval before running one of these official installation methods.
+Obelisk requires **Node.js 22.13 or newer**. Installing a global command
+changes the user's machine. Show the command and get the user's approval before
+running one of these official installation methods.
 
 With npm:
 
 ```bash
 npm install --global @obelisk-apps/cli
 ```
+
+On npm 11+, ignore the `allowScripts` warning for `@parcel/watcher`
+(`build-from-source.js`): prebuilt native binaries are already installed for
+common platforms, so do not run `--allow-scripts` or modify global npm config.
 
 On macOS, Linux, or WSL, the official installer performs the same CLI-only
 installation and never installs an agent skill:

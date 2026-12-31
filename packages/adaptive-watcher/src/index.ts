@@ -214,7 +214,7 @@ export function createAdaptiveWatcher({
   },
   logger = console,
 }: AdaptiveWatcherOptions): AdaptiveWatcher {
-  const hotEnabled = hotPolling ?? (process.platform === 'darwin' || process.platform === 'win32');
+  let hotEnabled = hotPolling ?? (process.platform === 'darwin' || process.platform === 'win32');
   const effectiveConcurrency = Math.max(1, Math.floor(statConcurrency) || DEFAULT_STAT_CONCURRENCY);
 
   let fileTargets: Array<readonly [string, string]> = [];
@@ -558,6 +558,10 @@ export function createAdaptiveWatcher({
         }, (error) => {
           backendUnavailable = true;
           loadingSubscribePromise = null;
+          if (hotPolling === undefined && !hotEnabled) {
+            hotEnabled = true;
+            ensurePollLoop();
+          }
           warnOnce(
             '__backend__',
             error,

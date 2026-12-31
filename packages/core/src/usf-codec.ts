@@ -19,6 +19,16 @@ import type { UsfTurn } from './usf-model.ts';
 export { canonicalizeUsfJson, computeUsfTurnId };
 
 export type UsfCompressionCodec = 'deflate' | 'zstd';
+export type UsfStoredTurnCodec = UsfCompressionCodec | 'deflate+cas' | 'zstd+cas';
+
+const MAX_USF_TURN_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+
+/** Return `'zstd'` when native `node:zlib` zstd support is available (Node >= 22.15), else `'deflate'`. */
+export function preferredUsfCodec(): UsfCompressionCodec {
+  return typeof (zlib as Record<string, unknown>).zstdCompressSync === 'function'
+    ? 'zstd'
+    : 'deflate';
+}
 
 /** Compress a `UsfTurn` into a binary BLOB using `deflate` (default) or `zstd`. */
 export function encodeUsfTurnPayload(turn: UsfTurn, codec: UsfCompressionCodec = 'deflate'): Buffer {
@@ -37,16 +47,22 @@ export function encodeUsfTurnPayload(turn: UsfTurn, codec: UsfCompressionCodec =
 }
 
 /** Decompress a binary BLOB stored in `usf_turns` back into a `UsfTurn`. */
-export function decodeUsfTurnPayload(payload: Uint8Array, codec: UsfCompressionCodec): UsfTurn {
+export function decodeUsfTurnPayload(
+  payload: Uint8Array,
+  codec: UsfCompressionCodec,
+  maxOutputLength = MAX_USF_TURN_DECOMPRESSED_BYTES,
+): UsfTurn {
   let bytes: Buffer;
   if (codec === 'deflate') {
-    bytes = zlib.inflateSync(payload);
+    bytes = zlib.inflateSync(payload, { maxOutputLength });
   } else if (codec === 'zstd') {
     const decompress = (zlib as Record<string, unknown>).zstdDecompressSync;
     if (typeof decompress !== 'function') {
       throw new Error('zstd decompression requires Node >= 22.15.0');
     }
-    bytes = (decompress as (buf: Uint8Array) => Buffer)(payload);
+    bytes = (
+      decompress as (buf: Uint8Array, opts?: { maxOutputLength?: number }) => Buffer
+    )(payload, { maxOutputLength });
   } else {
     throw new RangeError(`Unsupported USF turn compression codec: ${String(codec)}`);
   }
