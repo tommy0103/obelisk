@@ -16,7 +16,7 @@ import {
   renameSync,
   rmSync,
   statSync,
-  writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -1589,16 +1589,49 @@ export function traceFileExtensionForFormat(format: UsfTraceFormat): string {
   return '.usf.json';
 }
 
-/** Write UTF-8 text atomically via a temporary sibling file so failed runs never corrupt outputs. */
-export function writeTextFileAtomic(targetPath: string, content: string): void {
+const ATOMIC_WRITE_BUFFER_CHARS = 64 * 1024;
+
+/** Write UTF-8 text atomically via a buffered stream to a temporary sibling file. */
+export function writeFileAtomicStream(
+  targetPath: string,
+  write: (emit: (chunk: string) => void) => void,
+): void {
   const abs = resolve(targetPath);
   const dir = dirname(abs);
   mkdirSync(dir, { recursive: true });
   const tmp = join(dir, `.obelisk-trace-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`);
+  let fd: number | null = null;
+  let buffer = '';
+  const flush = (): void => {
+    if (buffer.length === 0 || fd === null) return;
+    writeSync(fd, buffer, null, 'utf8');
+    buffer = '';
+  };
   try {
-    writeFileSync(tmp, content, 'utf8');
+    fd = openSync(tmp, 'w');
+    write((chunk) => {
+      if (chunk.length === 0) return;
+      if (buffer.length + chunk.length >= ATOMIC_WRITE_BUFFER_CHARS) {
+        if (buffer.length > 0) flush();
+        if (chunk.length >= ATOMIC_WRITE_BUFFER_CHARS) {
+          writeSync(fd!, chunk, null, 'utf8');
+          return;
+        }
+      }
+      buffer += chunk;
+    });
+    flush();
+    closeSync(fd);
+    fd = null;
     renameSync(tmp, abs);
   } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Preserve primary write/rename exception.
+      }
+    }
     try {
       rmSync(tmp, { force: true });
     } catch {
@@ -1606,4 +1639,9 @@ export function writeTextFileAtomic(targetPath: string, content: string): void {
     }
     throw err;
   }
+}
+
+/** Write UTF-8 text atomically via a temporary sibling file so failed runs never corrupt outputs. */
+export function writeTextFileAtomic(targetPath: string, content: string): void {
+  writeFileAtomicStream(targetPath, (emit) => emit(content));
 }

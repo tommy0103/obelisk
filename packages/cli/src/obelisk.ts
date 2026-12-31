@@ -32,11 +32,11 @@ import {
   runRemoteSyncOnce,
   runTraceExportFromDefaultDb,
   sanitizeTraceFilenameBase,
-  serializeTrace,
+  writeSerializedTrace,
   toAtif,
   traceFileExtensionForFormat,
   writePersistedSessionStorageMode,
-  writeTextFileAtomic,
+  writeFileAtomicStream,
   type ResolvedRemoteTarget,
   type TraceInputFormat,
   type TraceInputTarget,
@@ -144,21 +144,37 @@ function emitSerializedTraces(params: {
     const ext = traceFileExtensionForFormat(format);
     for (const env of effectiveEnvelopes) {
       const safeBase = sanitizeTraceFilenameBase(env.session.id, usedNames);
-      const body = serializeTrace([env], { format, profile, pretty: format !== 'sts' });
-      writeTextFileAtomic(join(absDir, `${safeBase}${ext}`), body);
+      writeFileAtomicStream(join(absDir, `${safeBase}${ext}`), (write) => {
+        writeSerializedTrace([env], { format, profile, pretty: format !== 'sts' }, write);
+      });
     }
     return;
   }
 
-  const content = serializeTrace(effectiveEnvelopes, {
-    format,
-    profile,
-    pretty: effectiveEnvelopes.length === 1 && format !== 'sts',
-  });
+  const pretty = effectiveEnvelopes.length === 1 && format !== 'sts';
   if (outFile) {
-    writeTextFileAtomic(outFile, content);
+    writeFileAtomicStream(outFile, (write) => {
+      writeSerializedTrace(effectiveEnvelopes, { format, profile, pretty }, write);
+    });
   } else {
-    process.stdout.write(content);
+    let buffer = '';
+    const flush = (): void => {
+      if (buffer.length === 0) return;
+      process.stdout.write(buffer);
+      buffer = '';
+    };
+    writeSerializedTrace(effectiveEnvelopes, { format, profile, pretty }, (chunk) => {
+      if (chunk.length === 0) return;
+      if (buffer.length + chunk.length >= 64 * 1024) {
+        flush();
+        if (chunk.length >= 64 * 1024) {
+          process.stdout.write(chunk);
+          return;
+        }
+      }
+      buffer += chunk;
+    });
+    flush();
   }
 }
 

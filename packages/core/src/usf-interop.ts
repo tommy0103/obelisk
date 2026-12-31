@@ -2847,16 +2847,143 @@ export function parseTraceText(
   throw new Error(`Unsupported trace format: ${String(format)}`);
 }
 
-/** Serialize 1..N `UsfEnvelope`s to `usf` (JSON / JSONL), `atif` (single-session JSON), or `sts` (JSONL). */
-export function serializeTrace(
+function getIndent(cache: string[], indentStep: number, depth: number): string {
+  if (indentStep === 0 || depth === 0) return '';
+  let cached = cache[depth];
+  if (cached === undefined) {
+    cached = ' '.repeat(indentStep * depth);
+    cache[depth] = cached;
+  }
+  return cached;
+}
+
+function unwrapToJson(value: unknown, key: string): unknown {
+  if (value !== null && (typeof value === 'object' || typeof value === 'bigint')) {
+    const toJson = (value as { toJSON?: unknown }).toJSON;
+    if (typeof toJson === 'function') {
+      return toJson.call(value, key);
+    }
+  }
+  return value;
+}
+
+function streamJsonValue(
+  rawValue: unknown,
+  key: string,
+  indentStep: number,
+  depth: number,
+  write: (chunk: string) => void,
+  ancestors: Set<object>,
+  indentCache: string[],
+  applyToJson = true,
+): boolean {
+  const value = applyToJson ? unwrapToJson(rawValue, key) : rawValue;
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+    return false;
+  }
+  if (value === null) {
+    write('null');
+    return true;
+  }
+  if (typeof value === 'boolean') {
+    write(value ? 'true' : 'false');
+    return true;
+  }
+  if (typeof value === 'number') {
+    write(Number.isFinite(value) ? JSON.stringify(value) : 'null');
+    return true;
+  }
+  if (typeof value === 'string') {
+    write(JSON.stringify(value));
+    return true;
+  }
+  if (typeof value === 'bigint') {
+    throw new TypeError('Do not know how to serialize a BigInt');
+  }
+  const obj = value as object;
+  if (ancestors.has(obj)) {
+    throw new TypeError('Converting circular structure to JSON');
+  }
+  ancestors.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      if (obj.length === 0) {
+        write('[]');
+        return true;
+      }
+      const childIndent = getIndent(indentCache, indentStep, depth + 1);
+      const parentIndent = getIndent(indentCache, indentStep, depth);
+      write('[');
+      for (let i = 0; i < obj.length; i++) {
+        if (i > 0) write(',');
+        if (indentStep > 0) {
+          write('\n');
+          write(childIndent);
+        }
+        if (!streamJsonValue(obj[i], String(i), indentStep, depth + 1, write, ancestors, indentCache)) {
+          write('null');
+        }
+      }
+      if (indentStep > 0) {
+        write('\n');
+        write(parentIndent);
+      }
+      write(']');
+      return true;
+    }
+    const record = obj as Record<string, unknown>;
+    const keys = Object.keys(record);
+    const childIndent = getIndent(indentCache, indentStep, depth + 1);
+    const parentIndent = getIndent(indentCache, indentStep, depth);
+    write('{');
+    let wroteAny = false;
+    for (const propKey of keys) {
+      const propVal = unwrapToJson(record[propKey], propKey);
+      if (propVal === undefined || typeof propVal === 'function' || typeof propVal === 'symbol') {
+        continue;
+      }
+      if (wroteAny) write(',');
+      wroteAny = true;
+      if (indentStep > 0) {
+        write('\n');
+        write(childIndent);
+      }
+      write(JSON.stringify(propKey));
+      write(indentStep > 0 ? ': ' : ':');
+      streamJsonValue(propVal, propKey, indentStep, depth + 1, write, ancestors, indentCache, false);
+    }
+    if (wroteAny && indentStep > 0) {
+      write('\n');
+      write(parentIndent);
+    }
+    write('}');
+    return true;
+  } finally {
+    ancestors.delete(obj);
+  }
+}
+
+/**
+ * Stream 1..N `UsfEnvelope`s to `write` as `usf`, `atif`, or `sts` without building
+ * a single whole-session string that can exceed V8's maximum string length.
+ */
+export function writeSerializedTrace(
   envelopes: readonly UsfEnvelope[],
   options: { readonly format: UsfTraceFormat; readonly profile?: UsfProfile; readonly pretty?: boolean },
-): string {
+  write: (chunk: string) => void,
+): void {
   const profile: UsfProfile = options.profile ?? 'published';
   const pretty = options.pretty ?? (envelopes.length === 1 && options.format !== 'sts');
+  const indentCache: string[] = [];
 
   if (options.format === 'sts') {
-    return toHfSts(envelopes, { profile });
+    for (const entry of envelopes) {
+      for (const lineObj of toHfStsLines(entry, { profile })) {
+        streamJsonValue(lineObj, '', 0, 0, write, new Set<object>(), indentCache);
+        write('\n');
+      }
+    }
+    return;
   }
 
   if (options.format === 'atif') {
@@ -2869,17 +2996,36 @@ export function serializeTrace(
       );
     }
     const traj = toAtif(envelopes[0], { profile });
-    return `${JSON.stringify(traj, null, pretty ? 2 : undefined)}\n`;
+    streamJsonValue(traj, '', pretty ? 2 : 0, 0, write, new Set<object>(), indentCache);
+    write('\n');
+    return;
   }
 
   if (options.format === 'usf') {
-    const prepared = envelopes.map((env) => prepareForProfile(env, profile));
-    if (prepared.length === 1 && pretty) {
-      return `${JSON.stringify(prepared[0], null, 2)}\n`;
+    if (envelopes.length === 0) return;
+    if (envelopes.length === 1 && pretty) {
+      const prepared = prepareForProfile(envelopes[0], profile);
+      streamJsonValue(prepared, '', 2, 0, write, new Set<object>(), indentCache);
+      write('\n');
+      return;
     }
-    if (prepared.length === 0) return '';
-    return `${prepared.map((env) => JSON.stringify(env)).join('\n')}\n`;
+    for (const env of envelopes) {
+      const prepared = prepareForProfile(env, profile);
+      streamJsonValue(prepared, '', 0, 0, write, new Set<object>(), indentCache);
+      write('\n');
+    }
+    return;
   }
 
   throw new Error(`Unsupported trace format: ${String(options.format)}`);
+}
+
+/** Serialize 1..N `UsfEnvelope`s to `usf` (JSON / JSONL), `atif` (single-session JSON), or `sts` (JSONL). */
+export function serializeTrace(
+  envelopes: readonly UsfEnvelope[],
+  options: { readonly format: UsfTraceFormat; readonly profile?: UsfProfile; readonly pretty?: boolean },
+): string {
+  const chunks: string[] = [];
+  writeSerializedTrace(envelopes, options, (chunk) => chunks.push(chunk));
+  return chunks.join('');
 }

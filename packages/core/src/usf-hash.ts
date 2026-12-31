@@ -21,35 +21,29 @@ const SHA256_K = new Uint32Array([
 ]);
 
 const UTF8_ENCODER = new TextEncoder();
+const SCRATCH_BYTES = 65_536;
+const ENCODE_SLICE_UNITS = 16_384;
 
-/** Compute lowercase 64-character hexadecimal SHA-256 of UTF-8 text (FIPS 180-4). */
-export function sha256Hex(text: string): string {
-  const bytes = UTF8_ENCODER.encode(text);
-  const len = bytes.length;
-  const totalBlocks = Math.ceil((len + 9) / 64);
-  const paddedLen = totalBlocks * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(bytes);
-  padded[len] = 0x80;
+/** Streaming FIPS 180-4 SHA-256 hasher with constant memory overhead for large payloads. */
+class Sha256Hasher {
+  private h0 = 0x6a09e667;
+  private h1 = 0xbb67ae85;
+  private h2 = 0x3c6ef372;
+  private h3 = 0xa54ff53a;
+  private h4 = 0x510e527f;
+  private h5 = 0x9b05688c;
+  private h6 = 0x1f83d9ab;
+  private h7 = 0x5be0cd19;
+  private readonly block = new Uint8Array(64);
+  private readonly blockView = new DataView(this.block.buffer);
+  private readonly w = new Uint32Array(64);
+  private readonly scratch = new Uint8Array(SCRATCH_BYTES);
+  private blockLen = 0;
+  private totalBytes = 0;
 
-  const view = new DataView(padded.buffer);
-  const highBits = Math.floor(len / 0x20000000);
-  const lowBits = (len << 3) >>> 0;
-  view.setUint32(paddedLen - 8, highBits, false);
-  view.setUint32(paddedLen - 4, lowBits, false);
-
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
-
-  const w = new Uint32Array(64);
-
-  for (let offset = 0; offset < paddedLen; offset += 64) {
+  private compress(buf: Uint8Array, offset: number): void {
+    const view = buf === this.block ? this.blockView : new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const w = this.w;
     for (let i = 0; i < 16; i++) {
       w[i] = view.getUint32(offset + i * 4, false);
     }
@@ -61,14 +55,14 @@ export function sha256Hex(text: string): string {
       w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
     }
 
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
+    let a = this.h0;
+    let b = this.h1;
+    let c = this.h2;
+    let d = this.h3;
+    let e = this.h4;
+    let f = this.h5;
+    let g = this.h6;
+    let h = this.h7;
 
     for (let i = 0; i < 64; i++) {
       const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
@@ -88,42 +82,117 @@ export function sha256Hex(text: string): string {
       a = (temp1 + temp2) >>> 0;
     }
 
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-    h5 = (h5 + f) >>> 0;
-    h6 = (h6 + g) >>> 0;
-    h7 = (h7 + h) >>> 0;
+    this.h0 = (this.h0 + a) >>> 0;
+    this.h1 = (this.h1 + b) >>> 0;
+    this.h2 = (this.h2 + c) >>> 0;
+    this.h3 = (this.h3 + d) >>> 0;
+    this.h4 = (this.h4 + e) >>> 0;
+    this.h5 = (this.h5 + f) >>> 0;
+    this.h6 = (this.h6 + g) >>> 0;
+    this.h7 = (this.h7 + h) >>> 0;
   }
 
-  return (
-    h0.toString(16).padStart(8, '0')
-    + h1.toString(16).padStart(8, '0')
-    + h2.toString(16).padStart(8, '0')
-    + h3.toString(16).padStart(8, '0')
-    + h4.toString(16).padStart(8, '0')
-    + h5.toString(16).padStart(8, '0')
-    + h6.toString(16).padStart(8, '0')
-    + h7.toString(16).padStart(8, '0')
-  );
+  private updateBytes(bytes: Uint8Array, length: number): void {
+    this.totalBytes += length;
+    let pos = 0;
+    if (this.blockLen > 0) {
+      const needed = 64 - this.blockLen;
+      if (length < needed) {
+        this.block.set(bytes.subarray(0, length), this.blockLen);
+        this.blockLen += length;
+        return;
+      }
+      this.block.set(bytes.subarray(0, needed), this.blockLen);
+      this.compress(this.block, 0);
+      this.blockLen = 0;
+      pos = needed;
+    }
+    while (pos + 64 <= length) {
+      this.compress(bytes, pos);
+      pos += 64;
+    }
+    if (pos < length) {
+      this.block.set(bytes.subarray(pos, length), 0);
+      this.blockLen = length - pos;
+    }
+  }
+
+  updateText(text: string): void {
+    if (text.length === 0) return;
+    let offset = 0;
+    while (offset < text.length) {
+      let end = Math.min(text.length, offset + ENCODE_SLICE_UNITS);
+      if (end < text.length) {
+        const code = text.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff) end += 1;
+      }
+      const slice = offset === 0 && end === text.length ? text : text.slice(offset, end);
+      const { read, written } = UTF8_ENCODER.encodeInto(slice, this.scratch);
+      if (written > 0) {
+        this.updateBytes(this.scratch, written);
+      }
+      offset += read;
+    }
+  }
+
+  digestHex(): string {
+    const total = this.totalBytes;
+    const highBits = Math.floor(total / 0x20000000);
+    const lowBits = ((total & 0x1fffffff) * 8) >>> 0;
+
+    this.block[this.blockLen++] = 0x80;
+    if (this.blockLen > 56) {
+      this.block.fill(0, this.blockLen, 64);
+      this.compress(this.block, 0);
+      this.blockLen = 0;
+    }
+    this.block.fill(0, this.blockLen, 56);
+    this.blockView.setUint32(56, highBits, false);
+    this.blockView.setUint32(60, lowBits, false);
+    this.compress(this.block, 0);
+
+    return (
+      this.h0.toString(16).padStart(8, '0')
+      + this.h1.toString(16).padStart(8, '0')
+      + this.h2.toString(16).padStart(8, '0')
+      + this.h3.toString(16).padStart(8, '0')
+      + this.h4.toString(16).padStart(8, '0')
+      + this.h5.toString(16).padStart(8, '0')
+      + this.h6.toString(16).padStart(8, '0')
+      + this.h7.toString(16).padStart(8, '0')
+    );
+  }
 }
 
-function serializeJcs(value: unknown, ancestors: Set<object>): string {
-  if (value === null) return 'null';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
+/** Compute lowercase 64-character hexadecimal SHA-256 of UTF-8 text (FIPS 180-4). */
+export function sha256Hex(text: string): string {
+  const hasher = new Sha256Hasher();
+  hasher.updateText(text);
+  return hasher.digestHex();
+}
+
+function streamJcs(value: unknown, ancestors: Set<object>, write: (chunk: string) => void): void {
+  if (value === null) {
+    write('null');
+    return;
+  }
+  if (typeof value === 'boolean') {
+    write(value ? 'true' : 'false');
+    return;
+  }
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) {
       throw new TypeError(`Non-finite number ${String(value)} cannot be canonicalized under RFC 8785 JCS`);
     }
-    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+    write(Object.is(value, -0) ? '0' : JSON.stringify(value));
+    return;
   }
   if (typeof value === 'string') {
     if (LONE_SURROGATE.test(value)) {
       throw new TypeError('String containing a lone UTF-16 surrogate is not well-formed Unicode JSON');
     }
-    return JSON.stringify(value);
+    write(JSON.stringify(value));
+    return;
   }
   if (typeof value !== 'object') {
     throw new TypeError(`Unsupported non-JSON value of type ${typeof value}`);
@@ -134,15 +203,17 @@ function serializeJcs(value: unknown, ancestors: Set<object>): string {
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
-      const elements: string[] = [];
+      write('[');
       for (let i = 0; i < value.length; i++) {
+        if (i > 0) write(',');
         const entry = value[i];
         if (entry === undefined || typeof entry === 'function' || typeof entry === 'symbol') {
           throw new TypeError(`Array element at index ${i} is not a JSON value`);
         }
-        elements.push(serializeJcs(entry, ancestors));
+        streamJcs(entry, ancestors, write);
       }
-      return `[${elements.join(',')}]`;
+      write(']');
+      return;
     }
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) {
@@ -150,16 +221,21 @@ function serializeJcs(value: unknown, ancestors: Set<object>): string {
     }
     const record = value as Record<string, unknown>;
     const keys = Object.keys(record).sort();
-    const members: string[] = [];
+    write('{');
+    let wroteAny = false;
     for (const key of keys) {
       const memberValue = record[key];
       if (memberValue === undefined) continue;
       if (LONE_SURROGATE.test(key)) {
         throw new TypeError('Object key containing a lone UTF-16 surrogate is not well-formed Unicode JSON');
       }
-      members.push(`${JSON.stringify(key)}:${serializeJcs(memberValue, ancestors)}`);
+      if (wroteAny) write(',');
+      wroteAny = true;
+      write(JSON.stringify(key));
+      write(':');
+      streamJcs(memberValue, ancestors, write);
     }
-    return `{${members.join(',')}}`;
+    write('}');
   } finally {
     ancestors.delete(value);
   }
@@ -167,7 +243,9 @@ function serializeJcs(value: unknown, ancestors: Set<object>): string {
 
 /** Serialize any JSON-compatible value into deterministic RFC 8785 JCS text. */
 export function canonicalizeUsfJson(value: unknown): string {
-  return serializeJcs(value, new Set<object>());
+  const chunks: string[] = [];
+  streamJcs(value, new Set<object>(), (chunk) => chunks.push(chunk));
+  return chunks.join('');
 }
 
 /** Compute the content-addressed turn identifier (`lt1_<sha256>` or `pt1_<sha256>`). */
@@ -178,6 +256,8 @@ export function computeUsfTurnId(
   const material = turn.duration_ms !== undefined
     ? { duration_ms: turn.duration_ms, items: turn.items }
     : { items: turn.items };
-  const digest = sha256Hex(canonicalizeUsfJson(material));
+  const hasher = new Sha256Hasher();
+  streamJcs(material, new Set<object>(), (chunk) => hasher.updateText(chunk));
+  const digest = hasher.digestHex();
   return `${profile === 'published' ? 'pt1' : 'lt1'}_${digest}`;
 }
