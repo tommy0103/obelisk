@@ -1494,7 +1494,11 @@ function* parseOrphanFamily(unit: IndexUnit, _cursor: Cursor): Generator<Transcr
     readLines(member.key, (line, terminated) => {
       if (!line.trim()) return;
       try { JSON.parse(line); hasJson = true; }
-      catch { throw new RetryableSourceReadError(member.key, terminated ? 'Malformed orphan transcript' : 'Incomplete orphan transcript'); }
+      catch {
+        // A newline-terminated line that is not JSON will not be completed by a
+        // later append; parse() skips it too. Keep retrying an unterminated tail.
+        if (!terminated) throw new RetryableSourceReadError(member.key, 'Incomplete orphan transcript');
+      }
     });
     if (!hasJson) throw new RetryableSourceReadError(member.key, 'Orphan transcript has no stable records');
     for (const record of parse(member, null)) {

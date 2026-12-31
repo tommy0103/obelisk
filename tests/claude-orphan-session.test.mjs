@@ -15,7 +15,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdirSync, readFileSync, writeFileSync, chmodSync, symlinkSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, chmodSync, symlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
@@ -26,6 +26,7 @@ import {
   refreshSessionProjectPaths,
   repairOrphanedSessionMetadata,
 } from '../packages/core/src/index-finalize.ts';
+import { runCli, seedLocalClaudeSession } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const require = createRequire(import.meta.url);
@@ -357,5 +358,133 @@ test('orphan sibling families have identical direct and finalized SQLite counts 
     assert.equal(db.prepare('SELECT message_count FROM sessions').get().message_count, 3);
     assert.equal(db.prepare('SELECT count(*) n FROM messages WHERE text=?').get('third updated').n, 1);
     assert.equal(readFileSync(first, 'utf8').includes('first'), true);
+  } finally { db.close(); }
+});
+
+const DAMAGED_ORPHAN_LINE = '{"type":"assistant","mess';
+
+function orphanSubagentRecord(sessionId, uuid, text, timestamp) {
+  return {
+    ...capturedMessage(uuid, text),
+    sessionId,
+    isSidechain: true,
+    agentId: 'agent-demo',
+    timestamp,
+  };
+}
+
+function orphanDamagedState(home, messageUuid) {
+  const script = join(home, 'state.js');
+  writeFileSync(script, `return {
+    sessions: sql("SELECT session_id, COUNT(*) AS n FROM messages GROUP BY session_id ORDER BY session_id"),
+    counts: sql("SELECT id, message_count FROM sessions ORDER BY id"),
+    rawLine: raw(${JSON.stringify(messageUuid)})?.text ?? null,
+  };`);
+  const result = runCli(['--query', script], { home });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return { ...JSON.parse(result.stdout), stderr: result.stderr };
+}
+
+test('one damaged terminated line in an orphaned subagent transcript does not stop --build from publishing', () => {
+  const home = makeTempDir('obelisk-orphan-damaged-build-');
+  const healthyId = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const orphanId = 'bbbbbbbb-2222-4222-8222-222222222222';
+  seedLocalClaudeSession(home, { projectSlug: PROJECT, sessionId: healthyId });
+
+  const subagentsDir = join(home, '.claude', 'projects', PROJECT, orphanId, 'subagents');
+  mkdirSync(subagentsDir, { recursive: true });
+  const first = orphanSubagentRecord(orphanId, 'bbbbbbbb-0000-4000-8000-000000000001', 'before damaged line', '2026-09-14T18:00:48.000Z');
+  const second = orphanSubagentRecord(orphanId, 'bbbbbbbb-0000-4000-8000-000000000002', 'after damaged line', '2026-09-14T18:00:50.000Z');
+  const sibling = {
+    ...orphanSubagentRecord(orphanId, 'bbbbbbbb-0000-4000-8000-000000000003', 'healthy sibling line', '2026-09-14T18:00:52.000Z'),
+    agentId: 'agent-peer',
+  };
+  writeFileSync(
+    join(subagentsDir, 'agent-demo.jsonl'),
+    `${[JSON.stringify(first), DAMAGED_ORPHAN_LINE, JSON.stringify(second)].join('\n')}\n`,
+  );
+  writeFileSync(join(subagentsDir, 'agent-peer.jsonl'), `${JSON.stringify(sibling)}\n`);
+
+  const build = runCli(['--build'], { home });
+  assert.equal(build.status, 0, build.stderr || build.stdout);
+
+  assert.deepEqual(orphanDamagedState(home, second.uuid), {
+    sessions: [
+      { session_id: healthyId, n: 2 },
+      { session_id: orphanId, n: 3 },
+    ],
+    counts: [
+      { id: healthyId, message_count: 2 },
+      { id: orphanId, message_count: 3 },
+    ],
+    rawLine: JSON.stringify(second),
+    stderr: '',
+  });
+});
+
+test('an indexed orphan subagent family keeps updating after a damaged terminated line, and a rebuild agrees', () => {
+  const home = makeTempDir('obelisk-orphan-damaged-append-');
+  const orphanId = 'cccccccc-3333-4333-8333-333333333333';
+  const subagentsDir = join(home, '.claude', 'projects', PROJECT, orphanId, 'subagents');
+  mkdirSync(subagentsDir, { recursive: true });
+  const file = join(subagentsDir, 'agent-demo.jsonl');
+  const first = orphanSubagentRecord(orphanId, 'cccccccc-0000-4000-8000-000000000001', 'first orphan turn', '2026-09-14T18:01:00.000Z');
+  const second = orphanSubagentRecord(orphanId, 'cccccccc-0000-4000-8000-000000000002', 'second orphan turn', '2026-09-14T18:01:02.000Z');
+  writeFileSync(file, `${JSON.stringify(first)}\n`);
+
+  assert.equal(runCli(['--build'], { home }).status, 0);
+  assert.deepEqual(orphanDamagedState(home, first.uuid).sessions, [{ session_id: orphanId, n: 1 }]);
+
+  appendFileSync(file, `${[DAMAGED_ORPHAN_LINE, JSON.stringify(second)].join('\n')}\n`);
+  const updated = orphanDamagedState(home, second.uuid);
+  assert.deepEqual(updated, {
+    sessions: [{ session_id: orphanId, n: 2 }],
+    counts: [{ id: orphanId, message_count: 2 }],
+    rawLine: JSON.stringify(second),
+    stderr: '',
+  });
+
+  assert.equal(runCli(['--build'], { home }).status, 0);
+  assert.deepEqual(orphanDamagedState(home, second.uuid), updated);
+});
+
+test('an orphan subagent transcript with no valid JSON or an unterminated damaged tail still fails closed', () => {
+  const root = makeTempDir('obelisk-orphan-unterminated-tail-');
+  const subagentsDir = join(root, 'projects', PROJECT, SESSION_ID, 'subagents');
+  mkdirSync(subagentsDir, { recursive: true });
+  const file = join(subagentsDir, 'agent-demo.jsonl');
+  const first = orphanSubagentRecord(SESSION_ID, 'dddddddd-0000-4000-8000-000000000001', 'complete first line', '2026-09-14T18:02:00.000Z');
+  const second = orphanSubagentRecord(SESSION_ID, 'dddddddd-0000-4000-8000-000000000002', 'completed tail line', '2026-09-14T18:02:02.000Z');
+  const provider = createClaudeProvider({ rootDir: root });
+
+  // Only a damaged terminated line (no valid JSON at all): must still fail closed.
+  writeFileSync(file, `${DAMAGED_ORPHAN_LINE}\n`);
+  const [allDamaged] = provider.discover({ lastCursor: () => null });
+  assert.ok(allDamaged);
+  assert.throws(() => [...provider.parse(allDamaged, null)], /Orphan transcript has no stable records/);
+
+  // Unterminated invalid tail after a valid line: write may still be in progress.
+  writeFileSync(file, `${JSON.stringify(first)}\n${DAMAGED_ORPHAN_LINE}`);
+  const [unit] = provider.discover({ lastCursor: () => null });
+  assert.ok(unit);
+  assert.throws(() => [...provider.parse(unit, null)], /Incomplete orphan transcript/);
+
+  // Once the damaged line is terminated and followed by a valid line, it parses cleanly
+  // and direct canonical assembly matches SQLite round-trip.
+  appendFileSync(file, `\n${JSON.stringify(second)}\n`);
+  const [retried] = provider.discover({ lastCursor: () => null });
+  const records = [...provider.parse(retried, null)];
+  const direct = assembleSessionDetail(records);
+  assert.equal(direct.session.message_count, 2);
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(SCHEMA);
+    persist(db, retried, provider.parse(retried, null));
+    const roundtrip = assembleSessionDetail({
+      session: db.prepare('SELECT * FROM sessions').get(),
+      messages: db.prepare('SELECT * FROM messages').all(),
+      subagents: db.prepare('SELECT * FROM subagents').all(),
+    });
+    assert.deepEqual(roundtrip, direct);
   } finally { db.close(); }
 });
