@@ -8,7 +8,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, normalize } from 'node:path';
+import { isAbsolute, join, normalize, posix, win32 } from 'node:path';
 
 import type { HarnessKind, InventoryIssue } from './providers/types.ts';
 import { RetryableSourceReadError } from './providers/source-read-error.ts';
@@ -185,6 +185,39 @@ function extractMessageIsMeta(record: JsonRecord, text: string | null = extractT
 function filePath(name: string, input: JsonRecord | null | undefined): string | null {
   if (!input) return null;
   return ['Read', 'Edit', 'Write', 'NotebookEdit'].includes(name) ? (input.file_path || null) : null;
+}
+
+const WIN_DRIVE_ABS_RE = /^[a-zA-Z]:[\\/]/;
+const WIN_DRIVE_REL_RE = /^([a-zA-Z]):(?![\\/])(.*)$/;
+
+export function resolveToolPath(rawPath: string, baseCwd: string | null): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  if (WIN_DRIVE_ABS_RE.test(trimmed) || trimmed.startsWith('\\\\')) {
+    return win32.normalize(trimmed);
+  }
+  if (trimmed.startsWith('/')) {
+    return posix.normalize(trimmed);
+  }
+  const driveRel = WIN_DRIVE_REL_RE.exec(trimmed);
+  if (driveRel !== null) {
+    if (!baseCwd || !WIN_DRIVE_ABS_RE.test(baseCwd)) return null;
+    if (baseCwd[0]!.toUpperCase() !== driveRel[1]!.toUpperCase()) return null;
+    const relRest = driveRel[2]!.trim();
+    return relRest ? win32.resolve(baseCwd, relRest) : win32.normalize(baseCwd);
+  }
+  if (baseCwd) {
+    if (WIN_DRIVE_ABS_RE.test(baseCwd) || baseCwd.startsWith('\\\\')) {
+      return win32.resolve(baseCwd, trimmed);
+    }
+    if (baseCwd.startsWith('/')) {
+      return posix.resolve(baseCwd, trimmed);
+    }
+    if (baseCwd.startsWith('\\')) {
+      return posix.resolve(baseCwd.replace(/\\/g, '/'), trimmed);
+    }
+  }
+  return trimmed.includes('\\') ? win32.normalize(trimmed) : posix.normalize(trimmed);
 }
 
 function isDir(p: string): boolean { try { return statSync(p).isDirectory(); } catch { return false; } }
