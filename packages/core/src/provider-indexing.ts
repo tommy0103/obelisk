@@ -568,6 +568,27 @@ export function createProviderIndexPlan(
     priorSessions ?? readProviderSessionProvenance(db, 'main', { localMachineId: localMachine?.machineId })
   )
     .filter((session) => !usfManagedIds.has(session.sessionId));
+  // Cache index_state checkpoints for the lifetime of this read-only planning
+  // pass: full-inventory scans load the table once instead of issuing tens of
+  // thousands of point queries across multi-pass discovery, while incremental
+  // changedPaths ticks memoize only the keys actually touched.
+  const eagerIndexState = changedPaths === undefined && priorIndexState === undefined
+    ? readProviderIndexState(db)
+    : undefined;
+  const lazyIndexState = eagerIndexState === undefined
+    ? new Map<string, StoredProviderState | undefined>()
+    : undefined;
+  const cachedCheckpoint = (key: string): StoredProviderState | undefined => {
+    if (eagerIndexState !== undefined) return eagerIndexState.get(key);
+    if (lazyIndexState!.has(key)) return lazyIndexState!.get(key);
+    const state = storedCheckpoint(db, key);
+    lazyIndexState!.set(key, state);
+    return state;
+  };
+  const cachedProviderCursor = (key: string): Cursor => {
+    const state = cachedCheckpoint(key);
+    return state?.replayRequired ? null : checkpointCursor(state);
+  };
   let codexMigrationInfo: {
     provider: ProviderAdapter;
     inventoryComplete: boolean;
@@ -583,7 +604,7 @@ export function createProviderIndexPlan(
     const markerMissing =
       allowMarkerReplay
       && marker !== undefined
-      && !db.prepare('SELECT jsonl_path FROM index_state WHERE jsonl_path = ?').get(marker);
+      && cachedCheckpoint(marker) === undefined;
     const hasProviderData = indexedSessions.length > 0
       || (provider.name === 'codex' && markerMissing && hasAnyStoredCodexState(db));
     const fullReindex = force || (markerMissing && hasProviderData);
@@ -595,14 +616,14 @@ export function createProviderIndexPlan(
     let inventoryComplete = true;
     let reportedIssue: InventoryIssue | undefined;
     const retainedIds = new Set<string>();
-    const previousState = (key: string) => priorIndexState?.get(key) ?? storedCheckpoint(db, key);
+    const previousState = (key: string) => priorIndexState?.get(key) ?? cachedCheckpoint(key);
     const units = provider.discover({
       force,
       readMode,
       snapshotRequired: fullReindex,
       previousCursor: key => checkpointCursor(previousState(key)),
       retainSession: id => retainedIds.add(id),
-      lastCursor: fullReindex ? () => null : (key) => storedProviderCursor(db, key),
+      lastCursor: fullReindex ? () => null : cachedProviderCursor,
       changedPaths: fullReindex ? undefined : changedPaths,
       indexedSessions: () => indexedSessions,
       reportIncompleteInventory: (issue) => {
@@ -689,7 +710,7 @@ export function createProviderIndexPlan(
               readMode,
             },
           },
-        cursor: fullReindex ? null : storedProviderCursor(db, unit.key),
+        cursor: fullReindex ? null : cachedProviderCursor(unit.key),
       });
     }
   }

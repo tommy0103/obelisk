@@ -393,3 +393,126 @@ test('self-parented spoof rollout cannot infiltrate a valid root tree or clobber
   assert.ok(hints.includes(realRootPath) && hints.includes(nextDayChildPath));
   db.close();
 });
+
+test('createProviderIndexPlan and codex.discover() bound index_state SQL queries and avoid redundant cursor JSON decodes', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { installSchema } = await import('../packages/core/src/db.ts');
+  const {
+    createProviderIndexPlan,
+    indexProviderPlan,
+    writeProviderIndexMarkers,
+  } = await import('../packages/core/src/provider-indexing.ts');
+  const { createProviderRegistry } = await import('../packages/core/src/providers/registry.ts');
+  const { nodeSqliteTransactionAdapter, runWriteTransaction } = await import('../packages/core/src/tx.ts');
+
+  const home = makeTempDir('obelisk-codex-memo-');
+  const rootDir = join(home, '.codex');
+  const dayDir = join(rootDir, 'sessions', '2026', '12', '30');
+  mkdirSync(dayDir, { recursive: true });
+
+  const rootPaths = [];
+  for (let r = 0; r < 6; r++) {
+    const rootId = `01a29000-0000-7000-8000-${String(r).padStart(12, '0')}`;
+    const rootPath = join(dayDir, `rollout-2026-12-30T10-00-${String(r).padStart(2, '0')}-${rootId}.jsonl`);
+    rootPaths.push(rootPath);
+    writeFileSync(rootPath, [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-12-30T10:00:00.000Z', payload: { id: rootId, timestamp: '2026-12-30T10:00:00.000Z', cwd: '/work/repo' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-30T10:00:01.000Z', payload: { type: 'user_message', message: `Root ${r}` } }),
+      '',
+    ].join('\n'));
+    for (let c = 0; c < 4; c++) {
+      const childId = `01a29001-${String(r).padStart(4, '0')}-7000-8000-${String(c).padStart(12, '0')}`;
+      const childPath = join(dayDir, `rollout-2026-12-30T10-01-${String(c).padStart(2, '0')}-${childId}.jsonl`);
+      writeFileSync(childPath, [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-12-30T10:00:01.000Z',
+          payload: { id: childId, timestamp: '2026-12-30T10:00:01.000Z', cwd: '/work/repo', source: { subagent: { thread_spawn: { parent_thread_id: rootId, depth: 1 } } } },
+        }),
+        JSON.stringify({ type: 'response_item', timestamp: '2026-12-30T10:00:02.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: `Child ${r}-${c}` }] } }),
+        '',
+      ].join('\n'));
+    }
+  }
+
+  const db = new DatabaseSync(':memory:');
+  installSchema(db);
+  const provider = createCodexProvider({ rootDir, homeDir: home });
+  const registry = createProviderRegistry([provider]);
+  const txDb = nodeSqliteTransactionAdapter(db);
+  const initPlan = createProviderIndexPlan(db, registry, { force: false });
+  const initRes = indexProviderPlan({
+    db,
+    plan: initPlan,
+    runTransaction: (label, work) => runWriteTransaction(txDb, work, { label }),
+    onError: (err) => { throw err; },
+  });
+  assert.equal(initRes.complete, true);
+  writeProviderIndexMarkers(db, initPlan, initRes);
+
+  // Append to 1 root so target-family collection also runs during full discovery.
+  writeFileSync(
+    rootPaths[0],
+    `${JSON.stringify({ type: 'response_item', timestamp: '2026-12-30T10:05:00.000Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Appended turn' }] } })}\n`,
+    { flag: 'a' },
+  );
+
+  const countPlan = (planOpts) => {
+    let pointQueries = 0;
+    let bulkLoads = 0;
+    let jsonParses = 0;
+    const origParse = JSON.parse;
+    JSON.parse = function countedParse(text, reviver) {
+      jsonParses++;
+      return origParse.call(this, text, reviver);
+    };
+    const trackedDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql) => {
+            const stmt = target.prepare(sql);
+            if (!sql.includes('index_state')) return stmt;
+            const isBulk = /SELECT \* FROM main\.index_state\b/.test(sql);
+            return new Proxy(stmt, {
+              get(st, sp) {
+                if (sp === 'get' || sp === 'all') {
+                  return (...args) => {
+                    if (isBulk) bulkLoads++;
+                    else if (sql.includes('WHERE jsonl_path = ?')) pointQueries++;
+                    return st[sp](...args);
+                  };
+                }
+                const v = Reflect.get(st, sp, st);
+                return typeof v === 'function' ? v.bind(st) : v;
+              },
+            });
+          };
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    try {
+      const plan = createProviderIndexPlan(trackedDb, registry, planOpts);
+      return { plan, pointQueries, bulkLoads, jsonParses };
+    } finally {
+      JSON.parse = origParse;
+    }
+  };
+
+  // 1. Full inventory scan loads index_state once (0 point queries) and decodes each unique cursor at most once.
+  const full = countPlan({ force: false });
+  assert.deepEqual(full.plan.items.map((item) => item.unit.key), [rootPaths[0]]);
+  assert.equal(full.bulkLoads, 1, 'full inventory plan should load index_state in a single bulk query');
+  assert.equal(full.pointQueries, 0, 'full inventory plan should not issue per-file index_state point queries');
+  // 6 roots + 24 children = 30 files + 1 shared store suffix + 1 changed-file header = ~32 parses
+  // (before memoization this exact fixture performed >350 JSON.parse calls).
+  assert.ok(full.jsonParses <= 45, `expected bounded cursor JSON parses (<=45), got ${full.jsonParses}`);
+
+  // 2. Incremental changedPaths scan skips the bulk table load and memoizes point lookups per distinct key.
+  const inc = countPlan({ force: false, changedPaths: [rootPaths[0]] });
+  assert.deepEqual(inc.plan.items.map((item) => item.unit.key), [rootPaths[0]]);
+  assert.equal(inc.bulkLoads, 0, 'incremental changedPaths plan must not scan the full index_state table');
+  assert.ok(inc.pointQueries <= 35, `expected memoized point queries (<=35), got ${inc.pointQueries}`);
+  db.close();
+});
