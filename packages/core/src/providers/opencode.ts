@@ -218,9 +218,9 @@ function discoverAtStore(
     db.exec('BEGIN');
     try {
       const tables = sourceTables(db);
-      const schema = transcriptSchema(db);
-      const store: StoreObservation = { ...physical, schema };
-      const sessionsMap = observeSessions(db, tables);
+      const layout = transcriptSchema(db, tables);
+      const store: StoreObservation = { ...physical, schema: layout.schema };
+      const sessionsMap = observeSessions(db, tables, layout);
 
       const units: IndexUnit[] = [];
       const liveSessionIds = new Set<string>();
@@ -283,7 +283,8 @@ function discoverAtStore(
         const outstanding = pending.get(session.id);
         let changed = state === null || replacedSessionIds.length > 0 || replaced
           || state.manifest !== entry.manifest || outstanding?.mode === 'replay';
-        let reconcile = !changed && (unexplainedWrite || outstanding?.mode === 'reconcile' || priorObservation === null);
+        let reconcile = !changed && ((unexplainedWrite && entry.reconcileOnPhysicalWrite)
+          || outstanding?.mode === 'reconcile' || priorObservation === null);
 
         if (isSubagent && session.parent_id !== null && changedRawIds.has(session.parent_id)) {
           changed = true;
@@ -489,8 +490,8 @@ function* parse(
       const physical = storePhysicalState(meta.dbPath);
       db.exec('BEGIN');
       try {
-        sourceTables(db);
-        if (transcriptSchema(db) !== meta.observation.store.schema
+        const tables = sourceTables(db);
+        if (transcriptSchema(db, tables).schema !== meta.observation.store.schema
           || physical.identity !== meta.observation.store.identity) {
           throw new RetryableSourceReadError(meta.dbPath, 'opencode: source changed before observation commit');
         }
@@ -517,7 +518,7 @@ function* parse(
       db.exec('BEGIN');
       const tables = sourceTables(db);
       if (tombstonePhysical.identity !== meta.store.identity
-        || transcriptSchema(db) !== meta.store.schema) {
+        || transcriptSchema(db, tables).schema !== meta.store.schema) {
         throw new RetryableSourceReadError(meta.dbPath, 'opencode: source changed before tombstone verification');
       }
       if (!tables.has('session_v2') && !tables.has('session')) {
@@ -557,14 +558,15 @@ function* parse(
     db.exec('BEGIN');
     try {
       const tables = sourceTables(db);
-      const entry = observeSession(db, tables, meta.rawSessionId);
+      const layout = transcriptSchema(db, tables);
+      const entry = observeSession(db, tables, meta.rawSessionId, layout);
       // The discovered manifest only says why this session is worth reading. What
       // is published is this snapshot, so only the facts the unit was planned
       // from have to hold: a live store keeps writing between discovery and parse.
       if (entry === undefined || entry.format !== meta.format || entry.isSubagent !== (unit.isSubagent ?? false)
         || entry.row.parent_id !== meta.parentId
         || (projectSlugFromPath(normalizeObservedCwd(entry.row.directory)) ?? undefined) !== unit.project
-        || transcriptSchema(db) !== meta.store.schema || physical.identity !== meta.store.identity) {
+        || layout.schema !== meta.store.schema || physical.identity !== meta.store.identity) {
         throw new RetryableSourceReadError(meta.dbPath, `opencode: source changed before parse: ${meta.rawSessionId}`);
       }
       const generator = entry.format === 'v2'
