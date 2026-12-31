@@ -61,7 +61,9 @@ test('discovery covers live query globals and public schema without returning ro
   assert.match(docs, /Compatibility alias for `sessions\(optsOrN\?\)`/);
   assert.equal(readFileSync(new URL('../packages/dsh-plugin/skill/references/api-reference.md', import.meta.url), 'utf8'), docs);
   for (const path of ['../skill-doc/SKILL.md', '../packages/dsh-plugin/skill/SKILL.md']) {
-    assert.match(readFileSync(new URL(path, import.meta.url), 'utf8'), /help\(\)/);
+    const skill = readFileSync(new URL(path, import.meta.url), 'utf8');
+    assert.match(skill, /help\(\)/);
+    assert.match(skill, /If the user forbids index refreshes or writes,\s+stop and ask for permission before running/i, path);
   }
   const tables = api.help('tables');
   assert.ok(tables.includes('messages'));

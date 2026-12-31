@@ -20,7 +20,8 @@ Query local or remote-synced coding-agent history (`~/.obelisk/obelisk.sqlite` +
 
 ## 1. Core Boundaries & Semantics
 
-- **Fresh Index & Permissions**: Every CLI query refreshes `~/.obelisk/obelisk.sqlite` first — never fall back to a stale, read-only index or direct SQLite/JSONL reads. Escalate write permissions (`sandbox_permissions: "require_escalated"` or host equivalent) **only when the command exits non-zero** due to DB write errors (`SQLITE_READONLY`, `EROFS`, or `EACCES`/`EPERM` on `~/.obelisk`); do **not** escalate on exit-0 stderr warnings (e.g. `Warning: incomplete ... source inventory: EPERM`). If escalated access is denied, report the blocker and stop.
+- **Local retrieval**: `--search` and `--query` may scan configured sources outside the current project and write to the local index before returning results or running a query script. Only the query script is read-only. `--local` selects the local database. It does not disable refresh. If the user forbids index refreshes or writes, stop and ask for permission before running either command.
+- **Sandbox permissions**: Never fall back to a stale, read-only index or direct SQLite/JSONL reads. Escalate write permissions (`sandbox_permissions: "require_escalated"` or host equivalent) **only when the command exits non-zero** due to DB write errors (`SQLITE_READONLY`, `EROFS`, or `EACCES`/`EPERM` on `~/.obelisk`); do **not** escalate on exit-0 stderr warnings (e.g. `Warning: incomplete ... source inventory: EPERM`). If escalated access is denied, report the blocker and stop.
 - **Self-Session (`is_invoking`)**: Pre-query refresh indexes your live session and marks it `is_invoking: true` (`overview().current.session_id`). Never treat `is_invoking: true` as historical evidence.
 - **Evidence Surfaces**:
   - `content_type`: `text` (visible claims), `thinking` (reasoning trace, not visible output), `tool_use`/`tool_result` (markers — payloads live in `tool_calls`/`tool_results`), `unknown`.
