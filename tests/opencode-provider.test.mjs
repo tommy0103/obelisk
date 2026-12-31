@@ -20,6 +20,7 @@ import {
   readRecentTranscriptHints,
 } from '../packages/core/src/provider-indexing.ts';
 import { runWriteTransaction } from '../packages/core/src/tx.ts';
+import * as storedUsf from '../packages/core/src/persist-usf.ts';
 import {
   createOpencodeProvider,
   defaultOpencodeDataRoot,
@@ -1919,14 +1920,14 @@ test('review regression: marker upgrade repairs existing canonical rows atomical
     assert.throws(() => idx.run(), /invalid JSON payload/);
     assert.deepEqual(idx.db.prepare('SELECT * FROM messages').all(), before);
     assert.equal(idx.db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(key).cursor, '1000:0:v1:old-empty-fingerprint');
-    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v12__'), undefined);
+    assert.equal(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v13__'), undefined);
     db.prepare('UPDATE session_message SET data=?').run(JSON.stringify({ text: 'native modern prompt' }));
     const replay = idx.run();
     assert.equal(replay.result.complete, true);
     assert.ok(replay.plan.replayKeys.has('opencode'));
     assert.equal(idx.db.prepare('SELECT text FROM messages').get().text, 'native modern prompt');
     assert.equal(idx.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 1);
-    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v12__'));
+    assert.ok(idx.db.prepare('SELECT 1 FROM index_state WHERE jsonl_path=?').get('__opencode_canonical_transcript_v13__'));
     assert.equal(idx.run().plan.items.length, 0, 'the upgrade converges rather than replaying forever');
   } finally { db.close(); idx.close(); }
 });
@@ -2567,7 +2568,8 @@ test('a session restored while its tombstone is being verified keeps its last-go
 for (const sessionStorageMode of ['external', 'self-contained']) {
   test(`V2 subagent exports name the launch, never a follow-up that echoes sessionID (${sessionStorageMode})`, () => {
     const { db, path, provider } = upstreamStore('v2.0.32');
-    const idx = indexFixture(provider);
+    const idxPath = join(makeTempDir('opencode-v2-launch-'), 'index.sqlite');
+    const idx = indexFixture(provider, idxPath);
     try {
       upstreamSession(db, 'parent', 'session_v2');
       for (const id of ['launched', 'resumed', 'empty']) {
@@ -2598,10 +2600,15 @@ for (const sessionStorageMode of ['external', 'self-contained']) {
       assert.deepEqual(getParent(resumed), { session_id: parent });
       assert.equal(getParent(opencodeSessionId('empty', path)).tool_call_id, `${parent}:m:000001:m:c:0003:tool:call:blank`);
       const { uuid } = idx.db.prepare('SELECT uuid FROM messages WHERE session_id=?').get(child);
-      assert.ok(createQueryApi(idx.db, { providerRegistry }).raw(uuid));
+      const readDb = new DatabaseSync(idxPath, { readOnly: true });
+      try {
+        assert.ok(createQueryApi(readDb, { providerRegistry }).raw(uuid));
+      } finally {
+        readDb.close();
+      }
 
       // Recreate the missing launch on an otherwise current, idle index.
-      idx.db.exec("UPDATE subagents SET parent_tool_use_id=NULL; UPDATE index_state SET jsonl_path='__opencode_canonical_transcript_v4__' WHERE jsonl_path='__opencode_canonical_transcript_v12__'");
+      idx.db.exec("UPDATE subagents SET parent_tool_use_id=NULL; UPDATE index_state SET jsonl_path='__opencode_canonical_transcript_v4__' WHERE jsonl_path='__opencode_canonical_transcript_v13__'");
       assert.ok(idx.run({ sessionStorageMode }).plan.replayKeys.has('opencode'));
       assert.equal(idx.db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id=?').get(child).parent_tool_use_id, expected.tool_call_id);
       assert.equal(idx.run({ sessionStorageMode }).plan.items.length, 0);
@@ -2849,4 +2856,107 @@ test('OpenCode V2 and V1 task tool calls link SubagentRecord.parent_tool_use_id,
   assert.equal(v1Sub.duration_ms, 1200);
   assert.equal(v1Sub.total_tokens, 100);
   assertHarnessConformance(v1Records);
+});
+
+function resultAts(usf) {
+  return Object.fromEntries(usf.turns.flatMap(t => t.items)
+    .filter(i => i.type === 'assistant' && Array.isArray(i.content)).flatMap(i => i.content)
+    .filter(p => p.type === 'tool_call' && p.result)
+    .map(p => [p.input?.path ?? p.input?.command, 'at' in p.result ? p.result.at : 'OMITTED']));
+}
+
+test('OpenCode result.at uses native receipt times and omits unknown across 1.19.3 session_message and V1 parts', () => {
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/opencode/real-store-rows.json', import.meta.url), 'utf8'));
+  const { db, provider, path } = upstreamStore('v1.19.3');
+  upstreamSession(db, 's19');
+  const base = 1_781_700_000_000, tEnd = base + 9_000, shEnd = base + 19_000;
+  const captured = JSON.parse(fixture.v2.messages.find(m => m.id === 'msg_v2_004_asst').data).content.find(i => i.type === 'tool');
+  upstreamMessage(db, 's19', 'm_t', 'assistant', 1, {
+    content: [
+      { ...captured, state: { ...captured.state, time: { end: base + 99_000 } }, time: { created: base, completed: tEnd } },
+      { type: 'tool', id: 'c_miss', name: 'read', state: { status: 'completed', input: { path: 'missing-time.ts' }, output: 'ok' } },
+      { type: 'tool', id: 'c_err', name: 'read', state: { status: 'error', input: { path: 'err-no-time.ts' }, error: 'boom' } },
+      { ...captured, id: 'c_invalid', state: { ...captured.state, input: { path: 'invalid.ts' } }, time: { completed: 1e20 } },
+      { ...captured, id: 'c_zero', state: { ...captured.state, input: { path: 'epoch.ts' } }, time: { completed: 0 } },
+    ],
+  });
+  // 1.19.3 session_message Shell has callID/output and data.time.completed, with no status field.
+  upstreamMessage(db, 's19', 'sh_ok', 'shell', 2, { callID: 'sh1', command: 'sh-ok', output: 'done', time: { created: base, completed: shEnd } });
+  upstreamMessage(db, 's19', 'sh_no', 'shell', 3, { callID: 'sh2', command: 'sh-no', output: 'part', time: { created: base } });
+  upstreamSession(db, 's_v1');
+  const v1Msg = fixture.v1.messages.find(m => m.id === 'msg_ed0da16eb0010eLUU4SrazWq2q');
+  const v1Raw = JSON.parse(fixture.v1.parts.find(p => p.id === 'prt_ed0da2d2d0017iwFbJBKVgY4Ag').data);
+  const v1Miss = { ...v1Raw, callID: 'c_v1_miss', state: { ...v1Raw.state, input: { path: 'v1-no-end.ts' } } };
+  delete v1Miss.state.time;
+  db.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)')
+    .run(v1Msg.id, 's_v1', v1Msg.time_created, v1Msg.time_updated, v1Msg.data);
+  for (const [id, data] of [['prt_v1_known', v1Raw], ['prt_v1_miss', v1Miss]]) {
+    db.prepare('INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, v1Msg.id, 's_v1', v1Msg.time_created, v1Msg.time_updated, JSON.stringify(data));
+  }
+  db.close();
+
+  const units = discover(provider);
+  const parseNative = id => [...provider.parse(units.find(u => u.sessionId === opencodeSessionId(id, path)), null)];
+  const r19 = parseNative('s19');
+  assertHarnessConformance(r19);
+  assert.deepEqual(resultAts(assembleUsf(r19).sessions[0].session), {
+    'src/index.ts': new Date(tEnd).toISOString(),
+    'missing-time.ts': 'OMITTED',
+    'err-no-time.ts': 'OMITTED',
+    'invalid.ts': 'OMITTED',
+    'epoch.ts': '1970-01-01T00:00:00.000Z',
+    'sh-ok': new Date(shEnd).toISOString(),
+    'sh-no': 'OMITTED',
+  });
+  assert.ok(r19.some(r => r.kind === 'tool_result' && r.is_error === 1), 'missing-time error result still emitted');
+  const r1 = parseNative('s_v1');
+  assert.deepEqual(resultAts(assembleUsf(r1).sessions[0].session), {
+    'src/index.ts': new Date(1_781_619_122_000).toISOString(),
+    'v1-no-end.ts': 'OMITTED',
+  });
+  assert.ok(assembleSessionDetail(r1).messages.flatMap(m => (m.tool_calls ?? []).map(c => c.result).filter(Boolean))
+    .every(r => !Object.hasOwn(r, 'timestamp')), 'session detail omits internal timestamp');
+});
+
+test('OpenCode V2 session_v2 external/self-contained exports and non-forced v4->v9 replay persist native result times', () => {
+  const { db, provider, path } = upstreamStore('v2.0.32');
+  upstreamSession(db, 's_m', 'session_v2');
+  const end = 1_781_720_009_000;
+  upstreamMessage(db, 's_m', 'a1', 'assistant', 1, {
+    content: [
+      { type: 'tool', id: 'k', name: 'bash', state: { status: 'completed', input: { command: 'build' }, content: 'ok' }, time: { created: end - 500, completed: end } },
+      { type: 'tool', id: 'u', name: 'bash', state: { status: 'completed', input: { command: 'legacy' }, content: 'old' } },
+    ],
+  });
+  db.close();
+  const registry = createProviderRegistry([provider]);
+  const sid = opencodeSessionId('s_m', path);
+  const expected = { build: new Date(end).toISOString(), legacy: 'OMITTED' };
+  for (const mode of ['external', 'self-contained']) {
+    const idx = indexFixture(provider, join(makeTempDir(`opencode-rt-${mode}-`), 'idx.sqlite'));
+    try {
+      assert.equal(idx.run({ sessionStorageMode: mode }).result.complete, true);
+      const exportUsf = () => exportIndexedSessionsAsUsf(idx.db, selectIndexedSessions(idx.db, { sessionIds: [sid] }), { providerRegistry: registry })[0].session;
+      assert.deepEqual(resultAts(exportUsf()), expected, `${mode} export uses native times`);
+      const projected = storedUsf.projectUsfRecords({ session: exportUsf() });
+      assert.deepEqual(resultAts(assembleUsf(projected).sessions[0].session), expected, 'projection preserves explicit and unknown receipt times');
+      if (mode === 'self-contained') {
+        const unit = discover(provider).find(u => u.sessionId === sid);
+        const staleTurns = assembleUsf([...provider.parse(unit, null)].map((r) => {
+          if (r.kind !== 'tool_result') return r;
+          const { timestamp: _t, ...rest } = r;
+          return rest;
+        })).sessions[0].session.turns;
+        storedUsf.persistUsf(idx.db, { session: { ...exportUsf(), turns: staleTurns } }, { storeTurns: true, localSourceRef: unit.key });
+        assert.notEqual(resultAts(exportUsf()).build, expected.build, 'precondition: stored USF holds stale carrier time');
+        idx.db.prepare("DELETE FROM index_state WHERE jsonl_path='__opencode_canonical_transcript_v13__'").run();
+        idx.db.prepare("INSERT INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__opencode_canonical_transcript_v4__', 1, 0)").run();
+        const up = idx.run({ sessionStorageMode: mode });
+        assert.ok(up.plan.replayKeys.has('opencode') && up.result.complete, 'v4 marker replays unchanged source');
+        assert.deepEqual(resultAts(exportUsf()), expected, 'replayed stored USF has native times');
+        assert.equal(idx.run({ sessionStorageMode: mode }).plan.items.filter(i => i.unit.sessionId !== '').length, 0, 'next pass idle');
+      }
+    } finally { idx.close(); }
+  }
 });

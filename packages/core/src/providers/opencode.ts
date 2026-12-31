@@ -48,7 +48,7 @@ import type {
 } from './types.ts';
 
 const name = 'opencode';
-const OPENCODE_CANONICAL_TRANSCRIPT_MARKER = '__opencode_canonical_transcript_v12__';
+const OPENCODE_CANONICAL_TRANSCRIPT_MARKER = '__opencode_canonical_transcript_v13__';
 
 const TOMBSTONE_CURSOR = '0:0:v1:tombstone';
 

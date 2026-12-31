@@ -1017,6 +1017,7 @@ function combineUsfState(
                 tool_use_id: tcId,
                 message_uuid: primaryUuid,
                 session_id: storedSessionId,
+                timestamp: part.result.at ?? null,
                 content: flattenContentString(part.result.content, textLimit),
                 file_path: part.file ?? null,
                 is_error: part.result.error === true ? 1 : 0,
