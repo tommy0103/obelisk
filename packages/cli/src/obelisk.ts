@@ -4,6 +4,7 @@
 
 
 import { mkdirSync, readFileSync } from 'node:fs';
+import { once } from 'node:events';
 import { basename, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { types as utilTypes } from 'node:util';
@@ -32,6 +33,7 @@ import {
   runTraceExportFromDefaultDb,
   sanitizeTraceFilenameBase,
   serializeTrace,
+  serializeUsfTraceChunks,
   toAtif,
   traceFileExtensionForFormat,
   writePersistedSessionStorageMode,
@@ -105,14 +107,14 @@ function readTraceTarget(pathOrDash: string): TraceInputTarget {
   return { kind: 'path', path: resolve(pathOrDash) };
 }
 
-function emitSerializedTraces(params: {
+async function emitSerializedTraces(params: {
   readonly envelopes: readonly UsfEnvelope[];
   readonly format: UsfTraceFormat;
   readonly profile: UsfProfile;
   readonly outFile?: string;
   readonly outDir?: string;
   readonly allowSkipEmptyAtif: boolean;
-}): void {
+}): Promise<void> {
   const { envelopes, format, profile, outFile, outDir, allowSkipEmptyAtif } = params;
   if (outFile && outDir) {
     throw new Error('Cannot specify both --out and --out-dir');
@@ -136,6 +138,9 @@ function emitSerializedTraces(params: {
     effectiveEnvelopes = kept;
   }
 
+  const chunks = (batch: UsfEnvelope[]): Iterable<string> => format === 'usf'
+    ? serializeUsfTraceChunks(batch, { profile })
+    : [serializeTrace(batch, { format, profile })];
   if (outDir) {
     const absDir = resolve(outDir);
     mkdirSync(absDir, { recursive: true });
@@ -143,21 +148,18 @@ function emitSerializedTraces(params: {
     const ext = traceFileExtensionForFormat(format);
     for (const env of effectiveEnvelopes) {
       const safeBase = sanitizeTraceFilenameBase(env.session.id, usedNames);
-      const body = serializeTrace([env], { format, profile, pretty: format !== 'sts' });
-      writeTextFileAtomic(join(absDir, `${safeBase}${ext}`), body);
+      writeTextFileAtomic(join(absDir, `${safeBase}${ext}`), chunks([env]));
     }
     return;
   }
 
-  const content = serializeTrace(effectiveEnvelopes, {
-    format,
-    profile,
-    pretty: effectiveEnvelopes.length === 1 && format !== 'sts',
-  });
+  const content = chunks(effectiveEnvelopes);
   if (outFile) {
     writeTextFileAtomic(outFile, content);
   } else {
-    process.stdout.write(content);
+    for (const chunk of content) {
+      if (!process.stdout.write(chunk)) await once(process.stdout, 'drain');
+    }
   }
 }
 
@@ -404,7 +406,7 @@ async function runTraceCommand(
       envelopes = runTraceExportFromDefaultDb(filter);
     }
 
-    emitSerializedTraces({
+    await emitSerializedTraces({
       envelopes,
       format,
       profile,
@@ -456,7 +458,7 @@ async function runTraceCommand(
       process.stderr.write(`Warning: ${w}\n`);
     }
 
-    emitSerializedTraces({
+    await emitSerializedTraces({
       envelopes: parsed.envelopes,
       format,
       profile,

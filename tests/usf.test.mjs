@@ -6,6 +6,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { copyFileSync, cpSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +29,7 @@ import {
   decodeUsfTurnPayload,
   encodeUsfTurnPayload,
 } from '../packages/core/src/usf-codec.ts';
+import { sha256Hex } from '../packages/core/src/usf-hash.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
@@ -584,6 +586,106 @@ test('usf-codec: RFC 8785 JCS canonicalization, deterministic lt1_/pt1_ turn has
   } else {
     assert.throws(() => encodeUsfTurnPayload(turn, 'zstd'), /Native zstd compression requires Node\.js/);
   }
+});
+
+test('turn IDs and sha256Hex match node:crypto across UTF-8 and block boundaries', () => {
+  const opensslHex = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+
+  // Exercise every padding offset, plus individual strings larger than a batch.
+  const texts = [];
+  for (let pad = 0; pad < 72; pad++) {
+    texts.push(`${'x'.repeat(pad)}中é😀𝄞"\\\n\u0000`);
+  }
+  texts.push('😀中a'.repeat(30_000));
+  texts.push('𝄞'.repeat(60_000));
+
+  for (const text of texts) {
+    assert.equal(sha256Hex(text), opensslHex(text));
+    const userItem = { type: 'user', id: 'u', content: text };
+    const expectedBody = `{"items":[{"content":${JSON.stringify(text)},"id":"u","type":"user"}]}`;
+    assert.equal(canonicalizeUsfJson({ items: [userItem] }), expectedBody);
+    assert.equal(computeUsfTurnId({ items: [userItem] }), `lt1_${opensslHex(expectedBody)}`);
+    assert.equal(computeUsfTurnId({ items: [userItem] }, 'published'), `pt1_${opensslHex(expectedBody)}`);
+    const withDuration = { duration_ms: -0, items: [userItem] };
+    const expectedDurationBody = `{"duration_ms":0,"items":[{"content":${JSON.stringify(text)},"id":"u","type":"user"}]}`;
+    assert.equal(computeUsfTurnId(withDuration), `lt1_${opensslHex(expectedDurationBody)}`);
+  }
+});
+
+test('turn IDs stream deep nested runs and large item arrays to the exact RFC 8785 digest', () => {
+  const opensslHex = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+
+  // Closed-form canonical string for a uniform chain of `run` items (keys sorted by JCS).
+  const depth = 20;
+  const leaf = { type: 'assistant', id: 'leaf', content: 'done-中😀' };
+  const leafJcs = '{"content":"done-中😀","id":"leaf","type":"assistant"}';
+  const runItemPrefix = '{"id":"r","run":{"id":"a","items":[';
+  const runItemSuffix = '],"kind":"agent"},"type":"run"}';
+  let deepItem = leaf;
+  for (let i = 0; i < depth; i++) {
+    deepItem = { type: 'run', id: 'r', run: { kind: 'agent', id: 'a', items: [deepItem] } };
+  }
+  const deepBody = `{"items":[${runItemPrefix.repeat(depth)}${leafJcs}${runItemSuffix.repeat(depth)}]}`;
+  assert.equal(canonicalizeUsfJson({ items: [deepItem] }), deepBody);
+  assert.equal(computeUsfTurnId({ items: [deepItem] }), `lt1_${opensslHex(deepBody)}`);
+  assert.equal(computeUsfTurnId({ items: [deepItem] }, 'published'), `pt1_${opensslHex(deepBody)}`);
+
+  // The expected text uses hand-ordered keys, independent of the JCS implementation.
+  const items = [];
+  const memberJcs = [];
+  for (let i = 0; i < 4_000; i++) {
+    const content = `step ${i} 中😀 ${i % 13 === 0 ? '"\\\n' : ''}${'é'.repeat(i % 17)}`;
+    items.push({ id: `m${i}`, type: 'assistant', content });
+    memberJcs.push(`{"content":${JSON.stringify(content)},"id":"m${i}","type":"assistant"}`);
+  }
+  const wideBody = `{"duration_ms":1234,"items":[${memberJcs.join(',')}]}`;
+  const wideTurn = { items, duration_ms: 1234 };
+  assert.equal(computeUsfTurnId(wideTurn, 'local'), `lt1_${opensslHex(wideBody)}`);
+  assert.equal(computeUsfTurnId(wideTurn, 'published'), `pt1_${opensslHex(wideBody)}`);
+});
+
+test('JCS streaming preserves rejection semantics, omitted undefined members, and shared references', () => {
+  const cyclic = { type: 'user', id: 'c' };
+  cyclic.self = cyclic;
+  const shared = { note: 'shared-中' };
+  const cases = [
+    [{ items: [{ type: 'user', id: 'u', content: [NaN] }] }, /Non-finite number/],
+    [{ items: [{ type: 'user', id: 'u', content: [Infinity] }] }, /Non-finite number/],
+    [{ items: [{ type: 'user', id: 'u', content: ['\uD800'] }] }, /lone UTF-16 surrogate/],
+    [{ items: [{ type: 'user', id: 'u', ['\uDFFF']: 1 }] }, /Object key containing a lone UTF-16 surrogate/],
+    [{ items: [{ type: 'user', id: 'u', content: [undefined] }] }, /Array element at index 0 is not a JSON value/],
+    [{ items: [{ type: 'user', id: 'u', content: new Array(2) }] }, /Array element at index 0 is not a JSON value/],
+    [{ items: [{ type: 'user', id: 'u', content: [1, () => {}] }] }, /Array element at index 1 is not a JSON value/],
+    [{ items: [{ type: 'user', id: 'u', content: [Symbol('s')] }] }, /Array element at index 0 is not a JSON value/],
+    [{ items: [{ type: 'user', id: 'u', extra: () => {} }] }, /Unsupported non-JSON value of type function/],
+    [{ items: [{ type: 'user', id: 'u', extra: 1n }] }, /Unsupported non-JSON value of type bigint/],
+    [{ items: [{ type: 'user', id: 'u', extra: new Date(0) }] }, /Non-plain object instance is not a JSON object/],
+    [{ items: [{ type: 'user', id: 'u', extra: new Map() }] }, /Non-plain object instance is not a JSON object/],
+    [{ items: [cyclic] }, /Cyclic object cannot be canonicalized as JSON/],
+    [{ items: [], duration_ms: NaN }, /Non-finite number/],
+  ];
+  for (const [turn, pattern] of cases) {
+    assert.throws(() => computeUsfTurnId(turn), pattern);
+    assert.throws(() => canonicalizeUsfJson(turn), pattern);
+  }
+
+  // Original object rule skips undefined values before testing the key for lone surrogates.
+  assert.equal(canonicalizeUsfJson({ '\uD800': undefined, a: 1 }), '{"a":1}');
+  assert.equal(
+    computeUsfTurnId({ items: [{ id: 'u', type: 'user', '\uD800': undefined }] }),
+    computeUsfTurnId({ items: [{ id: 'u', type: 'user' }] }),
+  );
+  assert.equal(
+    computeUsfTurnId({ items: [], duration_ms: undefined }),
+    computeUsfTurnId({ items: [] }),
+  );
+
+  // A null-prototype object and repeated non-cyclic references are valid JSON DAGs.
+  const nullProto = Object.assign(Object.create(null), { b: 2, a: 1 });
+  const dagTurn = { items: [{ type: 'user', id: 'u', content: [shared, shared, nullProto] }] };
+  const dagBody = canonicalizeUsfJson(dagTurn);
+  assert.equal(dagBody, '{"items":[{"content":[{"note":"shared-中"},{"note":"shared-中"},{"a":1,"b":2}],"id":"u","type":"user"}]}');
+  assert.equal(computeUsfTurnId(dagTurn), `lt1_${createHash('sha256').update(dagBody, 'utf8').digest('hex')}`);
 });
 
 test('antecedent :think record pointing to an empty carrier message produces pure reasoning without empty text part', () => {

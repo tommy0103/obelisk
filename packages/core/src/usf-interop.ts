@@ -2847,6 +2847,69 @@ export function parseTraceText(
   throw new Error(`Unsupported trace format: ${String(format)}`);
 }
 
+const JSON_CHUNK_CHARS = 64 * 1024;
+
+// Traverse plain JSON without a recursive generator per level: even a small
+// tool input can be deeply nested. Never enumerate all keys of an items array.
+function* jsonPieces(root: object, pretty: boolean): Generator<string> {
+  const stack: { value: object; keys: string[] | null; index: number; first: boolean }[] = [];
+  const ancestors = new Set<object>();
+  const newline = () => pretty ? `\n${'  '.repeat(stack.length)}` : '';
+  let value: unknown = root;
+  for (;;) {
+    if (value !== null && typeof value === 'object') {
+      if (ancestors.has(value)) throw new TypeError('Converting circular structure to JSON');
+      ancestors.add(value);
+      const keys = Array.isArray(value) ? null : Object.keys(value);
+      stack.push({ value, keys, index: 0, first: true });
+      yield keys ? '{' : '[';
+    } else {
+      yield JSON.stringify(value) ?? 'null';
+    }
+
+    while (stack.length) {
+      const frame = stack[stack.length - 1]!;
+      const { keys } = frame;
+      const length = keys ? keys.length : (frame.value as unknown[]).length;
+      if (frame.index >= length) {
+        ancestors.delete(frame.value);
+        stack.pop();
+        yield (frame.first ? '' : newline()) + (keys ? '}' : ']');
+        continue;
+      }
+      const i = frame.index++;
+      const key = keys ? keys[i]! : i;
+      value = (frame.value as Record<string, unknown>)[key];
+      if (keys && (value === undefined || typeof value === 'function' || typeof value === 'symbol')) continue;
+      yield (frame.first ? '' : ',') + newline();
+      frame.first = false;
+      if (keys) yield JSON.stringify(key) + (pretty ? ': ' : ':');
+      break;
+    }
+    if (!stack.length) return;
+  }
+}
+
+/** Stream plain USF envelopes. Each scalar must still fit in a single JSON string. */
+export function* serializeUsfTraceChunks(
+  envelopes: readonly UsfEnvelope[],
+  options: { readonly profile?: UsfProfile; readonly pretty?: boolean } = {},
+): Generator<string> {
+  const profile: UsfProfile = options.profile ?? 'published';
+  const pretty = envelopes.length === 1 && (options.pretty ?? true);
+  for (const env of envelopes) {
+    let pending = '';
+    for (const piece of jsonPieces(prepareForProfile(env, profile), pretty)) {
+      pending += piece;
+      if (pending.length >= JSON_CHUNK_CHARS) {
+        yield pending;
+        pending = '';
+      }
+    }
+    yield `${pending}\n`;
+  }
+}
+
 /** Serialize 1..N `UsfEnvelope`s to `usf` (JSON / JSONL), `atif` (single-session JSON), or `sts` (JSONL). */
 export function serializeTrace(
   envelopes: readonly UsfEnvelope[],

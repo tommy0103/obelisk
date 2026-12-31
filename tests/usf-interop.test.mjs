@@ -5,7 +5,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, cpSync, mkdirSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, posix as pathPosix, win32 as pathWin32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,10 +26,12 @@ import {
   fromHfSts,
   parseTraceText,
   serializeTrace,
+  serializeUsfTraceChunks,
   toAtif,
   toHfSts,
   toHfStsLines,
 } from '../packages/core/src/usf-interop.ts';
+import { writeTextFileAtomic } from '../packages/core/src/trace-io.ts';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
@@ -1060,4 +1062,35 @@ test('UsfOrigin.parent round-trips across USF, ATIF 1.8, and HF STS in local pro
       `parseTraceText must reject malformed origin.parent: ${JSON.stringify(badParent)}`,
     );
   }
+});
+
+test('chunked USF matches the native JSON serializer across profiles and layouts', () => {
+  const rich = makeRichClaudeEnvelope();
+  rich.origin.machine_name = 'Studio \ud800 lone';
+  rich.session.title = '引号"\\换行\n制表\t控制\x01🌍'.repeat(6000);
+  for (const envelopes of [[], [rich], [rich, rich]]) {
+    for (const profile of ['local', 'published']) {
+      for (const pretty of [undefined, true, false]) {
+        const expected = serializeTrace(envelopes, { format: 'usf', profile, pretty });
+        const chunks = [...serializeUsfTraceChunks(envelopes, { profile, pretty })];
+        assert.equal(chunks.join(''), expected);
+      }
+    }
+  }
+});
+
+test('a late USF projection error leaves the previous file intact and removes the temporary file', () => {
+  const dir = makeTempDir('obelisk-chunk-atomic-');
+  const target = join(dir, 'out.usf.json');
+  writeFileSync(target, 'previous-good-content');
+  const good = makeRichClaudeEnvelope();
+  const bad = { session: { ...good.session, turns: [{ ref: 'missing' }] } };
+  const chunks = serializeUsfTraceChunks([good, bad]);
+  assert.throws(() => writeTextFileAtomic(target, chunks), /unresolved turn reference "missing"/);
+  const cycle = [];
+  cycle.push(cycle);
+  good.session.turns[0].items[0].content = cycle;
+  assert.throws(() => writeTextFileAtomic(target, serializeUsfTraceChunks([good], { profile: 'local' })), /circular/);
+  assert.equal(readFileSync(target, 'utf8'), 'previous-good-content', 'failed chunked write must not replace existing target');
+  assert.deepEqual(readdirSync(dir), ['out.usf.json'], 'failed chunked write must leave no temp files behind');
 });
