@@ -44,6 +44,8 @@ const TIER2_LARGE_INDEXES: readonly TrackedIndexSpec[] = [
   { name: 'idx_messages_time', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
   { name: 'idx_messages_ts', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
   { name: 'idx_messages_main_timeline', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
+  { name: 'idx_messages_agent', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
+  { name: 'idx_messages_subagent_session', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
   { name: 'idx_messages_cwd', table: 'messages', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
   { name: 'idx_tc_session_name', table: 'tool_calls', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },
   { name: 'idx_tr_session', table: 'tool_results', tier: 2, minRowidDelta: 25_000, minDeltaRatio: 0.10 },

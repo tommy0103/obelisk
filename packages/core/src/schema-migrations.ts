@@ -84,6 +84,8 @@ function defineEnsureStep(name: string, table: string, createSql: string): Index
 //   2. Upgrade small `idx_sessions_project_start` (< 20 ms).
 //   3-5. Upgrade `idx_messages_time`, `idx_messages_ts`, and covering `idx_messages_main_timeline`.
 //   6-7. Build partial covering `idx_messages_cwd` and `idx_tr_failure_session`.
+//   8-9. Narrow `idx_messages_agent` to `WHERE agent_id IS NOT NULL` first so freed
+//        NULL-bucket pages are reused by `idx_messages_subagent_session`.
 const CORE_INDEX_MIGRATION_STEPS: readonly IndexMigrationStep[] = [
   {
     kind: 'drop',
@@ -119,6 +121,16 @@ const CORE_INDEX_MIGRATION_STEPS: readonly IndexMigrationStep[] = [
     'idx_tr_failure_session',
     'tool_results',
     "CREATE INDEX idx_tr_failure_session ON tool_results(session_id, message_uuid, tool_use_id) WHERE is_error = 1 OR content LIKE 'Exit code %'",
+  ),
+  defineEnsureStep(
+    'idx_messages_agent',
+    'messages',
+    'CREATE INDEX idx_messages_agent ON messages(agent_id) WHERE agent_id IS NOT NULL',
+  ),
+  defineEnsureStep(
+    'idx_messages_subagent_session',
+    'messages',
+    'CREATE INDEX idx_messages_subagent_session ON messages(session_id, agent_id) WHERE agent_id IS NOT NULL',
   ),
 ];
 
