@@ -129,6 +129,22 @@ for (const compressed of [false, true]) {
   });
 }
 
+for (const compressed of [false, true]) {
+  const root = compressed ? 'compressed' : 'plain';
+
+  test(`a rename that no changed path reported reaches the server with the next ordinary sync: ${root} root`, async () => {
+    await withSyncedThreads({ compressed }, async ({ sync, rename, threads, messages }) => {
+      const before = messages();
+      rename('Second name');
+      assert.equal((await sync()).chunksPushed, 1);
+      assert.deepEqual(titles(threads()), { [RENAMED]: 'Second name', [OTHER]: 'Other name' });
+      assert.deepEqual(messages(), before);
+
+      assert.equal((await sync()).chunksPushed, 0, 'nothing is left to send');
+    });
+  });
+}
+
 test('a new title reaches the server when the rollout changed in the same batch but has no new turn', async () => {
   await withSyncedThreads({ compressed: false }, async ({ sessionIndex, rolloutPath, sync, rename, threads, messages }) => {
     const before = messages();

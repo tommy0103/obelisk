@@ -471,7 +471,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
     // A first backfill writes progress to synced_sessions before any cursor exists.
     // Adapters need the cursor to prove who owns the source, so list only sessions that have one.
     const listProviderSessionsStmt = syncDb.prepare(`
-      SELECT session_id, jsonl_path, unit_key FROM synced_sessions
+      SELECT session_id, title, jsonl_path, unit_key FROM synced_sessions
       WHERE provider = ?1 AND session_id IN (SELECT session_id FROM sync_cursors WHERE provider = ?1)
     `);
 
@@ -545,6 +545,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
             typeof r.jsonl_path === 'string' && r.jsonl_path
               ? r.jsonl_path
               : String(r.unit_key),
+          title: typeof r.title === 'string' ? r.title : null,
         }));
 
       if (absoluteChangedVariants !== null) {

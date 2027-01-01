@@ -539,6 +539,12 @@ function decodeCodexZstMeta(cursor: Cursor): CodexZstCursorMeta | null {
   return parsed.status === 'valid' ? parsed.meta : null;
 }
 
+/** Whether this root takes its title from `session_index.jsonl`: a title in the rollout wins. */
+function codexRootTakesIndexedTitle(cursor: Cursor): boolean {
+  const meta = decodeCodexCursor(cursor) ?? decodeCodexZstMeta(cursor);
+  return meta !== null && 'threadTitle' in meta && meta.threadTitle === null;
+}
+
 function parseCodexStore(cursor: Cursor): CodexStoreParseResult {
   if (cursor === null) return { status: 'absent' };
   const idx = cursor.indexOf(CODEX_STORE_CURSOR_TAG);
@@ -1709,6 +1715,15 @@ function discoverAtRoot(
   };
 
   const fullInventory = ctx.changedPaths === undefined || dirContinuity === 'device-shifted';
+  // No changed path reports a rename that nothing watched, and the rollout stays as it was.
+  // So a full pass compares the names with the stored titles.
+  const renamedRootPaths = new Set<string>();
+  if (fullInventory) {
+    for (const [rawId, { title }] of sessionIndex) {
+      const session = indexedBySessionId.get(codexDbId(rawId, rootScope) ?? '');
+      if (session?.title !== undefined && session.title !== title) renamedRootPaths.add(session.jsonlPath);
+    }
+  }
   const activatedRootPaths = new Set<string>();
   if (!fullInventory) {
     for (const cf of [...changedFiles]) {
@@ -2176,7 +2191,9 @@ function discoverAtRoot(
       && parseCodexZstMeta(cursor).status === 'absent';
     const identityOnly = unchangedSource && unchangedStore && opaqueLegacy;
     const indexedSessionId = indexedByPath.get(file.path);
-    if (unchangedSource && !identityOnly && !scopeMigration && !sessionIndexChanged && !fileChanged && !needsTreeUpgrade
+    const nameChanged = sessionIndexChanged
+      || (renamedRootPaths.has(file.path) && codexRootTakesIndexedTitle(cursor));
+    if (unchangedSource && !identityOnly && !scopeMigration && !nameChanged && !fileChanged && !needsTreeUpgrade
       && indexedSessionId !== undefined
       && storeSuffix !== undefined && cursorStoreStatus === 'absent'
       && cursorIdentifiesCodexFile(cursor, file.path, { unshared: true })) {
@@ -2200,7 +2217,7 @@ function discoverAtRoot(
     // strengthened cursor already contains the identity needed to construct
     // the normal-session unit. Avoid reopening every historical rollout for
     // guardian classification when its source signature is unchanged.
-    if (sessionIndexChanged && !fileChanged && !scopeMigration && !needsTreeUpgrade && unchangedSource && unchangedStore) {
+    if (nameChanged && !fileChanged && !scopeMigration && !needsTreeUpgrade && unchangedSource && unchangedStore) {
       const checkpoint = decodeCodexCursor(cursor);
       if (checkpoint !== null) {
         const parentId = codexParentThreadId(checkpoint.meta);
@@ -2258,7 +2275,7 @@ function discoverAtRoot(
     // matches cannot have changed status. Pre-v3 databases may still hold
     // guardian session rows; the v3 marker bump forces one full replay that
     // retracts them.
-    if (!sessionIndexChanged && !fileChanged && !scopeMigration && !needsTreeUpgrade && unchangedSource && unchangedStore && !identityOnly) {
+    if (!nameChanged && !fileChanged && !scopeMigration && !needsTreeUpgrade && unchangedSource && unchangedStore && !identityOnly) {
       if (!isCensusPass) unchangedInventory.push({ path: file.path, cursor });
       return [];
     }
@@ -2421,7 +2438,7 @@ function discoverAtRoot(
         legacyGuardian,
         indexedTitle: indexed?.title,
         indexedUpdatedAt: indexed?.updatedAt,
-        sessionIndexChanged,
+        sessionIndexChanged: nameChanged,
         guardChildProjection: (indexedBySessionId.get(immediateSessionId)?.memberSessionIds?.length ?? 0) > 0,
         ...(identityOnly ? { identityOnly: true, identityStat } : {}),
       },
