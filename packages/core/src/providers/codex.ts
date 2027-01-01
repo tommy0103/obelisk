@@ -31,8 +31,8 @@ import {
 } from '../parsing.ts';
 
 import {
-  codexPagesForFile, isCodexPagesCheckpoint, parseCodexRolloutName, readCodexHistoryPage, resolveCodexPages, sameCodexPages, settleCodexGap,
-  joinableCodexPages, type CodexIndexedPage, type CodexPages, type CodexPagesCheckpoint,
+  codexPagesAfterGap, codexPagesForFile, indexHoldsCodexGap, isCodexPagesCheckpoint, parseCodexRolloutName, readCodexHistoryPage,
+  resolveCodexPages, sameCodexPages, settleCodexGap, type CodexPages, type CodexPagesCheckpoint,
 } from './codex-pages.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
 
@@ -1664,6 +1664,8 @@ function discoverAtRoot(
   const embeddedLastCursor = new Map<string, string>();
   const embeddedPreviousCursor = new Map<string, string>();
   const priorTreeByRootPath = new Map<string, CodexTreeCursorState>();
+  /** The last tree the index has of a root, which a replay does not count as `prior`. */
+  const indexedTreeByRootPath = new Map<string, CodexTreeCursorState>();
   const treeOwnerRootByMemberPath = new Map<string, string>();
   const rootsNeedingTreeUpgrade = new Set<string>();
 
@@ -1678,6 +1680,7 @@ function discoverAtRoot(
       lastTree = extractCodexTreeState(lastCur);
       if (lastTree !== null) {
         priorTreeByRootPath.set(normRoot, lastTree);
+        indexedTreeByRootPath.set(normRoot, lastTree);
         for (const [mp, mCur] of Object.entries(lastTree.treeMembers)) {
           const normMp = normalize(mp);
           embeddedLastCursor.set(normMp, withInheritedStoreSuffix(mCur, lastCur));
@@ -1699,6 +1702,7 @@ function discoverAtRoot(
       const prevCur = ctx.previousCursor?.(candidateRootPath) ?? null;
       const treePrev = prevCur === lastCur ? lastTree : extractCodexTreeState(prevCur);
       if (treePrev !== null) {
+        if (lastTree === null) indexedTreeByRootPath.set(normRoot, treePrev);
         for (const [mp, mCur] of Object.entries(treePrev.treeMembers)) {
           embeddedPreviousCursor.set(normalize(mp), withInheritedStoreSuffix(mCur, prevCur));
         }
@@ -1739,18 +1743,16 @@ function discoverAtRoot(
         return session.memberSessionIds.includes(threadId) && !session.linkOnlyMemberSessionIds?.has(threadId);
       }
       // Remote sync does not list members, but the root's cursor does.
-      const tree = priorTreeByRootPath.get(normalize(session.jsonlPath))
-        ?? extractCodexTreeState(ctx.previousCursor?.(session.jsonlPath) ?? null);
-      return Object.keys(tree?.treeMembers ?? {})
+      return Object.keys(indexedTreeByRootPath.get(normalize(session.jsonlPath))?.treeMembers ?? {})
         .some((path) => parseCodexRolloutName(path)?.threadRawId === threadRawId && pathInside(rootDir, path));
     });
   };
-  for (const { threadRawId, paths, error } of pageInventory.unresolved) {
+  for (const { threadRawId, path, error } of pageInventory.unresolved) {
     const owner = indexedOwnerOf(threadRawId);
-    quarantineSession(owner === undefined ? [] : [owner.sessionId], sourceInventoryIssue(paths[0]!, error));
+    quarantineSession(owner === undefined ? [] : [owner.sessionId], sourceInventoryIssue(path, error));
   }
-  /** The pages the index holds of a thread, live page first; null when it does not say. */
-  const indexedPagesOf = (threadRawId: string, owner: IndexedSession): CodexIndexedPage[] | null => {
+  /** The pages the index holds of a thread; null when it does not say. */
+  const indexedPagesOf = (threadRawId: string, owner: IndexedSession): CodexPagesCheckpoint | null => {
     // Another configured root can hold a thread with the same ID.
     const path = [owner.jsonlPath, ...embeddedLastCursor.keys(), ...embeddedPreviousCursor.keys()]
       .find((candidate) => parseCodexRolloutName(candidate)?.threadRawId === threadRawId && pathInside(rootDir, candidate));
@@ -1759,11 +1761,10 @@ function discoverAtRoot(
     const pages = codexCursorPages(effectiveLastCursor(path) ?? effectivePreviousCursor(path));
     // An index from before pages were understood does not say what it merged.
     if (rolloutId !== threadRawId && pages?.rolloutId !== rolloutId) return null;
-    return [
-      { rolloutId, endByteOffset: Infinity },
-      ...(pages?.history ?? []),
-      ...(pages?.lost === undefined ? [] : [{ rolloutId: pages.lost, endByteOffset: Infinity, andOlder: true }]),
-    ];
+    return pages ?? { rolloutId, history: [] };
+  };
+  const setPages = (next: CodexPages): void => {
+    for (const [path, pages] of pagesByPath) if (pages.rolloutId === next.rolloutId) pagesByPath.set(path, next);
   };
   // What a page lost stays lost, so it must not hold up anyone else: it is skipped,
   // not reported as incomplete. Only an explicit rebuild gives up rows for it.
@@ -1773,15 +1774,13 @@ function discoverAtRoot(
     if (ctx.force || owner === undefined) continue;
     const livePath = normalize(gap.path);
     const left = pagesByPath.get(livePath);
-    const indexed = (): CodexIndexedPage[] | null => indexedPagesOf(gap.threadRawId, owner);
-    if (ctx.joinLostHistory !== undefined && left !== undefined) {
-      const joinable = joinableCodexPages(gap, left, indexed());
-      if (joinable.lost === undefined) continue;
-      ctx.joinLostHistory(owner.sessionId, codexDbId(gap.threadRawId, rootScope)!);
-      for (const [path, pages] of pagesByPath) if (pages.history === left.history) pagesByPath.set(path, joinable);
+    const indexHolds = (): boolean => indexHoldsCodexGap(indexedPagesOf(gap.threadRawId, owner), gap);
+    if (ctx.joinsLostHistory && left !== undefined) {
+      // Gaps come newest first, so `left` may already start after a newer one.
+      if (left.lost === undefined && indexHolds()) setPages(codexPagesAfterGap(gap, left));
       continue;
     }
-    const settled = settleCodexGap(gap, left, codexCursorPages(effectiveLastCursor(livePath)), indexed);
+    const settled = settleCodexGap(gap, left, codexCursorPages(effectiveLastCursor(livePath)), indexHolds);
     if (settled === 'keep-index') keepIndexedSession(owner.sessionId);
     else if (settled !== undefined) pagesByPath.set(livePath, settled);
   }
@@ -1988,9 +1987,13 @@ function discoverAtRoot(
       }
     }
 
+    const lostHistoryOf = orderedMembers.flatMap((member) => (
+      member.pages?.lost === undefined ? [] : [codexDbId(member.threadRawId, rootScope)!]
+    ));
     return {
       key: rootUnit.key,
       sessionId: rootUnit.sessionId,
+      ...(lostHistoryOf.length > 0 ? { lostHistoryOf } : {}),
       ...(maxMemberMtime > 0 ? { indexMtime: maxMemberMtime } : {}),
       ...(options.atomicGroup !== undefined ? { atomicGroup: options.atomicGroup } : {}),
       ...(options.retractSessionIds !== undefined && options.retractSessionIds.length > 0

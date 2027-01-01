@@ -68,11 +68,6 @@ export interface CodexHistoryBase {
   readonly endByteOffset: number;
 }
 
-/** A page the index holds. `andOlder` when it stands for all pages before it as well. */
-export interface CodexIndexedPage extends CodexHistoryBase {
-  readonly andOlder?: boolean;
-}
-
 /** History a thread should have and the disk does not. */
 interface CodexPageGap {
   readonly threadRawId: string;
@@ -91,7 +86,7 @@ interface CodexPageInventory {
   readonly pagesByPath: ReadonlyMap<string, CodexPages>;
   /** Normalized paths that are not a live page and must not be indexed alone. */
   readonly withheldPaths: ReadonlySet<string>;
-  readonly unresolved: readonly { readonly threadRawId: string; readonly paths: readonly string[]; readonly error: unknown }[];
+  readonly unresolved: readonly { readonly threadRawId: string; readonly path: string; readonly error: unknown }[];
   /** Pages that are gone or cut short. Their threads resolve to what is left. */
   readonly gaps: readonly CodexPageGap[];
 }
@@ -242,7 +237,7 @@ export function resolveCodexPages(paths: readonly string[]): CodexPageInventory 
   let byRollout: Map<string, RolloutFile[]> | undefined;
   const pagesByPath = new Map<string, CodexPages>();
   const withheldPaths = new Set<string>();
-  const unresolved: { threadRawId: string; paths: string[]; error: unknown }[] = [];
+  const unresolved: { threadRawId: string; path: string; error: unknown }[] = [];
   const gaps: CodexPageGap[] = [];
   for (const [threadRawId, pages] of groupRollouts(files, 'threadRawId')) {
     pages.sort((a, b) => Number(isOlderPage(threadRawId, a.rolloutId, b.rolloutId)) - Number(isOlderPage(threadRawId, b.rolloutId, a.rolloutId)));
@@ -268,7 +263,7 @@ export function resolveCodexPages(paths: readonly string[]): CodexPageInventory 
       }
     } catch (error) {
       for (const page of pages) withheldPaths.add(normalize(page.path));
-      unresolved.push({ threadRawId, paths: pages.map((page) => page.path), error });
+      unresolved.push({ threadRawId, path: pages[0]!.path, error });
     }
   }
   return { pagesByPath, withheldPaths, unresolved, gaps };
@@ -317,26 +312,20 @@ function isRestOfCodexPages(left: CodexPageChain, whole: CodexPageChain): boolea
     });
 }
 
-/** Whether an indexed page has turns that, for all the disk can tell, `gap` took from its thread. */
-function isLostToCodexGap(page: CodexIndexedPage, gap: CodexPageGap): boolean {
-  if (page.rolloutId === gap.rolloutId) return page.endByteOffset > gap.endByteOffset;
+/** Whether the index has turns that, for all the disk can tell, `gap` took from their thread. Null when it does not say. */
+export function indexHoldsCodexGap(indexed: CodexPagesCheckpoint | null, gap: CodexPageGap): boolean {
+  if (indexed === null) return true;
   // A page is always newer than the pages it continues.
-  if (isOlderPage(gap.threadRawId, page.rolloutId, gap.rolloutId)) return gap.endsChain;
-  return page.andOlder === true;
+  const isBeforeGap = (rolloutId: string): boolean => isOlderPage(gap.threadRawId, rolloutId, gap.rolloutId);
+  // `lost` stands for all pages before it as well.
+  if (indexed.lost !== undefined && (gap.endsChain || !isBeforeGap(indexed.lost))) return true;
+  return [{ rolloutId: indexed.rolloutId, endByteOffset: Infinity }, ...indexed.history].some((page) => (
+    page.rolloutId === gap.rolloutId ? page.endByteOffset > gap.endByteOffset : gap.endsChain && isBeforeGap(page.rolloutId)
+  ));
 }
 
-/**
- * What to read of a thread that has a gap when the caller can add to turns it does not
- * have: the pages after the gap, if the index has more than `left` from before that.
- */
-export function joinableCodexPages(
-  gap: CodexPageGap,
-  left: CodexPages,
-  indexed: readonly CodexIndexedPage[] | null,
-): CodexPages {
-  // Gaps come newest first, so these are already the pages after the newest one.
-  if (left.lost !== undefined) return left;
-  if (indexed !== null && !indexed.some((page) => isLostToCodexGap(page, gap))) return left;
+/** The pages after the gap, for a caller that can add to turns it does not have. */
+export function codexPagesAfterGap(gap: CodexPageGap, left: CodexPages): CodexPages {
   const cut = left.history.findIndex((page) => page.rolloutId === gap.rolloutId);
   return { rolloutId: left.rolloutId, history: left.history.slice(cut + 1), lost: gap.rolloutId };
 }
@@ -344,14 +333,14 @@ export function joinableCodexPages(
 /**
  * What an incremental pass should index of a thread that has a gap. `left` is what
  * the disk still gives, `recorded` what the live page's cursor says it continues,
- * and `indexed` what the index holds, or null when it cannot tell. The index may be
- * the last place that has the lost turns. `keep-index` leaves its rows alone.
+ * and `indexHolds` whether the index may be the last place that has the lost turns.
+ * `keep-index` leaves its rows alone.
  */
 export function settleCodexGap(
   gap: CodexPageGap,
   left: CodexPages | undefined,
   recorded: CodexPagesCheckpoint | undefined,
-  indexed: () => readonly CodexIndexedPage[] | null,
+  indexHolds: () => boolean,
 ): CodexPages | undefined | 'keep-index' {
   if (left !== undefined && recorded !== undefined && isRestOfCodexPages(left, recorded)) {
     if (sameCodexPages(recorded, left)) return left;
@@ -361,7 +350,7 @@ export function settleCodexGap(
       unreadable: gap.error.message,
     };
   }
-  return indexed()?.some((page) => isLostToCodexGap(page, gap)) ?? true ? 'keep-index' : left;
+  return indexHolds() ? 'keep-index' : left;
 }
 
 export function sameCodexPages(

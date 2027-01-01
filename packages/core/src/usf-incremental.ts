@@ -680,7 +680,7 @@ function normalizeRecordsForFullAssembly(records: readonly TranscriptRecord[]): 
   return out;
 }
 
-function collectLiveRunIndexInTurns(turns: readonly UsfTurn[]): {
+export function collectLiveRunIndexInTurns(turns: readonly UsfTurn[]): {
   readonly runsById: Map<string, UsfRun>;
   readonly toolCallIds: Set<string>;
   readonly populatedAgentIds: Set<string>;

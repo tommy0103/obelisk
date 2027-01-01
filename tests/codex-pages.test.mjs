@@ -706,12 +706,13 @@ async function syncHarness(t) {
     const state = new DatabaseSync(join(dataDir, 'sync-state.sqlite'));
     try { assert.equal(state.prepare(sql).run().changes, 1); } finally { state.close(); }
   };
+  const sync = (options = {}) => runRemoteSyncOnce({ target, dataDir, homeDir: home, providerRegistry, ...options });
   return {
-    home, changeState,
+    home, changeState, sync,
     /** A sync that is expected to find nothing new, and so to read nothing. */
     idle: async () => {
       const before = parsed;
-      const stats = await runRemoteSyncOnce({ target, dataDir, homeDir: home, providerRegistry });
+      const stats = await sync();
       assert.deepEqual([parsed - before, stats.chunksPushed], [0, 0]);
       return stats;
     },
@@ -722,12 +723,34 @@ async function syncHarness(t) {
       writeFileSync(path, text);
       return path;
     },
-    sync: (options = {}) => runRemoteSyncOnce({ target, dataDir, homeDir: home, providerRegistry, ...options }),
     stored: () => {
       const db = new DatabaseSync(join(serverDir, 'obelisk.sqlite'), { readOnly: true });
       try { return db.prepare('SELECT text FROM messages WHERE text IS NOT NULL ORDER BY timestamp, uuid').all().map((row) => row.text); } finally { db.close(); }
     },
   };
+}
+
+/** `syncHarness` with a synced thread: `first` holds "kept", and the live page that continues it "left". */
+async function syncedThread(t) {
+  const h = await syncHarness(t);
+  const kept = header(0) + user(1, 'kept');
+  const first = h.put(fileName(0, THREAD), kept);
+  const live = h.put(fileName(4, THREAD, PAGE_2), header(4, { base: { rollout: THREAD, kept } }) + user(5, 'left'));
+  await h.sync();
+  assert.deepEqual(h.stored(), ['kept', 'left']);
+  return { ...h, kept, first, live };
+}
+
+/** The same for a subagent that the one turn of `root` started: `first` holds "child kept", `child` "child left". */
+async function syncedSubagent(t) {
+  const h = await syncHarness(t);
+  const kept = header(2, childSource) + user(3, 'child kept');
+  const root = h.put(fileName(0, THREAD), header(0) + user(1, 'root turn') + spawn(2, CHILD));
+  const first = h.put(fileName(2, CHILD), kept);
+  const child = h.put(fileName(5, CHILD, CHILD_PAGE_2), header(4, { ...childSource, base: { rollout: CHILD, kept } }) + user(6, 'child left'));
+  await h.sync();
+  assert.deepEqual(h.stored(), ['root turn', 'child kept', 'child left']);
+  return { ...h, kept, root, first, child };
 }
 
 test('remote sync removes reverted turns from the server, before and after the next message', async (t) => {
@@ -799,14 +822,8 @@ for (const [loss, lose] of LOSSES) {
   });
 
   test(`remote sync goes on with a root whose subagent has a page ${loss}, and keeps what the server has of that`, async (t) => {
-    const { idle, outdate, put, sync, stored } = await syncHarness(t);
-    const kept = header(2, childSource) + user(3, 'child kept');
-    const root = put(fileName(0, THREAD), header(0) + user(1, 'root turn') + spawn(2, CHILD));
-    const first = put(fileName(2, CHILD), kept);
-    const child = put(fileName(5, CHILD, CHILD_PAGE_2), header(4, { ...childSource, base: { rollout: CHILD, kept } }) + user(6, 'child left'));
-    await sync();
-    const all = ['root turn', 'child kept', 'child left'];
-    assert.deepEqual(stored(), all);
+    const { idle, outdate, root, first, child, sync, stored } = await syncedSubagent(t);
+    const all = stored();
 
     lose(first);
     for (const before of [() => {}, outdate]) {
@@ -832,11 +849,7 @@ for (const [loss, lose] of LOSSES) {
 }
 
 test('remote sync uploads what waited once the lost page is back', async (t) => {
-  const { idle, put, sync, stored } = await syncHarness(t);
-  const kept = header(0) + user(1, 'kept');
-  const first = put(fileName(0, THREAD), kept);
-  const live = put(fileName(4, THREAD, PAGE_2), header(4, { base: { rollout: THREAD, kept } }) + user(5, 'left'));
-  await sync();
+  const { idle, kept, first, live, put, sync, stored } = await syncedThread(t);
   unlinkSync(first);
   // The only turn that is left changed at the same time: nothing says where it belongs.
   appendFileSync(live, agent(6, 'left reply'));
@@ -875,12 +888,7 @@ test('remote sync removes what was reverted after a page was lost, and nothing e
 });
 
 test('remote sync uploads what waited once the lost page of a subagent is back', async (t) => {
-  const { put, sync, stored } = await syncHarness(t);
-  const kept = header(2, childSource) + user(3, 'child kept');
-  put(fileName(0, THREAD), header(0) + user(1, 'root turn') + spawn(2, CHILD));
-  const first = put(fileName(2, CHILD), kept);
-  const child = put(fileName(5, CHILD, CHILD_PAGE_2), header(4, { ...childSource, base: { rollout: CHILD, kept } }) + user(6, 'child left'));
-  await sync();
+  const { kept, first, child, put, sync, stored } = await syncedSubagent(t);
   unlinkSync(first);
   appendFileSync(child, user(7, 'child later'));
   assert.equal((await sync()).sessionsWaiting, 1);
@@ -890,11 +898,7 @@ test('remote sync uploads what waited once the lost page of a subagent is back',
 });
 
 test('remote sync uploads what is left of a subagent that the server never had', async (t) => {
-  const { put, sync, stored } = await syncHarness(t);
-  const kept = header(0) + user(1, 'kept');
-  const first = put(fileName(0, THREAD), kept);
-  const live = put(fileName(4, THREAD, PAGE_2), header(4, { base: { rollout: THREAD, kept } }) + user(5, 'left'));
-  await sync();
+  const { kept, first, live, put, sync, stored } = await syncedThread(t);
   unlinkSync(first);
   const childKept = header(8, childSource) + user(9, 'child lost');
   const child = put(fileName(8, CHILD), childKept);
@@ -984,11 +988,7 @@ test('remote sync does not hold a thread for a page it never had', async (t) => 
 });
 
 test('a full sync ends the wait of a session that is gone as well', async (t) => {
-  const { put, sync, stored } = await syncHarness(t);
-  const kept = header(0) + user(1, 'kept');
-  const first = put(fileName(0, THREAD), kept);
-  const live = put(fileName(4, THREAD, PAGE_2), header(4, { base: { rollout: THREAD, kept } }) + user(5, 'left'));
-  await sync();
+  const { first, live, sync, stored } = await syncedThread(t);
   unlinkSync(first);
   appendFileSync(live, agent(6, 'left reply'));
   assert.equal((await sync()).sessionsWaiting, 1);
@@ -1028,11 +1028,7 @@ test('remote sync waits when a subagent that lost a page cannot be placed, or a 
 });
 
 test('remote sync joins a lost page to a server whose head moved, but only if it still has that page', async (t) => {
-  const { changeState, put, sync, stored } = await syncHarness(t);
-  const kept = header(0) + user(1, 'kept');
-  const first = put(fileName(0, THREAD), kept);
-  const live = put(fileName(4, THREAD, PAGE_2), header(4, { base: { rollout: THREAD, kept } }) + user(5, 'left'));
-  await sync();
+  const { changeState, first, live, sync, stored } = await syncedThread(t);
   unlinkSync(first);
   changeState("UPDATE synced_sessions SET head_id='moved'");
   appendFileSync(live, user(6, 'new'));
@@ -1047,11 +1043,7 @@ test('remote sync joins a lost page to a server whose head moved, but only if it
 });
 
 test('the CLI says which sessions wait for a full sync, and why', async (t) => {
-  const { home, put, sync, stored } = await syncHarness(t);
-  const kept = header(0) + user(1, 'kept');
-  const first = put(fileName(0, THREAD), kept);
-  const live = put(fileName(4, THREAD, PAGE_2), header(4, { base: { rollout: THREAD, kept } }) + user(5, 'left'));
-  await sync();
+  const { home, first, live, stored } = await syncedThread(t);
   unlinkSync(first);
   appendFileSync(live, agent(6, 'left reply'));
   const cli = (...args) => runCliAsync(['remote', ...args], { home });

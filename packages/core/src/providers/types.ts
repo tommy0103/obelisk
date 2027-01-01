@@ -56,6 +56,9 @@ export interface IndexUnit {
    * then upsert this unit's readable records. Unlike retainSession, this does
    * not withhold projection; unavailable historical sources remain evidence. */
   preserveSessionHistory?: boolean;
+  /** Threads of this session, itself or its subagents, whose earlier history the source has
+   * lost. The unit gives only what comes after that; the rest must be kept as indexed. */
+  lostHistoryOf?: readonly string[];
   /** Cursor prerequisites checked inside this unit's destination transaction.
    * Used when source observation/pending work must be durable before replacement.
    * A prerequisite is observed state, not proof that its dependent units finished. */
@@ -98,13 +101,9 @@ export interface DiscoverContext {
   /** Historical checkpoint for identity/membership evidence, even during replay.
    * Unlike lastCursor, this must never be used to skip or resume projection. */
   previousCursor?(key: string): Cursor;
-  /**
-   * Set by a caller that replays whole sessions and can add turns to those the index has.
-   * Called for a thread of an indexed session whose earlier history the source has lost:
-   * its unit then gives only what comes after that, and everything else must be kept.
-   * Without it, such a unit can only go on from its cursor.
-   */
-  joinLostHistory?(sessionId: string, threadId: string): void;
+  /** Set by a caller that replays whole sessions and can add a unit with `lostHistoryOf` to
+   * the turns the index has. Without it, such a thread can only go on from its cursor. */
+  joinsLostHistory?: boolean;
   /** Keep this indexed canonical session unchanged when it cannot be rebuilt. */
   retainSession?(sessionId: string): void;
   /** Report that the source inventory could not be enumerated completely. */
