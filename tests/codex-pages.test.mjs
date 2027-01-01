@@ -56,6 +56,8 @@ const header = (n, { id = THREAD, base, ...extra } = {}) => line(n, 'session_met
   ...extra,
 });
 const childSource = { id: CHILD, thread_source: 'subagent', source: { subagent: { thread_spawn: { parent_thread_id: THREAD, depth: 1 } } } };
+const spawn = (n, child) => line(n, 'response_item', { type: 'function_call', call_id: `spawn_${n}`, name: 'spawn_agent', arguments: '{"agent_type":"worker","message":"go"}' })
+  + line(n, 'response_item', { type: 'function_call_output', call_id: `spawn_${n}`, output: JSON.stringify({ agent_id: child }) });
 const fileName = (second, thread, rollout = thread) => (
   `rollout-2026-12-01T00-00-${String(second).padStart(2, '0')}-${thread}${rollout === thread ? '' : `_${rollout}`}.jsonl`
 );
@@ -712,7 +714,7 @@ async function syncHarness(t) {
     sync: (options = {}) => runRemoteSyncOnce({ target, dataDir, homeDir: home, providerRegistry, ...options }),
     stored: () => {
       const db = new DatabaseSync(join(serverDir, 'obelisk.sqlite'), { readOnly: true });
-      try { return db.prepare('SELECT text FROM messages ORDER BY timestamp, uuid').all().map((row) => row.text); } finally { db.close(); }
+      try { return db.prepare('SELECT text FROM messages WHERE text IS NOT NULL ORDER BY timestamp, uuid').all().map((row) => row.text); } finally { db.close(); }
     },
   };
 }
@@ -729,6 +731,25 @@ test('remote sync removes reverted turns from the server, before and after the n
   await sync();
   assert.deepEqual(stored(), ['keepalpha', 'newgamma']);
   assert.equal((await sync()).chunksPushed, 0);
+});
+
+test('remote sync keeps the subagents of a root that is reverted or archived', async (t) => {
+  const { put, sync, stored } = await syncHarness(t);
+  const kept = header(0) + user(1, 'kept') + spawn(2, CHILD);
+  const first = put(fileName(0, THREAD), kept + user(4, 'undone'));
+  put(fileName(2, CHILD), header(2, childSource) + user(3, 'child turn'));
+  await sync();
+  assert.deepEqual(stored(), ['kept', 'child turn', 'undone']);
+  const second = header(5, { base: { rollout: THREAD, kept } }) + user(6, 'new');
+  const live = put(fileName(5, THREAD, PAGE_2), second);
+  await sync();
+  assert.deepEqual(stored(), ['kept', 'child turn', 'new']);
+  for (const path of [first, live]) {
+    writeFileSync(`${path}.zst`, zstdCompressSync(readFileSync(path)));
+    unlinkSync(path);
+  }
+  await sync();
+  assert.deepEqual(stored(), ['kept', 'child turn', 'new']);
 });
 
 for (const [loss, lose] of [

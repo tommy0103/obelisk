@@ -3060,10 +3060,8 @@ function discoverAtRoot(
     }
   }
   const allTargetsGuaranteedChildless = duplicateCandidates.size === 0 && ctx.indexedSessions !== undefined
-    && [...provenanceIds].every(id => {
-      const priorSession = indexed.get(id);
-      return priorSession !== undefined && (priorSession.memberSessionIds?.length ?? 0) === 0;
-    });
+    // Without a list of members, as in remote sync, there can be some.
+    && [...provenanceIds].every(id => indexed.get(id)?.memberSessionIds?.length === 0);
   let censusComplete = !pass1ReadIncomplete;
   const transitionGuardiansByRawId = new Map<string, CodexGuardianRetractionSpec>();
   const complete = collectTargetFamilyUnits(targetSessionIds, {
