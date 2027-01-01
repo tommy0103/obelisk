@@ -1410,3 +1410,35 @@ test('recent() keeps default limit 10 while accepting sessions() option grammar'
   );
   db.close();
 });
+
+test('failures() isolates nextMessages by agent_id so parallel subagents do not displace recovery', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  db.prepare(
+    "INSERT INTO sessions (id, title, project, started_at, ended_at, source) VALUES ('s1', 't', '-p', '2026-12-20T10:00:00Z', '2026-12-20T10:05:00Z', 'codex')",
+  ).run();
+  const insMsg = db.prepare(
+    "INSERT INTO messages (uuid, session_id, type, role, text, timestamp, agent_id, visibility) VALUES (?,?,?,?,?,?,?,'visible')",
+  );
+  insMsg.run('m-err', 's1', 'user', 'user', null, '2026-12-20T10:01:00Z', null);
+  insMsg.run('sub-1', 's1', 'assistant', 'assistant', 'subagent noise 1', '2026-12-20T10:01:01Z', 'agent-a');
+  insMsg.run('sub-2', 's1', 'assistant', 'assistant', 'subagent noise 2', '2026-12-20T10:01:02Z', 'agent-a');
+  insMsg.run('sub-3', 's1', 'assistant', 'assistant', 'subagent noise 3', '2026-12-20T10:01:03Z', 'agent-a');
+  insMsg.run('main-fix', 's1', 'assistant', 'assistant', 'fixed main bug', '2026-12-20T10:01:04Z', null);
+  insMsg.run('sub-err', 's1', 'user', 'user', null, '2026-12-20T10:02:00Z', 'agent-a');
+  insMsg.run('main-noise', 's1', 'assistant', 'assistant', 'main unrelated', '2026-12-20T10:02:01Z', null);
+  insMsg.run('sibling-noise', 's1', 'assistant', 'assistant', 'sibling subagent unrelated', '2026-12-20T10:02:02Z', 'agent-b');
+  insMsg.run('sub-fix', 's1', 'assistant', 'assistant', 'subagent recovered', '2026-12-20T10:02:03Z', 'agent-a');
+  db.prepare(
+    "INSERT INTO tool_calls (id, message_uuid, session_id, name) VALUES ('tc-main', 'm-err', 's1', 'exec'), ('tc-sub', 'sub-err', 's1', 'exec')",
+  ).run();
+  db.prepare(
+    "INSERT INTO tool_results (tool_use_id, message_uuid, session_id, content, is_error) VALUES ('tc-main', 'm-err', 's1', 'boom', 1), ('tc-sub', 'sub-err', 's1', 'sub boom', 1)",
+  ).run();
+
+  const rows = createQueryApi(db).failures('s1');
+  const byId = new Map(rows.map(r => [r.toolCall.id, r.nextMessages.map(m => m.uuid)]));
+  assert.deepEqual(byId.get('tc-main'), ['main-fix', 'main-noise']);
+  assert.deepEqual(byId.get('tc-sub'), ['sub-fix']);
+  db.close();
+});
