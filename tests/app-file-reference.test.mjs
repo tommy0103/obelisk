@@ -15,7 +15,8 @@ import { fileSymlinkSkip } from './file-symlinks.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 function tempProject() {
-  const root = makeTempDir('obelisk-file-ref-');
+  // As the file system spells it: on Windows the temp path can hold a short name (`RUNNER~1`).
+  const root = fs.realpathSync.native(makeTempDir('obelisk-file-ref-'));
   fs.mkdirSync(path.join(root, 'src'), { recursive: true });
   fs.writeFileSync(path.join(root, 'src', 'app.ts'), 'export const a = 1;\n');
   return root;
@@ -55,6 +56,29 @@ test('falls through when an earlier candidate root is missing', async () => {
   const root = tempProject();
   assert.equal(
     await resolveFileReference({ rawPath: 'src/app.ts', cwd: missingRoot, roots: [root] }),
+    path.join(root, 'src', 'app.ts'),
+  );
+});
+
+test('opens a file when the session recorded another spelling of its root', async () => {
+  const root = tempProject();
+  const expected = path.join(root, 'src', 'app.ts');
+  const link = path.join(makeTempDir('obelisk-file-ref-link-'), 'project');
+  fs.symlinkSync(root, link, process.platform === 'win32' ? 'junction' : 'dir');
+  const missing = path.join(link, 'absent');
+  assert.equal(await resolveFileReference({ rawPath: 'src/app.ts', cwd: link, roots: [missing] }), expected);
+  assert.equal(await resolveFileReference({ rawPath: path.join(link, 'src', 'app.ts'), cwd: null, roots: [missing, link] }), expected);
+
+  const outside = makeTempDir('obelisk-outside-');
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'nope\n');
+  fs.symlinkSync(outside, path.join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await resolveFileReference({ rawPath: 'escape/secret.txt', cwd: link }), null);
+});
+
+test('opens a file when the session recorded its root in another letter case', { skip: process.platform !== 'win32' && 'only Windows paths ignore letter case everywhere' }, async () => {
+  const root = tempProject();
+  assert.equal(
+    await resolveFileReference({ rawPath: 'src/app.ts', cwd: root.toLowerCase() }),
     path.join(root, 'src', 'app.ts'),
   );
 });
