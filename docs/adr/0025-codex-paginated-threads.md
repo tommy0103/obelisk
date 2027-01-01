@@ -1,0 +1,46 @@
+# Codex provider: paginated threads
+
+**Status: accepted.**
+
+Builds on [ADR-0013](0013-codex-cooperative-offset-read-plans.md) and
+[ADR-0023](0023-codex-root-tree-subagents.md).
+
+**Context.** Reverting a Codex thread writes a new rollout file,
+`rollout-<time>-<thread>_<rollout>.jsonl`, and leaves the old one on disk. The
+new page's `history_base` names the page it continues, by rollout ID even though
+the field is called `thread_id`, and cuts it after `end_byte_offset` decoded
+bytes. Without a `history_base` the page replaces the whole thread. Obelisk read
+every file as a complete session, so pages overwrote each other's rows, reverted
+turns stayed searchable, and two compressed pages were rejected as conflicting
+copies of one session.
+
+**Decision.**
+
+1. The live page is the newest by `(file-name time, rollout ID)`, Codex's own
+   rule when its state database has no pointer for the thread. Obelisk does not
+   read that database.
+2. Discovery sees a thread as its live page. Earlier pages travel with it and
+   are parsed first, cut at the recorded offset, with one shared parser state.
+   The cursor still describes the live file only, so appends stay incremental.
+3. A message ID names the page that holds the line:
+   `codex:[<scope>:]<rollout>:<line>`. A first page's rollout ID is the thread
+   ID, so ordinary sessions keep their IDs. Session, subagent, and tool call IDs
+   stay on the thread.
+4. The cursor records each earlier page's rollout ID, cut, and digest. Moving or
+   compressing a page is not a change; `raw()` trusts the digest, not the path.
+5. An incomplete chain (a missing page, copies whose kept bytes differ, an
+   invalid base, or a cut inside a line) keeps the last complete projection and
+   reports why.
+6. Existing indexes are repaired by replaying paginated threads only. The
+   canonical marker is not bumped, because every other session's rows are
+   correct.
+
+**Consequences.**
+
+- Each discovery pass reads the first record of every page in the chain of a
+  thread that has more than one. Ordinary threads cost only a file-name match.
+- Reverted messages have no row, and their IDs resolve to nothing. An ID that two
+  pages shared before the repair now names the first page's line.
+- History that a fork inherits stays with the thread it was forked from.
+- If Codex stops between writing a page and making it current, and then goes on
+  writing the older page, Obelisk shows the newer page until the next revert.

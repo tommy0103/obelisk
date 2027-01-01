@@ -207,7 +207,8 @@ sidechain `messages` under the root `session_id`):
      cleanly rebuild once into root-tree cursors while atomically purging stale
      `v7` headless child/orphan sessions and per-child `index_state` rows (and
      remaining compatible with background daemon replay).
-   - `raw()` continues resolving subagent message UUIDs (`codex:<memberRawId>:<line>`)
+   - `raw()` continues resolving subagent message UUIDs (`codex:<memberRawId>:<line>`,
+     or the page's rollout ID for a [paginated thread](0025-codex-paginated-threads.md))
      to the exact member rollout path recorded in the tree cursor or rollout
      inventory.
 
