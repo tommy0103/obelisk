@@ -103,6 +103,13 @@ sidechain `messages` under the root `session_id`):
      Discovery attaches the tree's member list (`rawId`, `parentRawId`, `depth`,
      `agentPath`, `agentRole`, `agentNickname`, `guardian`, file identity) directly
      on `unit.meta`.
+   - **One file per rollout:** A restored or copied folder can leave the same
+     rollout in `sessions/` and in `archived_sessions/`. Both copies give the
+     same message IDs, so a tree reads only the copy with the most complete
+     lines; on a tie, the one that is already indexed. The other copies emit no
+     records and get a `codex-copy-v1` cursor, so they are read again only after
+     they change. Lines that only a shorter copy has are not indexed. When all
+     copies are compressed, they are still compared by content instead.
    - **Per-member ADR-0013 read plans inside a tree checkpoint cursor:** The
      tree cursor stores a versioned map `treeMembers: Record<memberPath, CodexMemberCursor>`
      carrying each file's existing ADR-0013 v4/v8 offset, `dev`/`inoExact`,
