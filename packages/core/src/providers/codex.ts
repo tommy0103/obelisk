@@ -401,11 +401,164 @@ function codexStoreKey(store: CodexStoreCheckpoint): string {
   return `${store.identity}\0${store.birthtimeNs ?? ''}`;
 }
 
+const CODEX_PAYLOAD_ZLIB_PREFIX = 'z.';
+const CODEX_COMPACT_TREE_THRESHOLD_BYTES = 16384;
+const CODEX_COMPACT_STANDALONE_THRESHOLD_BYTES = 65536;
+const CODEX_MAX_COMPRESSED_PAYLOAD_BYTES = 2 * 1024 * 1024;
+const CODEX_MAX_INFLATED_PAYLOAD_BYTES = 16 * 1024 * 1024;
+
 function decodeStrictBase64Url(payload: unknown): Buffer | null {
   if (typeof payload !== 'string' || payload.length === 0 || payload.length % 4 === 1) return null;
   if (!/^[A-Za-z0-9_-]+$/.test(payload)) return null;
   const decoded = Buffer.from(payload, 'base64url');
   return decoded.toString('base64url') === payload ? decoded : null;
+}
+
+function unwrapTreeMembersForWire(members: Record<string, string>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, memberCursor] of Object.entries(members)) {
+    if (memberCursor.includes(CODEX_STORE_CURSOR_TAG)) {
+      out[key] = memberCursor;
+      continue;
+    }
+    const metaIdx = memberCursor.indexOf(CODEX_ZST_META_CURSOR_TAG);
+    if (metaIdx > 0) {
+      const zstBase = memberCursor.slice(0, metaIdx);
+      const metaPayload = memberCursor.slice(metaIdx + CODEX_ZST_META_CURSOR_TAG.length);
+      if (metaPayload.length > 0 && !metaPayload.includes(CODEX_ZST_META_CURSOR_TAG) && !metaPayload.startsWith(CODEX_PAYLOAD_ZLIB_PREFIX)) {
+        const buf = decodeStrictBase64Url(metaPayload);
+        if (buf !== null) {
+          try {
+            const parsed: unknown = JSON.parse(buf.toString('utf8'));
+            if (isRecord(parsed) && Buffer.from(JSON.stringify(parsed)).toString('base64url') === metaPayload) {
+              out[key] = [1, zstBase, parsed];
+              continue;
+            }
+          } catch { /* keep verbatim member cursor */ }
+        }
+      }
+      out[key] = memberCursor;
+      continue;
+    }
+    const parts = memberCursor.split(':');
+    if (parts.length === 6 && parts[5] && parts[5].length > 0) {
+      const prefix5 = parts.slice(0, 5).join(':');
+      if (!parts[5].startsWith(CODEX_PAYLOAD_ZLIB_PREFIX)) {
+        const buf = decodeStrictBase64Url(parts[5]);
+        if (buf !== null) {
+          try {
+            const parsed: unknown = JSON.parse(buf.toString('utf8'));
+            if (isRecord(parsed) && Buffer.from(JSON.stringify(parsed)).toString('base64url') === parts[5]) {
+              out[key] = [0, prefix5, parsed];
+              continue;
+            }
+          } catch { /* keep verbatim member cursor */ }
+        }
+      } else {
+        const parsed = decodeCodexJsonPayload(parts[5]);
+        if (parsed !== null && !('treeMembers' in parsed)) {
+          out[key] = [2, prefix5, parsed];
+          continue;
+        }
+      }
+    }
+    out[key] = memberCursor;
+  }
+  return out;
+}
+
+function rehydrateWireTreeMembers(raw: unknown): Record<string, string> | null {
+  if (!isRecord(raw)) return null;
+  const entries = Object.entries(raw);
+  if (entries.length > CODEX_MAX_TREE_MEMBERS) return null;
+  const out: Record<string, string> = {};
+  for (const [key, entry] of entries) {
+    if (typeof entry === 'string') {
+      if (entry.length === 0) return null;
+      out[key] = entry;
+      continue;
+    }
+    if (!Array.isArray(entry) || entry.length !== 3 || typeof entry[1] !== 'string' || entry[1].length === 0 || !isRecord(entry[2])) {
+      return null;
+    }
+    const [tag, prefix, payloadObj] = entry;
+    if (prefix.includes(CODEX_STORE_CURSOR_TAG)) return null;
+    if (tag === 0) {
+      if (prefix.split(':').length !== 5) return null;
+      out[key] = `${prefix}:${Buffer.from(JSON.stringify(payloadObj)).toString('base64url')}`;
+    } else if (tag === 1) {
+      if (prefix.includes(CODEX_ZST_META_CURSOR_TAG)) return null;
+      out[key] = `${prefix}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify(payloadObj)).toString('base64url')}`;
+    } else if (tag === 2) {
+      if (prefix.split(':').length !== 5 || 'treeMembers' in payloadObj) return null;
+      out[key] = `${prefix}:${encodeCodexJsonPayload(payloadObj)}`;
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function encodeCodexJsonPayload(value: Record<string, unknown>): string {
+  const rawJson = JSON.stringify(value);
+  const rawB64 = Buffer.from(rawJson).toString('base64url');
+  const hasTreeMembers = isRecord(value.treeMembers) && Object.keys(value.treeMembers).length > 0;
+  const threshold = hasTreeMembers ? CODEX_COMPACT_TREE_THRESHOLD_BYTES : CODEX_COMPACT_STANDALONE_THRESHOLD_BYTES;
+  if (rawJson.length < threshold) return rawB64;
+  const wireObj = hasTreeMembers
+    ? { ...value, treeMembers: unwrapTreeMembersForWire(value.treeMembers as Record<string, string>) }
+    : value;
+  const compressed = deflateSync(Buffer.from(JSON.stringify(wireObj), 'utf8'));
+  const compact = `${CODEX_PAYLOAD_ZLIB_PREFIX}${compressed.toString('base64url')}`;
+  return compact.length < rawB64.length && compact.length <= CODEX_MAX_COMPRESSED_PAYLOAD_BYTES
+    ? compact
+    : rawB64;
+}
+
+function decodeCodexJsonPayload(payload: unknown): Record<string, unknown> | null {
+  if (typeof payload !== 'string' || payload.length === 0) return null;
+  if (payload.startsWith(CODEX_PAYLOAD_ZLIB_PREFIX)) {
+    if (payload.length <= CODEX_PAYLOAD_ZLIB_PREFIX.length || payload.length > CODEX_MAX_COMPRESSED_PAYLOAD_BYTES) {
+      return null;
+    }
+    const compressed = decodeStrictBase64Url(payload.slice(CODEX_PAYLOAD_ZLIB_PREFIX.length));
+    if (compressed === null) return null;
+    try {
+      const inflated: unknown = inflateSync(compressed, {
+        maxOutputLength: CODEX_MAX_INFLATED_PAYLOAD_BYTES,
+        info: true,
+      });
+      if (
+        !isRecord(inflated)
+        || !Buffer.isBuffer(inflated.buffer)
+        || !isRecord(inflated.engine)
+        || typeof inflated.engine.bytesWritten !== 'number'
+        || inflated.engine.bytesWritten !== compressed.length
+      ) {
+        return null;
+      }
+      const parsed: unknown = JSON.parse(inflated.buffer.toString('utf8'));
+      if (!isRecord(parsed)) return null;
+      if (parsed.treeMembers !== undefined) {
+        const members = rehydrateWireTreeMembers(parsed.treeMembers);
+        if (members === null) return null;
+        return { ...parsed, treeMembers: members };
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  const decoded = decodeStrictBase64Url(payload);
+  if (decoded === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(decoded.toString('utf8'));
+    if (!isRecord(parsed)) return null;
+    if (parsed.treeMembers !== undefined && !isValidTreeMembers(parsed.treeMembers)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 interface CodexCursorDecodeCache {
@@ -447,11 +600,9 @@ function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
   if (metaIdx === -1) return { status: 'absent' };
   const payload = withoutStore.slice(metaIdx + CODEX_ZST_META_CURSOR_TAG.length);
   if (payload.length === 0 || payload.includes(CODEX_ZST_META_CURSOR_TAG)) return { status: 'invalid' };
-  const decoded = decodeStrictBase64Url(payload);
-  if (decoded === null) return { status: 'invalid' };
+  const value: unknown = decodeCodexJsonPayload(payload);
+  if (!isRecord(value)) return { status: 'invalid' };
   try {
-    const value: unknown = JSON.parse(decoded.toString('utf8'));
-    if (!isRecord(value)) return { status: 'invalid' };
     const keys = Object.keys(value);
     if (value.kind === 'empty' && keys.length === 1) return { status: 'valid', meta: { kind: 'empty' } };
     if (value.kind === 'guardian' && keys.length === 1) return { status: 'valid', meta: { kind: 'guardian' } };
@@ -612,7 +763,7 @@ function encodeCodexZstCursor(
   if (rootScope !== null) parts.push(rootScope);
   const base = parts.join(':');
   if (meta === undefined) return base;
-  return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify(meta)).toString('base64url')}`;
+  return `${base}${CODEX_ZST_META_CURSOR_TAG}${encodeCodexJsonPayload(meta as unknown as Record<string, unknown>)}`;
 }
 
 // Cursor format: `${mtime}:${lines}:${completeLineOffset}:${ctimeMs}:${ino}`.
@@ -695,15 +846,14 @@ function codexCursorSignatureDiffers(cursor: string, filePath: string, expectedR
       && (!safeLegacyIdentity(cachedDecoded.dev ?? '') || !safeLegacyIdentity(cachedDecoded.sourceInode ?? parts[4]!));
   } else {
     try {
-      const decodedState = decodeStrictBase64Url(parts[5]!);
-      if (decodedState !== null) {
-        const state = JSON.parse(decodedState.toString('utf8'));
-        if (Number.isSafeInteger(state?.sourceSize) && state.sourceSize >= 0) sourceSize = state.sourceSize;
-        if (typeof state?.rootScope === 'string' && state.rootScope.length > 0) cursorRootScope = state.rootScope;
-        if (usableBirthtimeNs(state?.sourceBirthtimeNs)) sourceBirthtimeNs = state.sourceBirthtimeNs;
-        if (typeof state?.dev === 'string') sourceDev = state.dev;
-        legacyUnsafeIdentity = state?.sourceIdentityEncoding !== 'uint64-decimal-v1'
-          && (!safeLegacyIdentity(state?.dev) || !safeLegacyIdentity(state?.sourceInode ?? parts[4]!));
+      const state = decodeCodexJsonPayload(parts[5]!);
+      if (state !== null) {
+        if (Number.isSafeInteger(state.sourceSize) && (state.sourceSize as number) >= 0) sourceSize = state.sourceSize as number;
+        if (typeof state.rootScope === 'string' && state.rootScope.length > 0) cursorRootScope = state.rootScope;
+        if (usableBirthtimeNs(state.sourceBirthtimeNs)) sourceBirthtimeNs = state.sourceBirthtimeNs;
+        if (typeof state.dev === 'string') sourceDev = state.dev;
+        legacyUnsafeIdentity = state.sourceIdentityEncoding !== 'uint64-decimal-v1'
+          && (!safeLegacyIdentity(String(state.dev ?? '')) || !safeLegacyIdentity(String(state.sourceInode ?? parts[4]!)));
       }
     } catch { /* legacy or malformed cursor: force replay */ }
   }
@@ -3631,7 +3781,7 @@ function attachCodexTreeStateToRootCursor(
       ...restState
     } = decoded;
     const nextState = { ...restState, ...treePayload };
-    const encoded = Buffer.from(JSON.stringify(nextState)).toString('base64url');
+    const encoded = encodeCodexJsonPayload(nextState as unknown as Record<string, unknown>);
     return `${parts.slice(0, 5).join(':')}:${encoded}${storeTail}`;
   }
 
@@ -3646,7 +3796,7 @@ function attachCodexTreeStateToRootCursor(
       ...restMeta
     } = zstMeta;
     const nextMeta: CodexZstCursorMeta = { ...restMeta, ...treePayload };
-    return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify(nextMeta)).toString('base64url')}${storeTail}`;
+    return `${base}${CODEX_ZST_META_CURSOR_TAG}${encodeCodexJsonPayload(nextMeta as unknown as Record<string, unknown>)}${storeTail}`;
   }
 
   return rootCursor;
@@ -3795,12 +3945,10 @@ function decodeCodexCursorUncached(base: string): DecodedCodexCursor | null {
   if (!Number.isFinite(mtimeMs) || !Number.isSafeInteger(lineCount) || lineCount < 0
     || !Number.isSafeInteger(size) || size < 0
     || !Number.isFinite(ctimeMs) || !/^\d+$/.test(inode)) return null;
-  const decoded = decodeStrictBase64Url(parts[5]!);
-  if (decoded === null) return null;
+  const value: unknown = decodeCodexJsonPayload(parts[5]!);
+  if (!isRecord(value)) return null;
   try {
-    const value: unknown = JSON.parse(decoded.toString('utf8'));
-    if (!isRecord(value)
-      || value.v !== CODEX_CURSOR_STATE_VERSION
+    if (value.v !== CODEX_CURSOR_STATE_VERSION
       || typeof value.threadRawId !== 'string'
       || (value.rootScope !== undefined && !nullableString(value.rootScope))
       || !isRecord(value.meta)
@@ -3881,13 +4029,13 @@ function encodeCodexCursor(
   state: CodexCursorState,
 ): string {
   const { sourceBirthtimeNs: _priorBirthtimeNs, ...restState } = state;
-  const encoded = Buffer.from(JSON.stringify({
+  const encoded = encodeCodexJsonPayload({
     ...restState,
     dev: stat.devExact,
     sourceInode: stat.inoExact,
     ...(usableBirthtimeNs(stat.birthtimeNsExact) ? { sourceBirthtimeNs: stat.birthtimeNsExact } : {}),
     sourceIdentityEncoding: 'uint64-decimal-v1',
-  })).toString('base64url');
+  });
   return `${stat.mtimeMs}:${lineCount}:${completeLineOffset}:${stat.ctimeMs}:${stat.inoExact}:${encoded}`;
 }
 
@@ -4307,14 +4455,14 @@ function* parseCodexTree(
       const storeTail = storeIdx >= 0 ? step.value.slice(storeIdx) : '';
       const withoutStore = storeIdx >= 0 ? step.value.slice(0, storeIdx) : step.value;
       const base = withoutStore.split(CODEX_ZST_META_CURSOR_TAG)[0]!;
-      return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify({
+      return `${base}${CODEX_ZST_META_CURSOR_TAG}${encodeCodexJsonPayload({
         ...meta,
         duplicateProof: {
           paths: evidence.paths,
           digest: evidence.digest,
           signatures: evidence.stats.map(codexDuplicateStatSignature),
         },
-      })).toString('base64url')}${storeTail}`;
+      })}${storeTail}`;
     }
     return step.value;
   }
@@ -5219,10 +5367,10 @@ function* parseSingleCodexFile(
       const meta = decodeCodexZstMeta(step.value);
       if (meta?.kind !== 'root') throw new RetryableSourceReadError(unit.key, 'Duplicate root lacks a valid archive cursor');
       const base = step.value.split(CODEX_ZST_META_CURSOR_TAG)[0]!;
-      return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify({
+      return `${base}${CODEX_ZST_META_CURSOR_TAG}${encodeCodexJsonPayload({
         ...meta, duplicateProof: { paths: evidence.paths, digest: evidence.digest,
           signatures: evidence.stats.map(codexDuplicateStatSignature) },
-      })).toString('base64url')}`;
+      })}`;
     }
     return step.value;
   }

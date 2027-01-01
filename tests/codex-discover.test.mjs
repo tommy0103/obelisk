@@ -516,3 +516,148 @@ test('createProviderIndexPlan and codex.discover() bound index_state SQL queries
   assert.ok(inc.pointQueries <= 35, `expected memoized point queries (<=35), got ${inc.pointQueries}`);
   db.close();
 });
+
+test('codex multi-subagent root cursors unwrap and deflate treeMembers with z. prefix, preserve backward compatibility, and fail closed on tampered payloads', async () => {
+  const { appendFileSync, readFileSync } = await import('node:fs');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { deflateSync, inflateSync } = await import('node:zlib');
+  const { createProviderIndexPlan, indexProviderPlanStrict } = await import('../packages/core/src/provider-indexing.ts');
+  const { createProviderRegistry } = await import('../packages/core/src/providers/registry.ts');
+
+  const home = makeTempDir('obelisk-codex-compact-tree-');
+  const rootDir = join(home, '.codex');
+  const sessionsDir = join(rootDir, 'sessions', '2026', '12', '30');
+  mkdirSync(sessionsDir, { recursive: true });
+  const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
+  const db = new DatabaseSync(':memory:');
+  db.exec(schema);
+
+  const rootId = '019f0000-0000-7000-8000-000000000001';
+  const rootPath = join(sessionsDir, `rollout-2026-12-30T10-00-00-${rootId}.jsonl`);
+  writeFileSync(rootPath, [
+    { timestamp: '2026-12-30T10:00:00Z', type: 'session_meta', payload: { id: rootId, cwd: '/repo/compact-tree', timestamp: '2026-12-30T10:00:00Z' } },
+    { timestamp: '2026-12-30T10:00:01Z', type: 'event_msg', payload: { type: 'user_message', message: 'coordinate 16 subagents' } },
+    { timestamp: '2026-12-30T10:00:02Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'spawning subagents' }] } },
+  ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+  const childPaths = [];
+  const childIds = [];
+  for (let c = 0; c < 16; c++) {
+    const cid = `019f0000-0000-7000-8001-${String(c).padStart(12, '0')}`;
+    childIds.push(cid);
+    const cPath = join(sessionsDir, `rollout-2026-12-30T10-01-${String(c).padStart(2, '0')}-${cid}.jsonl`);
+    childPaths.push(cPath);
+    const body = `subagent ${c} detailed findings: ` + 'verified invariant alpha beta gamma delta '.repeat(20);
+    writeFileSync(cPath, [
+      {
+        timestamp: '2026-12-30T10:01:00Z',
+        type: 'session_meta',
+        payload: {
+          id: cid,
+          cwd: '/repo/compact-tree',
+          timestamp: '2026-12-30T10:01:00Z',
+          source: { subagent: { thread_spawn: { parent_thread_id: rootId, depth: 1, agent_role: 'worker', agent_nickname: `w${c}` } } },
+        },
+      },
+      { timestamp: '2026-12-30T10:01:01Z', type: 'event_msg', payload: { type: 'user_message', message: `task ${c}` } },
+      { timestamp: '2026-12-30T10:01:02Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: body }] } },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+  }
+
+  const provider = createCodexProvider({ roots: [rootDir], homeDir: home });
+  const registry = createProviderRegistry([provider]);
+  const initialPlan = createProviderIndexPlan(db, registry, { force: true });
+  assert.equal(indexProviderPlanStrict({ db, plan: initialPlan }).complete, true);
+
+  const storedCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(rootPath).cursor;
+  const storeIdx = storedCursor.indexOf(':codex-store-v1:');
+  const base = storeIdx >= 0 ? storedCursor.slice(0, storeIdx) : storedCursor;
+  const parts = base.split(':');
+  assert.equal(parts.length, 6, 'compact z. cursor payload must keep exact 6-part colon framing');
+  assert.ok(parts[5].startsWith('z.'), `expected z. compressed root payload, got prefix ${parts[5].slice(0, 12)}`);
+
+  // Verify wire unwrapping & substantial size reduction vs uncompressed double-base64url layout.
+  const wireJson = JSON.parse(inflateSync(Buffer.from(parts[5].slice(2), 'base64url')).toString('utf8'));
+  assert.equal(Object.keys(wireJson.treeMembers).length, 16);
+  assert.ok(
+    Object.values(wireJson.treeMembers).every((entry) => Array.isArray(entry) && entry[0] === 0),
+    'plain child cursors should unwrap into [0, prefix5, stateObj] tuples before deflate',
+  );
+  // Reconstruct the uncompressed legacy double-base64url payload for size & compatibility checks.
+  const legacyMembers = Object.fromEntries(
+    Object.entries(wireJson.treeMembers).map(([k, [, prefix5, stateObj]]) => [
+      k,
+      `${prefix5}:${Buffer.from(JSON.stringify(stateObj)).toString('base64url')}`,
+    ]),
+  );
+  const legacyB64 = Buffer.from(JSON.stringify({ ...wireJson, treeMembers: legacyMembers })).toString('base64url');
+  assert.ok(
+    parts[5].length * 3 < legacyB64.length,
+    `expected >=3x shrink vs double-base64url (compact=${parts[5].length}, legacy=${legacyB64.length})`,
+  );
+
+  // Steady-state discovery skips unchanged compact z. root tree cleanly.
+  assert.equal(createProviderIndexPlan(db, registry, { force: false }).items.length, 0);
+
+  // raw() resolves a child message through the z.-compressed root cursor.
+  const rawChild = provider.raw({
+    messageUuid: `codex:${childIds[0]}:000003`,
+    agentId: `codex:${childIds[0]}`,
+    session: { id: `codex:${rootId}`, jsonl_path: rootPath },
+    cursor: storedCursor,
+    cursorForPath: (p) => db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(p)?.cursor ?? null,
+  });
+  assert.match(rawChild?.messageText ?? '', /subagent 0 detailed findings/);
+
+  // Appending to one subagent re-plans the tree and converges cleanly.
+  appendFileSync(
+    childPaths[0],
+    JSON.stringify({ timestamp: '2026-12-30T10:05:00Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'appended child reply' }] } }) + '\n',
+  );
+  const incPlan = createProviderIndexPlan(db, registry, { force: false });
+  assert.equal(incPlan.items.length, 1);
+  assert.equal(indexProviderPlanStrict({ db, plan: incPlan }).complete, true);
+  assert.equal(createProviderIndexPlan(db, registry, { force: false }).items.length, 0);
+  const updatedCursor = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path = ?').get(rootPath).cursor;
+
+  // Backward compatibility: an equivalent legacy uncompressed double-base64url cursor skips re-indexing.
+  const updatedStoreTail = updatedCursor.includes(':codex-store-v1:')
+    ? updatedCursor.slice(updatedCursor.indexOf(':codex-store-v1:'))
+    : '';
+  const updatedParts = updatedCursor.split(':codex-store-v1:')[0].split(':');
+  const updatedWire = JSON.parse(inflateSync(Buffer.from(updatedParts[5].slice(2), 'base64url')).toString('utf8'));
+  const updatedLegacyMembers = Object.fromEntries(
+    Object.entries(updatedWire.treeMembers).map(([k, entry]) => [
+      k,
+      Array.isArray(entry) ? `${entry[1]}:${Buffer.from(JSON.stringify(entry[2])).toString('base64url')}` : entry,
+    ]),
+  );
+  const legacyCursor = `${updatedParts.slice(0, 5).join(':')}:${Buffer.from(JSON.stringify({ ...updatedWire, treeMembers: updatedLegacyMembers })).toString('base64url')}${updatedStoreTail}`;
+  db.prepare('UPDATE index_state SET cursor = ? WHERE jsonl_path = ?').run(legacyCursor, rootPath);
+  assert.equal(createProviderIndexPlan(db, registry, { force: false }).items.length, 0);
+
+  // Fail-closed security checks: every tampered/malformed z. payload must force re-planning.
+  const validZlibBytes = Buffer.from(updatedParts[5].slice(2), 'base64url');
+  const trailingGarbage = `z.${Buffer.concat([validZlibBytes, Buffer.from([0x00])]).toString('base64url')}`;
+  const badTupleTag = `z.${deflateSync(Buffer.from(JSON.stringify({ ...updatedWire, treeMembers: { [childPaths[0]]: [99, '1:2:3:4:5', {}] } }))).toString('base64url')}`;
+  const nestedTag2 = `z.${deflateSync(Buffer.from(JSON.stringify({ ...updatedWire, treeMembers: { [childPaths[0]]: [2, '1:2:3:4:5', { treeMembers: {} }] } }))).toString('base64url')}`;
+  const rawSmuggledTuple = Buffer.from(JSON.stringify({ ...updatedWire, treeMembers: { [childPaths[0]]: [0, '1:2:3:4:5', {}] } })).toString('base64url');
+  const zipBomb = `z.${deflateSync(Buffer.alloc(17 * 1024 * 1024, 0x41)).toString('base64url')}`;
+  for (const [caseName, badPayload] of [
+    ['non-canonical padding', `${updatedParts[5]}=`],
+    ['trailing bytes after zlib stream', trailingGarbage],
+    ['unknown treeMembers tuple tag', badTupleTag],
+    ['recursive treeMembers in tag 2', nestedTag2],
+    ['smuggled tuple in uncompressed payload', rawSmuggledTuple],
+    ['>16MiB inflated zip bomb', zipBomb],
+  ]) {
+    const tampered = `${updatedParts.slice(0, 5).join(':')}:${badPayload}${updatedStoreTail}`;
+    db.prepare('UPDATE index_state SET cursor = ? WHERE jsonl_path = ?').run(tampered, rootPath);
+    assert.equal(
+      createProviderIndexPlan(db, registry, { force: false }).items.length,
+      1,
+      `tampered z. cursor must fail closed and re-plan: ${caseName}`,
+    );
+  }
+  db.close();
+});
