@@ -62,9 +62,17 @@ copies of one session.
 - While the index keeps rows that the pages lost, a change that needs the whole
   thread again (another revert, or moving or compressing the live page) waits for
   `obelisk --build`, and so does the rest of its root tree.
-- Remote sync sends whole threads, so there every change to such a thread waits, a
-  new message included: the server keeps its rows until `obelisk remote sync --full`
-  or `obelisk --build`. A replay for a new parser version does not count as either.
+- Remote sync reads whole threads and knows only the IDs of the turns the server
+  has. For a thread that lost a page it reads the pages after the gap, finds a turn
+  the server has under the same ID, and adds the new turns from there. The server
+  keeps its copy of a turn that may hold lost history: the first one after the gap,
+  and the root's turn that holds the run of a subagent with a gap. Changes to these
+  turns wait, new messages of that subagent included. Without a turn in common, or
+  without a call that says which turn such a subagent belongs to, the whole session
+  waits.
+- `obelisk remote sync` and `obelisk remote status` say how many sessions may wait.
+  `obelisk remote sync --full` and `obelisk --build` upload what this machine has and
+  drop the rest from the server. A replay for a new parser version does not.
 - That rebuild drops the lost turns in `self-contained` storage too, like any
   session whose source is still there but holds less than before.
 - History that a fork inherits stays with the thread it was forked from, and is not

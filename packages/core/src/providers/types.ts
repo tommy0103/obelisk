@@ -98,6 +98,13 @@ export interface DiscoverContext {
   /** Historical checkpoint for identity/membership evidence, even during replay.
    * Unlike lastCursor, this must never be used to skip or resume projection. */
   previousCursor?(key: string): Cursor;
+  /**
+   * Set by a caller that replays whole sessions and can add turns to those the index has.
+   * Called for a thread of an indexed session whose earlier history the source has lost:
+   * its unit then gives only what comes after that, and everything else must be kept.
+   * Without it, such a unit can only go on from its cursor.
+   */
+  joinLostHistory?(sessionId: string, threadId: string): void;
   /** Keep this indexed canonical session unchanged when it cannot be rebuilt. */
   retainSession?(sessionId: string): void;
   /** Report that the source inventory could not be enumerated completely. */

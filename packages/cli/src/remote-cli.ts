@@ -31,6 +31,11 @@ import {
 } from './autostart.ts';
 import { REMOTE_HELP, isHelpFlag } from './cli-help.ts';
 
+function describeWaitingSessions(count: number): string {
+  return `${count} ${count === 1 ? 'session' : 'sessions'} lost history on this machine that the server still has, `
+    + 'so some new messages may not be uploaded; "obelisk remote sync --full" uploads them and removes that history from the server';
+}
+
 export async function runDaemonSync({
   cliEntryPath,
   version,
@@ -253,6 +258,9 @@ export async function runRemoteCommand(
         `Remote primary: ${payload.url} (${reachable ? 'reachable' : `unreachable: ${healthError}`})\n`
           + `Local machine:  ${identity.machine_name} (${identity.machine_id})\n`
           + `Synced state:   ${syncState.trackedSessions} sessions (${syncState.trackedCursors} cursors)\n`
+          + (syncState.waitingSessions > 0
+            ? `Waiting:        ${describeWaitingSessions(syncState.waitingSessions)}\n`
+            : '')
           + `Autostart sync: ${autostart.running ? `running (${autostart.backend}, PID ${autostart.pid})` : 'stopped'}\n`,
       );
     }
@@ -289,6 +297,9 @@ export async function runRemoteCommand(
     // revoked credentials or unreachable endpoints fail closed even when 0 files changed.
     await registerRemoteMachine({ target, dataDir });
     const stats = await runRemoteSyncOnce({ target, dataDir, full });
+    if (stats.sessionsWaiting > 0) {
+      process.stderr.write(`Warning: ${describeWaitingSessions(stats.sessionsWaiting)}\n`);
+    }
     process.stdout.write(
       `${JSON.stringify({ ok: true, remote: target.url, ...stats }, null, 2)}\n`,
     );

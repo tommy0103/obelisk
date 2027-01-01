@@ -32,7 +32,7 @@ import {
 
 import {
   codexPagesForFile, isCodexPagesCheckpoint, parseCodexRolloutName, readCodexHistoryPage, resolveCodexPages, sameCodexPages, settleCodexGap,
-  type CodexHistoryBase, type CodexPages, type CodexPagesCheckpoint,
+  joinableCodexPages, type CodexIndexedPage, type CodexPages, type CodexPagesCheckpoint,
 } from './codex-pages.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
 
@@ -1750,7 +1750,7 @@ function discoverAtRoot(
     quarantineSession(owner === undefined ? [] : [owner.sessionId], sourceInventoryIssue(paths[0]!, error));
   }
   /** The pages the index holds of a thread, live page first; null when it does not say. */
-  const indexedPagesOf = (threadRawId: string, owner: IndexedSession): CodexHistoryBase[] | null => {
+  const indexedPagesOf = (threadRawId: string, owner: IndexedSession): CodexIndexedPage[] | null => {
     // Another configured root can hold a thread with the same ID.
     const path = [owner.jsonlPath, ...embeddedLastCursor.keys(), ...embeddedPreviousCursor.keys()]
       .find((candidate) => parseCodexRolloutName(candidate)?.threadRawId === threadRawId && pathInside(rootDir, candidate));
@@ -1759,7 +1759,11 @@ function discoverAtRoot(
     const pages = codexCursorPages(effectiveLastCursor(path) ?? effectivePreviousCursor(path));
     // An index from before pages were understood does not say what it merged.
     if (rolloutId !== threadRawId && pages?.rolloutId !== rolloutId) return null;
-    return [{ rolloutId, endByteOffset: Infinity }, ...(pages?.history ?? [])];
+    return [
+      { rolloutId, endByteOffset: Infinity },
+      ...(pages?.history ?? []),
+      ...(pages?.lost === undefined ? [] : [{ rolloutId: pages.lost, endByteOffset: Infinity, andOlder: true }]),
+    ];
   };
   // What a page lost stays lost, so it must not hold up anyone else: it is skipped,
   // not reported as incomplete. Only an explicit rebuild gives up rows for it.
@@ -1768,9 +1772,16 @@ function discoverAtRoot(
     const owner = indexedOwnerOf(gap.threadRawId);
     if (ctx.force || owner === undefined) continue;
     const livePath = normalize(gap.path);
-    const settled = settleCodexGap(
-      gap, pagesByPath.get(livePath), codexCursorPages(effectiveLastCursor(livePath)), () => indexedPagesOf(gap.threadRawId, owner),
-    );
+    const left = pagesByPath.get(livePath);
+    const indexed = (): CodexIndexedPage[] | null => indexedPagesOf(gap.threadRawId, owner);
+    if (ctx.joinLostHistory !== undefined && left !== undefined) {
+      const joinable = joinableCodexPages(gap, left, indexed());
+      if (joinable.lost === undefined) continue;
+      ctx.joinLostHistory(owner.sessionId, codexDbId(gap.threadRawId, rootScope)!);
+      for (const [path, pages] of pagesByPath) if (pages.history === left.history) pagesByPath.set(path, joinable);
+      continue;
+    }
+    const settled = settleCodexGap(gap, left, codexCursorPages(effectiveLastCursor(livePath)), indexed);
     if (settled === 'keep-index') keepIndexedSession(owner.sessionId);
     else if (settled !== undefined) pagesByPath.set(livePath, settled);
   }
@@ -6881,6 +6892,7 @@ function* parseSingleCodexFile(
     history: pages.history.map(({ rolloutId, endByteOffset }, index) => (
       { rolloutId, endByteOffset, sha256: historyDigests[index]! }
     )),
+    ...(pages.lost === undefined ? {} : { lost: pages.lost }),
   };
   const checkpointSize = completeLineOffset;
   const isVerifiedCursor = checkpointFingerprint.complete
