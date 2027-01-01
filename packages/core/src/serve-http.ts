@@ -78,6 +78,7 @@ import { createServeWriterClient, type ServeWriterClient } from './serve-writer-
 import {
   MAX_SYNC_INFLIGHT_COMPRESSED_BYTES,
   MAX_SYNC_PUSH_DECOMPRESSED_BYTES,
+  MAX_TRACE_IMPORT_BODY_BYTES,
   type SyncWireEncoding,
 } from './sync-protocol.ts';
 import {
@@ -95,7 +96,6 @@ export const DEFAULT_SERVE_HOST = '127.0.0.1';
 export const DEFAULT_SERVE_PORT = 7432;
 const MAX_QUERY_SCRIPT_BYTES = 256 * 1024;
 const MAX_ATTUNE_BODY_BYTES = 10 * 1024 * 1024;
-const MAX_TRACE_IMPORT_BODY_BYTES = 64 * 1024 * 1024;
 const MAX_SMALL_JSON_BODY_BYTES = 64 * 1024;
 
 export interface ServerLockRecord {
