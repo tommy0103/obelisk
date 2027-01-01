@@ -1,0 +1,103 @@
+{
+  "version": "2.6.6",
+  "message": {
+    "id": "msg_sample",
+    "session_id": "ses_sample",
+    "type": "assistant",
+    "seq": 1,
+    "time_created": 1000,
+    "time_updated": 6391,
+    "data": {
+      "time": {
+        "created": 1000,
+        "firstToken": 3503,
+        "completed": 6390
+      },
+      "model": {
+        "id": "sample-id",
+        "providerID": "sample-providerID",
+        "variant": "sample-variant"
+      },
+      "agent": "sample-agent",
+      "content": [],
+      "finish": "tool-calls",
+      "tokens": {
+        "input": 1,
+        "output": 1,
+        "reasoning": 1,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      },
+      "cost": 0.0,
+      "native": {}
+    }
+  },
+  "parts": [
+    {
+      "message_id": "msg_sample",
+      "session_id": "ses_sample",
+      "ordinal": 0,
+      "type": "reasoning",
+      "call_id": null,
+      "time_created": 3504,
+      "time_updated": 5490,
+      "data": {
+        "type": "reasoning",
+        "text": "sample reasoning",
+        "time": {
+          "created": 3504,
+          "completed": 5490
+        },
+        "native": {}
+      }
+    },
+    {
+      "message_id": "msg_sample",
+      "session_id": "ses_sample",
+      "ordinal": 1,
+      "type": "text",
+      "call_id": null,
+      "time_created": 5508,
+      "time_updated": 5764,
+      "data": {
+        "type": "text",
+        "text": "sample text",
+        "native": {}
+      }
+    },
+    {
+      "message_id": "msg_sample",
+      "session_id": "ses_sample",
+      "ordinal": 2,
+      "type": "tool",
+      "call_id": "call_sample",
+      "time_created": 5767,
+      "time_updated": 6372,
+      "data": {
+        "type": "tool",
+        "id": "call_sample",
+        "name": "sample_tool",
+        "state": {
+          "status": "completed",
+          "input": {
+            "argument": "sample input"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "sample result"
+            }
+          ],
+          "metadata": {}
+        },
+        "time": {
+          "created": 5767,
+          "completed": 6372
+        },
+        "native": {}
+      }
+    }
+  ]
+}
