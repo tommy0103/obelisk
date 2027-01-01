@@ -6,7 +6,8 @@
 // node:sqlite). Originally extracted verbatim from db/indexer; it now exposes a
 // typed seam while remaining limited to node:fs/path/os.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync, type BigIntStats } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, normalize, posix, win32 } from 'node:path';
 
@@ -444,14 +445,21 @@ interface ZstdReadOptions {
  * artifact is scanned and decoded before the read returns, so damage anywhere in
  * it fails the read; a callback returning false stops delivery, not validation.
  */
+function assertUnchangedZstdDescriptor(filePath: string, fd: number, opened: BigIntStats): void {
+  const after = fstatSync(fd, { bigint: true });
+  if (after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) {
+    // Transient, not malformed: the indexers keep the unit and reuse their bounded
+    // inventory backoff instead of dropping the artifact or rewriting its cursor.
+    throw new RetryableSourceReadError(filePath, 'Artifact changed while it was being read');
+  }
+}
+
 function readZstdLines(
   filePath: string,
   callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
-  { verifyFd, onBytesRead, onDecodedChunk }: ZstdReadOptions = {},
+  options: ZstdReadOptions = {},
 ): void {
   const fd = openSync(filePath, 'r');
-  let workspace: ZstdWorkspace | null = null;
-  let reusable = true;
   try {
     // The descriptor identity lets a caller reject a handle that is not the file it
     // meant to read; the version fields below catch the same file being rewritten
@@ -459,7 +467,23 @@ function readZstdLines(
     // parts of its content — discovery keeps the first session identity and the
     // guardian marker separately — can publish a combination that never existed.
     const opened = fstatSync(fd, { bigint: true });
-    verifyFd?.(opened);
+    options.verifyFd?.(opened);
+    readZstdLinesFromFd(filePath, fd, opened, callback, options);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readZstdLinesFromFd(
+  filePath: string,
+  fd: number,
+  opened: BigIntStats,
+  callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
+  { onBytesRead, onDecodedChunk }: ZstdReadOptions = {},
+): void {
+  let workspace: ZstdWorkspace | null = null;
+  let reusable = true;
+  try {
     workspace = borrowWorkspace();
     const scan = scanZstdFile(fd, workspace, onBytesRead);
     const incomplete = new Error('Incomplete Zstandard Codex rollout');
@@ -487,18 +511,9 @@ function readZstdLines(
       throw error;
     }
     if (delivering) splitter.end();
-    const after = fstatSync(fd, { bigint: true });
-    if (after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) {
-      // Transient, not malformed: the indexers keep the unit and reuse their bounded
-      // inventory backoff instead of dropping the artifact or rewriting its cursor.
-      throw new RetryableSourceReadError(filePath, 'Artifact changed while it was being read');
-    }
+    assertUnchangedZstdDescriptor(filePath, fd, opened);
   } finally {
-    try {
-      if (workspace !== null) releaseWorkspace(workspace, reusable);
-    } finally {
-      closeSync(fd);
-    }
+    if (workspace !== null) releaseWorkspace(workspace, reusable);
   }
 }
 
@@ -732,6 +747,93 @@ export interface CodexRolloutInfo {
   guardian: { threadRawId: string; lineNum: number } | null;
 }
 
+interface CodexZstRolloutInfoCacheEntry {
+  readonly json: string;
+  readonly bytes: number;
+}
+
+const CODEX_ZST_ROLLOUT_INFO_CACHE_MAX_ENTRIES = 4096;
+const CODEX_ZST_ROLLOUT_INFO_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const CODEX_ZST_ROLLOUT_INFO_MAX_ENTRY_BYTES = 256 * 1024;
+const codexZstRolloutInfoCache = new Map<string, CodexZstRolloutInfoCacheEntry>();
+let codexZstRolloutInfoCacheBytes = 0;
+const CODEX_ZST_SHA256_CACHE_MAX_ENTRIES = 1024;
+const codexZstSha256Cache = new Map<string, string>();
+
+function hashZstdDecompressedFile(
+  filePath: string,
+  zstdOptions?: Pick<ZstdReadOptions, 'verifyFd'>,
+): string {
+  const fd = openSync(filePath, 'r');
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    zstdOptions?.verifyFd?.(opened);
+    const cacheKey = codexZstRolloutInfoKey(opened);
+    if (cacheKey !== null) {
+      const cached = codexZstSha256Cache.get(cacheKey);
+      if (cached !== undefined) {
+        assertUnchangedZstdDescriptor(filePath, fd, opened);
+        codexZstSha256Cache.delete(cacheKey);
+        codexZstSha256Cache.set(cacheKey, cached);
+        return cached;
+      }
+    }
+    const hash = createHash('sha256');
+    readZstdLinesFromFd(filePath, fd, opened, () => {}, {
+      onDecodedChunk: (chunk) => { hash.update(chunk); },
+    });
+    const digest = hash.digest('hex');
+    if (cacheKey !== null) {
+      if (codexZstSha256Cache.has(cacheKey)) {
+        codexZstSha256Cache.delete(cacheKey);
+      } else if (codexZstSha256Cache.size >= CODEX_ZST_SHA256_CACHE_MAX_ENTRIES) {
+        const oldestKey = codexZstSha256Cache.keys().next().value;
+        if (oldestKey !== undefined) codexZstSha256Cache.delete(oldestKey);
+      }
+      codexZstSha256Cache.set(cacheKey, digest);
+    }
+    return digest;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function codexZstRolloutInfoKey(opened: BigIntStats): string | null {
+  if (!opened.isFile()) return null;
+  return `${opened.dev}:${opened.ino}:${opened.size}:${opened.mtimeNs}:${opened.ctimeNs}:${opened.birthtimeNs}`;
+}
+
+function getCachedCodexZstRolloutInfo(key: string): CodexRolloutInfo | null {
+  const entry = codexZstRolloutInfoCache.get(key);
+  if (entry === undefined) return null;
+  codexZstRolloutInfoCache.delete(key);
+  codexZstRolloutInfoCache.set(key, entry);
+  return JSON.parse(entry.json) as CodexRolloutInfo;
+}
+
+function setCachedCodexZstRolloutInfo(key: string, info: CodexRolloutInfo): void {
+  const json = JSON.stringify(info);
+  const bytes = (key.length + json.length) * 2;
+  if (bytes > CODEX_ZST_ROLLOUT_INFO_MAX_ENTRY_BYTES) return;
+  const existing = codexZstRolloutInfoCache.get(key);
+  if (existing !== undefined) {
+    codexZstRolloutInfoCacheBytes -= existing.bytes;
+    codexZstRolloutInfoCache.delete(key);
+  }
+  while (
+    codexZstRolloutInfoCache.size >= CODEX_ZST_ROLLOUT_INFO_CACHE_MAX_ENTRIES
+    || (codexZstRolloutInfoCache.size > 0 && codexZstRolloutInfoCacheBytes + bytes > CODEX_ZST_ROLLOUT_INFO_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = codexZstRolloutInfoCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = codexZstRolloutInfoCache.get(oldestKey);
+    if (oldest !== undefined) codexZstRolloutInfoCacheBytes -= oldest.bytes;
+    codexZstRolloutInfoCache.delete(oldestKey);
+  }
+  codexZstRolloutInfoCache.set(key, { json, bytes });
+  codexZstRolloutInfoCacheBytes += bytes;
+}
+
 /**
  * Read one rollout once, reporting its session identity and its legacy guardian
  * classification. The two are not interchangeable: a file can open with a subagent
@@ -739,12 +841,15 @@ export interface CodexRolloutInfo {
  * identity of the guardian is the last meta the classifier accepted.
  */
 function readCodexRolloutInfo(filePath: string, zstdOptions?: ZstdReadOptions): CodexRolloutInfo {
+  const canUseZstCache = isCodexCompressedPath(filePath)
+    && zstdOptions?.onBytesRead === undefined
+    && zstdOptions?.onDecodedChunk === undefined;
   let meta: JsonRecord | null = null;
   let guardianMeta: CodexLineRecord | null = null;
   let sawAutoReviewModel = false;
   let guardian = false;
   let lineNum = 0;
-  readCodexLines(filePath, (line) => {
+  const onLine = (line: string): boolean | void => {
     lineNum++;
     let obj: JsonRecord;
     try {
@@ -769,16 +874,43 @@ function readCodexRolloutInfo(filePath: string, zstdOptions?: ZstdReadOptions): 
       guardian = true;
       return false;
     }
-  }, zstdOptions);
-  const captured = guardianMeta as CodexLineRecord | null;
-  const payload = captured?.obj?.payload;
-  const threadRawId = guardian && payload ? codexRawId(payload.id) : null;
-  return {
-    meta,
-    // `lineNum` is where classification stopped, not the line of the meta the
-    // classifier kept: a rewrite followed by the auto-review record stops later.
-    guardian: threadRawId ? { threadRawId, lineNum } : null,
   };
+  const buildResult = (): CodexRolloutInfo => {
+    const captured = guardianMeta as CodexLineRecord | null;
+    const payload = captured?.obj?.payload;
+    const threadRawId = guardian && payload ? codexRawId(payload.id) : null;
+    return {
+      meta,
+      // `lineNum` is where classification stopped, not the line of the meta the
+      // classifier kept: a rewrite followed by the auto-review record stops later.
+      guardian: threadRawId ? { threadRawId, lineNum } : null,
+    };
+  };
+  if (canUseZstCache) {
+    const fd = openSync(filePath, 'r');
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      zstdOptions?.verifyFd?.(opened);
+      const cacheKey = codexZstRolloutInfoKey(opened);
+      if (cacheKey !== null) {
+        const cached = getCachedCodexZstRolloutInfo(cacheKey);
+        if (cached !== null) {
+          assertUnchangedZstdDescriptor(filePath, fd, opened);
+          return cached;
+        }
+      }
+      readZstdLinesFromFd(filePath, fd, opened, onLine, zstdOptions);
+      const result = buildResult();
+      if (cacheKey !== null) {
+        setCachedCodexZstRolloutInfo(cacheKey, result);
+      }
+      return result;
+    } finally {
+      closeSync(fd);
+    }
+  }
+  readCodexLines(filePath, onLine, zstdOptions);
+  return buildResult();
 }
 
 function codexAgentNickname(meta: JsonRecord): string | null {
@@ -1006,5 +1138,6 @@ export {
   discoverJsonlFiles, discoverCodexJsonlFiles, sourceInventoryIssue, normalizeTranscriptTimestamp,
   codexDbId, codexRawId, codexLineUuid, codexCallId, codexParentThreadId, codexIsGuardianThread,
   readCodexRolloutInfo, codexAgentNickname, codexAgentRole, codexAgentPath, codexSpawnDepth,
+  hashZstdDecompressedFile,
   codexUsage, codexReasoningText, codexEventText, codexMessagePayloadText, codexVisibleMessageKey, codexToolInput, codexToolOutput,
 };

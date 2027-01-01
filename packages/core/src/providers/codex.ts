@@ -26,7 +26,7 @@ import {
   codexToolInput, codexToolOutput,
   isSkillInstructions,
   readCodexRolloutInfo, normalizeTranscriptTimestamp,
-  isCodexCompressedPath, isCodexTranscriptPath, readZstdLines,
+  isCodexCompressedPath, isCodexTranscriptPath, readZstdLines, hashZstdDecompressedFile,
   readCodexBufferLines, readCodexLines,
 } from '../parsing.ts';
 
@@ -3052,16 +3052,14 @@ function discoverAtRoot(
         const stats: CodexStats[] = [];
         const digests = paths.map(path => {
           const before = codexStatSync(path);
-          const hash = createHash('sha256');
-          readZstdLines(path, () => {}, {
+          const digest = hashZstdDecompressedFile(path, {
             verifyFd: identity => {
               if (!sameDescriptor(identity, before)) throw new Error('Archive identity changed during verification');
             },
-            onDecodedChunk: chunk => { hash.update(chunk); },
           });
           if (!sameStat(before, codexStatSync(path))) throw new Error('Archive changed during verification');
           stats.push(before);
-          return hash.digest('hex');
+          return digest;
         });
         if (!digests.every(digest => digest === digests[0])) throw new Error('Decompressed contents differ');
         duplicateEvidence = { paths, digest: digests[0]!, stats };
