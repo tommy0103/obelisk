@@ -285,7 +285,8 @@ Subcommands:
   set <url>            Verify health, register this machine, persist ~/.obelisk/remote.json (0600),
                        and start automatic background transcript sync
   status [--json]      Inspect remote connectivity, local machine_id, sync cursors, and daemon PID
-  sync [--full]        Run an explicit foreground sync pass (--full re-verifies all local sessions)
+  sync [--full]        Run an explicit foreground sync pass (--full re-verifies all local sessions
+                       and replaces the server's copy of them, history lost on this machine included)
   clear                Stop background sync, remove ~/.obelisk/remote.json, and revert to local mode
 
 Options for "remote set":

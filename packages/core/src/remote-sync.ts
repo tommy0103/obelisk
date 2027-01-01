@@ -42,6 +42,7 @@ import { ensureRemoteCasBlob, remotePushSync } from './remote-client.ts';
 import type { ResolvedRemoteTarget } from './remote-config.ts';
 import {
   computeUsfHeadId,
+  isRefTurnInput,
   type SyncSessionPatch,
   type SyncTurnInput,
 } from './sync-protocol.ts';
@@ -53,8 +54,9 @@ import {
   preferredUsfCodec,
   type UsfCompressionCodec,
 } from './usf-codec.ts';
-import { isProviderTombstoneUnit } from './usf-incremental.ts';
-import type { UsfTurn } from './usf-model.ts';
+import { computeUsfTurnId } from './usf-hash.ts';
+import { collectLiveRunIndexInTurns, isProviderTombstoneUnit } from './usf-incremental.ts';
+import type { UsfTurn, UsfTurnInput } from './usf-model.ts';
 import { createWatchRunner, type WatchRunner } from './watch-runner.ts';
 
 export const FAST_LANE_MAX_BYTES = 512 * 1024;
@@ -88,7 +90,8 @@ CREATE TABLE IF NOT EXISTS synced_sessions (
   turn_ids_json TEXT NOT NULL,
   hot_turns_blob BLOB,
   hot_codec TEXT,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  run_turns_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sync_cursors_provider ON sync_cursors(provider);
 CREATE INDEX IF NOT EXISTS idx_synced_sessions_provider ON synced_sessions(provider);
@@ -101,6 +104,8 @@ export interface RemoteSyncStats {
   readonly chunksPushed: number;
   readonly casBlobsUploaded: number;
   readonly deletionsSent: number;
+  /** Sessions with history that only the server still has, and turns that wait for a full sync because of it. */
+  readonly sessionsWaiting: number;
   readonly budgetReached: boolean;
 }
 
@@ -136,6 +141,9 @@ function openSyncStateDb(
   if (!cursorCols.some((col) => col.name === 'file_size')) {
     db.exec('ALTER TABLE sync_cursors ADD COLUMN file_size INTEGER NOT NULL DEFAULT -1');
   }
+  if (!db.prepare('PRAGMA table_info(synced_sessions)').all().some((col) => col.name === 'run_turns_json')) {
+    db.exec('ALTER TABLE synced_sessions ADD COLUMN run_turns_json TEXT');
+  }
 
   const prevUrl = db.prepare("SELECT value FROM sync_meta WHERE key = 'remote_url'").get()?.value;
   const prevMachine = db.prepare("SELECT value FROM sync_meta WHERE key = 'machine_id'").get()?.value;
@@ -143,7 +151,7 @@ function openSyncStateDb(
     (typeof prevUrl === 'string' && prevUrl !== remoteUrl)
     || (typeof prevMachine === 'string' && prevMachine !== machineId)
   ) {
-    db.exec("DELETE FROM sync_cursors; DELETE FROM synced_sessions; DELETE FROM sync_meta WHERE key LIKE 'marker:%';");
+    db.exec("DELETE FROM sync_cursors; DELETE FROM synced_sessions; DELETE FROM sync_meta WHERE key LIKE 'marker:%' OR key LIKE 'waiting:%';");
   }
   db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('remote_url', ?)").run(remoteUrl);
   db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('machine_id', ?)").run(machineId);
@@ -156,9 +164,15 @@ function openSyncStateDb(
   return db;
 }
 
+/** A session that a full sync has to finish has a `waiting:<session id>` key. */
+function countWaitingSessions(db: DatabaseSync): number {
+  return Number(db.prepare("SELECT COUNT(*) AS c FROM sync_meta WHERE key LIKE 'waiting:%'").get()?.c ?? 0);
+}
+
 export function readSyncStateSummary(dataDir = resolveObeliskPaths().dataDir): {
   readonly trackedSessions: number;
   readonly trackedCursors: number;
+  readonly waitingSessions: number;
   readonly lastSyncedAt: number | null;
 } {
   const syncDbPath = join(dataDir, 'sync-state.sqlite');
@@ -172,13 +186,14 @@ export function readSyncStateSummary(dataDir = resolveObeliskPaths().dataDir): {
       return {
         trackedSessions: sCount,
         trackedCursors: cCount,
+        waitingSessions: countWaitingSessions(db),
         lastSyncedAt: typeof maxTs === 'number' ? maxTs : null,
       };
     } finally {
       db.close();
     }
   } catch {
-    return { trackedSessions: 0, trackedCursors: 0, lastSyncedAt: null };
+    return { trackedSessions: 0, trackedCursors: 0, waitingSessions: 0, lastSyncedAt: null };
   }
 }
 
@@ -349,6 +364,100 @@ async function prepareTurnForWire(params: {
   };
 }
 
+function turnRefForWire(ref: string): PreparedTurnWireItem {
+  const wireInput = { ref };
+  return { turnId: ref, wireInput, wireJsonBytes: Buffer.byteLength(JSON.stringify(wireInput), 'utf8'), casUploaded: false };
+}
+
+function turnInputId(turn: UsfTurnInput): string {
+  return isRefTurnInput(turn) ? turn.ref : turn.id;
+}
+
+/** For each run of a session, the turn that holds it on the server. */
+type TurnsByRun = Readonly<Record<string, string>>;
+
+/** What `TurnsByRun` is once the server has `turns`. Only `previous` says what a turn sent by its ID holds. */
+function turnsByRun(turns: readonly UsfTurnInput[], previous: TurnsByRun): TurnsByRun {
+  const byRun: Record<string, string> = {};
+  const refs = new Set<string>();
+  for (const turn of turns) {
+    if (isRefTurnInput(turn)) refs.add(turn.ref);
+    else for (const id of collectLiveRunIndexInTurns([turn]).runsById.keys()) byRun[id] = turn.id;
+  }
+  for (const [id, turnId] of Object.entries(previous)) if (refs.has(turnId)) byRun[id] = turnId;
+  return byRun;
+}
+
+/** `turn` without the runs that `drop` picks from those no call in it places. */
+function withoutRuns(turn: UsfTurn, drop: (runId: string) => boolean): UsfTurn {
+  const items = turn.items.filter((item) => item.type !== 'run' || !drop(item.id));
+  if (items.length === turn.items.length) return turn;
+  const rest = { ...turn, items };
+  return { ...rest, id: computeUsfTurnId(rest) };
+}
+
+/**
+ * Add what is left of a session to the turns the server has of it. `lost` names the
+ * threads with lost history: the session itself, its subagents, or both. A turn that can
+ * hold such history stays as it is on the server, and `incomplete` says that there is
+ * something else here. Null when nothing shows where the turns belong, or when a run that
+ * the server has would go with its turn.
+ */
+function joinToServerTurns(
+  sessionId: string,
+  turns: readonly UsfTurn[],
+  serverTurnIds: readonly string[],
+  serverTurnsByRun: TurnsByRun,
+  lost: ReadonlySet<string>,
+): { readonly turns: readonly UsfTurnInput[]; readonly incomplete: boolean } | null {
+  const runs = turns.map((turn) => collectLiveRunIndexInTurns([turn]).runsById);
+  const positions = new Map(serverTurnIds.map((id, index) => [id, index]));
+  /** Which turn of the server holds a run. */
+  const homeOf = (runId: string): number | undefined => positions.get(serverTurnsByRun[runId] ?? '');
+  const kept = new Set<number>();
+  let offset = 0;
+  if (lost.has(sessionId)) {
+    const first = turns[0];
+    if (first === undefined) return null;
+    // It also gets the runs that no call places any more: those the lost part started, and
+    // those of a turn that was reverted. The server has it with some of them, or with none.
+    const homes = new Set(first.items.flatMap((item) => (item.type === 'run' ? [homeOf(item.id)] : [])));
+    const firstHome = [...homes].find((home) => (
+      home !== undefined && positions.get(withoutRuns(first, (id) => homeOf(id) !== home).id) === home
+    )) ?? positions.get(withoutRuns(first, () => true).id);
+    // What is lost can only change the first turn, so else the next one says where they belong.
+    offset = firstHome ?? (positions.get(turns[1]?.id ?? '') ?? 0) - 1;
+    if (offset < 0) return null;
+    if (firstHome === undefined) kept.add(0);
+  }
+  for (const id of lost) {
+    const home = id === sessionId ? undefined : homeOf(id);
+    // The server never had it, or has it in the lost part.
+    if (home === undefined || home < offset) continue;
+    if (!runs[home - offset]?.has(id)) return null;
+    kept.add(home - offset);
+  }
+  const stays = (runId: string): boolean => {
+    const home = homeOf(runId);
+    return home !== undefined && (home < offset || kept.has(home - offset));
+  };
+  const joined: UsfTurnInput[] = serverTurnIds.slice(0, offset).map((ref) => ({ ref }));
+  let incomplete = false;
+  for (const [index, turn] of turns.entries()) {
+    if (kept.has(index)) {
+      if ([...runs[index]!.keys()].some((id) => homeOf(id) !== undefined && !stays(id))) return null;
+      const ref = serverTurnIds[offset + index]!;
+      joined.push({ ref });
+      incomplete ||= ref !== turn.id;
+    } else {
+      const rest = withoutRuns(turn, stays);
+      joined.push(rest);
+      incomplete ||= rest !== turn;
+    }
+  }
+  return { turns: joined, incomplete };
+}
+
 /** Slice prepared turns along turn boundaries; a single oversized turn gets its own chunk. */
 function sliceTurnChunks(
   items: readonly PreparedTurnWireItem[],
@@ -411,6 +520,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
   let chunksPushed = 0;
   let casBlobsUploaded = 0;
   let deletionsSent = 0;
+  let sessionsWaiting: number;
   let budgetReached = false;
 
   try {
@@ -418,6 +528,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
     const upsertMetaStmt = syncDb.prepare(
       'INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)',
     );
+    const deleteMetaStmt = syncDb.prepare('DELETE FROM sync_meta WHERE key = ?');
     const readCursorStmt = syncDb.prepare('SELECT cursor FROM sync_cursors WHERE unit_key = ?');
     const upsertCursorStmt = syncDb.prepare(
       'INSERT OR REPLACE INTO sync_cursors (unit_key, provider, session_id, cursor, mtime, file_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -446,13 +557,18 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
     );
     const deleteCursorStmt = syncDb.prepare('DELETE FROM sync_cursors WHERE unit_key = ?');
     const readSyncedSessionStmt = syncDb.prepare(
-      'SELECT session_id, head_id, turn_ids_json, jsonl_path FROM synced_sessions WHERE session_id = ?',
+      'SELECT head_id, turn_ids_json, run_turns_json FROM synced_sessions WHERE session_id = ?',
     );
     const upsertSyncedSessionStmt = syncDb.prepare(`
       INSERT OR REPLACE INTO synced_sessions (
-        session_id, provider, unit_key, jsonl_path, head_id, turn_ids_json, hot_turns_blob, hot_codec, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        session_id, provider, unit_key, jsonl_path, head_id, turn_ids_json, hot_turns_blob, hot_codec, updated_at, run_turns_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    const recordRunTurnsStmt = syncDb.prepare('UPDATE synced_sessions SET run_turns_json = ? WHERE session_id = ?');
+    // Before a query, the file is compared with the cursor of `unit_key`, so the two move together.
+    const moveSourceStmt = syncDb.prepare(
+      'UPDATE synced_sessions SET jsonl_path = ?1, unit_key = ?2 WHERE session_id = ?3 AND jsonl_path IS NOT ?1',
+    );
     const deleteSyncedSessionStmt = syncDb.prepare('DELETE FROM synced_sessions WHERE session_id = ?');
     // A first backfill writes progress to synced_sessions before any cursor exists.
     // Adapters need the cursor to prove who owns the source, so list only sessions that have one.
@@ -569,7 +685,9 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       let units: IndexUnit[];
       try {
         units = provider.discover({
-          force: discoverFull,
+          // A replay for a new parser version is not a request to rebuild: adapters give up
+          // what only the server still has when this is set.
+          force: full,
           readMode: 'normal',
           snapshotRequired: discoverFull,
           lastCursor: discoverFull ? () => null : (key) => readStoredCursor(key),
@@ -578,6 +696,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
             ? {}
             : { changedPaths: [...options.changedPaths] }),
           indexedSessions: () => indexedSessions,
+          joinsLostHistory: true,
         });
       } catch {
         incompleteProviders.add(provider.name);
@@ -697,7 +816,23 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       deletionsSent += delRes.deleted.length;
       for (const delId of delIds) {
         deleteSyncedSessionStmt.run(delId);
+        deleteMetaStmt.run(`waiting:${delId}`);
       }
+    };
+
+    const prepareTurn = async (turn: UsfTurnInput): Promise<PreparedTurnWireItem> => {
+      if (isRefTurnInput(turn)) return turnRefForWire(turn.ref);
+      const item = await prepareTurnForWire({
+        turn,
+        codec,
+        target: options.target,
+        dataDir,
+        rawSpillBytes: casRawSpill,
+        compressedSpillBytes: casCompSpill,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      if (item.casUploaded) casBlobsUploaded++;
+      return item;
     };
 
     await flushPendingDeletions(explicitDeletions);
@@ -716,6 +851,17 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       const unitCursors = new Map<string, Cursor>();
       const parsedDeletions = new Set<string>();
       let skipWork = false;
+      const lost = new Set(work.units.flatMap((unit) => unit.lostHistoryOf ?? []));
+      const primaryUnitKey = work.units[0]!.key;
+      const recordWork = (sourceRef: string | undefined, waits: boolean): void => {
+        const now = Date.now();
+        for (const [uKey, uCur] of unitCursors) {
+          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now, sourceRef);
+        }
+        if (sourceRef !== undefined) moveSourceStmt.run(sourceRef, primaryUnitKey, work.sessionId);
+        if (waits) upsertMetaStmt.run(`waiting:${work.sessionId}`, String(now));
+        else deleteMetaStmt.run(`waiting:${work.sessionId}`);
+      };
 
       for (const unit of work.units) {
         try {
@@ -738,37 +884,22 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         continue;
       }
 
-      if (parsedDeletions.size > 0) {
-        await flushPendingDeletions(parsedDeletions);
-        if (parsedDeletions.has(work.sessionId) && allRecords.length === 0) {
-          const now = Date.now();
-          for (const [uKey, uCur] of unitCursors) {
-            recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
-          }
-          continue;
-        }
-      }
+      // A replay starts with a deletion, and the server is the last to have what was lost.
+      if (lost.size > 0) parsedDeletions.delete(work.sessionId);
+      await flushPendingDeletions(parsedDeletions);
 
       const assembled = assembleUsf(allRecords);
       const hit =
         assembled.sessions.find((s) => s.session.id === work.sessionId)
         ?? assembled.sessions[0];
 
-      const primaryUnitKey = work.units[0]!.key;
       if (!hit) {
-        const now = Date.now();
-        for (const [uKey, uCur] of unitCursors) {
-          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
-        }
+        recordWork(undefined, lost.size > 0);
         continue;
       }
 
-      const turns = hit.session.turns;
-      const nextTurnIds = turns.map((t) => t.id);
-      const nextHeadId = computeUsfHeadId(nextTurnIds);
-
       const prevRow = readSyncedSessionStmt.get(work.sessionId) as
-        | { head_id?: unknown; turn_ids_json?: unknown; jsonl_path?: unknown }
+        | { head_id?: unknown; turn_ids_json?: unknown; run_turns_json?: unknown }
         | undefined;
       const prevHeadId =
         typeof prevRow?.head_id === 'string' && prevRow.head_id ? prevRow.head_id : null;
@@ -776,14 +907,27 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         prevRow && typeof prevRow.turn_ids_json === 'string'
           ? (JSON.parse(prevRow.turn_ids_json) as string[])
           : [];
+      // Null when an older client, which did not record it, synced the session last.
+      const prevTurnsByRun =
+        typeof prevRow?.run_turns_json === 'string' ? (JSON.parse(prevRow.run_turns_json) as TurnsByRun) : null;
 
       const sourceRef = hit.source_ref ?? primaryUnitKey;
 
+      const joined = lost.size === 0
+        ? { turns: hit.session.turns, incomplete: false }
+        : prevTurnsByRun && joinToServerTurns(work.sessionId, hit.session.turns, prevTurnIds, prevTurnsByRun, lost);
+      if (joined === null) {
+        recordWork(sourceRef, true);
+        continue;
+      }
+      const turns: readonly UsfTurnInput[] = joined.turns;
+      const nextTurnIds = turns.map(turnInputId);
+      const nextHeadId = computeUsfHeadId(nextTurnIds);
+      const runTurnsJson = JSON.stringify(turnsByRun(turns, prevTurnsByRun ?? {}));
+
       if (!full && prevRow !== undefined && prevHeadId === nextHeadId) {
-        const now = Date.now();
-        for (const [uKey, uCur] of unitCursors) {
-          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now, sourceRef);
-        }
+        if (runTurnsJson !== prevRow.run_turns_json) recordRunTurnsStmt.run(runTurnsJson, work.sessionId);
+        recordWork(sourceRef, joined.incomplete);
         continue;
       }
 
@@ -808,19 +952,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       }
 
       const preparedDelta: PreparedTurnWireItem[] = [];
-      for (const dt of deltaTurns) {
-        const prep = await prepareTurnForWire({
-          turn: dt,
-          codec,
-          target: options.target,
-          dataDir,
-          rawSpillBytes: casRawSpill,
-          compressedSpillBytes: casCompSpill,
-          ...(options.signal ? { signal: options.signal } : {}),
-        });
-        if (prep.casUploaded) casBlobsUploaded++;
-        preparedDelta.push(prep);
-      }
+      for (const dt of deltaTurns) preparedDelta.push(await prepareTurn(dt));
 
       const baseMeta = {
         session_id: hit.session.id,
@@ -837,11 +969,17 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       const effectiveChunkTarget =
         estimatedDeltaBytes < fastLaneMaxBytes ? fastLaneMaxBytes : bulkChunkTargetBytes;
       let chunks = sliceTurnChunks(preparedDelta, effectiveChunkTarget);
+      // The first chunk drops the turns after it from the server, so a later one cannot name them.
+      if (chunks.slice(1).some((chunk) => chunk.some((item) => isRefTurnInput(item.wireInput)))) {
+        recordWork(sourceRef, true);
+        continue;
+      }
 
       let activeHead: string | null = full ? null : prevHeadId;
       let activePrefixLen = full ? 0 : replaceFrom;
       let selfHealed = false;
       let sessionFailed = false;
+      let serverLostTurn = false;
       let sendEnvelope = full;
 
       for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
@@ -894,6 +1032,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
             null,
             null,
             Date.now(),
+            runTurnsJson,
           );
           continue;
         }
@@ -910,26 +1049,18 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
           const healTurns: PreparedTurnWireItem[] = [];
           let healBytes = 0;
           for (const turn of turns) {
-            const wireInput = { ref: turn.id };
-            const refBytes = Buffer.byteLength(JSON.stringify(wireInput), 'utf8');
-            let item: PreparedTurnWireItem;
-            if (serverKnown.has(turn.id) && healBytes + refBytes <= bulkChunkTargetBytes) {
-              item = { turnId: turn.id, wireInput, wireJsonBytes: refBytes, casUploaded: false };
-            } else {
-              item = await prepareTurnForWire({
-                turn,
-                codec,
-                target: options.target,
-                dataDir,
-                rawSpillBytes: casRawSpill,
-                compressedSpillBytes: casCompSpill,
-                ...(options.signal ? { signal: options.signal } : {}),
-              });
-              if (item.casUploaded) casBlobsUploaded++;
+            let item = turnRefForWire(turnInputId(turn));
+            if (!serverKnown.has(item.turnId) || healBytes + item.wireJsonBytes > bulkChunkTargetBytes) {
+              if (isRefTurnInput(turn)) {
+                serverLostTurn = true;
+                break;
+              }
+              item = await prepareTurn(turn);
             }
             healBytes += item.wireJsonBytes;
             healTurns.push(item);
           }
+          if (serverLostTurn) break;
           chunks = sliceTurnChunks(healTurns, bulkChunkTargetBytes);
           chunkIdx = -1;
           activePrefixLen = 0;
@@ -941,12 +1072,11 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         break;
       }
 
-      if (!sessionFailed) {
+      if (serverLostTurn) {
+        recordWork(sourceRef, true);
+      } else if (!sessionFailed) {
         sessionsSynced++;
-        const now = Date.now();
-        for (const [uKey, uCur] of unitCursors) {
-          recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now, sourceRef);
-        }
+        recordWork(sourceRef, joined.incomplete);
       } else {
         incompleteProviders.add(work.provider.name);
       }
@@ -962,6 +1092,11 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         upsertMetaStmt.run('__last_sync__', String(Date.now()));
       }
     }
+    if (full && !budgetReached && incompleteProviders.size === 0) {
+      // What this machine no longer has at all cannot wait either.
+      syncDb.exec("DELETE FROM sync_meta WHERE key LIKE 'waiting:%'");
+    }
+    sessionsWaiting = countWaitingSessions(syncDb);
   } finally {
     syncDb.close();
   }
@@ -973,6 +1108,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
     chunksPushed,
     casBlobsUploaded,
     deletionsSent,
+    sessionsWaiting,
     budgetReached,
   };
 }

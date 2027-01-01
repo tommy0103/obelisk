@@ -327,7 +327,7 @@ function isCasTurnInput(entry: SyncTurnInput): entry is { readonly cas_ref: Sync
   );
 }
 
-function isRefTurnInput(entry: SyncTurnInput): entry is { readonly ref: string } {
+export function isRefTurnInput(entry: SyncTurnInput): entry is { readonly ref: string } {
   return (
     entry !== null
     && typeof entry === 'object'

@@ -29,9 +29,11 @@ Provider capability determines whether `inactive` is meaningful. Pi and OMP
 attest supersession through branch and leaf state; compaction trims future model
 context without superseding earlier turns on the active branch (and
 retained-tail checkpoints materialize their embedded tail only when forked
-without physical ancestor entries). Kimi undo/clear can attest supersession, but
-preserving that history is separate work. Claude transcripts do not attest
-rewind or current-leaf state, and Codex sessions do not branch.
+without physical ancestor entries). Kimi undo/clear and Codex revert can attest
+supersession, but preserving that history is separate work: a reverted Codex
+thread is indexed as its live history only
+([ADR-0025](0025-codex-paginated-threads.md)). Claude transcripts do not attest
+rewind or current-leaf state.
 
 The Core `assembleSessionDetail(input)` module is the only session-detail seam.
 It accepts either a provider's complete transcript stream from a fresh parse

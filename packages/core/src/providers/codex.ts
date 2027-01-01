@@ -30,12 +30,17 @@ import {
   readCodexBufferLines, readCodexLines,
 } from '../parsing.ts';
 
+import {
+  codexPagesAfterGap, codexPagesForFile, indexHoldsCodexGap, isCodexPagesCheckpoint, parseCodexRolloutName, readCodexHistoryPage,
+  resolveCodexPages, sameCodexPages, settleCodexGap, type CodexPages, type CodexPagesCheckpoint,
+} from './codex-pages.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
 
 import type {
   Cursor,
   DiscoverContext,
   HarnessKind,
+  IndexedSession,
   TranscriptRecord,
   IndexUnit,
   MessageRecord,
@@ -66,7 +71,8 @@ const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v10__';
 const CODEX_SESSIONS_DIR = 'sessions';
 const CODEX_ARCHIVED_SESSIONS_DIR = 'archived_sessions';
 
-const HIDDEN_CONTEXT_ENVELOPE_RE = /^\s*<(environment_context|codex_internal_context)\b[^>]*>[\s\S]*<\/\1>\s*$/;
+/** @internal Exported for scripts/sanitize-codex-pages.mjs. */
+export const HIDDEN_CONTEXT_ENVELOPE_RE = /^\s*<(environment_context|codex_internal_context)\b[^>]*>[\s\S]*<\/\1>\s*$/;
 const APPLY_PATCH_MOVE_RE = /^\*\*\* Move to:[ \t]+/m;
 const APPLY_PATCH_FILE_RE = /^\*\*\* (?:Update|Add|Delete) File:[ \t]+(.+?)\r?$/gm;
 const NON_LOCAL_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
@@ -262,6 +268,10 @@ const CODEX_ZST_META_CURSOR_TAG = ':codex-zst-meta-v1:';
 const CODEX_BASIC_CURSOR_TAG = 'codex-basic-v2';
 const CODEX_STORE_CURSOR_TAG = ':codex-store-v1:';
 const CODEX_MAX_TREE_MEMBERS = 8192;
+// Lines of history page N are keyed N * stride + line, so the live page (N = 0)
+// keeps the plain line numbers its cursor resumes from. A cursor can hold such a
+// key too (`pendingSilentReasoning.line`), so the stride must not change.
+const CODEX_PAGE_LINE_STRIDE = 2 ** 32;
 
 interface CodexPendingSpawnPath {
   readonly toolId: string;
@@ -284,6 +294,7 @@ interface CodexTreeMemberSpec {
   readonly identityOnly?: boolean;
   readonly identityStat?: CodexStats;
   readonly historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
+  readonly pages?: CodexPages;
 }
 
 interface CodexGuardianRetractionSpec {
@@ -310,6 +321,7 @@ type CodexZstCursorMeta =
     agentRole?: string | null;
     agentNickname?: string | null;
     depth?: number | null;
+    pages?: CodexPagesCheckpoint;
   }
   | {
     kind: 'root';
@@ -321,6 +333,7 @@ type CodexZstCursorMeta =
     version: string | null;
     threadTitle: string | null;
     duplicateProof?: { paths: string[]; digest: string; signatures: string[] };
+    pages?: CodexPagesCheckpoint;
     rootTreeV1?: true;
     treeMembers?: Record<string, string>;
     treeSpawnDir?: Record<string, string | null>;
@@ -456,7 +469,7 @@ function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
     if (value.kind === 'empty' && keys.length === 1) return { status: 'valid', meta: { kind: 'empty' } };
     if (value.kind === 'guardian' && keys.length === 1) return { status: 'valid', meta: { kind: 'guardian' } };
     if (value.kind === 'child') {
-      const allowedChildKeys = new Set(['kind', 'threadRawId', 'parentThreadId', 'agentPath', 'agentRole', 'agentNickname', 'depth']);
+      const allowedChildKeys = new Set(['kind', 'threadRawId', 'parentThreadId', 'agentPath', 'agentRole', 'agentNickname', 'depth', 'pages']);
       if (!keys.every((key) => allowedChildKeys.has(key))
         || typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
         || typeof value.parentThreadId !== 'string' || value.parentThreadId.length === 0
@@ -464,7 +477,8 @@ function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
         || (value.agentRole !== undefined && !nullableString(value.agentRole))
         || (value.agentNickname !== undefined && !nullableString(value.agentNickname))
         || (value.depth !== undefined && value.depth !== null
-          && (!Number.isSafeInteger(value.depth) || (value.depth as number) < 0))) {
+          && (!Number.isSafeInteger(value.depth) || (value.depth as number) < 0))
+        || (value.pages !== undefined && !isCodexPagesCheckpoint(value.pages))) {
         return { status: 'invalid' };
       }
       return {
@@ -477,6 +491,7 @@ function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
           ...(value.agentRole !== undefined ? { agentRole: value.agentRole as string | null } : {}),
           ...(value.agentNickname !== undefined ? { agentNickname: value.agentNickname as string | null } : {}),
           ...(value.depth !== undefined ? { depth: value.depth as number | null } : {}),
+          ...(value.pages !== undefined ? { pages: value.pages as CodexPagesCheckpoint } : {}),
         },
       };
     }
@@ -484,7 +499,7 @@ function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
       const allowedRootKeys = new Set([
         'kind', 'threadRawId', 'project', 'startedAt', 'endedAt', 'gitBranch',
         'version', 'threadTitle', 'duplicateProof', 'rootTreeV1', 'treeMembers',
-        'treeSpawnDir', 'pendingSpawnPaths',
+        'treeSpawnDir', 'pendingSpawnPaths', 'pages',
       ]);
       if (!keys.every((key) => allowedRootKeys.has(key))
         || typeof value.threadRawId !== 'string' || value.threadRawId.length === 0
@@ -502,6 +517,7 @@ function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
           || value.duplicateProof.signatures.length !== value.duplicateProof.paths.length
           || typeof value.duplicateProof.digest !== 'string'
           || !/^[a-f0-9]{64}$/.test(value.duplicateProof.digest)))
+        || (value.pages !== undefined && !isCodexPagesCheckpoint(value.pages))
         || (value.rootTreeV1 !== undefined && value.rootTreeV1 !== true)
         || (value.treeMembers !== undefined && !isValidTreeMembers(value.treeMembers))
         || (value.treeSpawnDir !== undefined && !isValidTreeSpawnDir(value.treeSpawnDir))
@@ -523,6 +539,7 @@ function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
             && Array.isArray(value.duplicateProof.signatures) && typeof value.duplicateProof.digest === 'string'
             ? { duplicateProof: { paths: value.duplicateProof.paths, digest: value.duplicateProof.digest,
               signatures: value.duplicateProof.signatures } } : {}),
+          ...(value.pages !== undefined ? { pages: value.pages as CodexPagesCheckpoint } : {}),
           ...(value.rootTreeV1 === true ? { rootTreeV1: true as const } : {}),
           ...(value.treeMembers !== undefined ? { treeMembers: value.treeMembers as Record<string, string> } : {}),
           ...(value.treeSpawnDir !== undefined ? { treeSpawnDir: value.treeSpawnDir as Record<string, string | null> } : {}),
@@ -1589,12 +1606,12 @@ function discoverAtRoot(
     }
   }
   const quarantinedSessionIds = new Set<string>(initialQuarantinedSessionIds);
+  const keepIndexedSession = (id: string): void => {
+    quarantinedSessionIds.add(id);
+    ctx.retainSession?.(id);
+  };
   const quarantineSession = (sessionIds: Iterable<string>, issue: { path: string; error: string }): void => {
-    for (const id of sessionIds) {
-      if (!id) continue;
-      quarantinedSessionIds.add(id);
-      ctx.retainSession?.(id);
-    }
+    for (const id of sessionIds) if (id) keepIndexedSession(id);
     ctx.reportIncompleteInventory?.(issue);
   };
   const indexedIdsByExactPath = new Map<string, string[]>();
@@ -1634,14 +1651,21 @@ function discoverAtRoot(
     };
   };
 
-  const allTranscriptFiles = codexTranscriptDirs(rootDir).flatMap((transcriptDir) =>
+  const rolloutInventory = codexTranscriptDirs(rootDir).flatMap((transcriptDir) =>
     discoverCodexJsonlFiles(transcriptDir, reportPass1ReadIssue),
   );
-  const presentDiskPaths = new Set<string>(allTranscriptFiles.map((f) => normalize(f.path)));
+  const presentDiskPaths = new Set<string>(rolloutInventory.map((f) => normalize(f.path)));
+  // From here on a paginated thread is its live page alone; the pages it
+  // continues travel with that page instead of competing with it as roots.
+  const pageInventory = resolveCodexPages(rolloutInventory.map((file) => file.path));
+  const pagesByPath = new Map(pageInventory.pagesByPath);
+  const allTranscriptFiles = rolloutInventory.filter((file) => !pageInventory.withheldPaths.has(normalize(file.path)));
 
   const embeddedLastCursor = new Map<string, string>();
   const embeddedPreviousCursor = new Map<string, string>();
   const priorTreeByRootPath = new Map<string, CodexTreeCursorState>();
+  /** The last tree the index has of a root, which a replay does not count as `prior`. */
+  const indexedTreeByRootPath = new Map<string, CodexTreeCursorState>();
   const treeOwnerRootByMemberPath = new Map<string, string>();
   const rootsNeedingTreeUpgrade = new Set<string>();
 
@@ -1656,6 +1680,7 @@ function discoverAtRoot(
       lastTree = extractCodexTreeState(lastCur);
       if (lastTree !== null) {
         priorTreeByRootPath.set(normRoot, lastTree);
+        indexedTreeByRootPath.set(normRoot, lastTree);
         for (const [mp, mCur] of Object.entries(lastTree.treeMembers)) {
           const normMp = normalize(mp);
           embeddedLastCursor.set(normMp, withInheritedStoreSuffix(mCur, lastCur));
@@ -1677,6 +1702,7 @@ function discoverAtRoot(
       const prevCur = ctx.previousCursor?.(candidateRootPath) ?? null;
       const treePrev = prevCur === lastCur ? lastTree : extractCodexTreeState(prevCur);
       if (treePrev !== null) {
+        if (lastTree === null) indexedTreeByRootPath.set(normRoot, treePrev);
         for (const [mp, mCur] of Object.entries(treePrev.treeMembers)) {
           embeddedPreviousCursor.set(normalize(mp), withInheritedStoreSuffix(mCur, prevCur));
         }
@@ -1707,6 +1733,75 @@ function discoverAtRoot(
     if (directPrev !== undefined && directPrev !== null) return directPrev;
     return effectiveLastCursor(filePath);
   };
+
+  /** The session that holds a thread's indexed rows: its own, or the root it is a subagent of. */
+  const indexedOwnerOf = (threadRawId: string): IndexedSession | undefined => {
+    const threadId = codexDbId(threadRawId, rootScope);
+    if (threadId === null) return undefined;
+    return indexedBySessionId.get(threadId) ?? indexedList.find((session) => {
+      if (session.memberSessionIds !== undefined) {
+        return session.memberSessionIds.includes(threadId) && !session.linkOnlyMemberSessionIds?.has(threadId);
+      }
+      // Remote sync does not list members, but the root's cursor does.
+      return Object.keys(indexedTreeByRootPath.get(normalize(session.jsonlPath))?.treeMembers ?? {})
+        .some((path) => parseCodexRolloutName(path)?.threadRawId === threadRawId && pathInside(rootDir, path));
+    });
+  };
+  for (const { threadRawId, path, error } of pageInventory.unresolved) {
+    const owner = indexedOwnerOf(threadRawId);
+    quarantineSession(owner === undefined ? [] : [owner.sessionId], sourceInventoryIssue(path, error));
+  }
+  /** The pages the index holds of a thread; null when it does not say. */
+  const indexedPagesOf = (threadRawId: string, owner: IndexedSession): CodexPagesCheckpoint | null => {
+    // Another configured root can hold a thread with the same ID.
+    const path = [owner.jsonlPath, ...embeddedLastCursor.keys(), ...embeddedPreviousCursor.keys()]
+      .find((candidate) => parseCodexRolloutName(candidate)?.threadRawId === threadRawId && pathInside(rootDir, candidate));
+    if (path === undefined) return null;
+    const { rolloutId } = parseCodexRolloutName(path)!;
+    const pages = codexCursorPages(effectiveLastCursor(path) ?? effectivePreviousCursor(path));
+    // An index from before pages were understood does not say what it merged.
+    if (rolloutId !== threadRawId && pages?.rolloutId !== rolloutId) return null;
+    return pages ?? { rolloutId, history: [] };
+  };
+  const setPages = (next: CodexPages): void => {
+    for (const [path, pages] of pagesByPath) if (pages.rolloutId === next.rolloutId) pagesByPath.set(path, next);
+  };
+  // What a page lost stays lost, so it must not hold up anyone else: it is skipped,
+  // not reported as incomplete. Only an explicit rebuild gives up rows for it.
+  for (const gap of pageInventory.gaps) {
+    ctx.reportSkippedArtifact?.(sourceInventoryIssue(gap.path, gap.error));
+    const owner = indexedOwnerOf(gap.threadRawId);
+    if (ctx.force || owner === undefined) continue;
+    const livePath = normalize(gap.path);
+    const left = pagesByPath.get(livePath);
+    const indexHolds = (): boolean => indexHoldsCodexGap(indexedPagesOf(gap.threadRawId, owner), gap);
+    if (ctx.joinsLostHistory && left !== undefined) {
+      // Gaps come newest first, so `left` may already start after a newer one.
+      if (left.lost === undefined && indexHolds()) setPages(codexPagesAfterGap(gap, left));
+      continue;
+    }
+    const settled = settleCodexGap(gap, left, codexCursorPages(effectiveLastCursor(livePath)), indexHolds);
+    if (settled === 'keep-index') keepIndexedSession(owner.sessionId);
+    else if (settled !== undefined) setPages(settled);
+  }
+  // Live pages whose thread the index built from other pages, or before pages were
+  // understood. They are replayed even when the live file itself did not change, and
+  // the rows of the old pages go with it.
+  const replacedPages = new Set<string>();
+  for (const [path, pages] of pagesByPath) {
+    const cursor = effectiveLastCursor(path);
+    if (sameCodexPages(codexCursorPages(cursor), pages)) continue;
+    replacedPages.add(path);
+    if (cursor !== null) changedFiles.add(path);
+  }
+  for (const { path } of allTranscriptFiles) {
+    const live = parseCodexRolloutName(path);
+    const indexedPath = live === null ? undefined : indexedBySessionId.get(codexDbId(live.threadRawId, rootScope)!)?.jsonlPath;
+    const indexed = indexedPath === undefined ? null : parseCodexRolloutName(indexedPath);
+    if (indexed === null || indexed.threadRawId !== live!.threadRawId || indexed.rolloutId === live!.rolloutId) continue;
+    replacedPages.add(normalize(path));
+    changedFiles.add(normalize(path));
+  }
 
   const fullInventory = ctx.changedPaths === undefined || dirContinuity === 'device-shifted';
   const activatedRootPaths = new Set<string>();
@@ -1745,7 +1840,7 @@ function discoverAtRoot(
         if (!presentDiskPaths.has(normMp) && !presentDiskPaths.has(altMp)) {
           const cachedInfo = extractCachedCodexMemberInfo(mp, mCur);
           if (cachedInfo?.rawId) {
-            const relocated = findCodexFile(rootDir, cachedInfo.rawId);
+            const relocated = findCodexFile(rootDir, parseCodexRolloutName(mp)?.rolloutId ?? cachedInfo.rawId);
             if (relocated !== null) {
               changedFiles.add(relocated);
               changedFiles.add(normalize(relocated));
@@ -1822,6 +1917,7 @@ function discoverAtRoot(
           : {}),
         ...(m.identityOnly ? { identityOnly: true, identityStat: m.identityStat } : {}),
         ...(unitAliases.length > 0 ? { historicalAliases: unitAliases } : {}),
+        pages: pagesByPath.get(normPath),
       });
     }
     const rootNorm = normalize(rootUnit.key);
@@ -1845,6 +1941,7 @@ function discoverAtRoot(
           : {}),
         ...(rootMeta.identityOnly ? { identityOnly: true, identityStat: rootMeta.identityStat } : {}),
         ...(rootAliases.length > 0 ? { historicalAliases: rootAliases } : {}),
+        pages: pagesByPath.get(rootNorm),
       });
     }
     const rootSpec = specsByPath.get(rootNorm)!;
@@ -1890,9 +1987,13 @@ function discoverAtRoot(
       }
     }
 
+    const lostHistoryOf = orderedMembers.flatMap((member) => (
+      member.pages?.lost === undefined ? [] : [codexDbId(member.threadRawId, rootScope)!]
+    ));
     return {
       key: rootUnit.key,
       sessionId: rootUnit.sessionId,
+      ...(lostHistoryOf.length > 0 ? { lostHistoryOf } : {}),
       ...(maxMemberMtime > 0 ? { indexMtime: maxMemberMtime } : {}),
       ...(options.atomicGroup !== undefined ? { atomicGroup: options.atomicGroup } : {}),
       ...(options.retractSessionIds !== undefined && options.retractSessionIds.length > 0
@@ -1948,6 +2049,7 @@ function discoverAtRoot(
     const candidates: IndexUnit[] = [];
     for (const transcriptDir of codexTranscriptDirs(rootDir)) {
       for (const file of discoverCodexJsonlFiles(transcriptDir, reportIssue)) {
+        if (pageInventory.withheldPaths.has(normalize(file.path))) continue;
         const cached = pass1Evaluated.get(file.path);
         if (cached !== undefined) {
           if (cached.unit !== null) {
@@ -2782,6 +2884,7 @@ function discoverAtRoot(
         || (hasKnownChildren && verifiedDeviceShift && !isCodexCompressedPath(unit.key) && prior?.verifiedPrefix !== true)
         || (isCodexCompressedPath(unit.key) && cursor !== null && codexCursorSignatureDiffers(cursor, unit.key, rootScope));
     }
+    if (!meta.parentThreadId && previous && replacedPages.has(normalize(unit.key))) archiveTransition = true;
     if (retractions.length === 0 && !archiveTransition && aliasIds.length === 0) continue;
 
     const transition = transitions.get(unit.sessionId) ?? { unitKeys: new Set<string>(), retractSessionIds: new Set<string>() };
@@ -2971,10 +3074,8 @@ function discoverAtRoot(
     }
   }
   const allTargetsGuaranteedChildless = duplicateCandidates.size === 0 && ctx.indexedSessions !== undefined
-    && [...provenanceIds].every(id => {
-      const priorSession = indexed.get(id);
-      return priorSession !== undefined && (priorSession.memberSessionIds?.length ?? 0) === 0;
-    });
+    // Without a list of members, as in remote sync, there can be some.
+    && [...provenanceIds].every(id => indexed.get(id)?.memberSessionIds?.length === 0);
   let censusComplete = !pass1ReadIncomplete;
   const transitionGuardiansByRawId = new Map<string, CodexGuardianRetractionSpec>();
   const complete = collectTargetFamilyUnits(targetSessionIds, {
@@ -3194,6 +3295,7 @@ function discoverAtRoot(
           replaceSnapshot: false,
           duplicateEvidence,
           duplicateRoot: true,
+          pages: pagesByPath.get(normalize(dupUnit.key)),
           ...(dupContinuity === undefined ? {} : { verifiedDeviceShift: true, verifiedContinuity: dupContinuity }),
           historicalAliases: [
             ...historicalAliasesByPath.get(canonical(dupUnit.key)) ?? [],
@@ -3342,6 +3444,7 @@ interface CodexCursorState {
   messageCount: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  pages?: CodexPagesCheckpoint;
   rootTreeV1?: true;
   treeMembers?: Record<string, string>;
   treeSpawnDir?: Record<string, string | null>;
@@ -3652,6 +3755,13 @@ function attachCodexTreeStateToRootCursor(
   return rootCursor;
 }
 
+function codexCursorPages(cursor: Cursor): CodexPagesCheckpoint | undefined {
+  const plain = decodeCodexCursor(cursor);
+  if (plain !== null) return plain.pages;
+  const archive = decodeCodexZstMeta(cursor);
+  return archive?.kind === 'root' || archive?.kind === 'child' ? archive.pages : undefined;
+}
+
 interface CachedCodexMemberInfo {
   readonly rawId: string | null;
   readonly parentRawId: string | null;
@@ -3853,6 +3963,7 @@ function decodeCodexCursorUncached(base: string): DecodedCodexCursor | null {
       || !Number.isSafeInteger(value.messageCount)
       || !Number.isFinite(value.totalInputTokens)
       || !Number.isFinite(value.totalOutputTokens)
+      || (value.pages !== undefined && !isCodexPagesCheckpoint(value.pages))
       || (value.rootTreeV1 !== undefined && value.rootTreeV1 !== true)
       || (value.treeMembers !== undefined && !isValidTreeMembers(value.treeMembers))
       || (value.treeSpawnDir !== undefined && !isValidTreeSpawnDir(value.treeSpawnDir))
@@ -4361,6 +4472,7 @@ function* parseCodexTree(
           protectedThreadIds: sourceMeta.protectedThreadIds,
           identityOnly: true,
           identityStat: memberStat,
+          pages: member.pages,
           ...(isRoot ? {
             indexedTitle: sourceMeta.indexedTitle,
             indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
@@ -4496,6 +4608,7 @@ function* parseCodexTree(
           indexedTitle: sourceMeta.indexedTitle,
           indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
           sessionIndexChanged: sourceMeta.sessionIndexChanged,
+          pages: rootMember.pages,
           ...(rootMember.verifiedDeviceShift ? {
             verifiedDeviceShift: true,
             verifiedContinuity: rootMember.verifiedContinuity,
@@ -4647,6 +4760,7 @@ function* parseCodexTree(
         && !member.identityOnly
         && !(isRoot && sourceMeta.sessionIndexChanged)
         && !codexCursorSignatureDiffers(priorMemberCur, member.path, rootScope)
+        && sameCodexPages(codexCursorPages(priorMemberCur), member.pages)
         && (
           readMode === 'normal'
           || isCodexCompressedPath(member.path)
@@ -4708,6 +4822,7 @@ function* parseCodexTree(
           readMode,
           spawnDirectory: liveSpawnDir,
           protectedThreadIds: sourceMeta.protectedThreadIds,
+          pages: member.pages,
           ...(isRoot ? {
             indexedTitle: sourceMeta.indexedTitle,
             indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
@@ -4947,6 +5062,7 @@ function* parseCodexTree(
         readMode,
         spawnDirectory: liveSpawnDir,
         protectedThreadIds: sourceMeta.protectedThreadIds,
+        pages: member.pages,
         ...(isRoot ? {
           indexedTitle: sourceMeta.indexedTitle,
           indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
@@ -5091,8 +5207,11 @@ function* parseSingleCodexFile(
     duplicateRoot?: boolean;
     identityOnly?: boolean;
     identityStat?: CodexStats;
+    pages?: CodexPages;
     [key: string]: unknown;
   } | undefined;
+  const pages = sourceMeta?.pages;
+  const pagesMatch = sameCodexPages(codexCursorPages(_cursor), pages);
   const verifiedContinuity = sourceMeta?.verifiedContinuity;
   if (verifiedContinuity !== undefined) {
     assertCodexContinuityToken(unit.key, verifiedContinuity, {
@@ -5227,7 +5346,7 @@ function* parseSingleCodexFile(
     return step.value;
   }
   if (compressed && !sourceMeta?.guardian && _cursor !== null
-    && (sourceMeta?.metadataOnly || !codexCursorSignatureDiffers(_cursor, unit.key, rootScope))) {
+    && (sourceMeta?.metadataOnly || (pagesMatch && !codexCursorSignatureDiffers(_cursor, unit.key, rootScope)))) {
     if (sourceMeta?.metadataOnly && codexCursorSignatureDiffers(_cursor, unit.key, rootScope)) {
       throw new RetryableSourceReadError(unit.key, 'Codex archive changed during metadata refresh');
     }
@@ -5269,7 +5388,8 @@ function* parseSingleCodexFile(
     if (metrics) metrics.plan = 'noop';
     return _cursor;
   }
-  const prior = compressed ? null : decodeCodexCursor(_cursor);
+  // A cursor for other pages has nothing to resume from.
+  const prior = compressed || !pagesMatch ? null : decodeCodexCursor(_cursor);
 
   const readSourceLines = (
     callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
@@ -5437,6 +5557,12 @@ function* parseSingleCodexFile(
   if (verifiedContinuity !== undefined && !appendCandidate) {
     assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
   }
+  const historyPages = pages?.history ?? [];
+  let historyStats: CodexStats[] = [];
+  let historyDigests: string[] = [];
+  const onHistoryBytes = (bytes: number): void => {
+    if (metrics) metrics.sourceBytesRead += bytes;
+  };
   const eventMessageKeys = new Set<string>();
   const scannedResponseToolCallIds = new Set<string>();
   const appendedEventMessageKeys = new Set<string>();
@@ -5508,7 +5634,7 @@ function* parseSingleCodexFile(
         scanTokenTimeline = null;
       }
     };
-    readSourceLines((line: string, lineTerminated: boolean, endOffset?: number) => {
+    const visitLine = (line: string, lineTerminated: boolean, endOffset?: number): void => {
       scannedTerminated = lineTerminated;
       if (!lineTerminated) return;
       scannedLineNum++;
@@ -5711,7 +5837,20 @@ function* parseSingleCodexFile(
       else stagedSnapshot.push(stagedReasoning !== undefined
         ? { line: scannedLineNum, obj: stagedRecord, reasoning: stagedReasoning }
         : { line: scannedLineNum, obj: stagedRecord });
-    }, {
+    };
+    if (start === 0 && historyPages.length > 0) {
+      if (pages!.unreadable !== undefined) throw new Error(pages!.unreadable);
+      historyStats = historyPages.map((page) => codexStatSync(page.path));
+      historyDigests = historyPages.map((page, index) => readCodexHistoryPage(page, (line, lineNum) => {
+        scannedLineNum = (index + 1) * CODEX_PAGE_LINE_STRIDE + lineNum - 1;
+        visitLine(line, true);
+      }, onHistoryBytes));
+      // Identity, project and offsets come from the live page.
+      metaRecord = null;
+      scannedLineNum = 0;
+      scannedCompleteLineCount = 0;
+    }
+    readSourceLines(visitLine, {
       start,
       onChunk,
       onBytesRead: (bytes) => {
@@ -5962,7 +6101,13 @@ function* parseSingleCodexFile(
     ? sourceMeta.parentAgentId
     : (agentId && immediateParentDbId && immediateParentDbId !== sessionId ? immediateParentDbId : null);
   const project = projectSlugFromPath(normalizeObservedCwd(meta.cwd));
-  const lineUuid = (n: number): string => codexLineUuid(threadRawId, n, rootScope) as string;
+  // A page names its own lines. Reusing the thread ID would give line N of two
+  // pages one ID, and give reverted and rewritten messages the same one.
+  const lineUuid = (n: number): string => {
+    const page = Math.floor(n / CODEX_PAGE_LINE_STRIDE);
+    const owner = page === 0 ? pages?.rolloutId ?? threadRawId : historyPages[page - 1]!.rolloutId;
+    return codexLineUuid(owner, n % CODEX_PAGE_LINE_STRIDE, rootScope);
+  };
   const callMessageUuids = new Map(Object.entries(previous?.openCallMessageUuids ?? {}));
   const openCallMessageUuids = new Map(callMessageUuids);
   const openSpawnCalls = new Map<string, CodexOpenSpawnCall>(Object.entries(previous?.openSpawnCalls ?? {}));
@@ -6594,6 +6739,34 @@ function* parseSingleCodexFile(
     }
   }
 
+  const recordsOfLine = (line: number, text: string): Iterable<TranscriptRecord> => {
+    let obj: unknown;
+    try {
+      obj = JSON.parse(text);
+    } catch {
+      // The line keeps its number for message IDs and raw().
+      return [];
+    }
+    if (metrics) metrics.jsonLinesParsed++;
+    return processRecord(line, obj);
+  };
+
+  function* emitHistory(): Generator<TranscriptRecord> {
+    for (const [index, page] of historyPages.entries()) {
+      const records: TranscriptRecord[] = [];
+      const digest = readCodexHistoryPage(page, (line, lineNum) => {
+        for (const record of recordsOfLine((index + 1) * CODEX_PAGE_LINE_STRIDE + lineNum, line)) records.push(record);
+      }, onHistoryBytes);
+      if (digest !== historyDigests[index]) {
+        throw new RetryableSourceReadError(page.path, 'Codex history page changed during streaming emit');
+      }
+      for (const record of records) {
+        if (metrics && !countDuringProcess) metrics.emittedRecords++;
+        yield record;
+      }
+    }
+  }
+
   let currentLine = fast ? prior!.lineCount : 0;
   if (stagedSnapshot !== null) {
     for (const { line, obj, reasoning } of stagedSnapshot) {
@@ -6602,6 +6775,7 @@ function* parseSingleCodexFile(
     currentLine = lineNum;
     stagedSnapshot = null;
   } else if (!compressed) {
+    if (!fast) yield* emitHistory();
     const emitStart = fast ? prior!.size : 0;
     try {
       for (const { line, terminated } of readLinesIter(unit.key, {
@@ -6615,15 +6789,7 @@ function* parseSingleCodexFile(
       })) {
         if (!terminated) continue;
         currentLine++;
-        let obj: unknown;
-        try {
-          obj = JSON.parse(line);
-          if (metrics) metrics.jsonLinesParsed++;
-        } catch {
-          // Preserve the physical line number for message IDs and raw().
-          continue;
-        }
-        yield* processRecord(currentLine, obj);
+        yield* recordsOfLine(currentLine, line);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
@@ -6635,20 +6801,13 @@ function* parseSingleCodexFile(
       throw error;
     }
   } else {
+    yield* emitHistory();
     const emitStart = fast ? prior!.size : 0;
     const zstRecords: TranscriptRecord[] = [];
     readSourceLines((line: string, lineTerminated: boolean) => {
       if (!lineTerminated) return;
       currentLine++;
-      let obj: unknown;
-      try {
-        obj = JSON.parse(line);
-        if (metrics) metrics.jsonLinesParsed++;
-      } catch {
-        // Preserve the physical line number for message IDs and raw().
-        return;
-      }
-      for (const rec of processRecord(currentLine, obj)) zstRecords.push(rec);
+      for (const rec of recordsOfLine(currentLine, line)) zstRecords.push(rec);
     }, {
       start: emitStart,
       onBytesRead: (bytes) => {
@@ -6690,6 +6849,13 @@ function* parseSingleCodexFile(
     throw new RetryableSourceReadError(unit.key, 'Codex rollout changed during streaming emit');
   }
 
+  if (!fast && historyPages.some((page, index) => {
+    const live = inspectCodexPath(page.path);
+    return live.status !== 'ok' || !sameStat(historyStats[index]!, live.stat);
+  })) {
+    throw new RetryableSourceReadError(unit.key, 'Codex history page changed during streaming emit');
+  }
+
   if (agentId) {
     const started = sm.started_at ? new Date(sm.started_at).getTime() : null;
     const ended = sm.ended_at ? new Date(sm.ended_at).getTime() : null;
@@ -6724,6 +6890,13 @@ function* parseSingleCodexFile(
     }
   }
 
+  const pagesCheckpoint: CodexPagesCheckpoint | undefined = fast ? prior!.pages : pages && {
+    rolloutId: pages.rolloutId,
+    history: pages.history.map(({ rolloutId, endByteOffset }, index) => (
+      { rolloutId, endByteOffset, sha256: historyDigests[index]! }
+    )),
+    ...(pages.lost === undefined ? {} : { lost: pages.lost }),
+  };
   const checkpointSize = completeLineOffset;
   const isVerifiedCursor = checkpointFingerprint.complete
     && !cooperativeAppend
@@ -6755,6 +6928,7 @@ function* parseSingleCodexFile(
           ...(childAgentRole !== null ? { agentRole: childAgentRole } : {}),
           ...(childAgentNickname !== null ? { agentNickname: childAgentNickname } : {}),
           ...(childSpawnDepth !== null ? { depth: childSpawnDepth } : {}),
+          pages: pagesCheckpoint,
         }
         : {
           kind: 'root',
@@ -6765,6 +6939,7 @@ function* parseSingleCodexFile(
           gitBranch: sm.git_branch,
           version: sm.version,
           threadTitle: sm.threadTitle,
+          pages: pagesCheckpoint,
           ...(!standaloneAgentSession ? { rootTreeV1: true as const } : {}),
         },
     )
@@ -6824,6 +6999,7 @@ function* parseSingleCodexFile(
         messageCount: sm.n,
         totalInputTokens: sm.totalInputTokens,
         totalOutputTokens: sm.totalOutputTokens,
+        pages: pagesCheckpoint,
         ...(!parentRawId && !standaloneAgentSession ? { rootTreeV1: true as const } : {}),
       });
   return outCursor;
@@ -6838,7 +7014,7 @@ function existingCodexRepresentation(path: string): string | null {
   return null;
 }
 
-function findCodexFile(rootDir: string, rawThreadId: string): string | null {
+function findCodexFile(rootDir: string, rawThreadId: string, accept: (path: string) => boolean = () => true): string | null {
   const stack = codexTranscriptDirs(rootDir);
   while (stack.length > 0) {
     const current = stack.pop()!;
@@ -6858,7 +7034,7 @@ function findCodexFile(rootDir: string, rawThreadId: string): string | null {
         && (entry.name.endsWith(`${rawThreadId}.jsonl`) || entry.name.endsWith(`${rawThreadId}.jsonl.zst`))
       ) {
         const resolved = existingCodexRepresentation(path);
-        if (resolved !== null) return resolved;
+        if (resolved !== null && accept(resolved)) return resolved;
       }
     }
   }
@@ -7003,16 +7179,74 @@ function codexThreadBelongsToRootSession(
   return false;
 }
 
+function codexRawRecord(raw: string): RawRecord {
+  let messageText: string | null = null;
+  try {
+    const obj = JSON.parse(raw);
+    const payload = obj?.payload ?? {};
+    if (obj?.type === 'event_msg') {
+      messageText = codexEventText(payload);
+    } else if (obj?.type === 'response_item' && (payload.type === 'message' || payload.type === 'agent_message') && Array.isArray(payload.content)) {
+      messageText = codexMessagePayloadText(payload);
+    } else if (obj?.type === 'response_item' && payload.type === 'reasoning') {
+      messageText = codexReasoningText(payload);
+    }
+  } catch { /* malformed source line */ }
+  return { text: raw, totalLength: raw.length, offset: 0, limit: raw.length, hasMore: false, messageText };
+}
+
+/** The thread whose indexed history contains a page, and the page unless it is the live one. */
+function codexPageOwner(
+  threads: readonly (readonly [string, Cursor])[],
+  rolloutId: string,
+): { threadRawId: string; page: CodexPagesCheckpoint['history'][number] | null } | null {
+  for (const [path, cursor] of threads) {
+    const pages = codexCursorPages(cursor);
+    const threadRawId = extractCachedCodexMemberInfo(path, cursor)?.rawId;
+    if (pages === undefined || !threadRawId) continue;
+    if (pages.rolloutId === rolloutId) return { threadRawId, page: null };
+    const page = pages.history.find((candidate) => candidate.rolloutId === rolloutId);
+    if (page !== undefined) return { threadRawId, page };
+  }
+  return null;
+}
+
 function rawCodex(
   rootEntries: readonly CodexRootEntry[],
   input: RawLookup,
 ): RawRecord | null {
-  const parsed = parseCodexMessageUuid(input.messageUuid);
-  if (parsed === null) return null;
+  const named = parseCodexMessageUuid(input.messageUuid);
+  if (named === null) return null;
   const sessionPath = typeof input.session?.jsonl_path === 'string' ? input.session.jsonl_path : null;
   const derivedRoot = sessionPath === null ? null : deriveCodexRootFromSessionPath(sessionPath);
   const physicalRoot = derivedRoot === null ? null : tryRealpath(derivedRoot);
   const rootTree = extractCodexTreeState(input.cursor ?? null);
+  const pageOwner = codexPageOwner(
+    input.agentId === null
+      ? (sessionPath === null ? [] : [[sessionPath, input.cursor ?? null]])
+      : Object.entries(rootTree?.treeMembers ?? {}),
+    named.threadRawId,
+  );
+  const indexedPage = pageOwner?.page;
+  if (indexedPage) {
+    if (derivedRoot === null) return null;
+    let found: string | null = null;
+    // The digest pins exactly the bytes that were indexed, wherever the page lives now.
+    const pagePath = findCodexFile(derivedRoot, named.threadRawId, (path) => {
+      found = null;
+      try {
+        return readCodexHistoryPage({ ...indexedPage, path }, (line, lineNum) => {
+          if (lineNum === named.lineNum) found = line;
+        }) === indexedPage.sha256;
+      } catch {
+        return false;
+      }
+    });
+    return pagePath === null || found === null ? null : codexRawRecord(found);
+  }
+  // A page the indexed history does not contain was reverted; its line number means nothing here.
+  if (pageOwner === null && input.agentId === null && codexCursorPages(input.cursor ?? null) !== undefined) return null;
+  const parsed = pageOwner === null ? named : { ...named, threadRawId: pageOwner.threadRawId };
   let resolvedPath: string | null = null;
   if (input.agentId === null && sessionPath !== null) {
     resolvedPath = existingCodexRepresentation(sessionPath);
@@ -7191,23 +7425,7 @@ function rawCodex(
     } catch { return null; }
   }
   const raw = found as string | null;
-  let messageText: string | null = null;
-  if (raw !== null) {
-    try {
-      const obj = JSON.parse(raw);
-      const payload = obj?.payload ?? {};
-      if (obj?.type === 'event_msg') {
-        messageText = codexEventText(payload);
-      } else if (obj?.type === 'response_item' && (payload.type === 'message' || payload.type === 'agent_message') && Array.isArray(payload.content)) {
-        messageText = codexMessagePayloadText(payload);
-      } else if (obj?.type === 'response_item' && payload.type === 'reasoning') {
-        messageText = codexReasoningText(payload);
-      }
-    } catch { /* malformed source line */ }
-  }
-  return raw === null
-    ? null
-    : { text: raw, totalLength: raw.length, offset: 0, limit: raw.length, hasMore: false, messageText };
+  return raw === null ? null : codexRawRecord(raw);
 }
 
 interface StandaloneCodexFileEntry {
@@ -7215,6 +7433,15 @@ interface StandaloneCodexFileEntry {
   readonly rawId: string;
   readonly parentId: string | null;
   readonly agentPath: string | null;
+  readonly pages?: CodexPages;
+}
+
+/** Every rollout that could hold earlier pages of a file given on its own. */
+function standaloneCodexSiblings(filePath: string): string[] {
+  const root = deriveCodexRootFromSessionPath(filePath);
+  // A loose file can sit anywhere, so only its own folder is listed.
+  if (root === null) return readdirSync(dirname(filePath)).map((name) => join(dirname(filePath), name));
+  return codexTranscriptDirs(root).flatMap((dir) => discoverCodexJsonlFiles(dir)).map((file) => file.path);
 }
 
 function readStandaloneCodexEntry(filePath: string): StandaloneCodexFileEntry | null {
@@ -7258,6 +7485,7 @@ function buildStandaloneChildUnit(entry: StandaloneCodexFileEntry): IndexUnit | 
       legacyGuardian: undefined,
       sessionIndexChanged: false,
       guardChildProjection: false,
+      pages: entry.pages,
     },
   };
 }
@@ -7298,8 +7526,9 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
   if (inspected.status !== 'ok') return null;
 
   if (inspected.stat.isFile()) {
-    const entry = readStandaloneCodexEntry(resolved);
-    if (entry === null) return null;
+    const fileEntry = readStandaloneCodexEntry(resolved);
+    if (fileEntry === null) return null;
+    const entry = { ...fileEntry, pages: codexPagesForFile(resolved, () => standaloneCodexSiblings(resolved)) ?? undefined };
     if (entry.parentId !== null) {
       if (entry.parentId === entry.rawId) return null;
       const childUnit = buildStandaloneChildUnit(entry);
@@ -7313,12 +7542,13 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
       depth: 0,
       agentPath: null,
       guardian: false,
+      pages: entry.pages,
     }]);
     return rootUnit === null ? null : [rootUnit];
   }
   if (!inspected.stat.isDirectory()) return null;
 
-  const entries: StandaloneCodexFileEntry[] = [];
+  const rolloutPaths: string[] = [];
   const stack = [resolved];
   while (stack.length > 0) {
     const cur = stack.pop()!;
@@ -7334,11 +7564,19 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
       if (dirEntry.isDirectory()) {
         stack.push(full);
       } else if (dirEntry.isFile()) {
-        const parsed = readStandaloneCodexEntry(full);
-        if (parsed !== null) entries.push(parsed);
+        rolloutPaths.push(full);
       }
     }
   }
+  const inventory = resolveCodexPages(rolloutPaths);
+  // A conversion has no index to fall back on, so it must not pass off a part as the whole.
+  const broken = inventory.unresolved[0] ?? inventory.gaps[0];
+  if (broken !== undefined) throw broken.error;
+  const entries = rolloutPaths.flatMap<StandaloneCodexFileEntry>((path) => {
+    if (inventory.withheldPaths.has(normalize(path))) return [];
+    const parsed = readStandaloneCodexEntry(path);
+    return parsed === null ? [] : [{ ...parsed, pages: inventory.pagesByPath.get(normalize(path)) }];
+  });
   if (entries.length === 0) return null;
 
   const parentByRawId = new Map<string, string | null>();
@@ -7365,6 +7603,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
         depth: 0,
         agentPath: null,
         guardian: false,
+        pages: entry.pages,
       });
       membersByRootRawId.set(entry.rawId, list);
       continue;
@@ -7381,6 +7620,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
         depth: ancestry.calculatedDepth,
         agentPath: entry.agentPath,
         guardian: false,
+        pages: entry.pages,
       });
       membersByRootRawId.set(ancestry.rootRawId, list);
     } else {
@@ -8224,7 +8464,8 @@ export function createCodexProvider({
       rememberRootTreeCursor(unit.key, withStore);
       return withStore;
     },
-    raw: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => rawCodex(resolvedRootEntries(), input)),
+    raw: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => (
+      withCodexCursorDecodeCache(() => rawCodex(resolvedRootEntries(), input)))),
   };
 }
 
