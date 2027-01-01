@@ -7,7 +7,7 @@
 import { statSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-import { withTextLimit } from './parsing.ts';
+import { isCodexCompressedPath, withTextLimit } from './parsing.ts';
 import { decodeStoredUsfTurnRow } from './cas-blobs.ts';
 import { deleteSession, persist, redirectSessionMemories } from './persist.ts';
 import { getSessionStorageMode, persistUsf } from './persist-usf.ts';
@@ -81,9 +81,13 @@ export function isLocalBackingPathMissing(jsonlPath: string): boolean {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT' && code !== 'ENOTDIR') return false;
-    if (code === 'ENOENT' && backing.endsWith('.jsonl')) {
+    // Codex replaces `.jsonl` with `.jsonl.zst` in place, and back again when it resumes the thread.
+    const sibling = backing.endsWith('.jsonl')
+      ? `${backing}.zst`
+      : isCodexCompressedPath(backing) ? backing.slice(0, -'.zst'.length) : null;
+    if (code === 'ENOENT' && sibling !== null) {
       try {
-        statSync(`${backing}.zst`);
+        statSync(sibling);
         return false;
       } catch {
         // Neither plain `.jsonl` nor in-place `.jsonl.zst` archive exists.

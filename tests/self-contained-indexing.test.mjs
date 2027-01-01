@@ -3,9 +3,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { zstdCompressSync } from 'node:zlib';
 
 import { buildIndex as buildDesktopIndex } from '../app/src/main/indexer.ts';
 import { installSchema } from '../packages/core/src/db.ts';
@@ -1942,4 +1943,139 @@ test('ADR-0024 review regressions: USF fence protection on standalone control de
       db.close();
     }
   }
+});
+
+// Codex compresses an idle rollout in place, then writes the plain file back
+// before it appends to a resumed thread (`materialize_rollout_for_append`).
+// Line 60 of the real rollout is where the thread goes idle here.
+const CODEX_IDLE_ROLLOUT = readFileSync(new URL('./fixtures/codex/real-rollout-structural-sanitized-prefix.jsonl', import.meta.url));
+const CODEX_RESUMED_ROLLOUT = readFileSync(new URL('./fixtures/codex/real-rollout-structural-sanitized.jsonl', import.meta.url));
+
+/** The same captured rollout under the identity of a subagent of its original thread. */
+function asCodexSubagentRollout(bytes) {
+  const [meta, ...rest] = bytes.toString().trimEnd().split('\n');
+  const row = JSON.parse(meta);
+  const parentId = row.payload.id;
+  row.payload.id = 'resumed-child';
+  row.payload.source = { subagent: { thread_spawn: { parent_thread_id: parentId, agent_role: 'worker' } } };
+  return Buffer.from([JSON.stringify(row), ...rest].join('\n') + '\n');
+}
+
+function seedCodexRolloutFamily(codexRoot) {
+  const dir = join(codexRoot, 'sessions', '2026', '12', '01');
+  mkdirSync(dir, { recursive: true });
+  const rollouts = [
+    { plain: join(dir, 'a-root.jsonl'), idle: CODEX_IDLE_ROLLOUT, resumed: CODEX_RESUMED_ROLLOUT },
+    {
+      plain: join(dir, 'b-child.jsonl'),
+      idle: asCodexSubagentRollout(CODEX_IDLE_ROLLOUT),
+      resumed: asCodexSubagentRollout(CODEX_RESUMED_ROLLOUT),
+    },
+  ];
+  return {
+    paths: rollouts.flatMap(({ plain }) => [plain, `${plain}.zst`]),
+    writeIdle: () => rollouts.forEach(({ plain, idle }) => writeFileSync(plain, idle)),
+    compress: () => rollouts.forEach(({ plain }) => {
+      writeFileSync(`${plain}.zst`, zstdCompressSync(readFileSync(plain)));
+      unlinkSync(plain);
+    }),
+    resume: () => rollouts.forEach(({ plain, resumed }) => {
+      writeFileSync(plain, resumed);
+      unlinkSync(`${plain}.zst`);
+    }),
+    deleteArchives: () => rollouts.forEach(({ plain }) => unlinkSync(`${plain}.zst`)),
+  };
+}
+
+function storedCodexFamily(db) {
+  const all = (sql) => db.prepare(sql).all().map((row) => ({ ...row }));
+  return {
+    sessions: all('SELECT id, jsonl_path, message_count FROM sessions ORDER BY id'),
+    messages: all('SELECT uuid, agent_id, role, text FROM messages ORDER BY uuid'),
+    toolCalls: all('SELECT id, message_uuid, name FROM tool_calls ORDER BY id'),
+    toolResults: all('SELECT tool_use_id, content FROM tool_results ORDER BY tool_use_id'),
+    subagents: all('SELECT agent_id, session_id FROM subagents ORDER BY agent_id'),
+    storedTurns: all('SELECT session_id, turn_ids_json FROM usf_sessions ORDER BY session_id'),
+  };
+}
+
+function assertAppendedMessagesIndexed(before, after) {
+  for (const agentId of [null, 'codex:resumed-child']) {
+    const count = ({ messages }) => messages.filter((row) => row.agent_id === agentId).length;
+    assert.ok(count(before) > 0 && count(after) > count(before), `messages appended to ${agentId ?? 'the root thread'} are indexed`);
+  }
+}
+
+for (const refresh of ['full scan', 'changed paths']) {
+  test(`self-contained Codex thread keeps the messages appended after a compressed rollout is resumed (${refresh})`, (t) => {
+    const codexRoot = makeTempDir('sc-codex-resume-');
+    const family = seedCodexRolloutFamily(codexRoot);
+    const registry = createProviderRegistry([createCodexProvider({ rootDir: codexRoot })]);
+    const openDb = () => {
+      const db = new DatabaseSync(':memory:');
+      t.after(() => db.close());
+      installSchema(db);
+      return db;
+    };
+    const index = (db, changedPaths) => indexProviderPlan({
+      db,
+      plan: createProviderIndexPlan(db, registry, {
+        readMode: 'normal',
+        sessionStorageMode: 'self-contained',
+        ...(changedPaths ? { changedPaths } : {}),
+      }),
+      runTransaction: (_label, work) => work(),
+      onError: (error) => { throw error; },
+    });
+    const changedPaths = refresh === 'changed paths' ? family.paths : undefined;
+
+    const db = openDb();
+    family.writeIdle();
+    index(db);
+    const idle = storedCodexFamily(db);
+    family.compress();
+    index(db, changedPaths);
+    assert.deepEqual(storedCodexFamily(db).messages, idle.messages, 'compression alone changes no message');
+
+    family.resume();
+    index(db, changedPaths);
+    const fresh = openDb();
+    index(fresh);
+    const resumed = storedCodexFamily(db);
+    assertAppendedMessagesIndexed(idle, resumed);
+    assert.deepEqual(resumed, storedCodexFamily(fresh), 'the resumed thread equals a first index of the same files');
+  });
+}
+
+test('obelisk --build reads a resumed Codex thread in self-contained mode and still retains it once every rollout file is gone', () => {
+  const home = makeTempDir('sc-codex-resume-build-');
+  const family = seedCodexRolloutFamily(join(home, '.codex'));
+  const build = () => {
+    const res = runCli(['--build'], { home });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'), { readOnly: true });
+    try {
+      return storedCodexFamily(db);
+    } finally {
+      db.close();
+    }
+  };
+  assert.equal(runCli(['config', 'session-storage-mode', 'self-contained'], { home }).status, 0);
+
+  family.writeIdle();
+  const idle = build();
+  family.compress();
+  assert.deepEqual(build().messages, idle.messages);
+
+  family.resume();
+  const resumed = build();
+  assertAppendedMessagesIndexed(idle, resumed);
+
+  // Codex compresses the thread again and the user then deletes it: with
+  // neither file left, the stored copy is the only one.
+  family.compress();
+  const compressedAgain = build();
+  assert.deepEqual(compressedAgain.messages, resumed.messages);
+  family.deleteArchives();
+  assert.deepEqual(build(), compressedAgain, 'a deleted thread is retained');
 });
