@@ -16,6 +16,7 @@ import { zstdCompressSync } from 'node:zlib';
 import { installSchema } from '../packages/core/src/db.ts';
 import { createProviderIndexPlan, indexProviderPlan } from '../packages/core/src/provider-indexing.ts';
 import { codexRootScope, createCodexParseMetrics, createCodexProvider } from '../packages/core/src/providers/codex.ts';
+import { codexPagesForFile } from '../packages/core/src/providers/codex-pages.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
@@ -360,6 +361,23 @@ test('standalone conversion follows the same history from a file or a directory'
   assert.deepEqual(texts(live), ['keepalpha', 'newgamma']);
   assert.deepEqual(texts(h.day), ['keepalpha', 'newgamma']);
   assert.deepEqual(texts(first), ['keepalpha', 'undobeta'], 'naming an old page converts that page');
+});
+
+test('converting one file looks for earlier pages only when it continues one, and only beside it', (t) => {
+  const first = `/anywhere/${fileName(0, THREAD)}`;
+  assert.equal(codexPagesForFile(first, () => assert.fail('an ordinary rollout needs no siblings')), null);
+
+  const h = harness(t);
+  const loose = makeTempDir('obelisk-codex-pages-loose-');
+  const nested = join(loose, 'unrelated');
+  mkdirSync(nested);
+  const kept = header(0) + user(1, 'keepalpha');
+  const live = join(loose, fileName(4, THREAD, PAGE_2));
+  writeFileSync(live, header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  writeFileSync(join(nested, fileName(0, THREAD)), kept);
+  assert.throws(() => h.provider.discoverStandalone(live), /is missing/);
+  renameSync(join(nested, fileName(0, THREAD)), join(loose, fileName(0, THREAD)));
+  assert.equal(h.provider.discoverStandalone(live).length, 1);
 });
 
 test('the same thread ID in two configured roots keeps two separate histories', (t) => {

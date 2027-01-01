@@ -121,10 +121,10 @@ function namedRollouts(paths: readonly string[]): RolloutFile[] {
 }
 
 /** The history of one named file, read as if it were the live page. */
-export function codexPagesForFile(path: string, siblingPaths: readonly string[]): CodexPages | null {
+export function codexPagesForFile(path: string, siblingPaths: () => readonly string[]): CodexPages | null {
   const name = parseCodexRolloutName(path);
   if (name === null || name.rolloutId === name.threadRawId) return null;
-  return { rolloutId: name.rolloutId, history: walkHistory({ ...name, path }, namedRollouts(siblingPaths)) };
+  return { rolloutId: name.rolloutId, history: walkHistory({ ...name, path }, namedRollouts(siblingPaths())) };
 }
 
 /** Group a root's rollouts into threads. Only paginated threads cost a file read. */

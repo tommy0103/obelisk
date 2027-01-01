@@ -7403,9 +7403,9 @@ interface StandaloneCodexFileEntry {
 /** Every rollout that could hold earlier pages of a file given on its own. */
 function standaloneCodexSiblings(filePath: string): string[] {
   const root = deriveCodexRootFromSessionPath(filePath);
-  return (root === null ? [dirname(filePath)] : codexTranscriptDirs(root))
-    .flatMap((dir) => discoverCodexJsonlFiles(dir))
-    .map((file) => file.path);
+  // A loose file can sit anywhere, so only its own folder is listed.
+  if (root === null) return readdirSync(dirname(filePath)).map((name) => join(dirname(filePath), name));
+  return codexTranscriptDirs(root).flatMap((dir) => discoverCodexJsonlFiles(dir)).map((file) => file.path);
 }
 
 function readStandaloneCodexEntry(filePath: string): StandaloneCodexFileEntry | null {
@@ -7492,7 +7492,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
   if (inspected.stat.isFile()) {
     const fileEntry = readStandaloneCodexEntry(resolved);
     if (fileEntry === null) return null;
-    const pages = codexPagesForFile(resolved, standaloneCodexSiblings(resolved));
+    const pages = codexPagesForFile(resolved, () => standaloneCodexSiblings(resolved));
     const entry = pages === null ? fileEntry : { ...fileEntry, pages };
     if (entry.parentId !== null) {
       if (entry.parentId === entry.rawId) return null;
