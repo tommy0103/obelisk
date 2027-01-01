@@ -239,6 +239,30 @@ test('obelisk --build follows a moved self-contained Codex rollout and warns whe
   assert.match(kept.stderr, KEPT);
 });
 
+test('a self-contained Claude transcript that returns to its own path after a rebuild is indexed again', () => {
+  const home = makeTempDir('sc-returned-build-');
+  const { lines, cuts, paths } = SOURCES.claude;
+  const path = join(home, '.claude', paths[0]);
+  const build = () => {
+    const res = runCli(['--build'], { home });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'), { readOnly: true });
+    try {
+      return storedRows(db).messages.length;
+    } finally {
+      db.close();
+    }
+  };
+  assert.equal(runCli(['config', 'session-storage-mode', 'self-contained'], { home }).status, 0);
+  writeTranscript(path, lines.slice(0, cuts[0]));
+  const first = build();
+  unlinkSync(path);
+  assert.equal(build(), first, 'the rebuild keeps the archived session');
+  assert.equal(build(), first, 'and so does the next one');
+  writeTranscript(path, lines);
+  assert.ok(build() > first);
+});
+
 test('a Desktop rebuild follows a moved self-contained transcript and reports an older copy', () => {
   const { create, lines, cuts, paths } = SOURCES.pi;
   const root = makeTempDir('sc-moved-desktop-');

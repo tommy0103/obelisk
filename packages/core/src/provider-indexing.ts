@@ -574,9 +574,6 @@ export function createProviderIndexPlan(
   const sourceMissing = new Map(
     usfSessions.filter((session) => session.missingPath !== undefined).map((session) => [session.sessionId, session.source]),
   );
-  if (force) {
-    retainedSessions.push(...usfSessions);
-  }
   const provenance = (
     priorSessions ?? readProviderSessionProvenance(db, 'main', { localMachineId: localMachine?.machineId })
   )
@@ -602,6 +599,13 @@ export function createProviderIndexPlan(
     const state = cachedCheckpoint(key);
     return state?.replayRequired ? null : checkpointCursor(state);
   };
+  const previousState = (key: string) => priorIndexState?.get(key) ?? cachedCheckpoint(key);
+  if (force) {
+    // An adapter may need the checkpoint to recognize the file if it returns to its stored path.
+    retainedSessions.push(...usfSessions.map((session) => session.missingPath === undefined
+      ? session
+      : { ...session, unitKey: session.missingPath, checkpoint: previousState(session.missingPath) }));
+  }
   let codexMigrationInfo: {
     provider: ProviderAdapter;
     inventoryComplete: boolean;
@@ -629,7 +633,6 @@ export function createProviderIndexPlan(
     let inventoryComplete = true;
     let reportedIssue: InventoryIssue | undefined;
     const retainedIds = new Set<string>();
-    const previousState = (key: string) => priorIndexState?.get(key) ?? cachedCheckpoint(key);
     const units = provider.discover({
       force,
       readMode,
