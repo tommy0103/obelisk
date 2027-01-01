@@ -393,6 +393,8 @@ function prepareReadOnlyStatement(db: SqliteDb, sqlText: string): SqliteStatemen
 }
 
 const CJK_TEXT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK_SEGMENT_RE = /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+)|([^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+)/gu;
+const MAX_SEARCH_TERMS = 12;
 
 function assertEnglishMemoryText(value: unknown, label: string): void {
   const text = String(value || '');
@@ -406,9 +408,81 @@ function assertEnglishMemoryText(value: unknown, label: string): void {
 function buildSafeFtsQuery(text: unknown, separator = ' '): string {
   const tokens = String(text || '').match(/[\p{Letter}\p{Number}]+/gu) || [];
   return tokens
-    .slice(0, 12)
+    .slice(0, MAX_SEARCH_TERMS)
     .map(token => `"${token}"`)
     .join(separator);
+}
+
+function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, '\\$&');
+}
+
+function extractCjkSearchTerms(text: string): { cjkTerms: string[]; nonCjkTerms: string[] } {
+  const cjkTerms: string[] = [];
+  const nonCjkTerms: string[] = [];
+  const seenCjk = new Set<string>();
+  const seenNonCjk = new Set<string>();
+  let total = 0;
+
+  for (const match of text.matchAll(CJK_SEGMENT_RE)) {
+    if (total >= MAX_SEARCH_TERMS) break;
+    if (match[1]) {
+      const term = match[1];
+      if (!seenCjk.has(term)) {
+        seenCjk.add(term);
+        cjkTerms.push(term);
+        total++;
+      }
+      continue;
+    }
+    const nonCjkTokens = match[2]?.match(/[\p{Letter}\p{Number}]+/gu) || [];
+    for (const token of nonCjkTokens) {
+      if (total >= MAX_SEARCH_TERMS) break;
+      const key = token.toLowerCase();
+      if (!seenNonCjk.has(key)) {
+        seenNonCjk.add(key);
+        nonCjkTerms.push(token);
+        total++;
+      }
+    }
+  }
+  return { cjkTerms, nonCjkTerms };
+}
+
+function buildSubstringSnippet(fullText: unknown, terms: readonly string[], snippetTokens: number): unknown {
+  if (typeof fullText !== 'string') return fullText;
+  const lower = fullText.toLowerCase();
+  let matchIdx = -1;
+  let matchLen = 0;
+  for (const term of terms) {
+    if (!term) continue;
+    const idx = lower.indexOf(term.toLowerCase());
+    if (idx !== -1 && (matchIdx === -1 || idx < matchIdx)) {
+      matchIdx = idx;
+      matchLen = term.length;
+    }
+  }
+  const budget = Math.max(matchLen || 1, snippetTokens * 12);
+  if (fullText.length <= budget) return fullText;
+
+  let start = 0;
+  let end = budget;
+  if (matchIdx !== -1) {
+    const context = Math.max(0, Math.floor((budget - matchLen) / 2));
+    start = Math.max(0, matchIdx - context);
+    end = Math.min(fullText.length, start + Math.max(budget, matchLen));
+    if (end - start < budget) start = Math.max(0, end - budget);
+  }
+  // Never bisect UTF-16 surrogate pairs (e.g. CJK Extension B or emoji).
+  if (start > 0) {
+    const code = fullText.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start--;
+  }
+  if (end < fullText.length && end > 0) {
+    const code = fullText.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end++;
+  }
+  return `${start > 0 ? '…' : ''}${fullText.slice(start, end)}${end < fullText.length ? '…' : ''}`;
 }
 
 function isSameOrChildPath(candidateCwd: string, projectPath: string): boolean {
@@ -582,17 +656,22 @@ function createQueryApi(
     if (snippetTokens !== undefined && (!Number.isInteger(snippetTokens) || snippetTokens < 1 || snippetTokens > 64)) {
       throw new RangeError('search() snippetTokens must be an integer from 1 to 64');
     }
-    let where = 'WHERE mf.text MATCH ?';
+    const sharedFilters: string[] = [];
     const filterParams: any[] = [];
-    if (sessionId) { where += ' AND mf.session_id=?'; filterParams.push(sessionId); }
-    if (project)   { where += ' AND s.project LIKE ?'; filterParams.push(project); }
-    if (projectPath) { where += ' AND s.project_path=?'; filterParams.push(projectPath); }
-    if (after)     { where += ' AND m.timestamp>?';    filterParams.push(after); }
-    if (before)    { where += ' AND m.timestamp<?';    filterParams.push(before); }
-    if (cwd)       { where += ' AND m.cwd LIKE ?';     filterParams.push(cwd); }
-    if (source && source !== 'all') { where += " AND COALESCE(m.source, s.source, 'claude')=?"; filterParams.push(source); }
-    if (!includeMeta) where += ' AND COALESCE(m.is_meta,0)=0';
-    where += ` AND ${visibilitySql('m', includeInactive)}`;
+    if (sessionId) { sharedFilters.push('m.session_id=?'); filterParams.push(sessionId); }
+    if (project)   { sharedFilters.push('s.project LIKE ?'); filterParams.push(project); }
+    if (projectPath) { sharedFilters.push('s.project_path=?'); filterParams.push(projectPath); }
+    if (after)     { sharedFilters.push('m.timestamp>?');    filterParams.push(after); }
+    if (before)    { sharedFilters.push('m.timestamp<?');    filterParams.push(before); }
+    if (cwd)       { sharedFilters.push('m.cwd LIKE ?');     filterParams.push(cwd); }
+    if (source && source !== 'all') { sharedFilters.push("COALESCE(m.source, s.source, 'claude')=?"); filterParams.push(source); }
+    if (!includeMeta) sharedFilters.push('COALESCE(m.is_meta,0)=0');
+    sharedFilters.push(visibilitySql('m', includeInactive));
+
+    const ftsFilters = sessionId
+      ? ['mf.session_id=?', ...sharedFilters.slice(1)]
+      : sharedFilters;
+    const where = `WHERE mf.text MATCH ? AND ${ftsFilters.join(' AND ')}`;
     const hitText = snippetTokens === undefined ? 'm.text' : `snippet(messages_fts, 2, '', '', '…', ${snippetTokens})`;
     const stmt = db.prepare(`
       SELECT m.uuid,m.session_id,${hitText} AS text,
@@ -608,14 +687,96 @@ function createQueryApi(
     // Honor raw FTS5 syntax when the query is valid, but never crash on ordinary
     // input (hyphens, punctuation) that FTS5 would parse as operators: fall back
     // to safe per-token quoting, the same tokenization memories() uses.
-    let rows;
+    let rows: DbRow[];
     try {
       rows = runMatch(text);
     } catch {
       const safe = buildSafeFtsQuery(text);
       rows = safe ? runMatch(safe) : [];
     }
-    if (rows.length === 0 && fallback === 'or') {
+    const hasCjk = typeof text === 'string' && CJK_TEXT_RE.test(text);
+    if (hasCjk && limit > 0) {
+      const { cjkTerms, nonCjkTerms } = extractCjkSearchTerms(text);
+      const allTerms = [...cjkTerms, ...nonCjkTerms];
+      const applySubstringSnippet = (batch: DbRow[], snippetTerms: readonly string[]): DbRow[] => (
+        snippetTokens === undefined
+          ? batch
+          : batch.map(row => ({ ...row, text: buildSubstringSnippet(row.text, snippetTerms, snippetTokens) }))
+      );
+      const runAnchoredCjk = (remaining: number, excludeUuids: string[]): DbRow[] => {
+        if (remaining <= 0 || nonCjkTerms.length === 0 || cjkTerms.length === 0) return [];
+        const anchorFts = nonCjkTerms.map(token => `"${token}"`).join(' ');
+        const clauses = ['mf.text MATCH ?', ...ftsFilters];
+        const params: any[] = [anchorFts, ...filterParams];
+        for (const term of cjkTerms) {
+          clauses.push("m.text LIKE ? ESCAPE '\\'");
+          params.push(`%${escapeLikePattern(term)}%`);
+        }
+        if (excludeUuids.length > 0) {
+          clauses.push(`m.uuid NOT IN (${excludeUuids.map(() => '?').join(',')})`);
+          params.push(...excludeUuids);
+        }
+        const anchoredRows = db.prepare(`
+          SELECT m.uuid,m.session_id,m.text AS text,
+                 ${snippetTokens === undefined ? 'NULL' : 'length(m.text)'} AS text_length,
+                 m.content_type,m.is_meta,m.role,m.timestamp,m.model,m.cwd,
+                 COALESCE(m.visibility,'visible') AS visibility,m.source as m_source,
+                 s.id as s_id,s.title as s_title,s.project as s_project,s.started_at as s_started,
+                 s.source as s_source,
+                 rank
+          FROM messages_fts mf JOIN messages m ON m.uuid=mf.uuid LEFT JOIN sessions s ON s.id=m.session_id
+          WHERE ${clauses.join(' AND ')} ORDER BY rank LIMIT ?
+        `).all(...params, remaining);
+        return applySubstringSnippet(anchoredRows, cjkTerms);
+      };
+      const runLikeCjk = (terms: readonly string[], mode: 'AND' | 'OR', remaining: number, excludeUuids: string[]): DbRow[] => {
+        if (remaining <= 0 || terms.length === 0) return [];
+        // When scoped to project/projectPath without sessionId, drive from
+        // sessions so SQLite probes idx_messages_ts per matching session
+        // instead of walking idx_messages_time across unrelated projects.
+        const fromSql = !sessionId && (project || projectPath)
+          ? 'FROM sessions s CROSS JOIN messages m ON m.session_id=s.id'
+          : 'FROM messages m LEFT JOIN sessions s ON s.id=m.session_id';
+        const likeExpr = terms.map(() => "m.text LIKE ? ESCAPE '\\'").join(` ${mode} `);
+        const clauses = [...sharedFilters, terms.length > 1 ? `(${likeExpr})` : likeExpr];
+        const params: any[] = [...filterParams, ...terms.map(term => `%${escapeLikePattern(term)}%`)];
+        if (excludeUuids.length > 0) {
+          clauses.push(`m.uuid NOT IN (${excludeUuids.map(() => '?').join(',')})`);
+          params.push(...excludeUuids);
+        }
+        const likeRows = db.prepare(`
+          SELECT m.uuid,m.session_id,m.text AS text,
+                 ${snippetTokens === undefined ? 'NULL' : 'length(m.text)'} AS text_length,
+                 m.content_type,m.is_meta,m.role,m.timestamp,m.model,m.cwd,
+                 COALESCE(m.visibility,'visible') AS visibility,m.source as m_source,
+                 s.id as s_id,s.title as s_title,s.project as s_project,s.started_at as s_started,
+                 s.source as s_source,
+                 0 AS rank
+          ${fromSql}
+          WHERE ${clauses.join(' AND ')} ORDER BY m.timestamp DESC LIMIT ?
+        `).all(...params, remaining);
+        return applySubstringSnippet(likeRows, terms);
+      };
+
+      // FTS5 unicode61 tokenizes unspaced CJK runs as single tokens, so
+      // substring matches miss unless space-delimited. Keep FTS5 hits first,
+      // then supplement via FTS-anchored LIKE (mixed queries) or newest-first
+      // LIKE (pure CJK or unspaced CJK+ASCII runs).
+      if (rows.length < limit) {
+        const excludeUuids = rows.map(row => String(row.uuid));
+        if (nonCjkTerms.length > 0) {
+          const anchored = runAnchoredCjk(limit - rows.length, excludeUuids);
+          if (anchored.length > 0) rows = [...rows, ...anchored];
+          if (rows.length === 0) rows = runLikeCjk(allTerms, 'AND', limit, []);
+        } else {
+          const likeRows = runLikeCjk(cjkTerms, 'AND', limit - rows.length, excludeUuids);
+          if (likeRows.length > 0) rows = [...rows, ...likeRows];
+        }
+      }
+      if (rows.length === 0 && fallback === 'or' && allTerms.length > 1) {
+        rows = runLikeCjk(allTerms, 'OR', limit, []);
+      }
+    } else if (rows.length === 0 && fallback === 'or') {
       const broad = buildSafeFtsQuery(text, ' OR ');
       rows = broad ? runMatch(broad) : [];
     }
