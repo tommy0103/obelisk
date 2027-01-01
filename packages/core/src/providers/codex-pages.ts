@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { basename, normalize } from 'node:path';
 
-import { isCodexCompressedPath, readCodexLines, readLines, readZstdLines } from '../parsing.ts';
+import { isCodexCompressedPath, readCodexLines } from '../parsing.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
 
 const UUID = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}';
@@ -67,6 +67,9 @@ export interface CodexHistoryBase {
 
 /** History a thread should have and the disk does not. */
 interface CodexPageGap {
+  readonly threadRawId: string;
+  /** The page the gap was found from. */
+  readonly path: string;
   readonly rolloutId: string;
   /** Where the part that is left ends. 0 when nothing of the page can be used. */
   readonly endByteOffset: number;
@@ -75,27 +78,19 @@ interface CodexPageGap {
   readonly error: Error;
 }
 
-interface CodexThreadGap extends CodexPageGap {
-  readonly threadRawId: string;
-  /** The page the gap was found from. */
-  readonly path: string;
-}
-
 interface CodexPageInventory {
   /** Live page path (normalized) → its history. Absent for ordinary threads. */
   readonly pagesByPath: ReadonlyMap<string, CodexPages>;
   /** Normalized paths that are not a live page and must not be indexed alone. */
   readonly withheldPaths: ReadonlySet<string>;
-  /** Live rollout ID of every thread named by the file-name grammar. */
-  readonly liveByThread: ReadonlyMap<string, { readonly rolloutId: string; readonly path: string }>;
   readonly unresolved: readonly { readonly threadRawId: string; readonly paths: readonly string[]; readonly error: unknown }[];
   /** Pages that are gone or cut short. Their threads resolve to what is left. */
-  readonly gaps: readonly CodexThreadGap[];
+  readonly gaps: readonly CodexPageGap[];
 }
 
 /** `undefined` when the page does not hold its header (yet). */
 function readHistoryBase(path: string, onDecodedChunk?: (chunk: Buffer) => void): CodexHistoryBase | null | undefined {
-  let payload: Record<string, unknown> | null = null;
+  let payload = null as Record<string, unknown> | null;
   readCodexLines(path, (line) => {
     let record: unknown;
     try { record = JSON.parse(line); } catch { return; }
@@ -104,9 +99,8 @@ function readHistoryBase(path: string, onDecodedChunk?: (chunk: Buffer) => void)
     payload = candidate.payload;
     return false;
   }, { onDecodedChunk });
-  const captured = payload as Record<string, unknown> | null;
-  if (captured === null) return undefined;
-  const base = captured.history_base as { thread_id?: unknown; end_byte_offset?: unknown } | null | undefined;
+  if (payload === null) return undefined;
+  const base = payload.history_base as { thread_id?: unknown; end_byte_offset?: unknown } | null | undefined;
   if (base === null || base === undefined) return null;
   if (typeof base.thread_id !== 'string' || !Number.isSafeInteger(base.end_byte_offset) || (base.end_byte_offset as number) <= 0) {
     throw new Error('Codex page has an invalid history base');
@@ -157,48 +151,41 @@ function canBeOwnPage(threadRawId: string, rolloutId: string): boolean {
 
 /** Follow the chain back from `live`. `gaps` says what it should hold and does not. */
 function walkHistory(
-  live: RolloutFile, files: readonly RolloutFile[], liveBase = readHistoryBase(live.path),
+  live: RolloutFile, byRollout: ReadonlyMap<string, readonly RolloutFile[]>, base: CodexHistoryBase | null | undefined,
 ): { history: CodexHistoryPage[]; gaps: CodexPageGap[] } {
   const history: CodexHistoryPage[] = [];
   const gaps: CodexPageGap[] = [];
-  const visited = new Set<string>([live.rolloutId]);
-  let current = live.rolloutId;
-  let base = liveBase;
-  if (base === undefined) gaps.push({ rolloutId: live.rolloutId, endByteOffset: 0, endsChain: true, error: withoutHeader(live.rolloutId) });
+  const lost = (rolloutId: string, endByteOffset: number, error: Error): void => {
+    gaps.push({ threadRawId: live.threadRawId, path: live.path, rolloutId, endByteOffset, endsChain: endByteOffset === 0, error });
+  };
   while (base) {
     const { rolloutId, endByteOffset: cut }: CodexHistoryBase = base;
-    const sources = files.filter((file) => file.rolloutId === rolloutId);
+    const sources = byRollout.get(rolloutId) ?? [];
     // The prefix a fork inherits belongs to the thread it was forked from.
     if (sources.some((file) => file.threadRawId !== live.threadRawId)) break;
-    // A source that is gone was not ours if a first page continued it, or if it is older than that.
-    if (sources.length === 0 && (current === live.threadRawId || !canBeOwnPage(live.threadRawId, rolloutId))) break;
     if (sources.length === 0) {
-      gaps.push({ rolloutId, endByteOffset: 0, endsChain: true, error: new Error(`Codex history page ${rolloutId} is missing`) });
+      // It was not ours if a first page continued it, or if it is older than that.
+      if (history[0]?.rolloutId !== live.threadRawId && canBeOwnPage(live.threadRawId, rolloutId)) {
+        lost(rolloutId, 0, new Error(`Codex history page ${rolloutId} is missing`));
+      }
       break;
     }
-    if (visited.has(rolloutId)) throw new Error('Codex history pages form a cycle');
-    visited.add(rolloutId);
+    if ([live, ...history].some((page) => page.rolloutId === rolloutId)) throw new Error('Codex history pages form a cycle');
     const pages = sources.map(({ path }) => ({ path, ...readEarlierPage(path, cut) }));
     // A copy that is still being written, or was cut short, yields to a longer one.
     const end = Math.max(...pages.map((page) => page.end));
     const longest = pages.filter((page) => page.end === end);
     base = longest[0]!.base;
     if (base === undefined || end === 0) {
-      gaps.push({ rolloutId, endByteOffset: 0, endsChain: true, error: withoutHeader(rolloutId) });
+      lost(rolloutId, 0, withoutHeader(rolloutId));
       break;
     }
     const copies = longest.map(({ path }) => ({ path, rolloutId, endByteOffset: end }));
     if (copies.length > 1 && new Set(copies.map((copy) => readCodexHistoryPage(copy, () => {}))).size > 1) {
       throw new Error(`Codex history page ${rolloutId} has copies with different contents`);
     }
-    if (end < cut) {
-      gaps.push({
-        rolloutId, endByteOffset: end, endsChain: false,
-        error: new Error(`Codex history page ${rolloutId} does not end a line at its recorded offset`),
-      });
-    }
+    if (end < cut) lost(rolloutId, end, new Error(`Codex history page ${rolloutId} does not end a line at its recorded offset`));
     history.unshift(copies[0]!);
-    current = rolloutId;
   }
   return { history, gaps };
 }
@@ -220,11 +207,23 @@ function namedRollouts(paths: readonly string[]): RolloutFile[] {
   });
 }
 
+function groupRollouts(files: readonly RolloutFile[], key: 'threadRawId' | 'rolloutId'): Map<string, RolloutFile[]> {
+  const groups = new Map<string, RolloutFile[]>();
+  for (const file of files) {
+    const group = groups.get(file[key]);
+    if (group === undefined) groups.set(file[key], [file]);
+    else group.push(file);
+  }
+  return groups;
+}
+
 /** The history of one named file, read as if it were the live page. */
 export function codexPagesForFile(path: string, siblingPaths: () => readonly string[]): CodexPages | null {
   const name = parseCodexRolloutName(path);
   if (name === null || name.rolloutId === name.threadRawId) return null;
-  const { history, gaps } = walkHistory({ ...name, path }, namedRollouts(siblingPaths()));
+  const base = readHistoryBase(path);
+  if (base === undefined) throw withoutHeader(name.rolloutId);
+  const { history, gaps } = walkHistory({ ...name, path }, groupRollouts(namedRollouts(siblingPaths()), 'rolloutId'), base);
   if (gaps.length > 0) throw gaps[0]!.error;
   return { rolloutId: name.rolloutId, history };
 }
@@ -232,37 +231,28 @@ export function codexPagesForFile(path: string, siblingPaths: () => readonly str
 /** Group a root's rollouts into threads. Only paginated threads cost a file read. */
 export function resolveCodexPages(paths: readonly string[]): CodexPageInventory {
   const files = namedRollouts(paths);
-  const byThread = new Map<string, RolloutFile[]>();
-  for (const file of files) {
-    const list = byThread.get(file.threadRawId) ?? [];
-    list.push(file);
-    byThread.set(file.threadRawId, list);
-  }
+  let byRollout: Map<string, RolloutFile[]> | undefined;
   const pagesByPath = new Map<string, CodexPages>();
   const withheldPaths = new Set<string>();
-  const liveByThread = new Map<string, { rolloutId: string; path: string }>();
   const unresolved: { threadRawId: string; paths: string[]; error: unknown }[] = [];
-  const gaps: CodexThreadGap[] = [];
-  for (const [threadRawId, pages] of byThread) {
+  const gaps: CodexPageGap[] = [];
+  for (const [threadRawId, pages] of groupRollouts(files, 'threadRawId')) {
     pages.sort((a, b) => Number(isOlderPage(threadRawId, a.rolloutId, b.rolloutId)) - Number(isOlderPage(threadRawId, b.rolloutId, a.rolloutId)));
     try {
-      let live = pages[0]!;
-      let base = live.rolloutId === threadRawId ? null : readHistoryBase(live.path);
-      // Until a new page holds its header, the page before it is still the live one.
-      while (base === undefined) {
-        withheldPaths.add(normalize(live.path));
-        gaps.push({ threadRawId, path: live.path, rolloutId: live.rolloutId, endByteOffset: 0, endsChain: false, error: withoutHeader(live.rolloutId) });
-        pages.shift();
-        if (pages.length === 0) break;
-        live = pages[0]!;
-        base = live.rolloutId === threadRawId ? null : readHistoryBase(live.path);
+      let base: CodexHistoryBase | null | undefined;
+      while (pages.length > 0 && pages[0]!.rolloutId !== threadRawId) {
+        base = readHistoryBase(pages[0]!.path);
+        if (base !== undefined) break;
+        // Until a new page holds its header, the page before it is still the live one.
+        const { path, rolloutId } = pages.shift()!;
+        withheldPaths.add(normalize(path));
+        gaps.push({ threadRawId, path, rolloutId, endByteOffset: 0, endsChain: false, error: withoutHeader(rolloutId) });
       }
-      if (base === undefined) continue;
-      liveByThread.set(threadRawId, { rolloutId: live.rolloutId, path: live.path });
-      if (pages.every((page) => page.rolloutId === threadRawId)) continue;
-      // A first page has no history of its own: its base, if any, is the thread it was forked from.
-      const { history, gaps: ofThread } = walkHistory(live, files, base);
-      gaps.push(...ofThread.map((gap) => ({ threadRawId, path: live.path, ...gap })));
+      const live = pages[0];
+      // First pages sort last, so nothing but copies of the first page is left: an ordinary thread.
+      if (live === undefined || live.rolloutId === threadRawId) continue;
+      const { history, gaps: lost } = walkHistory(live, byRollout ??= groupRollouts(files, 'rolloutId'), base);
+      gaps.push(...lost);
       for (const page of pages) {
         // Copies of the live page stay visible: discovery already reconciles duplicates.
         if (page.rolloutId === live.rolloutId) pagesByPath.set(normalize(page.path), { rolloutId: live.rolloutId, history });
@@ -273,7 +263,7 @@ export function resolveCodexPages(paths: readonly string[]): CodexPageInventory 
       unresolved.push({ threadRawId, paths: pages.map((page) => page.path), error });
     }
   }
-  return { pagesByPath, withheldPaths, liveByThread, unresolved, gaps };
+  return { pagesByPath, withheldPaths, unresolved, gaps };
 }
 
 /** Visit a page's kept lines and return the digest of exactly those bytes. */
@@ -298,8 +288,7 @@ export function readCodexHistoryPage(
     reached = true;
     return false;
   };
-  if (isCodexCompressedPath(page.path)) readZstdLines(page.path, visitLine, { onDecodedChunk: digest, onBytesRead });
-  else readLines(page.path, visitLine, { onChunk: digest, onBytesRead });
+  readCodexLines(page.path, visitLine, { onDecodedChunk: digest, onBytesRead });
   if (!reached) throw new RetryableSourceReadError(page.path, 'Codex history page does not end a line at its recorded offset');
   return hash.digest('hex');
 }
@@ -310,7 +299,7 @@ interface CodexPageChain {
 }
 
 /** Whether `left` is `whole`, or what remains of it after older pages went or a page was cut short. */
-export function isRestOfCodexPages(left: CodexPageChain, whole: CodexPageChain): boolean {
+function isRestOfCodexPages(left: CodexPageChain, whole: CodexPageChain): boolean {
   const older = whole.history.length - left.history.length;
   return left.rolloutId === whole.rolloutId
     && older >= 0
@@ -321,17 +310,40 @@ export function isRestOfCodexPages(left: CodexPageChain, whole: CodexPageChain):
 }
 
 /** Whether an indexed page has turns that, for all the disk can tell, `gap` took from its thread. */
-export function isLostToCodexGap(page: CodexHistoryBase, gap: CodexThreadGap): boolean {
+function isLostToCodexGap(page: CodexHistoryBase, gap: CodexPageGap): boolean {
   if (page.rolloutId === gap.rolloutId) return page.endByteOffset > gap.endByteOffset;
   // A page is always newer than the pages it continues.
   return gap.endsChain && isOlderPage(gap.threadRawId, page.rolloutId, gap.rolloutId);
+}
+
+/**
+ * What an incremental pass should index of a thread that has a gap. `left` is what
+ * the disk still gives, `recorded` what the live page's cursor says it continues,
+ * and `indexed` what the index holds, or null when it cannot tell. The index may be
+ * the last place that has the lost turns. `keep-index` leaves its rows alone.
+ */
+export function settleCodexGap(
+  gap: CodexPageGap,
+  left: CodexPages | undefined,
+  recorded: CodexPagesCheckpoint | undefined,
+  indexed: () => readonly CodexHistoryBase[] | null,
+): CodexPages | undefined | 'keep-index' {
+  if (left !== undefined && recorded !== undefined && isRestOfCodexPages(left, recorded)) {
+    if (sameCodexPages(recorded, left)) return left;
+    return {
+      rolloutId: left.rolloutId,
+      history: recorded.history.map(({ rolloutId, endByteOffset }) => ({ path: '', rolloutId, endByteOffset })),
+      unreadable: gap.error.message,
+    };
+  }
+  return indexed()?.some((page) => isLostToCodexGap(page, gap)) ?? true ? 'keep-index' : left;
 }
 
 export function sameCodexPages(
   checkpoint: CodexPagesCheckpoint | undefined,
   pages: CodexPages | undefined,
 ): boolean {
-  if (checkpoint === undefined || pages === undefined) return checkpoint === undefined && pages === undefined;
+  if (checkpoint === undefined || pages === undefined) return checkpoint === pages;
   return isRestOfCodexPages(pages, checkpoint) && isRestOfCodexPages(checkpoint, pages);
 }
 

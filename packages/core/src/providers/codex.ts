@@ -31,7 +31,7 @@ import {
 } from '../parsing.ts';
 
 import {
-  codexPagesForFile, isCodexPagesCheckpoint, isLostToCodexGap, isRestOfCodexPages, parseCodexRolloutName, readCodexHistoryPage, resolveCodexPages, sameCodexPages,
+  codexPagesForFile, isCodexPagesCheckpoint, parseCodexRolloutName, readCodexHistoryPage, resolveCodexPages, sameCodexPages, settleCodexGap,
   type CodexHistoryBase, type CodexPages, type CodexPagesCheckpoint,
 } from './codex-pages.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
@@ -71,7 +71,8 @@ const CODEX_CANONICAL_TRANSCRIPT_MARKER = '__codex_canonical_transcript_v10__';
 const CODEX_SESSIONS_DIR = 'sessions';
 const CODEX_ARCHIVED_SESSIONS_DIR = 'archived_sessions';
 
-const HIDDEN_CONTEXT_ENVELOPE_RE = /^\s*<(environment_context|codex_internal_context)\b[^>]*>[\s\S]*<\/\1>\s*$/;
+/** @internal Exported for scripts/sanitize-codex-pages.mjs. */
+export const HIDDEN_CONTEXT_ENVELOPE_RE = /^\s*<(environment_context|codex_internal_context)\b[^>]*>[\s\S]*<\/\1>\s*$/;
 const APPLY_PATCH_MOVE_RE = /^\*\*\* Move to:[ \t]+/m;
 const APPLY_PATCH_FILE_RE = /^\*\*\* (?:Update|Add|Delete) File:[ \t]+(.+?)\r?$/gm;
 const NON_LOCAL_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
@@ -267,8 +268,9 @@ const CODEX_ZST_META_CURSOR_TAG = ':codex-zst-meta-v1:';
 const CODEX_BASIC_CURSOR_TAG = 'codex-basic-v2';
 const CODEX_STORE_CURSOR_TAG = ':codex-store-v1:';
 const CODEX_MAX_TREE_MEMBERS = 8192;
-// Lines of history page N are keyed N * stride + line while a thread is parsed,
-// so the live page (N = 0) keeps the plain line numbers its cursor resumes from.
+// Lines of history page N are keyed N * stride + line, so the live page (N = 0)
+// keeps the plain line numbers its cursor resumes from. A cursor can hold such a
+// key too (`pendingSilentReasoning.line`), so the stride must not change.
 const CODEX_PAGE_LINE_STRIDE = 2 ** 32;
 
 interface CodexPendingSpawnPath {
@@ -489,7 +491,7 @@ function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
           ...(value.agentRole !== undefined ? { agentRole: value.agentRole as string | null } : {}),
           ...(value.agentNickname !== undefined ? { agentNickname: value.agentNickname as string | null } : {}),
           ...(value.depth !== undefined ? { depth: value.depth as number | null } : {}),
-          ...(isCodexPagesCheckpoint(value.pages) ? { pages: value.pages } : {}),
+          ...(value.pages !== undefined ? { pages: value.pages as CodexPagesCheckpoint } : {}),
         },
       };
     }
@@ -537,7 +539,7 @@ function parseCodexZstMetaUncached(cursor: string): CodexZstMetaParseResult {
             && Array.isArray(value.duplicateProof.signatures) && typeof value.duplicateProof.digest === 'string'
             ? { duplicateProof: { paths: value.duplicateProof.paths, digest: value.duplicateProof.digest,
               signatures: value.duplicateProof.signatures } } : {}),
-          ...(isCodexPagesCheckpoint(value.pages) ? { pages: value.pages } : {}),
+          ...(value.pages !== undefined ? { pages: value.pages as CodexPagesCheckpoint } : {}),
           ...(value.rootTreeV1 === true ? { rootTreeV1: true as const } : {}),
           ...(value.treeMembers !== undefined ? { treeMembers: value.treeMembers as Record<string, string> } : {}),
           ...(value.treeSpawnDir !== undefined ? { treeSpawnDir: value.treeSpawnDir as Record<string, string | null> } : {}),
@@ -1658,12 +1660,6 @@ function discoverAtRoot(
   const pageInventory = resolveCodexPages(rolloutInventory.map((file) => file.path));
   const pagesByPath = new Map(pageInventory.pagesByPath);
   const allTranscriptFiles = rolloutInventory.filter((file) => !pageInventory.withheldPaths.has(normalize(file.path)));
-  const pageMoved = (indexedPath: string, livePath: string): boolean => {
-    const indexedName = parseCodexRolloutName(indexedPath);
-    const liveName = parseCodexRolloutName(livePath);
-    return indexedName !== null && liveName !== null
-      && indexedName.threadRawId === liveName.threadRawId && indexedName.rolloutId !== liveName.rolloutId;
-  };
 
   const embeddedLastCursor = new Map<string, string>();
   const embeddedPreviousCursor = new Map<string, string>();
@@ -1743,9 +1739,7 @@ function discoverAtRoot(
     }
     quarantineSession(owners, sourceInventoryIssue(paths[0]!, error));
   }
-  // What a page lost stays lost, so it must not hold up anyone else. The index may
-  // be the last place that has those turns: keep them, and let the live page grow
-  // from its cursor. Only an explicit rebuild settles for what is left.
+  /** The pages the index holds of a thread, live page first; null when it does not say. */
   const indexedPagesOf = (threadRawId: string, owner: IndexedSession): CodexHistoryBase[] | null => {
     // Another configured root can hold a thread with the same ID.
     const path = [owner.jsonlPath, ...embeddedLastCursor.keys(), ...embeddedPreviousCursor.keys()]
@@ -1757,6 +1751,8 @@ function discoverAtRoot(
     if (rolloutId !== threadRawId && pages?.rolloutId !== rolloutId) return null;
     return [{ rolloutId, endByteOffset: Infinity }, ...(pages?.history ?? [])];
   };
+  // What a page lost stays lost, so it must not hold up anyone else: it is skipped,
+  // not reported as incomplete. Only an explicit rebuild gives up rows for it.
   for (const gap of pageInventory.gaps) {
     ctx.reportSkippedArtifact?.(sourceInventoryIssue(gap.path, gap.error));
     const threadId = codexDbId(gap.threadRawId, rootScope);
@@ -1765,31 +1761,29 @@ function discoverAtRoot(
     ));
     if (ctx.force || owner === undefined) continue;
     const livePath = normalize(gap.path);
-    const left = pagesByPath.get(livePath);
-    const recorded = codexCursorPages(effectiveLastCursor(livePath));
-    if (left !== undefined && recorded !== undefined && isRestOfCodexPages(left, recorded)) {
-      if (!sameCodexPages(recorded, left)) {
-        pagesByPath.set(livePath, {
-          rolloutId: left.rolloutId,
-          history: recorded.history.map(({ rolloutId, endByteOffset }) => ({ path: '', rolloutId, endByteOffset })),
-          unreadable: gap.error.message,
-        });
-      }
-    } else if (indexedPagesOf(gap.threadRawId, owner)?.some((page) => isLostToCodexGap(page, gap)) ?? true) {
-      keepIndexedSession(owner.sessionId);
-    }
+    const settled = settleCodexGap(
+      gap, pagesByPath.get(livePath), codexCursorPages(effectiveLastCursor(livePath)), () => indexedPagesOf(gap.threadRawId, owner),
+    );
+    if (settled === 'keep-index') keepIndexedSession(owner.sessionId);
+    else if (settled !== undefined) pagesByPath.set(livePath, settled);
   }
-  // An index written before pages were understood, or a page that became live
-  // since, has to be replayed even when the live file itself did not change.
-  for (const path of pagesByPath.keys()) {
+  // Live pages whose thread the index built from other pages, or before pages were
+  // understood. They are replayed even when the live file itself did not change, and
+  // the rows of the old pages go with it.
+  const replacedPages = new Set<string>();
+  for (const [path, pages] of pagesByPath) {
     const cursor = effectiveLastCursor(path);
-    if (cursor !== null && !sameCodexPages(codexCursorPages(cursor), pagesByPath.get(path))) changedFiles.add(path);
+    if (sameCodexPages(codexCursorPages(cursor), pages)) continue;
+    replacedPages.add(path);
+    if (cursor !== null) changedFiles.add(path);
   }
-  for (const session of indexedList) {
-    const indexedName = parseCodexRolloutName(session.jsonlPath);
-    const live = indexedName === null ? undefined : pageInventory.liveByThread.get(indexedName.threadRawId);
-    if (live !== undefined && session.sessionId === codexDbId(indexedName!.threadRawId, rootScope)
-      && pageMoved(session.jsonlPath, live.path)) changedFiles.add(normalize(live.path));
+  for (const { path } of allTranscriptFiles) {
+    const live = parseCodexRolloutName(path);
+    const indexedPath = live === null ? undefined : indexedBySessionId.get(codexDbId(live.threadRawId, rootScope)!)?.jsonlPath;
+    const indexed = indexedPath === undefined ? null : parseCodexRolloutName(indexedPath);
+    if (indexed === null || indexed.threadRawId !== live!.threadRawId || indexed.rolloutId === live!.rolloutId) continue;
+    replacedPages.add(normalize(path));
+    changedFiles.add(normalize(path));
   }
 
   const fullInventory = ctx.changedPaths === undefined || dirContinuity === 'device-shifted';
@@ -1906,7 +1900,7 @@ function discoverAtRoot(
           : {}),
         ...(m.identityOnly ? { identityOnly: true, identityStat: m.identityStat } : {}),
         ...(unitAliases.length > 0 ? { historicalAliases: unitAliases } : {}),
-        ...(pagesByPath.has(normPath) ? { pages: pagesByPath.get(normPath) } : {}),
+        pages: pagesByPath.get(normPath),
       });
     }
     const rootNorm = normalize(rootUnit.key);
@@ -1930,7 +1924,7 @@ function discoverAtRoot(
           : {}),
         ...(rootMeta.identityOnly ? { identityOnly: true, identityStat: rootMeta.identityStat } : {}),
         ...(rootAliases.length > 0 ? { historicalAliases: rootAliases } : {}),
-        ...(pagesByPath.has(rootNorm) ? { pages: pagesByPath.get(rootNorm) } : {}),
+        pages: pagesByPath.get(rootNorm),
       });
     }
     const rootSpec = specsByPath.get(rootNorm)!;
@@ -2013,7 +2007,6 @@ function discoverAtRoot(
         ...(options.duplicateEvidence !== undefined ? { duplicateEvidence: options.duplicateEvidence } : {}),
         ...(options.metadataOnly ? { metadataOnly: true } : {}),
         ...(rootSpec.historicalAliases ? { historicalAliases: rootSpec.historicalAliases } : {}),
-        ...(rootSpec.pages ? { pages: rootSpec.pages } : {}),
       },
     };
   };
@@ -2870,13 +2863,7 @@ function discoverAtRoot(
         || (hasKnownChildren && verifiedDeviceShift && !isCodexCompressedPath(unit.key) && prior?.verifiedPrefix !== true)
         || (isCodexCompressedPath(unit.key) && cursor !== null && codexCursorSignatureDiffers(cursor, unit.key, rootScope));
     }
-    // A revert publishes the thread from another file, so the old page's rows go with it. An index
-    // from before pages were understood can name the live page yet hold no checkpoint for it.
-    const livePages = pagesByPath.get(normalize(unit.key));
-    if (!meta.parentThreadId && previous && (pageMoved(previous.jsonlPath, unit.key)
-      || (livePages !== undefined && !sameCodexPages(codexCursorPages(ctx.lastCursor(unit.key)), livePages)))) {
-      archiveTransition = true;
-    }
+    if (!meta.parentThreadId && previous && replacedPages.has(normalize(unit.key))) archiveTransition = true;
     if (retractions.length === 0 && !archiveTransition && aliasIds.length === 0) continue;
 
     const transition = transitions.get(unit.sessionId) ?? { unitKeys: new Set<string>(), retractSessionIds: new Set<string>() };
@@ -4465,7 +4452,7 @@ function* parseCodexTree(
           protectedThreadIds: sourceMeta.protectedThreadIds,
           identityOnly: true,
           identityStat: memberStat,
-          ...(member.pages ? { pages: member.pages } : {}),
+          pages: member.pages,
           ...(isRoot ? {
             indexedTitle: sourceMeta.indexedTitle,
             indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
@@ -4601,7 +4588,7 @@ function* parseCodexTree(
           indexedTitle: sourceMeta.indexedTitle,
           indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
           sessionIndexChanged: sourceMeta.sessionIndexChanged,
-          ...(rootMember.pages ? { pages: rootMember.pages } : {}),
+          pages: rootMember.pages,
           ...(rootMember.verifiedDeviceShift ? {
             verifiedDeviceShift: true,
             verifiedContinuity: rootMember.verifiedContinuity,
@@ -4815,7 +4802,7 @@ function* parseCodexTree(
           readMode,
           spawnDirectory: liveSpawnDir,
           protectedThreadIds: sourceMeta.protectedThreadIds,
-          ...(member.pages ? { pages: member.pages } : {}),
+          pages: member.pages,
           ...(isRoot ? {
             indexedTitle: sourceMeta.indexedTitle,
             indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
@@ -5055,7 +5042,7 @@ function* parseCodexTree(
         readMode,
         spawnDirectory: liveSpawnDir,
         protectedThreadIds: sourceMeta.protectedThreadIds,
-        ...(member.pages ? { pages: member.pages } : {}),
+        pages: member.pages,
         ...(isRoot ? {
           indexedTitle: sourceMeta.indexedTitle,
           indexedUpdatedAt: sourceMeta.indexedUpdatedAt,
@@ -5204,7 +5191,7 @@ function* parseSingleCodexFile(
     [key: string]: unknown;
   } | undefined;
   const pages = sourceMeta?.pages;
-  const pagesMatch = _cursor === null || sameCodexPages(codexCursorPages(_cursor), pages);
+  const pagesMatch = sameCodexPages(codexCursorPages(_cursor), pages);
   const verifiedContinuity = sourceMeta?.verifiedContinuity;
   if (verifiedContinuity !== undefined) {
     assertCodexContinuityToken(unit.key, verifiedContinuity, {
@@ -5381,7 +5368,8 @@ function* parseSingleCodexFile(
     if (metrics) metrics.plan = 'noop';
     return _cursor;
   }
-  const prior = compressed ? null : decodeCodexCursor(_cursor);
+  // A cursor for other pages has nothing to resume from.
+  const prior = compressed || !pagesMatch ? null : decodeCodexCursor(_cursor);
 
   const readSourceLines = (
     callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
@@ -5421,7 +5409,6 @@ function* parseSingleCodexFile(
   // through to #148's fingerprinted verification/snapshot behavior.
   const cooperativeCandidate = !compressed && !guardianInvalidation && readMode === 'normal'
     && prior !== null
-    && pagesMatch
     && trustedCursorIdentity(prior)
     && (prior.rootScope ?? null) === rootScope
     && usableSourceIdentity(stat)
@@ -5498,7 +5485,6 @@ function* parseSingleCodexFile(
           && stat.size === (prior.sourceSize ?? prior.size))
         || (stat.birthtimeMs > 0 && stat.birthtimeMs <= prior.ctimeMs);
   const verifiedCandidate = !compressed && !guardianInvalidation && prior !== null
-    && pagesMatch
     && trustedCursorIdentity(prior)
     && (prior.rootScope ?? null) === rootScope
     && prior.verifiedPrefix === true
@@ -5553,7 +5539,7 @@ function* parseSingleCodexFile(
   }
   const historyPages = pages?.history ?? [];
   let historyStats: CodexStats[] = [];
-  let historyDigests = prior?.pages?.history.map((page) => page.sha256) ?? [];
+  let historyDigests: string[] = [];
   const onHistoryBytes = (bytes: number): void => {
     if (metrics) metrics.sourceBytesRead += bytes;
   };
@@ -6733,18 +6719,23 @@ function* parseSingleCodexFile(
     }
   }
 
+  const recordsOfLine = (line: number, text: string): Iterable<TranscriptRecord> => {
+    let obj: unknown;
+    try {
+      obj = JSON.parse(text);
+    } catch {
+      // The line keeps its number for message IDs and raw().
+      return [];
+    }
+    if (metrics) metrics.jsonLinesParsed++;
+    return processRecord(line, obj);
+  };
+
   function* emitHistory(): Generator<TranscriptRecord> {
     for (const [index, page] of historyPages.entries()) {
       const records: TranscriptRecord[] = [];
       const digest = readCodexHistoryPage(page, (line, lineNum) => {
-        let obj: unknown;
-        try {
-          obj = JSON.parse(line);
-          if (metrics) metrics.jsonLinesParsed++;
-        } catch {
-          return;
-        }
-        for (const record of processRecord((index + 1) * CODEX_PAGE_LINE_STRIDE + lineNum, obj)) records.push(record);
+        for (const record of recordsOfLine((index + 1) * CODEX_PAGE_LINE_STRIDE + lineNum, line)) records.push(record);
       }, onHistoryBytes);
       if (digest !== historyDigests[index]) {
         throw new RetryableSourceReadError(page.path, 'Codex history page changed during streaming emit');
@@ -6778,15 +6769,7 @@ function* parseSingleCodexFile(
       })) {
         if (!terminated) continue;
         currentLine++;
-        let obj: unknown;
-        try {
-          obj = JSON.parse(line);
-          if (metrics) metrics.jsonLinesParsed++;
-        } catch {
-          // Preserve the physical line number for message IDs and raw().
-          continue;
-        }
-        yield* processRecord(currentLine, obj);
+        yield* recordsOfLine(currentLine, line);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
@@ -6804,15 +6787,7 @@ function* parseSingleCodexFile(
     readSourceLines((line: string, lineTerminated: boolean) => {
       if (!lineTerminated) return;
       currentLine++;
-      let obj: unknown;
-      try {
-        obj = JSON.parse(line);
-        if (metrics) metrics.jsonLinesParsed++;
-      } catch {
-        // Preserve the physical line number for message IDs and raw().
-        return;
-      }
-      for (const rec of processRecord(currentLine, obj)) zstRecords.push(rec);
+      for (const rec of recordsOfLine(currentLine, line)) zstRecords.push(rec);
     }, {
       start: emitStart,
       onBytesRead: (bytes) => {
@@ -6895,13 +6870,11 @@ function* parseSingleCodexFile(
     }
   }
 
-  const pagesCheckpoint: { pages?: CodexPagesCheckpoint } = pages === undefined ? {} : {
-    pages: {
-      rolloutId: pages.rolloutId,
-      history: pages.history.map(({ rolloutId, endByteOffset }, index) => (
-        { rolloutId, endByteOffset, sha256: historyDigests[index]! }
-      )),
-    },
+  const pagesCheckpoint: CodexPagesCheckpoint | undefined = fast ? prior!.pages : pages && {
+    rolloutId: pages.rolloutId,
+    history: pages.history.map(({ rolloutId, endByteOffset }, index) => (
+      { rolloutId, endByteOffset, sha256: historyDigests[index]! }
+    )),
   };
   const checkpointSize = completeLineOffset;
   const isVerifiedCursor = checkpointFingerprint.complete
@@ -6934,7 +6907,7 @@ function* parseSingleCodexFile(
           ...(childAgentRole !== null ? { agentRole: childAgentRole } : {}),
           ...(childAgentNickname !== null ? { agentNickname: childAgentNickname } : {}),
           ...(childSpawnDepth !== null ? { depth: childSpawnDepth } : {}),
-          ...pagesCheckpoint,
+          pages: pagesCheckpoint,
         }
         : {
           kind: 'root',
@@ -6945,7 +6918,7 @@ function* parseSingleCodexFile(
           gitBranch: sm.git_branch,
           version: sm.version,
           threadTitle: sm.threadTitle,
-          ...pagesCheckpoint,
+          pages: pagesCheckpoint,
           ...(!standaloneAgentSession ? { rootTreeV1: true as const } : {}),
         },
     )
@@ -7005,7 +6978,7 @@ function* parseSingleCodexFile(
         messageCount: sm.n,
         totalInputTokens: sm.totalInputTokens,
         totalOutputTokens: sm.totalOutputTokens,
-        ...pagesCheckpoint,
+        pages: pagesCheckpoint,
         ...(!parentRawId && !standaloneAgentSession ? { rootTreeV1: true as const } : {}),
       });
   return outCursor;
@@ -7491,7 +7464,7 @@ function buildStandaloneChildUnit(entry: StandaloneCodexFileEntry): IndexUnit | 
       legacyGuardian: undefined,
       sessionIndexChanged: false,
       guardChildProjection: false,
-      ...(entry.pages ? { pages: entry.pages } : {}),
+      pages: entry.pages,
     },
   };
 }
@@ -7534,8 +7507,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
   if (inspected.stat.isFile()) {
     const fileEntry = readStandaloneCodexEntry(resolved);
     if (fileEntry === null) return null;
-    const pages = codexPagesForFile(resolved, () => standaloneCodexSiblings(resolved));
-    const entry = pages === null ? fileEntry : { ...fileEntry, pages };
+    const entry = { ...fileEntry, pages: codexPagesForFile(resolved, () => standaloneCodexSiblings(resolved)) ?? undefined };
     if (entry.parentId !== null) {
       if (entry.parentId === entry.rawId) return null;
       const childUnit = buildStandaloneChildUnit(entry);
@@ -7549,7 +7521,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
       depth: 0,
       agentPath: null,
       guardian: false,
-      ...(entry.pages ? { pages: entry.pages } : {}),
+      pages: entry.pages,
     }]);
     return rootUnit === null ? null : [rootUnit];
   }
@@ -7582,8 +7554,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
   const entries = rolloutPaths.flatMap<StandaloneCodexFileEntry>((path) => {
     if (inventory.withheldPaths.has(normalize(path))) return [];
     const parsed = readStandaloneCodexEntry(path);
-    const pages = inventory.pagesByPath.get(normalize(path));
-    return parsed === null ? [] : [pages === undefined ? parsed : { ...parsed, pages }];
+    return parsed === null ? [] : [{ ...parsed, pages: inventory.pagesByPath.get(normalize(path)) }];
   });
   if (entries.length === 0) return null;
 
@@ -7611,7 +7582,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
         depth: 0,
         agentPath: null,
         guardian: false,
-        ...(entry.pages ? { pages: entry.pages } : {}),
+        pages: entry.pages,
       });
       membersByRootRawId.set(entry.rawId, list);
       continue;
@@ -7628,7 +7599,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
         depth: ancestry.calculatedDepth,
         agentPath: entry.agentPath,
         guardian: false,
-        ...(entry.pages ? { pages: entry.pages } : {}),
+        pages: entry.pages,
       });
       membersByRootRawId.set(ancestry.rootRawId, list);
     } else {
@@ -8472,7 +8443,8 @@ export function createCodexProvider({
       rememberRootTreeCursor(unit.key, withStore);
       return withStore;
     },
-    raw: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => rawCodex(resolvedRootEntries(), input)),
+    raw: (input) => withCodexFingerprintLimits(providerFingerprintLimits, () => (
+      withCodexCursorDecodeCache(() => rawCodex(resolvedRootEntries(), input)))),
   };
 }
 

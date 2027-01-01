@@ -526,13 +526,13 @@ function readCodexBufferLines(
 function readCodexLines(
   filePath: string,
   callback: (line: string, terminated: boolean, endOffset?: number) => boolean | void,
-  zstdOptions?: ZstdReadOptions,
+  options: ZstdReadOptions = {},
 ): void {
   if (isCodexCompressedPath(filePath)) {
-    readZstdLines(filePath, callback, zstdOptions);
+    readZstdLines(filePath, callback, options);
     return;
   }
-  readLines(filePath, callback);
+  readLines(filePath, callback, { onBytesRead: options.onBytesRead, onChunk: options.onDecodedChunk });
 }
 
 function legacyProjectPathFromSlug(project: string | null | undefined): string | null {

@@ -98,9 +98,29 @@ function harness(t, { root = makeTempDir('obelisk-codex-pages-'), sessionStorage
   };
 }
 
+// The usual thread: one turn kept and one reverted on the first page, then a second page.
+const KEPT = header(0) + user(1, 'keepalpha');
+const FIRST = KEPT + user(2, 'undobeta');
+const SECOND = header(2, { base: { rollout: THREAD, kept: KEPT } }) + user(5, 'newgamma');
+
 const clean = { errors: [], issues: [], skipped: [] };
 const gone = (rollout) => ({ ...clean, skipped: [`Codex history page ${rollout} is missing`] });
 const short = (rollout) => ({ ...clean, skipped: [`Codex history page ${rollout} does not end a line at its recorded offset`] });
+
+/** Index the one thread in `h`: its parsed records and its stored rows must assemble to the same detail. */
+function assertRoundTrip(h) {
+  const [unit, ...others] = h.provider.discover({ lastCursor: () => null });
+  assert.equal(others.length, 0);
+  const records = [...h.provider.parse(unit, null)];
+  assertHarnessConformance(records);
+  assert.deepEqual(h.index(), clean);
+  const rows = (table) => h.db.prepare(`SELECT * FROM ${table} WHERE session_id=? ORDER BY rowid`).all(unit.sessionId);
+  assert.deepEqual(assembleSessionDetail({
+    session: h.session()[0], messages: rows('messages'), toolCalls: rows('tool_calls'), toolResults: rows('tool_results'),
+    subagents: rows('subagents'), workflows: [], summaries: rows('summaries'),
+  }), assembleSessionDetail(records));
+  return rows('messages');
+}
 
 for (const zst of [false, true]) {
   const form = zst ? '.jsonl.zst' : '.jsonl';
@@ -123,11 +143,10 @@ for (const zst of [false, true]) {
 
   test(`reverted ${form} turns leave the index and raw() reads every kept page`, (t) => {
     const h = harness(t);
-    const kept = header(0) + user(1, 'keepalpha');
-    h.put(fileName(0, THREAD), kept + user(2, 'undobeta'), { zst });
+    h.put(fileName(0, THREAD), FIRST, { zst });
     assert.deepEqual(h.index(), clean);
     assert.deepEqual(h.texts(), ['keepalpha', 'undobeta']);
-    h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'), { zst });
+    h.put(fileName(4, THREAD, PAGE_2), SECOND, { zst });
     assert.deepEqual(h.index(), clean);
     assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
     assert.equal(h.db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'undobeta'").get().n, 0);
@@ -177,13 +196,12 @@ for (const [name, sourceThread] of [['a thread', OTHER], ['a thread from before 
 
 test('the newest page is live even when the local time in its name went back', (t) => {
   const h = harness(t);
-  const kept = header(0) + user(1, 'keepalpha');
-  h.put(fileName(5, THREAD), kept + user(2, 'undobeta'));
-  h.put(fileName(40, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(3, 'undogamma'));
+  h.put(fileName(5, THREAD), FIRST);
+  h.put(fileName(40, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept: KEPT } }) + user(3, 'undogamma'));
   assert.deepEqual(h.index(), clean);
   assert.deepEqual(h.texts(), ['keepalpha', 'undogamma']);
   // Daylight saving time ended, or the machine moved west, before the next revert.
-  h.put(fileName(10, THREAD, PAGE_3), header(4, { base: { rollout: THREAD, kept } }) + user(5, 'newdelta'));
+  h.put(fileName(10, THREAD, PAGE_3), header(4, { base: { rollout: THREAD, kept: KEPT } }) + user(5, 'newdelta'));
   assert.deepEqual(h.index(), clean);
   assert.deepEqual(h.texts(), ['keepalpha', 'newdelta']);
 });
@@ -258,16 +276,8 @@ test('direct assembly of a paginated thread equals its SQLite round trip', (t) =
   const first = header(0) + user(1, 'p1') + call + line(3, 'response_item', { type: 'function_call_output', call_id: 'c1', output: 'listing' });
   h.put(fileName(0, THREAD), first + user(4, 'undone'));
   h.put(fileName(4, THREAD, PAGE_2), header(4, { base: { rollout: THREAD, kept: first } }) + agent(5, 'p2'));
-  const [unit] = h.provider.discover({ lastCursor: () => null });
-  const records = [...h.provider.parse(unit, null)];
-  assertHarnessConformance(records);
-  assert.deepEqual(h.index(), clean);
+  assertRoundTrip(h);
   assert.deepEqual(h.texts(), ['p1', null, 'p2']);
-  const rows = (table) => h.db.prepare(`SELECT * FROM ${table} WHERE session_id=? ORDER BY rowid`).all(`codex:${THREAD}`);
-  assert.deepEqual(assembleSessionDetail({
-    session: h.session()[0], messages: rows('messages'), toolCalls: rows('tool_calls'), toolResults: rows('tool_results'),
-    subagents: rows('subagents'), workflows: [], summaries: rows('summaries'),
-  }), assembleSessionDetail(records));
 });
 
 test('archiving pages in place changes neither rows nor raw()', (t) => {
@@ -298,16 +308,15 @@ test('raw() refuses a page whose indexed bytes changed', (t) => {
 });
 
 test('a broken chain keeps the last complete projection and reports why', (t) => {
-  const kept = header(0) + user(1, 'keepalpha');
-  const base = { rollout: THREAD, kept };
+  const base = { rollout: THREAD, kept: KEPT };
   const cases = {
     'missing page': { edit: (h, first) => { unlinkSync(first); }, next: header(2, { base }), error: /is missing/ },
-    'cut inside a line': { edit: () => {}, next: header(2, { base: { ...base, kept: kept.slice(0, -4) } }), error: /does not end a line/ },
+    'cut inside a line': { edit: () => {}, next: header(2, { base: { ...base, kept: KEPT.slice(0, -4) } }), error: /does not end a line/ },
     'invalid base': { edit: () => {}, next: header(2, { history_base: { thread_id: THREAD, end_byte_offset: -1 } }), error: /invalid history base/ },
   };
   for (const [name, { edit, next, error }] of Object.entries(cases)) {
     const h = harness(t);
-    const first = h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
+    const first = h.put(fileName(0, THREAD), FIRST);
     assert.deepEqual(h.index(), clean);
     edit(h, first);
     h.put(fileName(4, THREAD, PAGE_2), next + user(5, 'newgamma'));
@@ -322,9 +331,8 @@ test('a missing or short page does not stop a rebuild of everything else', () =>
   const day = join(home, '.codex', 'sessions', '2026', '12', '01');
   mkdirSync(day, { recursive: true });
   seedLocalClaudeSession(home);
-  const kept = header(0) + user(1, 'keepalpha');
   writeFileSync(join(day, fileName(0, OTHER)), header(0, { id: OTHER }) + user(1, 'healthy'));
-  writeFileSync(join(day, fileName(4, THREAD, PAGE_2)), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  writeFileSync(join(day, fileName(4, THREAD, PAGE_2)), SECOND);
   const shortKept = header(0, { id: CHILD }) + user(1, 'still here') + user(2, 'cut away');
   writeFileSync(join(day, fileName(0, CHILD)), shortKept.slice(0, -9));
   writeFileSync(join(day, fileName(4, CHILD, CHILD_PAGE_2)), header(3, { id: CHILD, base: { rollout: CHILD, kept: shortKept } }) + user(5, 'newdelta'));
@@ -340,11 +348,10 @@ test('a missing or short page does not stop a rebuild of everything else', () =>
 for (const sessionStorageMode of ['external', 'self-contained']) {
   test(`a page lost after it was indexed keeps its rows while the thread goes on (${sessionStorageMode})`, (t) => {
     const h = harness(t, { sessionStorageMode });
-    const kept = header(0) + user(1, 'keepalpha');
     const childKept = header(2, childSource) + user(3, 'child kept');
-    const first = h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
+    const first = h.put(fileName(0, THREAD), FIRST);
     const childFirst = h.put(fileName(2, CHILD), childKept + user(4, 'child undone'));
-    const live = h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+    const live = h.put(fileName(4, THREAD, PAGE_2), SECOND);
     const child = h.put(fileName(5, CHILD, CHILD_PAGE_2), header(4, { ...childSource, base: { rollout: CHILD, kept: childKept } }) + user(6, 'child new'));
     assert.deepEqual(h.index(), clean);
     unlinkSync(first);
@@ -353,7 +360,7 @@ for (const sessionStorageMode of ['external', 'self-contained']) {
     assert.deepEqual(h.index([live]), gone(THREAD));
     assert.deepEqual(h.texts(), ['keepalpha', 'newgamma', 'later']);
 
-    writeFileSync(first, kept);
+    writeFileSync(first, KEPT);
     unlinkSync(childFirst);
     appendFileSync(live, user(8, 'root goes on'));
     appendFileSync(child, user(9, 'child goes on'));
@@ -366,26 +373,38 @@ for (const sessionStorageMode of ['external', 'self-contained']) {
 
 test('a page that returns completes a thread indexed without it', (t) => {
   const h = harness(t);
-  const kept = header(0) + user(1, 'keepalpha');
-  const live = h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  const live = h.put(fileName(4, THREAD, PAGE_2), SECOND);
   assert.deepEqual(h.index(), gone(THREAD));
   assert.deepEqual(h.texts(), ['newgamma']);
   appendFileSync(live, user(6, 'later'));
   assert.deepEqual(h.index(), gone(THREAD));
   assert.deepEqual(h.texts(), ['newgamma', 'later']);
-  h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
+  h.put(fileName(0, THREAD), FIRST);
   assert.deepEqual(h.index(), clean);
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma', 'later']);
 });
 
+test('a page that returns completes a subagent thread indexed without it', (t) => {
+  const h = harness(t);
+  const kept = header(2, childSource) + user(3, 'child kept');
+  h.put(fileName(0, THREAD), header(0) + user(1, 'root turn'));
+  const live = h.put(fileName(5, CHILD, CHILD_PAGE_2), header(4, { ...childSource, base: { rollout: CHILD, kept } }) + user(6, 'child new'));
+  assert.deepEqual(h.index(), gone(CHILD));
+  assert.deepEqual(h.texts(`codex:${CHILD}`), ['child new']);
+  h.put(fileName(2, CHILD), kept + user(4, 'child undone'));
+  appendFileSync(live, user(7, 'child later'));
+  assert.deepEqual(h.index(), clean);
+  assert.deepEqual(h.texts(`codex:${CHILD}`), ['child kept', 'child new', 'child later']);
+  assert.deepEqual(h.texts(), ['root turn']);
+});
+
 test('only an explicit rebuild gives up rows whose page is gone', (t) => {
   const h = harness(t);
-  const kept = header(0) + user(1, 'keepalpha');
-  const first = h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
+  const first = h.put(fileName(0, THREAD), FIRST);
   assert.deepEqual(h.index(), clean);
   // The index has never seen page 2, so it cannot tell which of these rows it keeps.
   unlinkSync(first);
-  const live = h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  const live = h.put(fileName(4, THREAD, PAGE_2), SECOND);
   for (let pass = 0; pass < 2; pass++) {
     assert.deepEqual(h.index(), gone(THREAD));
     assert.deepEqual(h.texts(), ['keepalpha', 'undobeta']);
@@ -484,17 +503,15 @@ test('a page cut short after it was indexed keeps its rows until an explicit reb
 
 test('a page without a header leaves the page before it live', (t) => {
   const h = harness(t);
-  const kept = header(0) + user(1, 'keepalpha');
-  const next = header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma');
   const skipped = { ...clean, skipped: [`Codex page ${PAGE_2} has no session metadata`] };
   const live = h.put(fileName(4, THREAD, PAGE_2), '');
-  h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
-  for (const text of ['', next.slice(0, 60)]) {
+  h.put(fileName(0, THREAD), FIRST);
+  for (const text of ['', SECOND.slice(0, 60)]) {
     writeFileSync(live, text);
     assert.deepEqual(h.index(), skipped);
     assert.deepEqual(h.texts(), ['keepalpha', 'undobeta']);
   }
-  writeFileSync(live, next);
+  writeFileSync(live, SECOND);
   assert.deepEqual(h.index(), clean);
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
   // Emptied after it was indexed: the older page must not bring reverted turns back.
@@ -505,23 +522,22 @@ test('a page without a header leaves the page before it live', (t) => {
 
 test('identical copies of an earlier page count as one page, different copies are reported', (t) => {
   const h = harness(t);
-  const kept = header(0) + user(1, 'keepalpha');
   const archived = join(h.day, '..', '..', '..', '..', 'archived_sessions');
   mkdirSync(archived);
-  h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
-  h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  h.put(fileName(0, THREAD), FIRST);
+  h.put(fileName(4, THREAD, PAGE_2), SECOND);
   // Only the kept part has to match: nothing after the cut is indexed.
-  writeFileSync(join(archived, fileName(0, THREAD)), kept);
+  writeFileSync(join(archived, fileName(0, THREAD)), KEPT);
   assert.deepEqual(h.index(), clean);
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
   assert.match(h.raw(`codex:${THREAD}:000002`), /keepalpha/);
   // A copy that is not finished yet says nothing the complete one does not.
-  writeFileSync(join(archived, fileName(0, THREAD)), kept.slice(0, -9));
+  writeFileSync(join(archived, fileName(0, THREAD)), KEPT.slice(0, -9));
   assert.deepEqual(h.index(undefined, { force: true }), clean);
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
   assert.match(h.raw(`codex:${THREAD}:000002`), /keepalpha/);
 
-  writeFileSync(join(archived, fileName(0, THREAD)), kept.replace('keepalpha', 'keepother'));
+  writeFileSync(join(archived, fileName(0, THREAD)), KEPT.replace('keepalpha', 'keepother'));
   appendFileSync(join(h.day, fileName(4, THREAD, PAGE_2)), user(6, 'later'));
   const { errors, issues } = h.index();
   assert.match([...errors, ...issues].join('\n'), /copies with different contents/);
@@ -530,10 +546,9 @@ test('identical copies of an earlier page count as one page, different copies ar
 
 test('self-contained storage drops reverted turns and keeps raw() readable', (t) => {
   const h = harness(t, { sessionStorageMode: 'self-contained' });
-  const kept = header(0) + user(1, 'keepalpha');
-  h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
+  h.put(fileName(0, THREAD), FIRST);
   assert.deepEqual(h.index(), clean);
-  const next = h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  const next = h.put(fileName(4, THREAD, PAGE_2), SECOND);
   assert.deepEqual(h.index(), clean);
   appendFileSync(next, user(6, 'later'));
   assert.deepEqual(h.index(), clean);
@@ -549,20 +564,18 @@ test('self-contained storage drops reverted turns and keeps raw() readable', (t)
 
 test('a watcher event for the new page alone replaces the old projection', (t) => {
   const h = harness(t);
-  const kept = header(0) + user(1, 'keepalpha');
-  h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
+  h.put(fileName(0, THREAD), FIRST);
   assert.deepEqual(h.index(), clean);
-  const next = h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  const next = h.put(fileName(4, THREAD, PAGE_2), SECOND);
   assert.deepEqual(h.index([next]), clean);
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
 });
 
 test('an index that merged pages before they were understood is repaired once', (t) => {
   const h = harness(t);
-  const kept = header(0) + user(1, 'keepalpha');
-  const first = h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
+  const first = h.put(fileName(0, THREAD), FIRST);
   assert.deepEqual(h.index(), clean);
-  const live = h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  const live = h.put(fileName(4, THREAD, PAGE_2), SECOND);
   // What the previous version left behind: both pages wrote the session row, so it
   // names the live page, while the only checkpoint is stored under the first page.
   h.db.prepare('UPDATE sessions SET jsonl_path=?').run(live);
@@ -577,10 +590,9 @@ test('an index that merged pages before they were understood is repaired once', 
 
 test('removing the newest page brings the previous one back', (t) => {
   const h = harness(t);
-  const kept = header(0) + user(1, 'keepalpha');
-  h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
+  h.put(fileName(0, THREAD), FIRST);
   assert.deepEqual(h.index(), clean);
-  const next = h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  const next = h.put(fileName(4, THREAD, PAGE_2), SECOND);
   assert.deepEqual(h.index(), clean);
   unlinkSync(next);
   assert.deepEqual(h.index(), clean);
@@ -604,9 +616,8 @@ test('a reverted subagent thread replaces only its own rows', (t) => {
 
 test('standalone conversion follows the same history from a file or a directory', (t) => {
   const h = harness(t);
-  const kept = header(0) + user(1, 'keepalpha');
-  const first = h.put(fileName(0, THREAD), kept + user(2, 'undobeta'));
-  const live = h.put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  const first = h.put(fileName(0, THREAD), FIRST);
+  const live = h.put(fileName(4, THREAD, PAGE_2), SECOND);
   const texts = (path) => h.provider.discoverStandalone(path)
     .flatMap((unit) => [...h.provider.parse(unit, null)]).filter((record) => record.kind === 'message').map((record) => record.text);
   assert.deepEqual(texts(live), ['keepalpha', 'newgamma']);
@@ -625,10 +636,9 @@ test('converting one file looks for earlier pages only when it continues one, an
   const loose = makeTempDir('obelisk-codex-pages-loose-');
   const nested = join(loose, 'unrelated');
   mkdirSync(nested);
-  const kept = header(0) + user(1, 'keepalpha');
   const live = join(loose, fileName(4, THREAD, PAGE_2));
-  writeFileSync(live, header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
-  writeFileSync(join(nested, fileName(0, THREAD)), kept);
+  writeFileSync(live, SECOND);
+  writeFileSync(join(nested, fileName(0, THREAD)), KEPT);
   assert.throws(() => h.provider.discoverStandalone(live), /is missing/);
   renameSync(join(nested, fileName(0, THREAD)), join(loose, fileName(0, THREAD)));
   assert.equal(h.provider.discoverStandalone(live).length, 1);
@@ -638,13 +648,12 @@ test('the same thread ID in two configured roots keeps two separate histories', 
   const home = makeTempDir('obelisk-codex-pages-roots-');
   const roots = [join(home, 'one'), join(home, 'two')];
   const h = harness(t, { root: roots[0], codex: { roots, homeDir: home } });
-  const kept = header(0) + user(1, 'keepalpha');
   const live = roots.map((root, index) => {
     const day = join(root, 'sessions', '2026', '12', '01');
     mkdirSync(day, { recursive: true });
-    writeFileSync(join(day, fileName(0, THREAD)), kept + user(2, 'undobeta'));
+    writeFileSync(join(day, fileName(0, THREAD)), FIRST);
     const path = join(day, fileName(4, THREAD, PAGE_2));
-    writeFileSync(path, header(2, { base: { rollout: THREAD, kept } }) + user(5, `root ${index}`));
+    writeFileSync(path, header(2, { base: { rollout: THREAD, kept: KEPT } }) + user(5, `root ${index}`));
     return path;
   });
   const scopes = roots.map((root) => codexRootScope(root, home));
@@ -680,12 +689,11 @@ test('remote sync removes reverted turns from the server, before and after the n
     const db = new DatabaseSync(join(serverDir, 'obelisk.sqlite'), { readOnly: true });
     try { return db.prepare('SELECT text FROM messages ORDER BY timestamp, uuid').all().map((row) => row.text); } finally { db.close(); }
   };
-  const kept = header(0) + user(1, 'keepalpha');
-  writeFileSync(join(day, fileName(0, THREAD)), kept + user(2, 'undobeta'));
+  writeFileSync(join(day, fileName(0, THREAD)), FIRST);
   await sync();
   assert.deepEqual(stored(), ['keepalpha', 'undobeta']);
   const live = join(day, fileName(4, THREAD, PAGE_2));
-  writeFileSync(live, header(2, { base: { rollout: THREAD, kept } }));
+  writeFileSync(live, header(2, { base: { rollout: THREAD, kept: KEPT } }));
   await sync();
   assert.deepEqual(stored(), ['keepalpha']);
   appendFileSync(live, user(5, 'newgamma'));
@@ -701,17 +709,7 @@ test('a real paginated thread keeps the turns before the revert and the turns af
   const h = harness(t);
   const fixtures = new URL('./fixtures/codex/pages/', import.meta.url);
   for (const name of readdirSync(fixtures)) h.put(name, readFileSync(new URL(name, fixtures), 'utf8'));
-  const [unit, ...others] = h.provider.discover({ lastCursor: () => null });
-  assert.equal(others.length, 0);
-  const records = [...h.provider.parse(unit, null)];
-  assertHarnessConformance(records);
-  assert.deepEqual(h.index(), clean);
-  const rows = (table) => h.db.prepare(`SELECT * FROM ${table} WHERE session_id=? ORDER BY rowid`).all(unit.sessionId);
-  assert.deepEqual(assembleSessionDetail({
-    session: h.session()[0], messages: rows('messages'), toolCalls: rows('tool_calls'), toolResults: rows('tool_results'),
-    subagents: rows('subagents'), workflows: [], summaries: rows('summaries'),
-  }), assembleSessionDetail(records));
-  const visible = rows('messages').filter((row) => row.visibility === 'visible').map((row) => row.uuid);
+  const visible = assertRoundTrip(h).filter((row) => row.visibility === 'visible').map((row) => row.uuid);
   const on = (rollout, ...lines) => lines.map((n) => `codex:01a00000-0000-7000-8000-${rollout}:${String(n).padStart(6, '0')}`);
   // The reverted turn is on lines 30 to 39 of the first page.
   assert.deepEqual(visible, [...on('000000000000', 8, 11, 13, 19, 21, 27), ...on('000000000001', 5, 8, 14, 17)]);

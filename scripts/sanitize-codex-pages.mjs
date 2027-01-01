@@ -15,10 +15,11 @@
 //   node --experimental-strip-types scripts/sanitize-codex-pages.mjs \
 //     --root <CODEX_HOME> --thread <thread id> --out tests/fixtures/codex/pages
 
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
-import { readCodexLines } from '../packages/core/src/parsing.ts';
+import { discoverCodexJsonlFiles, readCodexLines } from '../packages/core/src/parsing.ts';
+import { HIDDEN_CONTEXT_ENVELOPE_RE } from '../packages/core/src/providers/codex.ts';
 import { parseCodexRolloutName } from '../packages/core/src/providers/codex-pages.ts';
 
 const args = process.argv.slice(2);
@@ -29,10 +30,8 @@ if (!root || !thread || !out) throw new Error('usage: --root <CODEX_HOME> --thre
 const KEPT_STRINGS = new Set(['type', 'role', 'source', 'thread_source', 'history_mode', 'phase']);
 const KEPT_NUMBERS = new Set(['ordinal', 'end_ordinal_exclusive']);
 const pages = ['sessions', 'archived_sessions']
-  .flatMap((dir) => {
-    try { return readdirSync(join(root, dir), { recursive: true }).map((name) => join(root, dir, name)); } catch { return []; }
-  })
-  .map((path) => ({ path, name: parseCodexRolloutName(path) }))
+  .flatMap((dir) => discoverCodexJsonlFiles(join(root, dir)))
+  .map(({ path }) => ({ path, name: parseCodexRolloutName(path) }))
   .filter(({ name }) => name?.threadRawId === thread)
   .sort((a, b) => (basename(a.path) < basename(b.path) ? -1 : 1));
 if (pages.length < 2) throw new Error(`Thread ${thread} has ${pages.length} page(s); a page fixture needs at least two`);
@@ -41,7 +40,6 @@ const ids = new Map([[thread, '01a00000-0000-7000-8000-000000000000']]);
 for (const { name } of pages) {
   if (!ids.has(name.rolloutId)) ids.set(name.rolloutId, `01a00000-0000-7000-8000-${String(ids.size).padStart(12, '0')}`);
 }
-const ENVELOPE = /^\s*<(environment_context|codex_internal_context)\b[^>]*>[\s\S]*<\/\1>\s*$/;
 const placeholders = new Map();
 const placeholder = (value) => {
   if (!placeholders.has(value)) placeholders.set(value, `p-${String(placeholders.size + 1).padStart(4, '0')}`);
@@ -54,7 +52,7 @@ const sanitize = (value, key) => {
     if (ids.has(value)) return ids.get(value);
     if (key === 'timestamp') return time(second);
     if (KEPT_STRINGS.has(key)) return value;
-    const tag = ENVELOPE.exec(value)?.[1];
+    const tag = HIDDEN_CONTEXT_ENVELOPE_RE.exec(value)?.[1];
     return tag === undefined ? placeholder(value) : `<${tag}>${placeholder(value)}</${tag}>`;
   }
   if (typeof value === 'number') return KEPT_NUMBERS.has(key) ? value : 0;
