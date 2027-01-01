@@ -8,7 +8,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
@@ -420,4 +420,28 @@ test('remote sync removes reverted turns from the server, before and after the n
   await sync();
   assert.deepEqual(stored(), ['keepalpha', 'newgamma']);
   assert.equal((await sync()).chunksPushed, 0);
+});
+
+// Written by codex-cli 0.180.0 in a throwaway CODEX_HOME against a local fake
+// model: a `paginated` thread of three turns, `thread/revert` before the third,
+// then two more turns. Sanitized with scripts/sanitize-codex-pages.mjs.
+test('a real paginated thread keeps the turns before the revert and the turns after it', (t) => {
+  const h = harness(t);
+  const fixtures = new URL('./fixtures/codex/pages/', import.meta.url);
+  for (const name of readdirSync(fixtures)) h.put(name, readFileSync(new URL(name, fixtures), 'utf8'));
+  const [unit, ...others] = h.provider.discover({ lastCursor: () => null });
+  assert.equal(others.length, 0);
+  const records = [...h.provider.parse(unit, null)];
+  assertHarnessConformance(records);
+  assert.deepEqual(h.index(), clean);
+  const rows = (table) => h.db.prepare(`SELECT * FROM ${table} WHERE session_id=? ORDER BY rowid`).all(unit.sessionId);
+  assert.deepEqual(assembleSessionDetail({
+    session: h.session()[0], messages: rows('messages'), toolCalls: rows('tool_calls'), toolResults: rows('tool_results'),
+    subagents: rows('subagents'), workflows: [], summaries: rows('summaries'),
+  }), assembleSessionDetail(records));
+  const visible = rows('messages').filter((row) => row.visibility === 'visible').map((row) => row.uuid);
+  const on = (rollout, ...lines) => lines.map((n) => `codex:01a00000-0000-7000-8000-${rollout}:${String(n).padStart(6, '0')}`);
+  // The reverted turn is on lines 30 to 39 of the first page.
+  assert.deepEqual(visible, [...on('000000000000', 8, 11, 13, 19, 21, 27), ...on('000000000001', 5, 8, 14, 17)]);
+  for (const uuid of visible) assert.notEqual(h.raw(uuid), null, uuid);
 });
