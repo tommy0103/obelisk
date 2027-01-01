@@ -684,7 +684,8 @@ test('the same thread ID in two configured roots keeps two separate histories', 
   assert.match(h.raw(`codex:${scopes[1]}:${PAGE_2}:000002`), /root 1/);
 });
 
-test('remote sync removes reverted turns from the server, before and after the next message', async (t) => {
+/** A client whose Codex root is synced to its own server. `stored` lists what the server holds. */
+async function syncHarness(t) {
   const home = makeTempDir('obelisk-codex-pages-sync-');
   const serverDir = join(home, 'server');
   const dataDir = join(home, 'client');
@@ -697,22 +698,87 @@ test('remote sync removes reverted turns from the server, before and after the n
   const target = resolveActiveRemoteTarget({ dataDir, env: {} });
   await registerRemoteMachine({ target, dataDir, machineName: 'Laptop' });
   const providerRegistry = createProviderRegistry([createCodexProvider({ rootDir: root })]);
-  const sync = () => runRemoteSyncOnce({ target, dataDir, homeDir: home, providerRegistry });
-  const stored = () => {
-    const db = new DatabaseSync(join(serverDir, 'obelisk.sqlite'), { readOnly: true });
-    try { return db.prepare('SELECT text FROM messages ORDER BY timestamp, uuid').all().map((row) => row.text); } finally { db.close(); }
+  return {
+    /** Make the next sync replay every session, as a new parser version does. */
+    outdate: () => {
+      const state = new DatabaseSync(join(dataDir, 'sync-state.sqlite'));
+      try { assert.equal(state.prepare("UPDATE sync_meta SET value='older' WHERE key='marker:codex'").run().changes, 1); } finally { state.close(); }
+    },
+    put: (name, text) => {
+      const path = join(day, name);
+      writeFileSync(path, text);
+      return path;
+    },
+    sync: (options = {}) => runRemoteSyncOnce({ target, dataDir, homeDir: home, providerRegistry, ...options }),
+    stored: () => {
+      const db = new DatabaseSync(join(serverDir, 'obelisk.sqlite'), { readOnly: true });
+      try { return db.prepare('SELECT text FROM messages ORDER BY timestamp, uuid').all().map((row) => row.text); } finally { db.close(); }
+    },
   };
-  writeFileSync(join(day, fileName(0, THREAD)), FIRST);
+}
+
+test('remote sync removes reverted turns from the server, before and after the next message', async (t) => {
+  const { put, sync, stored } = await syncHarness(t);
+  put(fileName(0, THREAD), FIRST);
   await sync();
   assert.deepEqual(stored(), ['keepalpha', 'undobeta']);
-  const live = join(day, fileName(4, THREAD, PAGE_2));
-  writeFileSync(live, header(2, { base: { rollout: THREAD, kept: KEPT } }));
+  const live = put(fileName(4, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept: KEPT } }));
   await sync();
   assert.deepEqual(stored(), ['keepalpha']);
   appendFileSync(live, user(5, 'newgamma'));
   await sync();
   assert.deepEqual(stored(), ['keepalpha', 'newgamma']);
   assert.equal((await sync()).chunksPushed, 0);
+});
+
+for (const [loss, lose] of [
+  ['gone', (path) => unlinkSync(path)],
+  ['cut short', (path) => writeFileSync(path, readFileSync(path, 'utf8').slice(0, -90))],
+]) {
+  test(`remote sync keeps what the server has of a page that is ${loss} until a full sync`, async (t) => {
+    const { outdate, put, sync, stored } = await syncHarness(t);
+    const childKept = header(2, childSource) + user(3, 'child kept');
+    put(fileName(0, THREAD), header(0) + user(1, 'root turn'));
+    const childFirst = put(fileName(2, CHILD), childKept);
+    const child = put(fileName(5, CHILD, CHILD_PAGE_2), header(4, { ...childSource, base: { rollout: CHILD, kept: childKept } }) + user(6, 'child new'));
+    const otherKept = header(0, { id: OTHER }) + user(7, 'other kept');
+    const otherFirst = put(fileName(0, OTHER), otherKept);
+    const other = put(fileName(4, OTHER, PAGE_2), header(2, { id: OTHER, base: { rollout: OTHER, kept: otherKept } }) + user(8, 'other new'));
+    await sync();
+    const all = ['root turn', 'child kept', 'child new', 'other kept', 'other new'];
+    assert.deepEqual(stored(), all);
+
+    lose(childFirst);
+    lose(otherFirst);
+    await sync();
+    assert.deepEqual(stored(), all);
+    outdate();
+    await sync();
+    assert.deepEqual(stored(), all, 'nobody asked to give rows up');
+    // Sync sends whole threads, and these can no longer be read as a whole.
+    appendFileSync(child, user(9, 'child later'));
+    appendFileSync(other, user(10, 'other later'));
+    await sync();
+    assert.deepEqual(stored(), all);
+
+    await sync({ full: true });
+    assert.deepEqual(stored(), ['root turn', 'child new', 'other new', 'child later', 'other later']);
+  });
+}
+
+test('remote sync keeps a subagent thread whose page chain is broken', async (t) => {
+  const { outdate, put, sync, stored } = await syncHarness(t);
+  const kept = header(2, childSource) + user(3, 'child kept');
+  put(fileName(0, THREAD), header(0) + user(1, 'root turn'));
+  put(fileName(2, CHILD), kept);
+  put(fileName(5, CHILD, CHILD_PAGE_2), header(4, { ...childSource, base: { rollout: CHILD, kept } }) + user(6, 'child new'));
+  await sync();
+  put(fileName(5, CHILD, CHILD_PAGE_2), header(4, { ...childSource, history_base: { thread_id: CHILD, end_byte_offset: -1 } }));
+  for (const before of [() => {}, outdate]) {
+    before();
+    await sync();
+    assert.deepEqual(stored(), ['root turn', 'child kept', 'child new']);
+  }
 });
 
 // Written by codex-cli 0.180.0 in a throwaway CODEX_HOME against a local fake

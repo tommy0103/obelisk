@@ -1730,14 +1730,24 @@ function discoverAtRoot(
     return effectiveLastCursor(filePath);
   };
 
+  /** The session that holds a thread's indexed rows: its own, or the root it is a subagent of. */
+  const indexedOwnerOf = (threadRawId: string): IndexedSession | undefined => {
+    const threadId = codexDbId(threadRawId, rootScope);
+    if (threadId === null) return undefined;
+    return indexedBySessionId.get(threadId) ?? indexedList.find((session) => {
+      if (session.memberSessionIds !== undefined) {
+        return session.memberSessionIds.includes(threadId) && !session.linkOnlyMemberSessionIds?.has(threadId);
+      }
+      // Remote sync does not list members, but the root's cursor does.
+      const tree = priorTreeByRootPath.get(normalize(session.jsonlPath))
+        ?? extractCodexTreeState(ctx.previousCursor?.(session.jsonlPath) ?? null);
+      return Object.keys(tree?.treeMembers ?? {})
+        .some((path) => parseCodexRolloutName(path)?.threadRawId === threadRawId && pathInside(rootDir, path));
+    });
+  };
   for (const { threadRawId, paths, error } of pageInventory.unresolved) {
-    const owners = [codexDbId(threadRawId, rootScope) ?? ''].filter((id) => indexedBySessionId.has(id));
-    for (const path of paths) {
-      const ownerRoot = treeOwnerRootByMemberPath.get(normalize(path));
-      const owner = ownerRoot === undefined ? undefined : indexedByPath.get(ownerRoot);
-      if (owner !== undefined) owners.push(owner);
-    }
-    quarantineSession(owners, sourceInventoryIssue(paths[0]!, error));
+    const owner = indexedOwnerOf(threadRawId);
+    quarantineSession(owner === undefined ? [] : [owner.sessionId], sourceInventoryIssue(paths[0]!, error));
   }
   /** The pages the index holds of a thread, live page first; null when it does not say. */
   const indexedPagesOf = (threadRawId: string, owner: IndexedSession): CodexHistoryBase[] | null => {
@@ -1755,10 +1765,7 @@ function discoverAtRoot(
   // not reported as incomplete. Only an explicit rebuild gives up rows for it.
   for (const gap of pageInventory.gaps) {
     ctx.reportSkippedArtifact?.(sourceInventoryIssue(gap.path, gap.error));
-    const threadId = codexDbId(gap.threadRawId, rootScope);
-    const owner = threadId === null ? undefined : indexedBySessionId.get(threadId) ?? indexedList.find((session) => (
-      session.memberSessionIds?.includes(threadId) && !session.linkOnlyMemberSessionIds?.has(threadId)
-    ));
+    const owner = indexedOwnerOf(gap.threadRawId);
     if (ctx.force || owner === undefined) continue;
     const livePath = normalize(gap.path);
     const settled = settleCodexGap(

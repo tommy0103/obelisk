@@ -569,7 +569,9 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       let units: IndexUnit[];
       try {
         units = provider.discover({
-          force: discoverFull,
+          // A replay for a new parser version is not a request to rebuild: adapters give up
+          // what only the server still has when this is set.
+          force: full,
           readMode: 'normal',
           snapshotRequired: discoverFull,
           lastCursor: discoverFull ? () => null : (key) => readStoredCursor(key),
