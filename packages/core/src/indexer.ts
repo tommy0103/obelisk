@@ -435,6 +435,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
       if (force) {
         try {
           const snapshot = prepareRetainedSnapshot(db, providerPlan.retainedSessions);
+          let keptArtifacts: typeof providerPlan.skippedArtifacts = [];
           runRetryableWriteTransaction(txDb, () => {
             // The forced FTS rebuild below replaces per-row trigger work.
             dropMessageFtsTriggers(db);
@@ -445,6 +446,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
               db,
               plan: providerPlan,
             });
+            keptArtifacts = providerResult.skippedArtifacts;
             refreshSessionProjectPaths(db, null);
             backfillUnresolvedSessionProjectPathsOnce(db);
             repairOrphanedSessionMetadata(db, providerPlan.items.filter(({ unit }) => unit.preserveSessionHistory).map(({ unit }) => unit.sessionId));
@@ -455,6 +457,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
             db.prepare("INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__last_build__', ?, 0)").run(Date.now());
             writeProviderIndexMarkers(db, providerPlan, providerResult);
           }, { label: 'force-rebuild' });
+          skippedFiles.push(...keptArtifacts);
           // On failure the outer finally closes this connection and its temp
           // tables. A failed staging cleanup must not replace the primary
           // publication/rollback error before it can be attributed below.
@@ -548,6 +551,7 @@ function buildIndex({ force = false, ignoreRecentBuild = false, ignoreDaemonOwne
           return 'skip';
         },
       });
+      skippedFiles.push(...providerResult.skippedArtifacts);
       if (providerResult.stopped) {
         return {
           skip: true,

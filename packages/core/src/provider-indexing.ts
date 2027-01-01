@@ -21,6 +21,8 @@ import type { SqliteDb, SqliteStatement } from './sqlite-types.ts';
 import {
   isLocalBackingPathMissing,
   isProviderTombstoneUnit,
+  isSameSessionChildUnit,
+  isSessionRootUnit,
   persistSelfContainedUnit,
   retractNestedRunFromSelfContainedSessions,
 } from './usf-incremental.ts';
@@ -41,12 +43,16 @@ export interface RetainedSession {
   readonly sessionId: string;
   readonly unitKey: string;
   readonly checkpoint?: StoredProviderState;
+  /** The stored transcript path, when the session is retained only because nothing is there now. */
+  readonly missingPath?: string;
 }
 
 export interface ProviderIndexItem {
   readonly provider: ProviderAdapter;
   readonly unit: IndexUnit;
   readonly cursor: Cursor;
+  /** The session was retained because its stored transcript is gone; this unit is at another path. */
+  readonly sourceMoved?: boolean;
 }
 
 export interface ProviderInventoryIssue extends InventoryIssue {
@@ -85,6 +91,8 @@ export interface ProviderIndexResult {
   readonly committed: ProviderIndexItem[];
   readonly failedProviders: ReadonlySet<string>;
   readonly failedItems: ProviderIndexItem[];
+  /** Committed items whose content was not used, as for `ProviderIndexPlan.skippedArtifacts`. */
+  readonly skippedArtifacts: readonly ProviderInventoryIssue[];
   readonly complete: boolean;
   readonly stopped?: { item: ProviderIndexItem; error: unknown };
 }
@@ -448,9 +456,11 @@ export function classifyUsfSessions(
       || !turnsStored
       || isForeignMachine
       || jsonlPath.length === 0
-      || isLocalBackingPathMissing(jsonlPath)
+      || jsonlPath.startsWith('usf://')
     ) {
       fencedRetained.push(entry);
+    } else if (isLocalBackingPathMissing(jsonlPath)) {
+      fencedRetained.push({ ...entry, missingPath: jsonlPath });
     } else {
       liveLocalSelfContained.push(entry);
     }
@@ -561,9 +571,9 @@ export function createProviderIndexPlan(
   ]);
   const usfSessions = classifiedUsf.fencedRetained;
   const usfManagedIds = new Set(usfSessions.map((session) => session.sessionId));
-  if (force) {
-    retainedSessions.push(...usfSessions);
-  }
+  const sourceMissing = new Map(
+    usfSessions.filter((session) => session.missingPath !== undefined).map((session) => [session.sessionId, session.source]),
+  );
   const provenance = (
     priorSessions ?? readProviderSessionProvenance(db, 'main', { localMachineId: localMachine?.machineId })
   )
@@ -589,6 +599,13 @@ export function createProviderIndexPlan(
     const state = cachedCheckpoint(key);
     return state?.replayRequired ? null : checkpointCursor(state);
   };
+  const previousState = (key: string) => priorIndexState?.get(key) ?? cachedCheckpoint(key);
+  if (force) {
+    // An adapter may need the checkpoint to recognize the file if it returns to its stored path.
+    retainedSessions.push(...usfSessions.map((session) => session.missingPath === undefined
+      ? session
+      : { ...session, unitKey: session.missingPath, checkpoint: previousState(session.missingPath) }));
+  }
   let codexMigrationInfo: {
     provider: ProviderAdapter;
     inventoryComplete: boolean;
@@ -616,7 +633,6 @@ export function createProviderIndexPlan(
     let inventoryComplete = true;
     let reportedIssue: InventoryIssue | undefined;
     const retainedIds = new Set<string>();
-    const previousState = (key: string) => priorIndexState?.get(key) ?? cachedCheckpoint(key);
     const units = provider.discover({
       force,
       readMode,
@@ -691,12 +707,24 @@ export function createProviderIndexPlan(
         configuredRoots,
       };
     }
-    for (const unit of units) {
+    // A retained session whose transcript turns up at another path follows it (ADR-0019).
+    // Persisting its root unit decides; files of its subagents wait until the root is settled.
+    const movedIds = new Set(
+      units
+        .filter((unit) => sourceMissing.get(unit.sessionId) === provider.name && isSessionRootUnit(unit))
+        .map((unit) => unit.sessionId),
+    );
+    const orderedUnits = movedIds.size === 0 ? units : [
+      ...units.filter((unit) => !movedIds.has(unit.sessionId) || isSessionRootUnit(unit)),
+      ...units.filter((unit) => movedIds.has(unit.sessionId) && isSameSessionChildUnit(unit)),
+    ];
+    for (const unit of orderedUnits) {
+      const sourceMoved = movedIds.has(unit.sessionId);
       // A retain decision or USF ownership fence protects the complete canonical
       // session against a local provider emitting a replacement or tombstone.
       if (
         retainedIds.has(unit.sessionId)
-        || usfManagedIds.has(unit.sessionId)
+        || (usfManagedIds.has(unit.sessionId) && !sourceMoved)
         || unit.retractSessionIds?.some(id => retainedIds.has(id) || usfManagedIds.has(id))
       ) continue;
       items.push({
@@ -710,7 +738,9 @@ export function createProviderIndexPlan(
               readMode,
             },
           },
-        cursor: fullReindex ? null : cachedProviderCursor(unit.key),
+        // A checkpoint left from an earlier stay at this path does not describe the stored rows.
+        cursor: fullReindex || sourceMoved ? null : cachedProviderCursor(unit.key),
+        ...(sourceMoved ? { sourceMoved } : {}),
       });
     }
   }
@@ -946,6 +976,7 @@ export function indexProviderPlan({
   const committed: ProviderIndexItem[] = [];
   const failedProviders = new Set<string>();
   const failedItems: ProviderIndexItem[] = [];
+  const skippedArtifacts: ProviderInventoryIssue[] = [];
   let replayScheduleCommitted = plan.pendingMarkers.size === 0 && plan.replayKeys.size === 0;
   let codexCleanupCommitted = plan.codexMigrationCleanup === undefined;
   const retainedSessionIdSet = new Set(plan.retainedSessions.map((s) => s.sessionId));
@@ -962,8 +993,10 @@ export function indexProviderPlan({
     const hasTranscript = batch.some(item => item.unit.sessionId !== '');
     let active = batch[0]!;
     let cursors: Cursor[];
+    let batchSkipped: ProviderInventoryIssue[] = [];
     try {
       cursors = runTransaction(`provider:${active.provider.name}:${active.unit.atomicGroup ?? active.unit.key}`, () => {
+        batchSkipped = [];
         // Replay scheduling and every unit in this publication set roll back
         // together. A BUSY retry runs the entire set again.
         if (!replayScheduleCommitted && hasTranscript) {
@@ -1014,7 +1047,12 @@ export function indexProviderPlan({
             ? db.prepare('SELECT session_id, parent_tool_use_id FROM subagents WHERE agent_id = ?').get(item.unit.sessionId)
             : undefined;
           const nextCursor = useSelfContained
-            ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor, plan.localMachine)
+            ? persistSelfContainedUnit(db, item.provider, item.unit, item.cursor, plan.localMachine, {
+                sourceMoved: item.sourceMoved,
+                reportSkipped: (error) => {
+                  batchSkipped.push({ provider: item.provider.name, path: item.unit.key, error });
+                },
+              })
             : persist(
                 db,
                 item.unit,
@@ -1054,10 +1092,11 @@ export function indexProviderPlan({
         failedItems.push(item);
       }
       if (onError(error, active) === 'stop') {
-        return { committed, failedProviders, failedItems, complete: false, stopped: { item: active, error } };
+        return { committed, failedProviders, failedItems, skippedArtifacts, complete: false, stopped: { item: active, error } };
       }
       continue;
     }
+    skippedArtifacts.push(...batchSkipped);
     if (hasTranscript) replayScheduleCommitted = true;
     if (batch.some((item) => item.provider.name === 'codex')) codexCleanupCommitted = true;
     for (const [index, item] of batch.entries()) {
@@ -1081,7 +1120,7 @@ export function indexProviderPlan({
       failedProviders.add(cleanupItem.provider.name);
       failedItems.push(cleanupItem);
       if (onError(error, cleanupItem) === 'stop') {
-        return { committed, failedProviders, failedItems, complete: false, stopped: { item: cleanupItem, error } };
+        return { committed, failedProviders, failedItems, skippedArtifacts, complete: false, stopped: { item: cleanupItem, error } };
       }
     }
   }
@@ -1089,6 +1128,7 @@ export function indexProviderPlan({
     committed,
     failedProviders,
     failedItems,
+    skippedArtifacts,
     complete: failedItems.length === 0 && plan.incompleteProviders.size === 0,
   };
 }
