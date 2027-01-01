@@ -29,12 +29,15 @@ let releasePageGate;
 let releaseActivityMonth;
 let activityMonthGate = Promise.resolve();
 let activityMonthReplies = 0;
-const today = new Date();
-const firstDay = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
+// The main process groups usage by UTC day, so the first day is that of the UTC month.
+const firstDay = `${new Date().toISOString().slice(0, 7)}-01`;
 const activityDay = { id: 'activity-first-day', title: 'Selected first-day session', project: 'active',
   started_at: `${firstDay}T12:00:00Z`, message_count: 1, has_earlier: 1 };
 const activityOtherDay = { ...activityDay, id: 'activity-other-day', title: 'Other-day session',
   started_at: `${firstDay.slice(0, 8)}02T12:00:00Z` };
+let usageDaily = [
+  { day: firstDay, tokens: 1 }, { day: activityOtherDay.started_at.slice(0, 10), tokens: 0 },
+];
 const catalogueReady = new Promise(resolve => { releaseCatalogue = resolve; });
 let catalogueReleased = false;
 const errors = [];
@@ -101,6 +104,63 @@ async function checkActivityDayRefresh(win) {
   console.log('PASS: selected first-day activity survives a late monthly refresh');
 }
 
+// CI runs in UTC, where a local day and a UTC day are the same, so each case sets its own zone and clock.
+async function checkActivityToday(win) {
+  const { debugger: devtools } = win.webContents;
+  devtools.attach('1.3');
+  for (const { zone, now, yesterday, today, weekday, week, months } of [
+    { zone: 'UTC', now: '2027-01-01T08:10:00Z', yesterday: '2026-12-31', today: '2027-01-01', weekday: 5, week: '2026-12-28', months: ['Dec', 'Jan'] },
+    { zone: 'Asia/Tokyo', now: '2027-01-01T08:10:00Z', yesterday: '2026-12-31', today: '2027-01-01', weekday: 5, week: '2026-12-28', months: ['Dec', 'Jan'] },
+    // Already 1 January in Tokyo.
+    { zone: 'Asia/Tokyo', now: '2026-12-31T18:00:00Z', yesterday: '2026-12-30', today: '2026-12-31', weekday: 4, week: '2026-12-28', months: ['Dec'] },
+    { zone: 'Asia/Tokyo', now: '2026-07-01T03:00:00Z', yesterday: '2026-06-30', today: '2026-07-01', weekday: 3, week: '2026-06-29', months: ['Jun', 'Jul'] },
+    { zone: 'Asia/Tokyo', now: '2026-07-15T03:00:00Z', yesterday: '2026-07-14', today: '2026-07-15', weekday: 3, week: '2026-07-13', months: ['Jul'] },
+    { zone: 'Europe/London', now: '2026-07-01T12:00:00Z', yesterday: '2026-06-30', today: '2026-07-01', weekday: 3, week: '2026-06-29', months: ['Jun', 'Jul'] },
+    // Still 31 December in Los Angeles.
+    { zone: 'America/Los_Angeles', now: '2027-01-01T04:00:00Z', yesterday: '2026-12-31', today: '2027-01-01', weekday: 5, week: '2026-12-28', months: ['Dec', 'Jan'] },
+  ]) {
+    const at = `at ${now} in ${zone}`;
+    await win.webContents.executeJavaScript("window.location.hash = '#/sessions'");
+    await waitFor(win, `!document.querySelector('.usage-wrap')`, 'leaving Activity');
+    await devtools.sendCommand('Emulation.setTimezoneOverride', { timezoneId: zone });
+    await win.webContents.executeJavaScript(`(() => {
+      const RealDate = window.RealDate ??= Date;
+      const shift = ${Date.parse(now)} - RealDate.now();
+      window.Date = class extends RealDate {
+        constructor(...args) { if (args.length) super(...args); else super(RealDate.now() + shift); }
+        static now() { return RealDate.now() + shift; }
+      };
+    })()`);
+    usageDaily = [{ day: yesterday, tokens: 1 }, { day: today, tokens: 4 }];
+    const callsBefore = calls.length;
+    await win.webContents.executeJavaScript("window.location.hash = '#/activity'");
+    await waitFor(win, `Boolean(document.querySelector('.heatmap .heatmap-cell'))`, `Activity ${at}`);
+    const shown = await win.webContents.executeJavaScript(`(async () => {
+      const cells = [...document.querySelectorAll('.heatmap .heatmap-cell')];
+      const last = cells.at(-1);
+      const bar = [...document.querySelectorAll('.weekly-chart .bar-fill')].at(-1);
+      bar.dispatchEvent(new MouseEvent('mouseenter'));
+      last.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await new Promise(resolve => setTimeout(resolve));
+      return {
+        level4: last.classList.contains('level-4'),
+        weekday: cells.slice(0, 7).findIndex(cell => cell.getAttribute('y') === last.getAttribute('y')),
+        week: document.querySelector('.chart-tooltip').textContent,
+        months: [...document.querySelectorAll('.cumulative-chart .heatmap-month')].map(label => label.textContent),
+      };
+    })()`);
+    assert.deepEqual(shown, { level4: true, weekday, week: `Week of ${week}: 5`, months },
+      `the charts show today's activity on its own day ${at}`);
+    await waitFor(win, `document.querySelector('.activity-month-count')?.textContent === '1 session'`, `today's ledger ${at}`);
+    const [month, day] = calls.slice(callsBefore).filter(([kind]) => kind === 'activity').map(([, opts]) => opts);
+    assert.equal(day?.from, `${today}T00:00:00`, `selecting today's cell opens today's sessions ${at}`);
+    assert.ok(month.from <= now && now < month.to, `the first month of the ledger contains today's sessions ${at}`);
+    console.log(`PASS: Activity shows today's activity on its own day ${at}`);
+  }
+  await devtools.sendCommand('Emulation.setTimezoneOverride', { timezoneId: '' });
+  devtools.detach();
+}
+
 async function run() {
   handle('db:getSessions', async (_event, opts = {}) => {
     calls.push(['sessions', opts]);
@@ -134,10 +194,9 @@ async function run() {
     handle(`db:getSession${name}`, () => []);
   }
   handle('db:getMemories', () => []);
-  handle('db:getUsageStats', () => ({ daily: [
-    { day: firstDay, tokens: 1 }, { day: activityOtherDay.started_at.slice(0, 10), tokens: 0 },
-  ], totalTokens: 1 }));
+  handle('db:getUsageStats', () => ({ daily: usageDaily, totalTokens: 1 }));
   handle('db:getActivitySessions', async (_event, opts) => {
+    calls.push(['activity', opts]);
     if (opts.from.includes('T')) return { rows: [{ ...activityDay }], total: 1 };
     await activityMonthGate;
     activityMonthReplies++;
@@ -314,6 +373,7 @@ async function run() {
     console.log(`BENCH 100005 rows: full IPC=${Buffer.byteLength(JSON.stringify(sessions))} bytes / clone median=${measureClone(sessions)} ms; page IPC max=${Math.max(...pageBytes)} bytes / clone median=${measureClone(sample)} ms; bare DOM construction=${bareDomMs} ms / virtual DOM rows browsing=${browseRows} quiet=${quietRows}; list navigation=${Math.round(browseMs)} ms`);
   }
   await checkActivityDayRefresh(win);
+  await checkActivityToday(win);
   assert.deepEqual(errors, [], 'renderer has no console errors');
   win.destroy();
 }

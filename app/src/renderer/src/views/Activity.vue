@@ -73,20 +73,16 @@ function splitNoise(arr) {
   return { normal, noise, total: normal.length + noise.length };
 }
 
-function localDateStr(d) {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
 const MONTHS_SHORT = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const MONTHS_FULL = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 
+// Usage days and session timestamps are UTC, so every day, week and month here is a UTC one.
+// Mixing in local dates drops today from the charts wherever the two calendars differ.
 const heatmapGrid = computed(() => {
   const today = new Date();
   let startDate = new Date(today.getTime() - 364 * DAY_MS);
-  startDate.setHours(0, 0, 0, 0);
-  const daysUntilSunday = (7 - startDate.getDay()) % 7;
+  startDate.setUTCHours(0, 0, 0, 0);
+  const daysUntilSunday = (7 - startDate.getUTCDay()) % 7;
   startDate = new Date(startDate.getTime() + daysUntilSunday * DAY_MS);
 
   const dailyMap = {};
@@ -117,7 +113,7 @@ const heatmapGrid = computed(() => {
   const monthLabels = [];
   let lastMonth = -1;
   for (const c of cells) {
-    const m = c.date.getMonth();
+    const m = c.date.getUTCMonth();
     if (m !== lastMonth && c.row === 0) {
       monthLabels.push({ col: c.col, label: MONTHS_SHORT[m] });
       lastMonth = m;
@@ -168,11 +164,11 @@ const longestStreak = computed(() => {
 
 const weeklyBars = computed(() => {
   const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  today.setUTCHours(0, 0, 0, 0);
   let startDate = new Date(today.getTime() - 364 * DAY_MS);
-  startDate.setHours(0, 0, 0, 0);
+  startDate.setUTCHours(0, 0, 0, 0);
   // Align to Monday (ISO week start)
-  const dayOfWeek = startDate.getDay(); // 0=Sun, 1=Mon...
+  const dayOfWeek = startDate.getUTCDay(); // 0=Sun, 1=Mon...
   const daysUntilMonday = dayOfWeek === 0 ? 1 : (dayOfWeek === 1 ? 0 : 8 - dayOfWeek);
   startDate = new Date(startDate.getTime() + daysUntilMonday * DAY_MS);
 
@@ -190,7 +186,7 @@ const weeklyBars = computed(() => {
       const key = date.toISOString().slice(0, 10);
       tokens += dailyMap[key] || 0;
     }
-    weeks.push({ weekStart, tokens, weekKey: localDateStr(weekStart) });
+    weeks.push({ weekStart, tokens, weekKey: weekStart.toISOString().slice(0, 10) });
   }
 
   const maxVal = Math.max(...weeks.map(w => w.tokens), 1);
@@ -202,7 +198,7 @@ const weeklyBars = computed(() => {
   const labels = [];
   let lastMonth = -1;
   for (let i = 0; i < weeks.length; i++) {
-    const m = weeks[i].weekStart.getMonth();
+    const m = weeks[i].weekStart.getUTCMonth();
     if (m !== lastMonth) { labels.push({ i, label: MONTHS_SHORT[m] }); lastMonth = m; }
   }
 
@@ -236,7 +232,7 @@ const cumulativeData = computed(() => {
   const labels = [];
   let lastMonth = -1;
   for (let i = 0; i < points.length; i++) {
-    const m = new Date(points[i].day).getMonth();
+    const m = new Date(points[i].day).getUTCMonth();
     if (m !== lastMonth) { labels.push({ x: xScale(i), label: MONTHS_SHORT[m] }); lastMonth = m; }
   }
 
@@ -269,8 +265,8 @@ const monthBlocksSplit = computed(() =>
   Array.from({ length: Math.min(loadedMonths.value, 6) }, (_, index) => {
     const offset = loadedMonths.value - Math.min(loadedMonths.value, 6) + index;
     const today = new Date();
-    const targetDate = new Date(today.getFullYear(), today.getMonth() - offset, 1);
-    return buildMonthBlock(targetDate.getFullYear(), targetDate.getMonth());
+    const targetDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - offset, 1));
+    return buildMonthBlock(targetDate.getUTCFullYear(), targetDate.getUTCMonth());
   })
 );
 
@@ -335,11 +331,11 @@ function buildMonthBlock(year, month) {
 
 function showNextMonth() {
   const target = new Date();
-  target.setDate(1);
-  target.setMonth(target.getMonth() - loadedMonths.value);
-  const from = `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, '0')}-01`;
-  const next = new Date(target.getFullYear(), target.getMonth() + 1, 1);
-  changeActivityPage(from, `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-01`, 0);
+  target.setUTCDate(1);
+  target.setUTCMonth(target.getUTCMonth() - loadedMonths.value);
+  const from = target.toISOString().slice(0, 10);
+  const next = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 1));
+  changeActivityPage(from, next.toISOString().slice(0, 10), 0);
   loadedMonths.value++;
 }
 
