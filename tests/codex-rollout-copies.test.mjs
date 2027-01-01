@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // The same Codex rollout in sessions/ and in archived_sessions/, as a restored or
-// copied folder leaves it. Two compressed copies are covered in codex-zst.test.mjs.
+// copied folder leaves it. Compressed roots with the same thread under any two names
+// are covered in codex-zst.test.mjs.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
@@ -31,6 +32,7 @@ const LAYOUTS = [
   { sessions: '.jsonl', archived: '.jsonl' },
   { sessions: '.jsonl', archived: '.jsonl.zst' },
   { sessions: '.jsonl.zst', archived: '.jsonl' },
+  { sessions: '.jsonl.zst', archived: '.jsonl.zst' },
 ];
 const described = ({ sessions, archived }) => `${sessions} in sessions/ and ${archived} in archived_sessions/`;
 
@@ -90,10 +92,13 @@ const ownId = (id) => id && id.slice(id.lastIndexOf('codex:'));
 const messagesIn = (db) => rows(db, 'SELECT agent_id, uuid, text FROM messages ORDER BY uuid')
   .map(({ agent_id: agentId, uuid, text }) => ({ agentId: ownId(agentId), uuid: ownId(uuid), text }));
 
-function localIndex(store) {
-  const db = new DatabaseSync(':memory:');
-  db.exec(SCHEMA);
-  const registry = createProviderRegistry([createCodexProvider({ rootDir: store.rootDir, homeDir: store.home })]);
+function localIndex(store, { db, roots } = {}) {
+  if (db === undefined) {
+    db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA);
+  }
+  const source = roots === undefined ? { rootDir: store.rootDir } : { roots };
+  const registry = createProviderRegistry([createCodexProvider({ ...source, homeDir: store.home })]);
   return {
     db,
     registry,
@@ -236,6 +241,110 @@ test('a subagent rollout with two copies is synced and indexed once', async () =
   });
 });
 
+for (const rootCopies of [1, 2]) {
+  test(`after one sync the server holds every message of a subagent that is .jsonl.zst in both folders, and a second sync pushes nothing (root copies: ${rootCopies})`, async () => {
+    const expected = indexedWithoutCopies().messages();
+    const store = storeWithoutCopies();
+    unlinkSync(store.path('sessions', '.jsonl', SUBAGENT));
+    for (const where of ['sessions', 'archived']) store.write(where, '.jsonl.zst', { id: SUBAGENT, parentId: THREAD });
+    if (rootCopies === 2) {
+      unlinkSync(store.path('sessions'));
+      for (const where of ['sessions', 'archived']) store.write(where, '.jsonl.zst');
+    }
+    const index = localIndex(store);
+    index.refresh();
+    assert.equal(index.refresh(), 0);
+    assert.deepEqual(index.messages(), expected);
+    await withServer(store, async ({ sync, messages }) => {
+      await sync();
+      assert.deepEqual(messages(), expected);
+      assert.equal((await sync()).chunksPushed, 0);
+      assert.equal((await sync()).chunksPushed, 0);
+    });
+  });
+}
+
+for (const reported of [false, true]) {
+  test(`messages that a subagent adds arrive when its thread is .jsonl.zst in both folders (${reported ? 'changed path reported' : 'full pass'})`, async () => {
+    const store = storeWithCopies({ sessions: '.jsonl.zst', archived: '.jsonl.zst' });
+    unlinkSync(store.path('sessions', '.jsonl.zst', SUBAGENT));
+    store.write('sessions', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+    const live = store.path('sessions', '.jsonl', SUBAGENT);
+    const changedPaths = reported ? [live] : undefined;
+    const index = localIndex(store);
+    index.refresh();
+    const before = index.session();
+    await withServer(store, async ({ sync, messages }) => {
+      await sync();
+      assert.deepEqual(messages(), index.messages());
+      for (const [turn, text] of ['first addition', 'second addition'].entries()) {
+        appendFileSync(live, jsonl([prompt(text, turn)]));
+        assert.equal(index.refresh(changedPaths), 1);
+        assert.equal(index.refresh(), 0);
+        assert.equal(index.messages().filter((row) => row.text === text).length, 1);
+        const sent = await sync({ changedPaths });
+        assert.equal(sent.deletionsSent, 0, 'the thread stays on the server while it is updated');
+        assert.deepEqual(messages(), index.messages());
+        assert.equal((await sync()).chunksPushed, 0);
+      }
+      const { jsonl_path: path, message_count: count, title } = index.session();
+      assert.deepEqual({ path, count, title }, { path: before.jsonl_path, count: before.message_count, title: 'First name' });
+    });
+  });
+}
+
+test('every message of the longer copy of a subagent is indexed and synced when both copies are .jsonl.zst', async () => {
+  const more = [prompt('only in the longer copy', 1)];
+  for (const longer of ['sessions', 'archived']) {
+    const store = storeWithoutCopies();
+    unlinkSync(store.path('sessions', '.jsonl', SUBAGENT));
+    for (const where of ['sessions', 'archived']) {
+      store.write(where, '.jsonl.zst', { id: SUBAGENT, parentId: THREAD, more: where === longer ? more : [] });
+    }
+    const index = localIndex(store);
+    index.refresh();
+    assert.equal(index.refresh(), 0);
+    assert.equal(index.messages().filter((row) => row.text === 'only in the longer copy').length, 1);
+    await withServer(store, async ({ sync, messages }) => {
+      await sync();
+      assert.deepEqual(messages(), index.messages());
+      assert.equal((await sync()).chunksPushed, 0);
+
+      unlinkSync(store.path(longer, '.jsonl.zst', SUBAGENT));
+      index.refresh();
+      assert.equal(index.refresh(), 0);
+      await sync();
+      assert.deepEqual(messages(), indexedWithoutCopies().messages());
+      assert.deepEqual(messages(), index.messages());
+      assert.equal((await sync()).chunksPushed, 0);
+    });
+  }
+});
+
+test('a thread whose two .jsonl.zst copies differ is reported and not indexed', () => {
+  const store = codexStore();
+  store.write('sessions', '.jsonl.zst', { more: [prompt('only in the longer copy', 1)] });
+  store.write('archived', '.jsonl.zst');
+  const index = localIndex(store);
+  const plan = createProviderIndexPlan(index.db, index.registry, {});
+  assert.deepEqual(plan.items, []);
+  assert.match(plan.inventoryIssues.map((issue) => issue.error).join(), /Conflicting or unverifiable Codex roots/);
+});
+
+test('a thread with two .jsonl.zst copies settles after the configured source folders change', () => {
+  const store = storeWithCopies({ sessions: '.jsonl.zst', archived: '.jsonl.zst' });
+  const index = localIndex(store);
+  index.refresh();
+  assert.equal(index.refresh(), 0);
+  const before = { messages: index.messages(), session: index.session() };
+  const link = join(makeTempDir('obelisk-codex-copies-link-'), 'codex');
+  symlinkSync(store.rootDir, link, process.platform === 'win32' ? 'junction' : 'dir');
+  const configured = localIndex(store, { db: index.db, roots: [store.rootDir, link] });
+  assert.ok(configured.refresh() > 0);
+  assert.equal(configured.refresh(), 0);
+  assert.deepEqual({ messages: index.messages(), session: index.session() }, before);
+});
+
 test('a copy that appears beside an indexed thread changes nothing in the index or on the server', async () => {
   const store = storeWithoutCopies();
   const index = localIndex(store);
@@ -253,8 +362,8 @@ test('a copy that appears beside an indexed thread changes nothing in the index 
   });
 });
 
-test('a thread stays complete when the copy it was indexed from is deleted', async () => {
-  const store = storeWithCopies({ sessions: '.jsonl', archived: '.jsonl.zst' });
+for (const sessions of ['.jsonl', '.jsonl.zst']) test(`a thread stays complete when the ${sessions} copy it was indexed from is deleted`, async () => {
+  const store = storeWithCopies({ sessions, archived: '.jsonl.zst' });
   const index = localIndex(store);
   index.refresh();
   index.refresh();
@@ -262,12 +371,14 @@ test('a thread stays complete when the copy it was indexed from is deleted', asy
   await withServer(store, async ({ sync, messages }) => {
     await sync();
     const synced = messages();
-    unlinkSync(index.session().jsonl_path);
+    const copies = [store.path('sessions', sessions), store.path('archived', '.jsonl.zst')];
+    const deleted = index.session().jsonl_path;
+    unlinkSync(deleted);
     index.refresh();
     assert.equal(index.refresh(), 0);
     assert.deepEqual(index.messages(), before);
     assert.equal(index.session().title, 'First name');
-    assert.equal(index.session().jsonl_path, store.path('archived', '.jsonl.zst'));
+    assert.deepEqual([index.session().jsonl_path], copies.filter((path) => path !== deleted));
     await sync();
     assert.deepEqual(messages(), synced);
     assert.equal((await sync()).chunksPushed, 0);
@@ -377,33 +488,49 @@ test('the server keeps a subagent when its thread is moved and then gets two cop
   });
 });
 
-test('an index that an earlier version built from both copies gets the right title on the next refresh', () => {
-  const store = storeWithCopies({ sessions: '.jsonl', archived: '.jsonl' });
-  // The state that version left: the tree cursor of the archived copy lists the copy in
-  // sessions/ as a member, and the session names the copy in sessions/ and has no title.
-  const archivedOnly = codexStore(store.home);
-  unlinkSync(store.path('sessions'));
-  const index = localIndex(archivedOnly);
+/**
+ * The index that an earlier version built from both copies of a thread: the tree cursor of the
+ * archived copy lists the copy in sessions/ as a member, and the session names the copy in
+ * sessions/ and has no title.
+ */
+function indexOfEarlierVersion(layout) {
+  const store = storeWithCopies(layout);
+  const copies = { sessions: store.path('sessions', layout.sessions), archived: store.path('archived', layout.archived) };
+  unlinkSync(copies.sessions);
+  const index = localIndex(store);
   index.refresh();
-  store.write('sessions');
+  store.write('sessions', layout.sessions);
+  unlinkSync(copies.archived);
   const other = localIndex(store);
-  unlinkSync(store.path('archived'));
   other.refresh();
-  store.write('archived');
-  const cursorOf = (db, path) => db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor;
-  const withoutStore = (cursor) => cursor.split(':codex-store-v1:')[0];
-  const [, store1] = cursorOf(index.db, store.path('archived')).split(':codex-store-v1:');
-  const parts = withoutStore(cursorOf(index.db, store.path('archived'))).split(':');
+  store.write('archived', layout.archived);
+  const cursorOf = (db, path) => db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(path).cursor.split(':codex-store-v1:');
+  const [cursor, storeSuffix] = cursorOf(index.db, copies.archived);
+  const parts = cursor.split(':');
   const state = JSON.parse(Buffer.from(parts[5], 'base64url').toString());
-  state.treeMembers = { ...state.treeMembers, [store.path('sessions')]: withoutStore(cursorOf(other.db, store.path('sessions'))) };
+  state.treeMembers = { ...state.treeMembers, [copies.sessions]: cursorOf(other.db, copies.sessions)[0] };
   parts[5] = Buffer.from(JSON.stringify(state)).toString('base64url');
   index.db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?')
-    .run(parts.join(':') + (store1 ? `:codex-store-v1:${store1}` : ''), store.path('archived'));
-  index.db.prepare('UPDATE sessions SET jsonl_path=?, title=NULL').run(store.path('sessions'));
+    .run(parts.join(':') + (storeSuffix ? `:codex-store-v1:${storeSuffix}` : ''), copies.archived);
+  index.db.prepare('UPDATE sessions SET jsonl_path=?, title=NULL').run(copies.sessions);
+  return { store, index };
+}
 
+test('an index that an earlier version built from both copies gets the right title on the next refresh', () => {
+  const { index } = indexOfEarlierVersion({ sessions: '.jsonl', archived: '.jsonl' });
   index.refresh();
   index.refresh();
   assert.equal(index.session().title, 'First name');
   assert.deepEqual(index.messages(), indexedWithoutCopies().messages());
   assert.equal(index.refresh(), 0);
+});
+
+test('an index that an earlier version built from both copies settles after the plain copy is compressed', () => {
+  const { store, index } = indexOfEarlierVersion({ sessions: '.jsonl.zst', archived: '.jsonl' });
+  unlinkSync(store.path('archived'));
+  store.write('archived', '.jsonl.zst');
+  index.refresh();
+  assert.equal(index.refresh(), 0);
+  assert.equal(index.session().title, 'First name');
+  assert.deepEqual(index.messages(), indexedWithoutCopies().messages());
 });

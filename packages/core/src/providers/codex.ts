@@ -304,6 +304,13 @@ interface CodexTreeCursorState {
   readonly pendingSpawnPaths: Record<string, CodexPendingSpawnPath>;
 }
 
+/** Shows that compressed roots of one thread have the same content while no signature changes. */
+interface CodexDuplicateProof {
+  paths: string[];
+  digest: string;
+  signatures: string[];
+}
+
 type CodexZstCursorMeta =
   | { kind: 'empty' }
   | { kind: 'guardian' }
@@ -325,7 +332,7 @@ type CodexZstCursorMeta =
     gitBranch: string | null;
     version: string | null;
     threadTitle: string | null;
-    duplicateProof?: { paths: string[]; digest: string; signatures: string[] };
+    duplicateProof?: CodexDuplicateProof;
     rootTreeV1?: true;
     treeMembers?: Record<string, string>;
     treeSpawnDir?: Record<string, string | null>;
@@ -1714,7 +1721,7 @@ function discoverAtRoot(
         priorTreeByRootPath.set(normRoot, lastTree);
         for (const [mp, mCur] of Object.entries(lastTree.treeMembers)) {
           const normMp = normalize(mp);
-          if (outdated && embeddedLastCursor.has(normMp)) continue;
+          if (outdated && (embeddedLastCursor.has(normMp) || ctx.lastCursor(mp) !== null)) continue;
           embeddedLastCursor.set(normMp, withInheritedStoreSuffix(mCur, lastCur));
           treeOwnerRootByMemberPath.set(normMp, normRoot);
           const altMp = isCodexCompressedPath(normMp) ? normMp.slice(0, -'.zst'.length) : `${normMp}.zst`;
@@ -1736,7 +1743,7 @@ function discoverAtRoot(
       if (treePrev !== null) {
         for (const [mp, mCur] of Object.entries(treePrev.treeMembers)) {
           const normMp = normalize(mp);
-          if (outdated && embeddedPreviousCursor.has(normMp)) continue;
+          if (outdated && (embeddedPreviousCursor.has(normMp) || (ctx.previousCursor?.(mp) ?? null) !== null)) continue;
           embeddedPreviousCursor.set(normMp, withInheritedStoreSuffix(mCur, prevCur));
         }
       }
@@ -1777,7 +1784,7 @@ function discoverAtRoot(
   // had both would hold every message twice. Only the copy with the most lines is
   // read; on a tie, the one the index was built from. The others get a copy
   // cursor, so that they are read again only after they change. When all copies
-  // are compressed they are compared by content instead, further below.
+  // of a root are compressed they are compared by content instead, further below.
   const otherCopies = new Map<string, string | null>();
   const filesByRolloutName = new Map<string, string[]>();
   for (const { path } of allTranscriptFiles) {
@@ -1787,8 +1794,24 @@ function discoverAtRoot(
     if (paths === undefined) filesByRolloutName.set(rolloutName, [path]);
     else paths.push(path);
   }
+  // The name has the thread ID, so any copy can tell. Opening one is the last resort.
+  const isSubagentRollout = (copies: readonly string[]): boolean => {
+    for (const path of copies) {
+      const known = extractCachedCodexMemberInfo(path, effectiveLastCursor(path));
+      if (known !== null) return known.parentRawId !== null;
+    }
+    for (const path of copies) {
+      try {
+        const { guardian, meta } = readCodexRolloutInfo(path);
+        return guardian === null && meta !== null && codexParentThreadId(meta) !== null;
+      } catch {
+        // Another copy may be readable. This one is reported where its content is needed.
+      }
+    }
+    return false;
+  };
   for (const copies of filesByRolloutName.values()) {
-    if (copies.length === 1 || copies.every(isCodexCompressedPath)) continue;
+    if (copies.length === 1 || (copies.every(isCodexCompressedPath) && !isSubagentRollout(copies))) continue;
     const indexedCopy = copies.find((path) => indexedByPath.has(path));
     // Files in sessions/ are listed first.
     const currentCopy = indexedCopy ?? copies.find((path) => effectiveLastCursor(path) !== null) ?? copies[0]!;
@@ -1888,6 +1911,7 @@ function discoverAtRoot(
       forceSnapshot?: boolean;
       replaceSnapshot?: boolean;
       duplicateEvidence?: { paths: string[]; digest: string; stats: CodexStats[] };
+      duplicateProof?: CodexDuplicateProof;
       metadataOnly?: boolean;
       atomicGroup?: string;
       retractSessionIds?: string[];
@@ -1924,6 +1948,9 @@ function discoverAtRoot(
         identityStat?: CodexStats;
         historicalAliases?: { sessionId?: string; cursor: string; path: string; verifiedDeviceShift?: boolean }[];
       };
+      // Another compressed copy of the root. Both give the same message IDs.
+      if (!m.parentThreadId && u.key !== rootUnit.key
+        && isCodexCompressedPath(u.key) && isCodexCompressedPath(rootUnit.key)) continue;
       const unitContinuity = options.verifiedContinuityByKey?.get(u.key) ?? m.verifiedContinuity;
       const unitAliases = [
         ...(m.historicalAliases ?? []),
@@ -2049,6 +2076,7 @@ function discoverAtRoot(
         ...(options.forceSnapshot ? { forceSnapshot: true } : {}),
         ...(options.replaceSnapshot ? { replaceSnapshot: true } : {}),
         ...(options.duplicateEvidence !== undefined ? { duplicateEvidence: options.duplicateEvidence } : {}),
+        ...(options.duplicateProof !== undefined ? { duplicateProof: options.duplicateProof } : {}),
         ...(options.metadataOnly ? { metadataOnly: true } : {}),
         ...(rereadRoots.has(rootNorm) ? { reread: true } : {}),
         ...(rootSpec.historicalAliases ? { historicalAliases: rootSpec.historicalAliases } : {}),
@@ -2216,16 +2244,15 @@ function discoverAtRoot(
   const unchangedInventory: { path: string; cursor: Cursor }[] = [];
   const openedPaths = new Set<string>();
   const verifiedContinuityByKey = new Map<string, CodexVerifiedContinuityToken>();
+  /** Stores a cursor for a file that the index does not read. */
+  const otherCopyUnit = (key: string, copyCursor: string): IndexUnit => ({
+    key,
+    sessionId: '',
+    meta: { source: 'codex', guardian: false, parentThreadId: null, threadRawId: null, rootScope, storeSuffix, copyCursor },
+  });
   const rawDiscovered: IndexUnit[] = allTranscriptFiles.flatMap<IndexUnit>((file) => {
     const copyCursor = otherCopies.get(normalize(file.path));
-    if (copyCursor !== undefined) {
-      if (copyCursor === null) return [];
-      return [{
-        key: file.path,
-        sessionId: '',
-        meta: { source: 'codex', guardian: false, parentThreadId: null, threadRawId: null, rootScope, storeSuffix, copyCursor },
-      }];
-    }
+    if (copyCursor !== undefined) return copyCursor === null ? [] : [otherCopyUnit(file.path, copyCursor)];
     if (initialQuarantinedSessionIds.size > 0) {
       const owner = indexedByPath.get(file.path) ?? indexedByPath.get(canonical(file.path));
       if (owner && initialQuarantinedSessionIds.has(owner)) {
@@ -2948,6 +2975,8 @@ function discoverAtRoot(
   }
   for (const [id, count] of unchangedRoots) if (count > 1) duplicateCandidates.add(id);
   for (const [id, count] of observedRoots) if (count > 1) duplicateCandidates.add(id);
+  // Sessions whose compressed roots were compared before and have not changed since.
+  const duplicateProofs = new Map<string, CodexDuplicateProof>();
 
   const buildNonTransitionUnits = (excludedSessionIds: ReadonlySet<string>): IndexUnit[] => {
     const out: IndexUnit[] = [];
@@ -3058,6 +3087,17 @@ function discoverAtRoot(
         ?? roots[0];
       if (!primaryRoot) continue;
       const gRetractions = guardianRetractionsByRootPath.get(normalize(primaryRoot.key));
+      const duplicateProof = duplicateProofs.get(sessionId);
+      if (duplicateProof !== undefined) {
+        // The tree does not read the other copies, so nothing else renews what their
+        // cursors say about the source folder.
+        for (const { key } of discList) {
+          const copyCursor = effectiveLastCursor(key);
+          if (key === primaryRoot.key || !duplicateProof.paths.includes(key) || copyCursor === null
+            || storeSuffix === undefined || copyCursor.endsWith(storeSuffix)) continue;
+          out.push(otherCopyUnit(key, copyCursor));
+        }
+      }
 
       const nonStoreDisc = discList.filter((u) => !(u.meta as { storeOnlyCandidate?: boolean }).storeOnlyCandidate);
       const rootDiscMeta = (nonStoreDisc.length === 1 && nonStoreDisc[0]!.key === primaryRoot.key
@@ -3084,6 +3124,7 @@ function discoverAtRoot(
       out.push(
         assembleCodexTreeUnit(primaryRoot, memberList, {
           guardianRetractions: gRetractions,
+          duplicateProof,
           metadataOnly: metadataOnlyTree,
           verifiedContinuityByKey,
         }),
@@ -3143,7 +3184,10 @@ function discoverAtRoot(
       const proof = proofs[0];
       if (proof && JSON.stringify(proof.paths) === JSON.stringify(paths)) {
         if (proof.signatures.every((signature, index) => signature === codexDuplicateStatSignature(codexStatSync(paths[index]!)))
-          && proofs.every(item => item !== null && JSON.stringify(item) === JSON.stringify(proof))) continue;
+          && proofs.every(item => item !== null && JSON.stringify(item) === JSON.stringify(proof))) {
+          duplicateProofs.set(sessionId, proof);
+          continue;
+        }
       }
       if (roots.length === 1 && !proof) continue;
     } catch (error) {
@@ -3286,10 +3330,7 @@ function discoverAtRoot(
     }
     const groupName = retractSessionIds.size > 0 ? `scope-migration:${sessionId}` : `archive-transition:${sessionId}`;
     const secondaryDuplicateRoots = roots.filter((candidate) => candidate.key !== root.key);
-    const nonDuplicateMembers = family.filter(
-      (u) => u.key === root.key || !secondaryDuplicateRoots.some((dup) => dup.key === u.key),
-    );
-    const primaryTreeUnit = assembleCodexTreeUnit(root, nonDuplicateMembers, {
+    const primaryTreeUnit = assembleCodexTreeUnit(root, family, {
       ...(transitionGuardianSpecs.length > 0 ? { guardianRetractions: transitionGuardianSpecs } : {}),
       forceSnapshot: true,
       replaceSnapshot: true,
@@ -3732,6 +3773,16 @@ function extractCodexTreeState(cursor: Cursor): CodexTreeCursorState | null {
     };
   }
   return null;
+}
+
+/** Records in a compressed root's cursor that its other copies have the same content. */
+function withCodexDuplicateProof(cursor: string, path: string, duplicateProof: CodexDuplicateProof): string {
+  const meta = decodeCodexZstMeta(cursor);
+  if (meta?.kind !== 'root') throw new RetryableSourceReadError(path, 'Duplicate root lacks a valid archive cursor');
+  const withoutStore = stripCodexStoreSuffix(cursor);
+  const base = withoutStore.split(CODEX_ZST_META_CURSOR_TAG)[0]!;
+  const encoded = Buffer.from(JSON.stringify({ ...meta, duplicateProof })).toString('base64url');
+  return `${base}${CODEX_ZST_META_CURSOR_TAG}${encoded}${cursor.slice(withoutStore.length)}`;
 }
 
 function attachCodexTreeStateToRootCursor(
@@ -4326,6 +4377,7 @@ function* parseCodexTree(
     forceSnapshot?: boolean;
     replaceSnapshot?: boolean;
     duplicateEvidence?: { paths: string[]; digest: string; stats: CodexStats[] };
+    duplicateProof?: CodexDuplicateProof;
     duplicateRoot?: boolean;
     readMode?: unknown;
     verifiedDeviceShift?: boolean;
@@ -4436,20 +4488,9 @@ function* parseCodexTree(
     }
     verifyDuplicates();
     if (evidence !== undefined && (sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot)) {
-      const meta = decodeCodexZstMeta(step.value);
-      if (meta?.kind !== 'root') throw new RetryableSourceReadError(unit.key, 'Duplicate root lacks a valid archive cursor');
-      const storeIdx = step.value.indexOf(CODEX_STORE_CURSOR_TAG);
-      const storeTail = storeIdx >= 0 ? step.value.slice(storeIdx) : '';
-      const withoutStore = storeIdx >= 0 ? step.value.slice(0, storeIdx) : step.value;
-      const base = withoutStore.split(CODEX_ZST_META_CURSOR_TAG)[0]!;
-      return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify({
-        ...meta,
-        duplicateProof: {
-          paths: evidence.paths,
-          digest: evidence.digest,
-          signatures: evidence.stats.map(codexDuplicateStatSignature),
-        },
-      })).toString('base64url')}${storeTail}`;
+      return withCodexDuplicateProof(step.value, unit.key, {
+        paths: evidence.paths, digest: evidence.digest, signatures: evidence.stats.map(codexDuplicateStatSignature),
+      });
     }
     return step.value;
   }
@@ -5191,6 +5232,11 @@ function* parseCodexTree(
     }
   }
 
+  // A parse without the previous cursor, as remote sync does it, would lose the proof.
+  // The next pass would then compare the copies and replace the whole session again.
+  if (sourceMeta.duplicateProof !== undefined) {
+    snapshotRootCursor = withCodexDuplicateProof(snapshotRootCursor, unit.key, sourceMeta.duplicateProof);
+  }
   return attachCodexTreeStateToRootCursor(snapshotRootCursor, {
     rootTreeV1: true,
     treeMembers: snapshotTreeMembers,
@@ -5351,13 +5397,9 @@ function* parseSingleCodexFile(
     }
     verifyDuplicates();
     if (evidence !== undefined && (sourceMeta.replaceSnapshot || sourceMeta.duplicateRoot)) {
-      const meta = decodeCodexZstMeta(step.value);
-      if (meta?.kind !== 'root') throw new RetryableSourceReadError(unit.key, 'Duplicate root lacks a valid archive cursor');
-      const base = step.value.split(CODEX_ZST_META_CURSOR_TAG)[0]!;
-      return `${base}${CODEX_ZST_META_CURSOR_TAG}${Buffer.from(JSON.stringify({
-        ...meta, duplicateProof: { paths: evidence.paths, digest: evidence.digest,
-          signatures: evidence.stats.map(codexDuplicateStatSignature) },
-      })).toString('base64url')}`;
+      return withCodexDuplicateProof(step.value, unit.key, {
+        paths: evidence.paths, digest: evidence.digest, signatures: evidence.stats.map(codexDuplicateStatSignature),
+      });
     }
     return step.value;
   }

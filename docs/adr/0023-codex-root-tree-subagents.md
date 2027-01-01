@@ -108,8 +108,11 @@ sidechain `messages` under the root `session_id`):
      same message IDs, so a tree reads only the copy with the most complete
      lines; on a tie, the one that is already indexed. The other copies emit no
      records and get a `codex-copy-v1` cursor, so they are read again only after
-     they change. Lines that only a shorter copy has are not indexed. When all
-     copies are compressed, they are still compared by content instead.
+     they change. Lines that only a shorter copy has are not indexed. Compressed
+     copies of a root are compared by content instead: copies that differ are
+     reported and not indexed, and of equal ones the tree reads one. Every copy's
+     cursor then holds the proof (`duplicateProof`), which a parse without the
+     previous cursor, as in remote sync, has to carry over.
    - **Per-member ADR-0013 read plans inside a tree checkpoint cursor:** The
      tree cursor stores a versioned map `treeMembers: Record<memberPath, CodexMemberCursor>`
      carrying each file's existing ADR-0013 v4/v8 offset, `dev`/`inoExact`,
