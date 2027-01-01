@@ -20,11 +20,10 @@ import { RetryableSourceReadError } from './source-read-error.ts';
 
 const UUID = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}';
 const ROLLOUT_NAME = new RegExp(
-  `^rollout-(\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2})-(${UUID})(?:_(${UUID}))?\\.jsonl(?:\\.zst)?$`,
+  `^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-(${UUID})(?:_(${UUID}))?\\.jsonl(?:\\.zst)?$`,
 );
 
 interface CodexRolloutName {
-  readonly timestamp: string;
   readonly threadRawId: string;
   /** Equals `threadRawId` for a thread's first page. */
   readonly rolloutId: string;
@@ -34,7 +33,7 @@ export function parseCodexRolloutName(path: string): CodexRolloutName | null {
   const match = ROLLOUT_NAME.exec(basename(path));
   return match === null
     ? null
-    : { timestamp: match[1]!, threadRawId: match[2]!, rolloutId: match[3] ?? match[2]! };
+    : { threadRawId: match[1]!, rolloutId: match[2] ?? match[1]! };
 }
 
 /** An earlier page of the same thread, kept up to `endByteOffset` decoded bytes. */
@@ -198,9 +197,14 @@ function walkHistory(
   return { history, gaps };
 }
 
-/** Codex's own rule when its state database has no pointer for the thread. */
-function newer(a: RolloutFile, b: RolloutFile): boolean {
-  return a.timestamp > b.timestamp || (a.timestamp === b.timestamp && a.rolloutId > b.rolloutId);
+/**
+ * Whether one page of a thread was made before another. Rollout IDs are UUIDv7, so
+ * they say; the time in a file name is local and can go back. A first page has the
+ * thread's ID, which an old thread can have from before UUIDv7.
+ */
+function isOlderPage(threadRawId: string, rolloutId: string, than: string): boolean {
+  if (rolloutId === than || than === threadRawId) return false;
+  return rolloutId === threadRawId || rolloutId < than;
 }
 
 function namedRollouts(paths: readonly string[]): RolloutFile[] {
@@ -234,7 +238,7 @@ export function resolveCodexPages(paths: readonly string[]): CodexPageInventory 
   const unresolved: { threadRawId: string; paths: string[]; error: unknown }[] = [];
   const gaps: CodexThreadGap[] = [];
   for (const [threadRawId, pages] of byThread) {
-    pages.sort((a, b) => (newer(a, b) ? -1 : newer(b, a) ? 1 : 0));
+    pages.sort((a, b) => Number(isOlderPage(threadRawId, a.rolloutId, b.rolloutId)) - Number(isOlderPage(threadRawId, b.rolloutId, a.rolloutId)));
     try {
       let live = pages[0]!;
       let base = live.rolloutId === threadRawId ? null : readHistoryBase(live.path);
@@ -313,10 +317,8 @@ export function isRestOfCodexPages(left: CodexPageChain, whole: CodexPageChain):
 /** Whether an indexed page has turns that, for all the disk can tell, `gap` took from its thread. */
 export function isLostToCodexGap(page: CodexHistoryBase, gap: CodexThreadGap): boolean {
   if (page.rolloutId === gap.rolloutId) return page.endByteOffset > gap.endByteOffset;
-  // Rollout IDs are UUIDv7 and a page is newer than the pages it continues. A first
-  // page has the thread's ID, which an old thread can have from before UUIDv7.
-  const order = (rolloutId: string): string => (rolloutId === gap.threadRawId ? '' : rolloutId);
-  return gap.endsChain && order(page.rolloutId) < order(gap.rolloutId);
+  // A page is always newer than the pages it continues.
+  return gap.endsChain && isOlderPage(gap.threadRawId, page.rolloutId, gap.rolloutId);
 }
 
 export function sameCodexPages(

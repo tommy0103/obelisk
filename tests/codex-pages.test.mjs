@@ -157,6 +157,34 @@ test('a three-page chain is cut at every level', (t) => {
   assert.deepEqual(h.texts(), ['one kept', 'two kept', 'three']);
 });
 
+test('the newest page is live even when the local time in its name went back', (t) => {
+  const h = harness(t);
+  const kept = header(0) + user(1, 'keepalpha');
+  h.put(fileName(5, THREAD), kept + user(2, 'undobeta'));
+  h.put(fileName(40, THREAD, PAGE_2), header(2, { base: { rollout: THREAD, kept } }) + user(3, 'undogamma'));
+  assert.deepEqual(h.index(), clean);
+  assert.deepEqual(h.texts(), ['keepalpha', 'undogamma']);
+  // Daylight saving time ended, or the machine moved west, before the next revert.
+  h.put(fileName(10, THREAD, PAGE_3), header(4, { base: { rollout: THREAD, kept } }) + user(5, 'newdelta'));
+  assert.deepEqual(h.index(), clean);
+  assert.deepEqual(h.texts(), ['keepalpha', 'newdelta']);
+});
+
+test('a first page is the oldest even when its thread ID is from before UUIDv7', (t) => {
+  const h = harness(t);
+  const oldThread = 'f0000000-0000-4000-8000-00000000000a';
+  const kept = header(0, { id: oldThread }) + user(1, 'keepalpha');
+  const first = h.put(fileName(0, oldThread), kept + user(2, 'undobeta'));
+  const live = h.put(fileName(4, oldThread, PAGE_2), header(2, { id: oldThread, base: { rollout: oldThread, kept } }) + user(5, 'newgamma'));
+  assert.deepEqual(h.index(), clean);
+  assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
+  // Its ID must not make it look newer than a missing page either.
+  unlinkSync(first);
+  appendFileSync(live, user(6, 'later'));
+  assert.deepEqual(h.index(), gone(oldThread));
+  assert.deepEqual(h.texts(), ['keepalpha', 'newgamma', 'later']);
+});
+
 test('the history a fork inherits stays with the thread it was forked from', (t) => {
   const h = harness(t);
   const parent = header(0, { id: OTHER }) + user(1, 'parent turn');

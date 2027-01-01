@@ -16,9 +16,13 @@ copies of one session.
 
 **Decision.**
 
-1. The live page is the newest by `(file-name time, rollout ID)`, Codex's own
-   rule when its state database has no pointer for the thread. Obelisk does not
-   read that database.
+1. The live page is the one with the newest rollout ID. Codex makes one, a UUIDv7,
+   for each revert and points its state database at the new page; Obelisk does not
+   read that database. The time in a file name is local: it goes back when daylight
+   saving time ends or the machine moves west, and would bring reverted turns back.
+   Codex compares it first when its database has no pointer for the thread. The
+   first page is the oldest whatever its ID, because an old thread can have one from
+   before UUIDv7.
 2. Discovery sees a thread as its live page. Earlier pages travel with it and
    are parsed first, cut at the recorded offset, with one shared parser state.
    The cursor still describes the live file only, so appends stay incremental.
@@ -39,9 +43,8 @@ copies of one session.
    - A new page that has no header yet leaves the page before it live.
    - Rows the index already has for the lost part stay, because the index may be
      the last copy. The live page goes on appending from its cursor. Behind a page
-     that is gone, every older page counts as lost; rollout IDs are UUIDv7, so
-     their order says which those are. Only an explicit rebuild settles for what
-     is left.
+     that is gone, every page with an older rollout ID counts as lost. Only an
+     explicit rebuild settles for what is left.
 6. Any other broken chain (copies whose kept bytes differ, a cycle, an invalid
    base, or a page that cannot be read) keeps the last complete projection and
    reports why.
@@ -66,5 +69,8 @@ copies of one session.
   keeps its earlier run until its next message:
   [ADR-0024](0024-self-contained-subagent-run-retention.md) retains a run whose
   source has nothing left to show.
+- If the system clock itself (not the time zone) was set back before a revert, the
+  new page can have the older ID. Obelisk then shows the page before it until a
+  revert after the clock has caught up.
 - If Codex stops between writing a page and making it current, and then goes on
   writing the older page, Obelisk shows the newer page until the next revert.
