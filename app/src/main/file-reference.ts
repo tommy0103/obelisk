@@ -41,6 +41,19 @@ function isWithinRoots(candidate: string, roots: string[]): boolean {
   return roots.some((root) => candidate === root || candidate.startsWith(root + path.sep));
 }
 
+// The recorded root can spell its directory in another way than realpath does: a symlink, or on
+// Windows a short name (`RUNNER~1`) or another letter case.
+async function isWithinRealRoots(real: string, roots: string[]): Promise<boolean> {
+  for (const root of roots) {
+    try {
+      if (isWithinRoots(real, [await fs.realpath(root)])) return true;
+    } catch {
+      // A missing or unreadable root holds no file to open: try the next one.
+    }
+  }
+  return false;
+}
+
 // A reference may be absolute, relative to the message cwd, or project-relative with a
 // leading slash (`/src/foo.ts`). path.join treats the leading slash as a no-op, so the same
 // join covers the last two cases.
@@ -64,7 +77,7 @@ async function resolveFileReference(query: FileReferenceQuery): Promise<string |
     if (!isWithinRoots(candidate, roots)) continue;
     try {
       const real = await fs.realpath(candidate);
-      if (!isWithinRoots(real, roots)) continue;
+      if (!await isWithinRealRoots(real, roots)) continue;
       if ((await fs.stat(real)).isFile()) return real;
     } catch {
       // Missing or unreadable candidate: try the next one.
