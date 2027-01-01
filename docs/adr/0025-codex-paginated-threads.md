@@ -42,5 +42,9 @@ copies of one session.
 - Reverted messages have no row, and their IDs resolve to nothing. An ID that two
   pages shared before the repair now names the first page's line.
 - History that a fork inherits stays with the thread it was forked from.
+- In `self-contained` storage, a subagent thread reverted to no messages at all
+  keeps its earlier run until its next message:
+  [ADR-0024](0024-self-contained-subagent-run-retention.md) retains a run whose
+  source has nothing left to show.
 - If Codex stops between writing a page and making it current, and then goes on
   writing the older page, Obelisk shows the newer page until the next revert.
