@@ -199,6 +199,14 @@ function drainParse(
 }
 
 /**
+ * Codex keeps thread names outside the rollouts. When one changes, discovery gives a unit
+ * without turns: `parse()` takes its session row from the stored cursor.
+ */
+export function isMetadataOnlyUnit(unit: IndexUnit): boolean {
+  return (unit.meta as { metadataOnly?: unknown } | undefined)?.metadataOnly === true;
+}
+
+/**
  * Recognize deleted-session tombstone units across all built-in providers without
  * probing virtual `unit.key` identifiers (`copilot-unit:`, `kiro-unit:`, `hermes-unit:`) on disk.
  */
@@ -3459,9 +3467,10 @@ export function persistSelfContainedUnit(
 
   // 2. Existing local `'external'` session modified while in `'self-contained'` mode:
   //    perform a one-time lossless family upgrade from `cursor = null`.
+  //    A unit without turns cannot upgrade: it only refreshes the session row.
   const unitIsTombstone = isProviderTombstoneUnit(unit);
   if (prevSession !== undefined && !alreadySelfContained) {
-    if (unitIsTombstone) {
+    if (unitIsTombstone || isMetadataOnlyUnit(unit)) {
       return persist(db, unit, provider.parse(unit, cursor), localMachine ? { localMachine } : {});
     }
     return upgradeExternalSessionToSelfContained(db, provider, unit, localMachine);

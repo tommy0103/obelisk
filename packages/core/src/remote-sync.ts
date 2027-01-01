@@ -53,7 +53,7 @@ import {
   preferredUsfCodec,
   type UsfCompressionCodec,
 } from './usf-codec.ts';
-import { isProviderTombstoneUnit } from './usf-incremental.ts';
+import { isMetadataOnlyUnit, isProviderTombstoneUnit } from './usf-incremental.ts';
 import type { UsfTurn } from './usf-model.ts';
 import { createWatchRunner, type WatchRunner } from './watch-runner.ts';
 
@@ -184,14 +184,6 @@ export function readSyncStateSummary(dataDir = resolveObeliskPaths().dataDir): {
   } catch {
     return { trackedSessions: 0, trackedCursors: 0, lastSyncedAt: null };
   }
-}
-
-/**
- * Codex keeps thread names outside the rollouts. When one changes, discovery gives a unit
- * without turns: `parse()` takes its session row from the stored cursor.
- */
-function isMetadataOnlyUnit(unit: IndexUnit): boolean {
-  return (unit.meta as { metadataOnly?: unknown } | undefined)?.metadataOnly === true;
 }
 
 function drainUnitRecords(

@@ -1412,7 +1412,7 @@ function discoverAtRoot(
     readLines(sessionIndexPath, (line: string) => {
       try {
         const item = JSON.parse(line);
-        if (item?.id && item?.thread_name) {
+        if (item?.id && item.thread_name && typeof item.thread_name === 'string') {
           sessionIndex.set(codexRawId(item.id) as string, {
             title: item.thread_name,
             updatedAt: normalizeTranscriptTimestamp(item.updated_at),
@@ -2191,8 +2191,11 @@ function discoverAtRoot(
       && parseCodexZstMeta(cursor).status === 'absent';
     const identityOnly = unchangedSource && unchangedStore && opaqueLegacy;
     const indexedSessionId = indexedByPath.get(file.path);
+    // parse() takes the session row from the cursor stored for this file. When a thread has two
+    // copies, the other one can hold the only cursor.
     const nameChanged = sessionIndexChanged
-      || (renamedRootPaths.has(file.path) && codexRootTakesIndexedTitle(cursor));
+      || (renamedRootPaths.has(file.path) && ctx.lastCursor(file.path) !== null
+        && codexRootTakesIndexedTitle(cursor));
     if (unchangedSource && !identityOnly && !scopeMigration && !nameChanged && !fileChanged && !needsTreeUpgrade
       && indexedSessionId !== undefined
       && storeSuffix !== undefined && cursorStoreStatus === 'absent'

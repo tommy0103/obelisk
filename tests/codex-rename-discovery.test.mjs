@@ -36,11 +36,15 @@ function indexedStore(t, { compressed }) {
   t.after(() => db.close());
   db.exec(SCHEMA);
   const registry = createProviderRegistry([createCodexProvider({ rootDir, homeDir: home, cwd: home })]);
-  const rolloutPath = (id) => join(rolloutDir, `rollout-2026-07-01T10-00-00-${id}.jsonl${compressed ? '.zst' : ''}`);
+  const archivedDir = join(rootDir, 'archived_sessions');
+  mkdirSync(archivedDir);
+  const rolloutPath = (id, { archived = false, compressed: zst = compressed } = {}) => (
+    join(archived ? archivedDir : rolloutDir, `rollout-2026-07-01T10-00-00-${id}.jsonl${zst ? '.zst' : ''}`)
+  );
   return {
     db,
     rolloutPath,
-    writeRollout(id, { parentId, events = [] } = {}) {
+    writeRollout(id, { parentId, events = [], ...place } = {}) {
       const [meta, ...rest] = ROLLOUT;
       const payload = {
         ...meta.payload,
@@ -48,14 +52,15 @@ function indexedStore(t, { compressed }) {
         ...(parentId ? { source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_role: 'worker' } } } } : {}),
       };
       const text = `${[{ ...meta, payload }, ...rest, ...events].map((line) => JSON.stringify(line)).join('\n')}\n`;
-      writeFileSync(rolloutPath(id), compressed ? zstdCompressSync(Buffer.from(text)) : text);
+      const path = rolloutPath(id, place);
+      writeFileSync(path, path.endsWith('.zst') ? zstdCompressSync(Buffer.from(text)) : text);
     },
     nameThreads: (names) => writeFileSync(join(rootDir, 'session_index.jsonl'), Object.entries(names).map(
       ([id, name]) => `${JSON.stringify({ id, thread_name: name, updated_at: '2026-07-01T12:00:00Z' })}\n`,
     ).join('')),
     /** Index without changed paths, and give the units that this pass found. */
-    ordinaryPass() {
-      const plan = createProviderIndexPlan(db, registry);
+    ordinaryPass(options) {
+      const plan = createProviderIndexPlan(db, registry, options);
       indexProviderPlanStrict({ db, plan });
       return plan.items.map(({ unit }) => unit);
     },
@@ -106,6 +111,72 @@ for (const compressed of [false, true]) {
     store.nameThreads({ [RENAMED]: 'Name in the index' });
     store.ordinaryPass();
     assert.deepEqual(store.titles(), { [RENAMED]: 'Name in the rollout' });
+    assert.deepEqual(store.ordinaryPass(), []);
+  });
+}
+
+for (const compressed of [false, true]) {
+  const root = compressed ? 'compressed' : 'plain';
+
+  test(`a rename in self-contained mode keeps every message of a thread that is still stored as external: ${root} root`, (t) => {
+    const store = indexedStore(t, { compressed });
+    store.writeRollout(RENAMED);
+    store.writeRollout(RENAMED_CHILD, { parentId: RENAMED });
+    store.nameThreads({ [RENAMED]: 'First name' });
+    store.ordinaryPass();
+    const messages = () => store.db.prepare('SELECT agent_id, uuid, role, text FROM messages ORDER BY uuid').all()
+      .map((row) => ({ ...row }));
+    const before = messages();
+    assert.ok(before.some((row) => row.agent_id === `codex:${RENAMED_CHILD}`));
+
+    store.nameThreads({ [RENAMED]: 'Second name' });
+    store.ordinaryPass({ sessionStorageMode: 'self-contained' });
+    assert.deepEqual(store.titles(), { [RENAMED]: 'Second name' });
+    assert.deepEqual(messages(), before);
+    assert.deepEqual(store.ordinaryPass({ sessionStorageMode: 'self-contained' }), []);
+
+    // The next turn changes the storage of the whole thread, and nothing is lost there either.
+    store.writeRollout(RENAMED, {
+      events: [{
+        type: 'event_msg', timestamp: '2026-07-01T12:30:00Z',
+        payload: { type: 'user_message', message: 'One more turn' },
+      }],
+    });
+    store.ordinaryPass({ sessionStorageMode: 'self-contained' });
+    assert.deepEqual(store.titles(), { [RENAMED]: 'Second name' });
+    assert.equal(messages().filter((row) => row.agent_id !== null).length, before.filter((row) => row.agent_id !== null).length);
+    assert.equal(messages().filter((row) => row.text === 'One more turn').length, 1);
+  });
+}
+
+test('an ordinary pass ignores a name in session_index.jsonl that is not text', (t) => {
+  const store = indexedStore(t, { compressed: false });
+  store.writeRollout(RENAMED);
+  store.nameThreads({ [RENAMED]: 'First name' });
+  store.ordinaryPass();
+  for (const name of [true, 5, { text: 'Second name' }]) {
+    store.nameThreads({ [RENAMED]: name });
+    assert.deepEqual(store.ordinaryPass(), []);
+  }
+  assert.deepEqual(store.titles(), { [RENAMED]: 'First name' });
+});
+
+// The cursor of such a thread can be stored with the copy that its session row does not name.
+for (const [live, archived] of [[false, false], [false, true], [true, false], [true, true]]) {
+  const layout = `${live ? 'compressed' : 'plain'} copy in sessions, ${archived ? 'compressed' : 'plain'} copy in archived_sessions`;
+
+  test(`ordinary passes settle when a named thread has two copies: ${layout}`, (t) => {
+    const store = indexedStore(t, { compressed: live });
+    store.writeRollout(RENAMED);
+    store.writeRollout(RENAMED, { archived: true, compressed: archived });
+    store.nameThreads({ [RENAMED]: 'First name' });
+    store.ordinaryPass();
+    store.ordinaryPass();
+    assert.deepEqual(store.ordinaryPass(), []);
+
+    store.nameThreads({ [RENAMED]: 'Second name' });
+    store.ordinaryPass();
+    store.ordinaryPass();
     assert.deepEqual(store.ordinaryPass(), []);
   });
 }
