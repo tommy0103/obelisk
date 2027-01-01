@@ -1410,3 +1410,141 @@ test('recent() keeps default limit 10 while accepting sessions() option grammar'
   );
   db.close();
 });
+
+test('search handles unspaced CJK, mixed CJK+ASCII, OR fallback, snippets, and all scope filters', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  const insertSession = db.prepare(`
+    INSERT INTO sessions (id, title, project, project_path, started_at, ended_at, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  insertSession.run('sid-zh-a', 'Zh A', 'proj-a', '/repo/a', '2026-12-01T10:00:00.000Z', '2026-12-01T11:00:00.000Z', 'codex');
+  insertSession.run('sid-zh-b', 'Zh B', 'proj-b', '/repo/b', '2026-12-02T10:00:00.000Z', '2026-12-02T11:00:00.000Z', 'claude');
+
+  const insertMsg = db.prepare(`
+    INSERT INTO messages (uuid, session_id, type, role, text, timestamp, cwd, content_type, is_meta, visibility, source)
+    VALUES (?, ?, 'assistant', 'assistant', ?, ?, ?, 'text', ?, ?, ?)
+  `);
+  // Space-delimited CJK (matches FTS5 directly)
+  insertMsg.run('zh-spaced', 'sid-zh-a', '讨论 游标 优化', '2026-12-01T10:01:00.000Z', '/repo/a', 0, 'visible', 'codex');
+  // Unspaced Chinese (misses unicode61 FTS5, caught by CJK fallback)
+  insertMsg.run('zh-unspaced-old', 'sid-zh-a', '排查嵌套游标膨胀导致的刷新性能退化', '2026-12-01T10:02:00.000Z', '/repo/a', 0, 'visible', 'codex');
+  insertMsg.run('zh-unspaced-new', 'sid-zh-b', '前文'.repeat(40) + '测试𠮷游标压缩方案' + '后文'.repeat(40), '2026-12-02T10:05:00.000Z', '/repo/b', 0, 'visible', 'claude');
+  // Mixed CJK + ASCII: spaced ASCII anchor vs unspaced ASCII+CJK
+  insertMsg.run('zh-mixed-anchored', 'sid-zh-a', 'Codex 嵌套游标压缩减少体积', '2026-12-01T10:03:00.000Z', '/repo/a', 0, 'visible', 'codex');
+  insertMsg.run('zh-mixed-unspaced', 'sid-zh-b', '使用SQLite部分索引消除全表扫描', '2026-12-02T10:06:00.000Z', '/repo/b', 0, 'visible', 'claude');
+  // Japanese and Korean unspaced compounds
+  insertMsg.run('ja-hit', 'sid-zh-a', 'キャッシュ検索の最適化を確認した', '2026-12-01T10:04:00.000Z', '/repo/a', 0, 'visible', 'codex');
+  insertMsg.run('ko-hit', 'sid-zh-b', '한국어검색기능테스트완료', '2026-12-02T10:07:00.000Z', '/repo/b', 0, 'visible', 'claude');
+  // Meta, inactive, and hidden guards
+  insertMsg.run('zh-meta', 'sid-zh-a', '注入游标元数据', '2026-12-01T10:08:00.000Z', '/repo/a', 1, 'visible', 'codex');
+  insertMsg.run('zh-inactive', 'sid-zh-a', '旧分支游标实验', '2026-12-01T10:09:00.000Z', '/repo/a', 0, 'inactive', 'codex');
+  insertMsg.run('zh-hidden', 'sid-zh-a', '隐藏游标记录', '2026-12-01T10:10:00.000Z', '/repo/a', 0, 'hidden', 'codex');
+
+  const api = createQueryApi(db);
+
+  // 1. Pure unspaced Chinese (single-char and multi-char), FTS5 exact hit stays first without duplicates.
+  const cursorHits = api.search('游标', { limit: 10, contextLimit: 0 });
+  assert.deepEqual(
+    cursorHits.map(r => r.message.uuid),
+    ['zh-spaced', 'zh-unspaced-new', 'zh-mixed-anchored', 'zh-unspaced-old'],
+  );
+  assert.equal(cursorHits.every(r => typeof r.rank === 'number'), true);
+  assert.deepEqual(api.search('膨', { limit: 5, contextLimit: 0 }).map(r => r.message.uuid), ['zh-unspaced-old']);
+  assert.deepEqual(api.search('刷新性能', { limit: 5, contextLimit: 0 }).map(r => r.message.uuid), ['zh-unspaced-old']);
+  assert.deepEqual(api.search('游标', { limit: 0 }), []);
+
+  // 2. Japanese and Korean unspaced matches.
+  assert.deepEqual(api.search('検索', { limit: 5, contextLimit: 0 }).map(r => r.message.uuid), ['ja-hit']);
+  assert.deepEqual(api.search('キャッシュ', { limit: 5, contextLimit: 0 }).map(r => r.message.uuid), ['ja-hit']);
+  assert.deepEqual(api.search('검색기능', { limit: 5, contextLimit: 0 }).map(r => r.message.uuid), ['ko-hit']);
+
+  // 3. Mixed CJK + ASCII: FTS-anchored fast path and unspaced CJK+ASCII fallback.
+  assert.deepEqual(api.search('Codex 游标', { limit: 5, contextLimit: 0 }).map(r => r.message.uuid), ['zh-mixed-anchored']);
+  assert.deepEqual(api.search('SQLite 部分索引', { limit: 5, contextLimit: 0 }).map(r => r.message.uuid), ['zh-mixed-unspaced']);
+  assert.deepEqual(api.search('SQLite部分索引', { limit: 5, contextLimit: 0 }).map(r => r.message.uuid), ['zh-mixed-unspaced']);
+
+  // 4. Multi-term AND vs fallback: 'or' (does not broaden non-empty primary CJK AND results).
+  assert.deepEqual(api.search('游标 刷新性能', { limit: 5, contextLimit: 0 }).map(r => r.message.uuid), ['zh-unspaced-old']);
+  assert.deepEqual(
+    api.search('游标 刷新性能', { fallback: 'or', limit: 5, contextLimit: 0 }).map(r => r.message.uuid),
+    ['zh-unspaced-old'],
+  );
+  assert.deepEqual(api.search('刷新性能 不存在词', { limit: 5, contextLimit: 0 }), []);
+  assert.deepEqual(
+    api.search('刷新性能 不存在词', { fallback: 'or', limit: 5, contextLimit: 0 }).map(r => r.message.uuid),
+    ['zh-unspaced-old'],
+  );
+
+  // 5. Centered CJK snippets preserve textLength, isSnippet, match visibility, and valid UTF-16 surrogates.
+  const longText = '前文'.repeat(40) + '测试𠮷游标压缩方案' + '后文'.repeat(40);
+  const snippetHits = api.search('游标压缩', { limit: 5, snippetTokens: 2, contextLimit: 0 });
+  assert.deepEqual(snippetHits.map(r => r.message.uuid), ['zh-unspaced-new', 'zh-mixed-anchored']);
+  assert.equal(snippetHits[0].message.isSnippet, true);
+  assert.equal(snippetHits[0].message.textLength, Array.from(longText).length);
+  assert.match(snippetHits[0].message.text, /游标压缩/u);
+  assert.ok(snippetHits[0].message.text.startsWith('…') && snippetHits[0].message.text.endsWith('…'));
+  assert.equal(snippetHits[0].message.text.isWellFormed(), true);
+  assert.equal(snippetHits[1].message.isSnippet, true);
+  assert.equal(snippetHits[1].message.text, 'Codex 嵌套游标压缩减少体积');
+
+  // 6. Scope, visibility, meta, time, cwd, and source filters all apply to CJK fallback.
+  assert.deepEqual(api.search('游标', { projectPath: '/repo/b', contextLimit: 0 }).map(r => r.message.uuid), ['zh-unspaced-new']);
+  assert.deepEqual(api.search('游标', { project: 'proj-b', contextLimit: 0 }).map(r => r.message.uuid), ['zh-unspaced-new']);
+  assert.deepEqual(api.search('游标', { sessionId: 'sid-zh-b', contextLimit: 0 }).map(r => r.message.uuid), ['zh-unspaced-new']);
+  assert.deepEqual(api.search('游标', { source: 'claude', contextLimit: 0 }).map(r => r.message.uuid), ['zh-unspaced-new']);
+  assert.deepEqual(api.search('游标', { cwd: '/repo/b', contextLimit: 0 }).map(r => r.message.uuid), ['zh-unspaced-new']);
+  assert.deepEqual(
+    api.search('游标', { after: '2026-12-01T10:02:30.000Z', before: '2026-12-01T10:04:00.000Z', contextLimit: 0 }).map(r => r.message.uuid),
+    ['zh-mixed-anchored'],
+  );
+  assert.deepEqual(api.search('注入游标', { contextLimit: 0 }), []);
+  assert.deepEqual(api.search('注入游标', { includeMeta: true, contextLimit: 0 }).map(r => r.message.uuid), ['zh-meta']);
+  assert.deepEqual(api.search('旧分支游标', { contextLimit: 0 }), []);
+  assert.deepEqual(api.search('旧分支游标', { includeInactive: true, contextLimit: 0 }).map(r => r.message.uuid), ['zh-inactive']);
+  assert.deepEqual(api.search('隐藏游标', { includeInactive: true, includeMeta: true, contextLimit: 0 }), []);
+
+  // 7. Query plan checks: unscoped uses idx_messages_time without temp B-tree;
+  //    projectPath drives from sessions via idx_messages_ts; mixed anchors on messages_fts.
+  const executed = [];
+  const tracedDb = new Proxy(db, {
+    get(target, prop) {
+      if (prop !== 'prepare') {
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+      return (sql) => {
+        const stmt = target.prepare(sql);
+        return new Proxy(stmt, {
+          get(stmtTarget, stmtProp) {
+            if (stmtProp !== 'all') return Reflect.get(stmtTarget, stmtProp, stmtTarget);
+            return (...args) => {
+              if (sql.includes("LIKE ? ESCAPE '\\'")) executed.push({ sql, args });
+              return stmtTarget.all(...args);
+            };
+          },
+        });
+      };
+    },
+  });
+  const tracedApi = createQueryApi(tracedDb);
+  tracedApi.search('刷新性能', { limit: 5, contextLimit: 0 });
+  tracedApi.search('刷新性能', { projectPath: '/repo/a', limit: 5, contextLimit: 0 });
+  tracedApi.search('Codex 游标', { limit: 5, contextLimit: 0 });
+  assert.equal(executed.length, 3);
+
+  const unscopedPlan = db.prepare(`EXPLAIN QUERY PLAN ${executed[0].sql}`).all(...executed[0].args).map(r => String(r.detail));
+  assert.ok(unscopedPlan.some(d => d.includes('INDEX idx_messages_time')), unscopedPlan.join(' | '));
+  assert.equal(unscopedPlan.some(d => d.includes('TEMP B-TREE')), false, unscopedPlan.join(' | '));
+
+  const scopedPlan = db.prepare(`EXPLAIN QUERY PLAN ${executed[1].sql}`).all(...executed[1].args).map(r => String(r.detail));
+  assert.ok(scopedPlan.some(d => d.includes('INDEX idx_messages_ts')), scopedPlan.join(' | '));
+
+  const mixedPlan = db.prepare(`EXPLAIN QUERY PLAN ${executed[2].sql}`).all(...executed[2].args).map(r => String(r.detail));
+  assert.ok(mixedPlan.some(d => d.includes('VIRTUAL TABLE INDEX')), mixedPlan.join(' | '));
+
+  // 8. memories() stays strictly English-only.
+  assert.throws(() => api.memories({ query: '游标' }), /memories\(\) query must use English terms/);
+
+  db.close();
+});
