@@ -31,8 +31,8 @@ import {
 } from '../parsing.ts';
 
 import {
-  codexPagesForFile, continuesCodexPages, isCodexPagesCheckpoint, parseCodexRolloutName, readCodexHistoryPage, resolveCodexPages, sameCodexPages,
-  type CodexPages, type CodexPagesCheckpoint,
+  codexPagesForFile, isCodexPagesCheckpoint, isLostToCodexGap, isRestOfCodexPages, parseCodexRolloutName, readCodexHistoryPage, resolveCodexPages, sameCodexPages,
+  type CodexHistoryBase, type CodexPages, type CodexPagesCheckpoint,
 } from './codex-pages.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
 
@@ -1743,41 +1743,41 @@ function discoverAtRoot(
     }
     quarantineSession(owners, sourceInventoryIssue(paths[0]!, error));
   }
-  // A page that is gone stays gone, so it must not hold up anyone else. The index
-  // may be the last place that has its turns: keep them, and let the live page grow
-  // from its cursor. Only an explicit rebuild settles for the pages that are left.
-  const readableRollouts = new Set(pageInventory.gaps.length === 0 ? [] : rolloutInventory.map((file) => parseCodexRolloutName(file.path)?.rolloutId));
-  for (const { rolloutId } of pageInventory.gaps) readableRollouts.delete(rolloutId);
-  const indexedPagesAreReadable = (threadRawId: string, owner: IndexedSession): boolean => {
+  // What a page lost stays lost, so it must not hold up anyone else. The index may
+  // be the last place that has those turns: keep them, and let the live page grow
+  // from its cursor. Only an explicit rebuild settles for what is left.
+  const indexedPagesOf = (threadRawId: string, owner: IndexedSession): CodexHistoryBase[] | null => {
     // Another configured root can hold a thread with the same ID.
     const path = [owner.jsonlPath, ...embeddedLastCursor.keys(), ...embeddedPreviousCursor.keys()]
       .find((candidate) => parseCodexRolloutName(candidate)?.threadRawId === threadRawId && pathInside(rootDir, candidate));
-    if (path === undefined) return false;
+    if (path === undefined) return null;
     const { rolloutId } = parseCodexRolloutName(path)!;
-    const indexedPages = codexCursorPages(effectiveLastCursor(path) ?? effectivePreviousCursor(path));
+    const pages = codexCursorPages(effectiveLastCursor(path) ?? effectivePreviousCursor(path));
     // An index from before pages were understood does not say what it merged.
-    if (rolloutId !== threadRawId && indexedPages?.rolloutId !== rolloutId) return false;
-    return [rolloutId, ...(indexedPages?.history ?? []).map((page) => page.rolloutId)].every((id) => readableRollouts.has(id));
+    if (rolloutId !== threadRawId && pages?.rolloutId !== rolloutId) return null;
+    return [{ rolloutId, endByteOffset: Infinity }, ...(pages?.history ?? [])];
   };
-  for (const { threadRawId, path, error } of pageInventory.gaps) {
-    ctx.reportSkippedArtifact?.(sourceInventoryIssue(path, error));
-    const threadId = codexDbId(threadRawId, rootScope);
+  for (const gap of pageInventory.gaps) {
+    ctx.reportSkippedArtifact?.(sourceInventoryIssue(gap.path, gap.error));
+    const threadId = codexDbId(gap.threadRawId, rootScope);
     const owner = threadId === null ? undefined : indexedBySessionId.get(threadId) ?? indexedList.find((session) => (
       session.memberSessionIds?.includes(threadId) && !session.linkOnlyMemberSessionIds?.has(threadId)
     ));
     if (ctx.force || owner === undefined) continue;
-    const livePath = normalize(path);
+    const livePath = normalize(gap.path);
     const left = pagesByPath.get(livePath);
-    const indexedPages = codexCursorPages(effectiveLastCursor(livePath));
-    if (left !== undefined && indexedPages !== undefined && continuesCodexPages(indexedPages, left)) {
-      if (indexedPages.history.length > left.history.length) {
+    const recorded = codexCursorPages(effectiveLastCursor(livePath));
+    if (left !== undefined && recorded !== undefined && isRestOfCodexPages(left, recorded)) {
+      if (!sameCodexPages(recorded, left)) {
         pagesByPath.set(livePath, {
           rolloutId: left.rolloutId,
-          history: indexedPages.history.map(({ rolloutId, endByteOffset }) => ({ path: '', rolloutId, endByteOffset })),
-          unreadable: error.message,
+          history: recorded.history.map(({ rolloutId, endByteOffset }) => ({ path: '', rolloutId, endByteOffset })),
+          unreadable: gap.error.message,
         });
       }
-    } else if (!indexedPagesAreReadable(threadRawId, owner)) keepIndexedSession(owner.sessionId);
+    } else if (indexedPagesOf(gap.threadRawId, owner)?.some((page) => isLostToCodexGap(page, gap)) ?? true) {
+      keepIndexedSession(owner.sessionId);
+    }
   }
   // An index written before pages were understood, or a page that became live
   // since, has to be replayed even when the live file itself did not change.
@@ -7020,7 +7020,7 @@ function existingCodexRepresentation(path: string): string | null {
   return null;
 }
 
-function findCodexFile(rootDir: string, rawThreadId: string): string | null {
+function findCodexFile(rootDir: string, rawThreadId: string, accept: (path: string) => boolean = () => true): string | null {
   const stack = codexTranscriptDirs(rootDir);
   while (stack.length > 0) {
     const current = stack.pop()!;
@@ -7040,7 +7040,7 @@ function findCodexFile(rootDir: string, rawThreadId: string): string | null {
         && (entry.name.endsWith(`${rawThreadId}.jsonl`) || entry.name.endsWith(`${rawThreadId}.jsonl.zst`))
       ) {
         const resolved = existingCodexRepresentation(path);
-        if (resolved !== null) return resolved;
+        if (resolved !== null && accept(resolved)) return resolved;
       }
     }
   }
@@ -7233,20 +7233,22 @@ function rawCodex(
       : Object.entries(rootTree?.treeMembers ?? {}),
     named.threadRawId,
   );
-  if (pageOwner?.page) {
-    // The digest pins exactly the bytes that were indexed, wherever the page lives now.
-    const pagePath = derivedRoot === null ? null : findCodexFile(derivedRoot, named.threadRawId);
-    if (pagePath === null) return null;
+  const indexedPage = pageOwner?.page;
+  if (indexedPage) {
+    if (derivedRoot === null) return null;
     let found: string | null = null;
-    try {
-      const digest = readCodexHistoryPage({ ...pageOwner.page, path: pagePath }, (line, lineNum) => {
-        if (lineNum === named.lineNum) found = line;
-      });
-      if (digest !== pageOwner.page.sha256) return null;
-    } catch {
-      return null;
-    }
-    return found === null ? null : codexRawRecord(found);
+    // The digest pins exactly the bytes that were indexed, wherever the page lives now.
+    const pagePath = findCodexFile(derivedRoot, named.threadRawId, (path) => {
+      found = null;
+      try {
+        return readCodexHistoryPage({ ...indexedPage, path }, (line, lineNum) => {
+          if (lineNum === named.lineNum) found = line;
+        }) === indexedPage.sha256;
+      } catch {
+        return false;
+      }
+    });
+    return pagePath === null || found === null ? null : codexRawRecord(found);
   }
   // A page the indexed history does not contain was reverted; its line number means nothing here.
   if (pageOwner === null && input.agentId === null && codexCursorPages(input.cursor ?? null) !== undefined) return null;

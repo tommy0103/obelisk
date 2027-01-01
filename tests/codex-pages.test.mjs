@@ -34,6 +34,7 @@ const THREAD = '01a00000-0000-7000-8000-00000000000a';
 const PAGE_2 = '01a00000-0001-7000-8000-0000000000b2';
 const PAGE_3 = '01a00000-0002-7000-8000-0000000000c3';
 const PAGE_4 = '01a00000-0004-7000-8000-0000000000d4';
+const PAGE_5 = '01a00000-0005-7000-8000-0000000000e5';
 const OTHER = '01900000-0000-7000-8000-00000000000f';
 const CHILD = '01a00000-0000-7000-8000-00000000c41d';
 const CHILD_PAGE_2 = '01a00000-0003-7000-8000-0000000c41d2';
@@ -98,6 +99,7 @@ function harness(t, { root = makeTempDir('obelisk-codex-pages-'), sessionStorage
 
 const clean = { errors: [], issues: [], skipped: [] };
 const gone = (rollout) => ({ ...clean, skipped: [`Codex history page ${rollout} is missing`] });
+const short = (rollout) => ({ ...clean, skipped: [`Codex history page ${rollout} does not end a line at its recorded offset`] });
 
 for (const zst of [false, true]) {
   const form = zst ? '.jsonl.zst' : '.jsonl';
@@ -264,7 +266,7 @@ test('a broken chain keeps the last complete projection and reports why', (t) =>
   }
 });
 
-test('a missing page does not stop a rebuild of everything else', () => {
+test('a missing or short page does not stop a rebuild of everything else', () => {
   const home = makeTempDir('obelisk-codex-pages-rebuild-');
   const day = join(home, '.codex', 'sessions', '2026', '12', '01');
   mkdirSync(day, { recursive: true });
@@ -272,11 +274,14 @@ test('a missing page does not stop a rebuild of everything else', () => {
   const kept = header(0) + user(1, 'keepalpha');
   writeFileSync(join(day, fileName(0, OTHER)), header(0, { id: OTHER }) + user(1, 'healthy'));
   writeFileSync(join(day, fileName(4, THREAD, PAGE_2)), header(2, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma'));
+  const shortKept = header(0, { id: CHILD }) + user(1, 'still here') + user(2, 'cut away');
+  writeFileSync(join(day, fileName(0, CHILD)), shortKept.slice(0, -9));
+  writeFileSync(join(day, fileName(4, CHILD, CHILD_PAGE_2)), header(3, { id: CHILD, base: { rollout: CHILD, kept: shortKept } }) + user(5, 'newdelta'));
   const built = runCli(['--local', '--build'], { home });
   assert.equal(built.status, 0, built.stderr || built.stdout);
   const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'), { readOnly: true });
   try {
-    assert.deepEqual(db.prepare("SELECT text FROM messages WHERE source='codex' ORDER BY text").all().map((row) => row.text), ['healthy', 'newgamma']);
+    assert.deepEqual(db.prepare("SELECT text FROM messages WHERE source='codex' ORDER BY text").all().map((row) => row.text), ['healthy', 'newdelta', 'newgamma', 'still here']);
     assert.ok(db.prepare("SELECT count(*) AS n FROM messages WHERE source='claude'").get().n > 0);
   } finally { db.close(); }
 });
@@ -340,19 +345,90 @@ test('only an explicit rebuild gives up rows whose page is gone', (t) => {
   assert.deepEqual(h.texts(), ['newgamma', 'later']);
 });
 
+test('indexed pages behind a missing page keep their rows', (t) => {
+  const h = harness(t);
+  const first = header(0) + user(1, 'keepalpha');
+  const second = header(2, { base: { rollout: THREAD, kept: first } }) + user(3, 'keepbeta');
+  const third = header(4, { base: { rollout: PAGE_2, kept: second } }) + user(5, 'never indexed');
+  h.put(fileName(0, THREAD), first);
+  h.put(fileName(2, THREAD, PAGE_2), second);
+  assert.deepEqual(h.index(), clean);
+  // Pages 1 and 2 are intact, but only page 3 said that page 4 continues them.
+  h.put(fileName(6, THREAD, PAGE_4), header(6, { base: { rollout: PAGE_3, kept: third } }) + user(7, 'newgamma'));
+  assert.deepEqual(h.index(), gone(PAGE_3));
+  assert.deepEqual(h.texts(), ['keepalpha', 'keepbeta']);
+  h.put(fileName(4, THREAD, PAGE_3), third);
+  assert.deepEqual(h.index(), clean);
+  assert.deepEqual(h.texts(), ['keepalpha', 'keepbeta', 'never indexed', 'newgamma']);
+});
+
 test('a thread rebuilt without its lost page can still be reverted again', (t) => {
   const h = harness(t);
-  const lost = header(0) + user(1, 'keepalpha');
-  const kept = header(2, { base: { rollout: THREAD, kept: lost } }) + user(5, 'newgamma');
-  h.put(fileName(4, THREAD, PAGE_2), kept + user(6, 'undone first'));
-  assert.deepEqual(h.index(undefined, { force: true }), gone(THREAD));
-  // Both pages continue page 2, so the second one drops a page that is still on disk.
-  h.put(fileName(7, THREAD, PAGE_3), header(4, { base: { rollout: PAGE_2, kept } }) + user(8, 'undone second'));
-  assert.deepEqual(h.index(), gone(THREAD));
+  const first = header(0) + user(1, 'keepalpha');
+  const lost = header(2, { base: { rollout: THREAD, kept: first } }) + user(3, 'keepbeta');
+  const kept = header(4, { base: { rollout: PAGE_2, kept: lost } }) + user(5, 'newgamma');
+  h.put(fileName(0, THREAD), first);
+  h.put(fileName(4, THREAD, PAGE_3), kept + user(6, 'undone first'));
+  assert.deepEqual(h.index(undefined, { force: true }), gone(PAGE_2));
+  // Both pages continue page 3, so the second one drops a page that is still on disk.
+  h.put(fileName(7, THREAD, PAGE_4), header(6, { base: { rollout: PAGE_3, kept } }) + user(8, 'undone second'));
+  assert.deepEqual(h.index(), gone(PAGE_2));
   assert.deepEqual(h.texts(), ['newgamma', 'undone second']);
-  h.put(fileName(9, THREAD, PAGE_4), header(4, { base: { rollout: PAGE_2, kept } }) + user(10, 'newdelta'));
-  assert.deepEqual(h.index(), gone(THREAD));
+  h.put(fileName(9, THREAD, PAGE_5), header(6, { base: { rollout: PAGE_3, kept } }) + user(10, 'newdelta'));
+  assert.deepEqual(h.index(), gone(PAGE_2));
   assert.deepEqual(h.texts(), ['newgamma', 'newdelta']);
+});
+
+for (const zst of [false, true]) {
+  test(`a page cut short gives the lines it still has${zst ? ' (compressed)' : ''}`, (t) => {
+    const h = harness(t);
+    const first = header(0) + user(1, 'keepalpha');
+    const second = header(2, { base: { rollout: THREAD, kept: first } }) + user(3, 'keepbeta') + user(4, 'cut away');
+    h.put(fileName(0, THREAD), first + user(2, 'undone'));
+    h.put(fileName(4, THREAD, PAGE_2), second.slice(0, -9), { zst });
+    const third = header(5, { base: { rollout: PAGE_2, kept: second } }) + user(7, 'newgamma');
+    const live = h.put(fileName(7, THREAD, PAGE_3), third);
+    assert.deepEqual(h.index(), short(PAGE_2));
+    assert.deepEqual(h.texts(), ['keepalpha', 'keepbeta', 'newgamma']);
+    assert.match(h.raw(`codex:${PAGE_2}:000002`), /keepbeta/);
+    appendFileSync(live, user(8, 'later'));
+    assert.deepEqual(h.index(), short(PAGE_2));
+    assert.deepEqual(h.texts(), ['keepalpha', 'keepbeta', 'newgamma', 'later']);
+    h.put(fileName(9, THREAD, PAGE_4), header(8, { base: { rollout: PAGE_3, kept: third } }) + user(10, 'newdelta'));
+    assert.deepEqual(h.index(), short(PAGE_2));
+    assert.deepEqual(h.texts(), ['keepalpha', 'keepbeta', 'newgamma', 'newdelta']);
+    h.put(fileName(4, THREAD, PAGE_2), second + user(6, 'undone too'), { zst });
+    assert.deepEqual(h.index(), clean);
+    assert.deepEqual(h.texts(), ['keepalpha', 'keepbeta', 'cut away', 'newgamma', 'newdelta']);
+  });
+}
+
+test('a page cut short after it was indexed keeps its rows until an explicit rebuild', (t) => {
+  const h = harness(t);
+  const kept = header(0) + user(1, 'keepalpha') + user(2, 'cut away');
+  const first = h.put(fileName(0, THREAD), kept + user(3, 'undone'));
+  const second = header(3, { base: { rollout: THREAD, kept } }) + user(5, 'newgamma');
+  const live = h.put(fileName(4, THREAD, PAGE_2), second);
+  assert.deepEqual(h.index(), clean);
+  writeFileSync(first, kept.slice(0, -9));
+  appendFileSync(live, user(6, 'later'));
+  for (let pass = 0; pass < 2; pass++) {
+    assert.deepEqual(h.index(), short(THREAD));
+    assert.deepEqual(h.texts(), ['keepalpha', 'cut away', 'newgamma', 'later']);
+  }
+  // A live page that has to be read again needs the lost lines too, so it waits.
+  writeFileSync(live, second.replace('newgamma', 'new') + user(6, 'later'));
+  const { errors, ...rest } = h.index();
+  assert.match(errors.join('\n'), /does not end a line/);
+  assert.deepEqual({ ...rest, errors: [] }, short(THREAD));
+  assert.deepEqual(h.texts(), ['keepalpha', 'cut away', 'newgamma', 'later']);
+  writeFileSync(live, second + user(6, 'later'));
+  assert.deepEqual(h.index(undefined, { force: true }), short(THREAD));
+  assert.deepEqual(h.texts(), ['keepalpha', 'newgamma', 'later']);
+  // Nothing in the index is lost on disk any more, so the thread can change freely.
+  h.put(fileName(8, THREAD, PAGE_3), header(7, { base: { rollout: PAGE_2, kept: second } }) + user(9, 'newdelta'));
+  assert.deepEqual(h.index(), short(THREAD));
+  assert.deepEqual(h.texts(), ['keepalpha', 'newgamma', 'newdelta']);
 });
 
 test('a page without a header leaves the page before it live', (t) => {
@@ -386,6 +462,11 @@ test('identical copies of an earlier page count as one page, different copies ar
   // Only the kept part has to match: nothing after the cut is indexed.
   writeFileSync(join(archived, fileName(0, THREAD)), kept);
   assert.deepEqual(h.index(), clean);
+  assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
+  assert.match(h.raw(`codex:${THREAD}:000002`), /keepalpha/);
+  // A copy that is not finished yet says nothing the complete one does not.
+  writeFileSync(join(archived, fileName(0, THREAD)), kept.slice(0, -9));
+  assert.deepEqual(h.index(undefined, { force: true }), clean);
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
   assert.match(h.raw(`codex:${THREAD}:000002`), /keepalpha/);
 
