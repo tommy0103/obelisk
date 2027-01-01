@@ -69,6 +69,8 @@ export interface IndexUnit {
 export interface IndexedSession {
   sessionId: string;
   jsonlPath: string;
+  /** The title last stored, null when it is not known. Absent when the caller does not track titles. */
+  title?: string | null;
   /** Canonical subagent identities previously owned by this session. */
   memberSessionIds?: readonly string[];
   /** Subset with a parent tool link but no stored messages, duration or tokens. */

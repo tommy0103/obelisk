@@ -500,7 +500,7 @@ export function readProviderSessionProvenance(
   const hasSource = db.prepare(`PRAGMA ${schema}.table_info(sessions)`).all().some(column => column.name === 'source');
   const fencedIds = new Set(readUsfRetainedSessions(db, schema, options).map((session) => session.sessionId));
   return db.prepare(`
-    SELECT id, jsonl_path, ${hasSource ? "COALESCE(source, 'claude')" : "'claude'"} AS source
+    SELECT id, title, jsonl_path, ${hasSource ? "COALESCE(source, 'claude')" : "'claude'"} AS source
     FROM ${schema}.sessions
     WHERE jsonl_path IS NOT NULL
       AND jsonl_path != ''
@@ -510,6 +510,7 @@ export function readProviderSessionProvenance(
       source: String(row.source),
       sessionId: String(row.id),
       jsonlPath: String(row.jsonl_path),
+      title: typeof row.title === 'string' ? row.title : null,
       memberSessionIds: members.get(String(row.id)) ?? [],
       linkOnlyMemberSessionIds: links.get(String(row.id)),
     }));
@@ -597,8 +598,8 @@ export function createProviderIndexPlan(
   for (const provider of registry.list()) {
     const indexedSessions = provenance
       .filter((session) => session.source === provider.name)
-      .map(({ sessionId, jsonlPath, memberSessionIds, linkOnlyMemberSessionIds }) => ({
-        sessionId, jsonlPath, memberSessionIds, linkOnlyMemberSessionIds,
+      .map(({ sessionId, jsonlPath, title, memberSessionIds, linkOnlyMemberSessionIds }) => ({
+        sessionId, jsonlPath, title, memberSessionIds, linkOnlyMemberSessionIds,
       }));
     const marker = provider.indexVersionMarker;
     const markerMissing =

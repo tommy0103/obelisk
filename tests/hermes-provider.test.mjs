@@ -620,7 +620,7 @@ test('an index written under the previous canonical marker is replayed after the
   const layout = fixtureHome();
   const db = new DatabaseSync(':memory:');
   db.exec(`
-    CREATE TABLE sessions (id TEXT PRIMARY KEY, jsonl_path TEXT, source TEXT);
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, jsonl_path TEXT, source TEXT);
     CREATE TABLE index_state (jsonl_path TEXT PRIMARY KEY, mtime INTEGER, lines_processed INTEGER, cursor TEXT);
   `);
   try {

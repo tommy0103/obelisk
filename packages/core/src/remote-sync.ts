@@ -53,7 +53,7 @@ import {
   preferredUsfCodec,
   type UsfCompressionCodec,
 } from './usf-codec.ts';
-import { isProviderTombstoneUnit } from './usf-incremental.ts';
+import { isMetadataOnlyUnit, isProviderTombstoneUnit } from './usf-incremental.ts';
 import type { UsfTurn } from './usf-model.ts';
 import { createWatchRunner, type WatchRunner } from './watch-runner.ts';
 
@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS synced_sessions (
   provider TEXT NOT NULL,
   unit_key TEXT NOT NULL,
   jsonl_path TEXT,
+  title TEXT,
   head_id TEXT,
   turn_ids_json TEXT NOT NULL,
   hot_turns_blob BLOB,
@@ -132,6 +133,9 @@ function openSyncStateDb(
   const db = new DatabaseSync(syncDbPath);
   configureConnection(db, { busyTimeoutMs: 1000 });
   db.exec(SYNC_STATE_SCHEMA);
+  if (!db.prepare('PRAGMA table_info(synced_sessions)').all().some((col) => col.name === 'title')) {
+    db.exec('ALTER TABLE synced_sessions ADD COLUMN title TEXT');
+  }
   const cursorCols = db.prepare('PRAGMA table_info(sync_cursors)').all();
   if (!cursorCols.some((col) => col.name === 'file_size')) {
     db.exec('ALTER TABLE sync_cursors ADD COLUMN file_size INTEGER NOT NULL DEFAULT -1');
@@ -182,12 +186,13 @@ export function readSyncStateSummary(dataDir = resolveObeliskPaths().dataDir): {
   }
 }
 
-function drainUnitRecordsFull(
+function drainUnitRecords(
   provider: ProviderAdapter,
   unit: IndexUnit,
+  cursor: Cursor = null,
 ): { readonly records: TranscriptRecord[]; readonly cursor: Cursor } {
   return withTextLimit(Infinity, () => {
-    const gen = provider.parse(unit, null);
+    const gen = provider.parse(unit, cursor);
     const records: TranscriptRecord[] = [];
     let step: IteratorResult<TranscriptRecord, Cursor> | undefined;
     try {
@@ -446,7 +451,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
     );
     const deleteCursorStmt = syncDb.prepare('DELETE FROM sync_cursors WHERE unit_key = ?');
     const readSyncedSessionStmt = syncDb.prepare(
-      'SELECT session_id, head_id, turn_ids_json, jsonl_path FROM synced_sessions WHERE session_id = ?',
+      'SELECT session_id, title, head_id, turn_ids_json, jsonl_path FROM synced_sessions WHERE session_id = ?',
     );
     const upsertSyncedSessionStmt = syncDb.prepare(`
       INSERT OR REPLACE INTO synced_sessions (
@@ -454,10 +459,11 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const deleteSyncedSessionStmt = syncDb.prepare('DELETE FROM synced_sessions WHERE session_id = ?');
+    const recordTitleStmt = syncDb.prepare('UPDATE synced_sessions SET title = ? WHERE session_id = ?');
     // A first backfill writes progress to synced_sessions before any cursor exists.
     // Adapters need the cursor to prove who owns the source, so list only sessions that have one.
     const listProviderSessionsStmt = syncDb.prepare(`
-      SELECT session_id, jsonl_path, unit_key FROM synced_sessions
+      SELECT session_id, title, jsonl_path, unit_key FROM synced_sessions
       WHERE provider = ?1 AND session_id IN (SELECT session_id FROM sync_cursors WHERE provider = ?1)
     `);
 
@@ -531,6 +537,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
             typeof r.jsonl_path === 'string' && r.jsonl_path
               ? r.jsonl_path
               : String(r.unit_key),
+          title: typeof r.title === 'string' ? r.title : null,
         }));
 
       if (absoluteChangedVariants !== null) {
@@ -605,7 +612,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
 
         if (!unit.sessionId) {
           // Observation-only unit: advance cursor immediately.
-          const { cursor } = drainUnitRecordsFull(provider, unit);
+          const { cursor } = drainUnitRecords(provider, unit);
           recordUnitCursor(unit.key, provider.name, '', cursor, Date.now());
           continue;
         }
@@ -684,6 +691,49 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       }
     }
 
+    /** Send the title alone when it is a new one. The server keeps the rest of the session as it is. */
+    const syncTitle = async (provider: ProviderAdapter, unit: IndexUnit): Promise<void> => {
+      let title: string | null | undefined;
+      try {
+        const { records } = drainUnitRecords(provider, unit, readStoredCursor(unit.key));
+        title = records.find((record) => record.kind === 'session')?.title;
+      } catch {
+        // The rollout changed meanwhile, so its next sync is a whole one.
+        incompleteProviders.add(provider.name);
+        return;
+      }
+      const synced = readSyncedSessionStmt.get(unit.sessionId);
+      if (!title || synced === undefined || synced.title === title) return;
+      const { results } = await remotePushSync({
+        target: options.target,
+        dataDir,
+        request: {
+          patches: [{
+            session_id: unit.sessionId,
+            origin: { machine_name: identity.machine_name },
+            harness: { name: provider.name },
+            title,
+            mode: 'patch',
+            previous_head: synced.head_id as string | null,
+            replace_from: (JSON.parse(String(synced.turn_ids_json)) as string[]).length,
+            turns: [],
+          }],
+        },
+        preferredCodec: codec,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      chunksPushed++;
+      if (results[0]?.ok) {
+        sessionsSynced++;
+        recordTitleStmt.run(title, unit.sessionId);
+      } else {
+        // The server has other turns than this machine last sent, and this unit has none to
+        // replace them with. Without a cursor, the next ordinary sync sends the whole session.
+        deleteCursorStmt.run(unit.key);
+        incompleteProviders.add(provider.name);
+      }
+    };
+
     const flushPendingDeletions = async (idsToDelete: ReadonlySet<string>): Promise<void> => {
       if (idsToDelete.size === 0) return;
       const delIds = [...idsToDelete];
@@ -712,6 +762,12 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         break;
       }
 
+      const metadataOnlyUnit = work.units.find(isMetadataOnlyUnit);
+      if (metadataOnlyUnit !== undefined) {
+        await syncTitle(work.provider, metadataOnlyUnit);
+        continue;
+      }
+
       const allRecords: TranscriptRecord[] = [];
       const unitCursors = new Map<string, Cursor>();
       const parsedDeletions = new Set<string>();
@@ -719,7 +775,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
 
       for (const unit of work.units) {
         try {
-          const { records, cursor } = drainUnitRecordsFull(work.provider, unit);
+          const { records, cursor } = drainUnitRecords(work.provider, unit);
           unitCursors.set(unit.key, cursor);
           for (const rec of records) {
             if (rec.kind === 'delete-session') {
@@ -768,7 +824,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
       const nextHeadId = computeUsfHeadId(nextTurnIds);
 
       const prevRow = readSyncedSessionStmt.get(work.sessionId) as
-        | { head_id?: unknown; turn_ids_json?: unknown; jsonl_path?: unknown }
+        | { title?: unknown; head_id?: unknown; turn_ids_json?: unknown; jsonl_path?: unknown }
         | undefined;
       const prevHeadId =
         typeof prevRow?.head_id === 'string' && prevRow.head_id ? prevRow.head_id : null;
@@ -776,10 +832,13 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         prevRow && typeof prevRow.turn_ids_json === 'string'
           ? (JSON.parse(prevRow.turn_ids_json) as string[])
           : [];
+      // The server keeps its title when a patch has none.
+      const prevTitle = typeof prevRow?.title === 'string' ? prevRow.title : null;
+      const nextTitle = hit.session.title || prevTitle;
 
       const sourceRef = hit.source_ref ?? primaryUnitKey;
 
-      if (!full && prevRow !== undefined && prevHeadId === nextHeadId) {
+      if (!full && prevRow !== undefined && prevHeadId === nextHeadId && prevTitle === nextTitle) {
         const now = Date.now();
         for (const [uKey, uCur] of unitCursors) {
           recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now, sourceRef);
@@ -943,6 +1002,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
 
       if (!sessionFailed) {
         sessionsSynced++;
+        recordTitleStmt.run(nextTitle, work.sessionId);
         const now = Date.now();
         for (const [uKey, uCur] of unitCursors) {
           recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now, sourceRef);
