@@ -46,7 +46,7 @@ import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { exactStatSync } from './exact-stat.ts';
-import { normalizeObservedCwd, projectSlugFromPath, trunc } from '../parsing.ts';
+import { hermesToolResultFailed, normalizeObservedCwd, projectSlugFromPath, trunc } from '../parsing.ts';
 
 const name = 'hermes';
 // v7: the exact message digest now frames every projected field unambiguously. An older digest
@@ -989,14 +989,15 @@ function hermesParse({ openStore, now }: HermesParseDeps) {
           if (rawCallId === null) continue;
           const owner = callOwners.get(rawCallId) ?? previousUuid;
           if (owner === null) continue;
+          const rawContent = stringValue(message['content']) ?? '';
           yield {
             kind: 'tool_result',
             tool_use_id: toolCallId(meta.sessionId, rawCallId),
             message_uuid: owner,
             session_id: meta.sessionId,
-            content: trunc(stringValue(message['content']) ?? ''),
+            content: trunc(rawContent),
             file_path: null,
-            is_error: 0,
+            is_error: hermesToolResultFailed(rawContent) ? 1 : 0,
           };
           continue;
         }

@@ -23,7 +23,7 @@ import {
   codexRawId, codexDbId, codexCallId, codexLineUuid, codexParentThreadId,
   codexIsGuardianThread, codexAgentNickname, codexAgentRole, codexAgentPath, codexSpawnDepth, codexUsage, codexReasoningText,
   codexEventText, codexMessagePayloadText, codexVisibleMessageKey,
-  codexToolInput, codexToolOutput,
+  codexToolInput, codexToolOutput, codexToolResultFailed,
   isSkillInstructions,
   readCodexRolloutInfo, normalizeTranscriptTimestamp,
   isCodexCompressedPath, isCodexTranscriptPath, readZstdLines,
@@ -5689,9 +5689,11 @@ function* parseSingleCodexFile(
         && (obj.timestamp === undefined || typeof obj.timestamp === 'string')) {
         // V8 slices can retain the full line or result. Own the retained
         // strings in the staging buffer and preserve their UTF-16 code units.
+        let rawOut: string | null;
         let content: string;
         try {
-          content = copy(trunc(codexToolOutput(payload) || ''));
+          rawOut = codexToolOutput(payload);
+          content = copy(trunc(rawOut || ''));
         } catch {
           // Let the normal projector apply its per-record error handling.
           stagedSnapshot = null;
@@ -5702,7 +5704,7 @@ function* parseSingleCodexFile(
         stagedRecord = {
           type: 'response_item', timestamp,
           ...inheritedMeta,
-          payload: { type: resultType, call_id: callId, is_error: Boolean(payload.is_error), output: content },
+          payload: { type: resultType, call_id: callId, is_error: Boolean(payload.is_error) || codexToolResultFailed(rawOut), output: content },
         };
         estimatedBytes = 256 + ((timestamp?.length ?? 0) + callId.length + content.length) * 2;
       }
@@ -6552,8 +6554,9 @@ function* parseSingleCodexFile(
       // Preserve the source result even when malformed input has no matching
       // call. An empty anchor is explicit evidence of the missing association;
       // silently dropping the source record would create a timeline hole.
+      const isError: 0 | 1 = payload.is_error || codexToolResultFailed(rawToolOutput) ? 1 : 0;
       if (metrics && countDuringProcess) metrics.emittedRecords++;
-      yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(rawToolOutput || ''), file_path: null, is_error: payload.is_error ? 1 : 0, timestamp: ts };
+      yield { kind: 'tool_result', tool_use_id: toolId, message_uuid: messageUuid, session_id: sessionId, content: trunc(rawToolOutput || ''), file_path: null, is_error: isError, timestamp: ts };
       openCallMessageUuids.delete(toolId);
       const spawnCall = openSpawnCalls.get(toolId);
       openSpawnCalls.delete(toolId);

@@ -21,7 +21,7 @@ import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:p
 import { fileURLToPath } from 'node:url';
 
 import {
-  normalizeObservedCwd, normalizeTranscriptTimestamp, projectSlugFromPath, resolveToolPath, sourceInventoryIssue, trunc, truncJson,
+  antigravityToolResultFailed, normalizeObservedCwd, normalizeTranscriptTimestamp, projectSlugFromPath, resolveToolPath, sourceInventoryIssue, trunc, truncJson,
   usageFieldsOf, type UsageFields,
 } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
@@ -538,9 +538,10 @@ function projectedRecords(snapshot: TranscriptSnapshot, id: string, source: stri
   for (const { lineIndex, step } of steps) {
     const callId = outputCall.get(lineIndex);
     if (callId === undefined) continue;
+    const rawContent = text(step.content) ?? text(step.error) ?? '';
     outputs.set(callId, {
-      content: text(step.content) ?? text(step.error) ?? '',
-      failed: Boolean(step.error) || step.status === 'ERROR' || step.status === 'INVALID',
+      content: rawContent,
+      failed: Boolean(step.error) || step.status === 'ERROR' || step.status === 'INVALID' || antigravityToolResultFailed(rawContent),
       at: normalizeTranscriptTimestamp(step.created_at),
     });
   }

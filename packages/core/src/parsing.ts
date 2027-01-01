@@ -996,6 +996,112 @@ function codexToolOutput(payload: JsonRecord): string | null {
   return null;
 }
 
+const CODEX_TOOL_HEADER_RE = /^(?:Script (?:completed|failed|terminated|running with cell ID [^\r\n]*)|Chunk ID: [^\r\n]*|Exit code: -?\d+|Wall time: [^\r\n]*)\r?\n(?:[A-Z][^\r\n]*\r?\n){0,5}?Output:(?:\r?\n|$)/;
+const CODEX_HEADER_EXIT_CODE_RE = /^(?:Process exited with code|Exit code:) (-?\d+)\r?$/m;
+const CODEX_HEADER_FAILED_RE = /^Script (?:failed|terminated)\r?\n/;
+const CODEX_INPUT_TEXT_ARRAY_RE = /^\s*\[\s*\{\s*"type"\s*:\s*"input_text"/;
+const ANTIGRAVITY_STAMPS_RE = /^(?:(?:Created|Completed) At: [^\r\n]*(?:\r?\n|$))+(?:Duration: [^\r\n]*(?:\r?\n|$))?/;
+const ANTIGRAVITY_CMD_EXIT_RE = /^Command exited with code (-?\d+)\.\s*(?:\r?\n+(?:Command output:(?:\r?\n|$)|No output from the command\.)|$)/;
+
+function parseSafeInt(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+  if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    const n = Number(value);
+    return Number.isSafeInteger(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+function firstCodexInputTextBlock(raw: string): string | null {
+  if (!CODEX_INPUT_TEXT_ARRAY_RE.test(raw)) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed[0] && typeof parsed[0] === 'object') {
+      const first = parsed[0] as Record<string, unknown>;
+      if (first.type === 'input_text' && typeof first.text === 'string') return first.text;
+    }
+  } catch {
+    // Truncated input_text array: extract only the opening text string safely.
+    const match = /^\s*\[\s*\{\s*"type"\s*:\s*"input_text"\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw);
+    if (match?.[1] !== undefined) {
+      try {
+        const decoded: unknown = JSON.parse(`"${match[1]}"`);
+        if (typeof decoded === 'string') return decoded;
+      } catch { /* fall through */ }
+    }
+  }
+  return null;
+}
+
+/**
+ * Detect non-zero exit codes or explicit script failure in Codex's anchored
+ * tool-output harness envelopes without matching arbitrary command stdout.
+ */
+function codexToolResultFailed(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string' || raw.length === 0) return false;
+  const candidate = firstCodexInputTextBlock(raw) ?? raw;
+  const header = CODEX_TOOL_HEADER_RE.exec(candidate);
+  if (header !== null) {
+    if (CODEX_HEADER_FAILED_RE.test(header[0])) return true;
+    const codeMatch = CODEX_HEADER_EXIT_CODE_RE.exec(header[0]);
+    return codeMatch !== null && Number(codeMatch[1]) !== 0;
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        const meta = obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)
+          ? obj.metadata as Record<string, unknown>
+          : null;
+        if (typeof obj.output === 'string' && meta !== null) {
+          const code = parseSafeInt(meta.exit_code);
+          if (code !== undefined) return code !== 0;
+        }
+      }
+    } catch { /* non-JSON output */ }
+  }
+  return false;
+}
+
+/**
+ * Detect non-zero exit codes in Antigravity's timestamped `Command exited with
+ * code N.` harness wrapper without matching stdout after `Command output:`.
+ */
+function antigravityToolResultFailed(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string' || raw.length === 0) return false;
+  const stamps = ANTIGRAVITY_STAMPS_RE.exec(raw);
+  if (stamps === null) return false;
+  const body = raw.slice(stamps[0].length);
+  const cmd = ANTIGRAVITY_CMD_EXIT_RE.exec(body);
+  return cmd !== null && Number(cmd[1]) !== 0;
+}
+
+/**
+ * Detect non-zero exit codes or explicit error fields in Hermes JSON tool
+ * results (`exit_code`, `exit_status`, `success: false`, or non-empty `error`).
+ */
+function hermesToolResultFailed(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const obj = parsed as Record<string, unknown>;
+    const meta = obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)
+      ? obj.metadata as Record<string, unknown>
+      : obj;
+    const code = parseSafeInt(meta.exit_code) ?? parseSafeInt(obj.exit_status);
+    if (code !== undefined) return code !== 0;
+    if (obj.success === false || obj.is_error === true || obj.isError === true) return true;
+    return typeof obj.error === 'string' && obj.error.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 const TRANSCRIPT_FILE_FILTER = /\.(?:jsonl(?:\.zstd?)?|json)$/;
 
 export {
@@ -1007,4 +1113,5 @@ export {
   codexDbId, codexRawId, codexLineUuid, codexCallId, codexParentThreadId, codexIsGuardianThread,
   readCodexRolloutInfo, codexAgentNickname, codexAgentRole, codexAgentPath, codexSpawnDepth,
   codexUsage, codexReasoningText, codexEventText, codexMessagePayloadText, codexVisibleMessageKey, codexToolInput, codexToolOutput,
+  codexToolResultFailed, antigravityToolResultFailed, hermesToolResultFailed,
 };
