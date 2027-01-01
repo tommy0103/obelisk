@@ -36,6 +36,7 @@ const PAGE_3 = '01a00000-0002-7000-8000-0000000000c3';
 const PAGE_4 = '01a00000-0004-7000-8000-0000000000d4';
 const PAGE_5 = '01a00000-0005-7000-8000-0000000000e5';
 const OTHER = '01900000-0000-7000-8000-00000000000f';
+const OLD_THREAD = 'f0000000-0000-4000-8000-00000000000a';
 const CHILD = '01a00000-0000-7000-8000-00000000c41d';
 const CHILD_PAGE_2 = '01a00000-0003-7000-8000-0000000c41d2';
 
@@ -157,6 +158,23 @@ test('a three-page chain is cut at every level', (t) => {
   assert.deepEqual(h.texts(), ['one kept', 'two kept', 'three']);
 });
 
+for (const [name, sourceThread] of [['a thread', OTHER], ['a thread from before UUIDv7', OLD_THREAD]]) {
+  test(`a fork of ${name} does not miss the history it inherited`, (t) => {
+    const h = harness(t);
+    const source = header(0, { id: sourceThread }) + user(1, 'from the source');
+    const sourcePath = h.put(fileName(0, sourceThread), source);
+    const base = { rollout: sourceThread, kept: source };
+    h.put(fileName(2, THREAD), header(2, { base }) + user(3, 'undone'));
+    assert.deepEqual(h.index(), clean);
+    // The fork goes back to where it started, and the thread it came from is deleted.
+    unlinkSync(sourcePath);
+    const live = h.put(fileName(4, THREAD, PAGE_2), header(2, { base }) + user(5, 'newgamma'));
+    assert.deepEqual(h.index(), clean);
+    assert.deepEqual(h.db.prepare("SELECT text FROM messages WHERE session_id=?").all(`codex:${THREAD}`).map((row) => row.text), ['newgamma']);
+    assert.deepEqual(codexPagesForFile(live, () => [live]), { rolloutId: PAGE_2, history: [] });
+  });
+}
+
 test('the newest page is live even when the local time in its name went back', (t) => {
   const h = harness(t);
   const kept = header(0) + user(1, 'keepalpha');
@@ -172,16 +190,21 @@ test('the newest page is live even when the local time in its name went back', (
 
 test('a first page is the oldest even when its thread ID is from before UUIDv7', (t) => {
   const h = harness(t);
-  const oldThread = 'f0000000-0000-4000-8000-00000000000a';
-  const kept = header(0, { id: oldThread }) + user(1, 'keepalpha');
-  const first = h.put(fileName(0, oldThread), kept + user(2, 'undobeta'));
-  const live = h.put(fileName(4, oldThread, PAGE_2), header(2, { id: oldThread, base: { rollout: oldThread, kept } }) + user(5, 'newgamma'));
+  const kept = header(0, { id: OLD_THREAD }) + user(1, 'keepalpha');
+  const first = h.put(fileName(0, OLD_THREAD), kept + user(2, 'undobeta'));
+  const second = header(2, { id: OLD_THREAD, base: { rollout: OLD_THREAD, kept } }) + user(5, 'newgamma');
+  const live = h.put(fileName(4, OLD_THREAD, PAGE_2), second);
   assert.deepEqual(h.index(), clean);
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
   // Its ID must not make it look newer than a missing page either.
   unlinkSync(first);
   appendFileSync(live, user(6, 'later'));
-  assert.deepEqual(h.index(), gone(oldThread));
+  assert.deepEqual(h.index(), gone(OLD_THREAD));
+  assert.deepEqual(h.texts(), ['keepalpha', 'newgamma', 'later']);
+  // Nor make a missing page of its own look inherited.
+  unlinkSync(live);
+  h.put(fileName(8, OLD_THREAD, PAGE_3), header(7, { id: OLD_THREAD, base: { rollout: PAGE_2, kept: second } }) + user(9, 'newdelta'));
+  assert.deepEqual(h.index(), gone(PAGE_2));
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma', 'later']);
 });
 

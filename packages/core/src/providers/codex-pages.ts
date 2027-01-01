@@ -149,6 +149,12 @@ function withoutHeader(rolloutId: string): Error {
   return new Error(`Codex page ${rolloutId} has no session metadata`);
 }
 
+/** Whether a page that is not on disk can have been the thread's own: those are newer than its first one. */
+function canBeOwnPage(threadRawId: string, rolloutId: string): boolean {
+  const isV7 = (id: string): boolean => id[14] === '7';
+  return rolloutId === threadRawId || (isV7(rolloutId) && !(isV7(threadRawId) && rolloutId < threadRawId));
+}
+
 /** Follow the chain back from `live`. `gaps` says what it should hold and does not. */
 function walkHistory(
   live: RolloutFile, files: readonly RolloutFile[], liveBase = readHistoryBase(live.path),
@@ -164,8 +170,8 @@ function walkHistory(
     const sources = files.filter((file) => file.rolloutId === rolloutId);
     // The prefix a fork inherits belongs to the thread it was forked from.
     if (sources.some((file) => file.threadRawId !== live.threadRawId)) break;
-    // A first page can only continue another thread, so its source is gone, not ours.
-    if (sources.length === 0 && current === live.threadRawId) break;
+    // A source that is gone was not ours if a first page continued it, or if it is older than that.
+    if (sources.length === 0 && (current === live.threadRawId || !canBeOwnPage(live.threadRawId, rolloutId))) break;
     if (sources.length === 0) {
       gaps.push({ rolloutId, endByteOffset: 0, endsChain: true, error: new Error(`Codex history page ${rolloutId} is missing`) });
       break;

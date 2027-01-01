@@ -64,7 +64,9 @@ copies of one session.
   `obelisk --build`, and so does the rest of its root tree.
 - That rebuild drops the lost turns in `self-contained` storage too, like any
   session whose source is still there but holds less than before.
-- History that a fork inherits stays with the thread it was forked from.
+- History that a fork inherits stays with the thread it was forked from, and is not
+  missed when that thread is deleted. A missing page that is older than a thread's
+  first page was inherited.
 - In `self-contained` storage, a subagent thread reverted to no messages at all
   keeps its earlier run until its next message:
   [ADR-0024](0024-self-contained-subagent-run-retention.md) retains a run whose
