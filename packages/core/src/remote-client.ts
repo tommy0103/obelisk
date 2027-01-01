@@ -23,6 +23,7 @@ import type { ResolvedRemoteTarget } from './remote-config.ts';
 import type { RegisteredMachineRecord } from './server-auth.ts';
 import {
   encodeSyncPushBody,
+  MAX_TRACE_IMPORT_BODY_BYTES,
   type SyncPushRequest,
   type SyncPushResponse,
 } from './sync-protocol.ts';
@@ -37,6 +38,7 @@ import { preferredUsfCodec, type UsfCompressionCodec } from './usf-codec.ts';
 import type { UsfEnvelope } from './usf-model.ts';
 
 const MAX_BUNDLED_ATTUNE_TOTAL_BYTES = 8 * 1024 * 1024;
+const DEFAULT_REMOTE_TRACE_IMPORT_BATCH_BYTES = 16 * 1024 * 1024;
 
 function buildAuthHeaders(
   target: ResolvedRemoteTarget,
@@ -608,6 +610,110 @@ export async function remoteTraceExport({
   return envelopes;
 }
 
+interface PlannedTraceImportBatch {
+  readonly items: string[];
+  readonly bytes: number;
+}
+
+function formatByteLimitLabel(limitBytes: number): string {
+  const mib = 1024 * 1024;
+  return limitBytes % mib === 0
+    ? `${limitBytes} bytes (${limitBytes / mib} MiB)`
+    : `${limitBytes} bytes`;
+}
+
+function planRemoteTraceImportBatches({
+  envelopes,
+  format,
+  machineId,
+  machineName,
+  maxBatchBytes,
+  maxBodyBytes,
+}: {
+  readonly envelopes: readonly UsfEnvelope[];
+  readonly format: TraceInputFormat;
+  readonly machineId?: string;
+  readonly machineName?: string;
+  readonly maxBatchBytes: number;
+  readonly maxBodyBytes: number;
+}): {
+  readonly prefix: string;
+  readonly suffix: string;
+  readonly batches: PlannedTraceImportBatch[];
+} {
+  if (!Number.isFinite(maxBatchBytes) || Math.floor(maxBatchBytes) <= 0) {
+    throw new RangeError(
+      `Invalid maxBatchBytes (${String(maxBatchBytes)}); expected a positive finite byte count`,
+    );
+  }
+  if (!Number.isFinite(maxBodyBytes) || Math.floor(maxBodyBytes) <= 0) {
+    throw new RangeError(
+      `Invalid maxBodyBytes (${String(maxBodyBytes)}); expected a positive finite byte count`,
+    );
+  }
+
+  const effectiveMaxBodyBytes = Math.floor(maxBodyBytes);
+  const batchTargetBytes = Math.min(Math.floor(maxBatchBytes), effectiveMaxBodyBytes);
+  const prefix = '{"envelopes":[';
+  const metaJson = JSON.stringify({
+    format,
+    ...(machineId !== undefined ? { machineId } : {}),
+    ...(machineName !== undefined ? { machineName } : {}),
+  });
+  const suffix = `],${metaJson.slice(1)}`;
+  const overheadBytes = Buffer.byteLength(prefix, 'utf8') + Buffer.byteLength(suffix, 'utf8');
+  const limitLabel = formatByteLimitLabel(effectiveMaxBodyBytes);
+
+  if (envelopes.length === 0) {
+    if (overheadBytes > effectiveMaxBodyBytes) {
+      throw new Error(
+        `Remote trace import metadata payload (${overheadBytes} bytes) exceeds the ${limitLabel} HTTP body limit`,
+      );
+    }
+    return {
+      prefix,
+      suffix,
+      batches: [{ items: [], bytes: overheadBytes }],
+    };
+  }
+
+  const batches: PlannedTraceImportBatch[] = [];
+  let currentItems: string[] = [];
+  let currentBytes = overheadBytes;
+
+  for (let i = 0; i < envelopes.length; i++) {
+    const env = envelopes[i]!;
+    const serialized = JSON.stringify(env);
+    const envBytes = Buffer.byteLength(serialized, 'utf8');
+    const singleBodyBytes = overheadBytes + envBytes;
+    if (singleBodyBytes > effectiveMaxBodyBytes) {
+      const sessionId =
+        typeof env?.session?.id === 'string' && env.session.id.trim()
+          ? env.session.id.trim()
+          : undefined;
+      const sessionLabel = sessionId ? ` (session "${sessionId}")` : '';
+      throw new Error(
+        `Remote trace import envelope at index ${i}${sessionLabel} is ${singleBodyBytes} bytes when serialized (${envBytes} envelope bytes + ${overheadBytes} metadata bytes), which exceeds the ${limitLabel} HTTP body limit`,
+      );
+    }
+    const nextBytes =
+      currentItems.length === 0 ? singleBodyBytes : currentBytes + 1 + envBytes;
+    if (currentItems.length > 0 && nextBytes > batchTargetBytes) {
+      batches.push({ items: currentItems, bytes: currentBytes });
+      currentItems = [serialized];
+      currentBytes = singleBodyBytes;
+    } else {
+      currentItems.push(serialized);
+      currentBytes = nextBytes;
+    }
+  }
+  if (currentItems.length > 0) {
+    batches.push({ items: currentItems, bytes: currentBytes });
+  }
+
+  return { prefix, suffix, batches };
+}
+
 export async function remoteTraceImport({
   target,
   dataDir = resolveObeliskPaths().dataDir,
@@ -615,6 +721,8 @@ export async function remoteTraceImport({
   format = 'auto',
   machineId,
   machineName,
+  maxBatchBytes = DEFAULT_REMOTE_TRACE_IMPORT_BATCH_BYTES,
+  maxBodyBytes = MAX_TRACE_IMPORT_BODY_BYTES,
 }: {
   readonly target: ResolvedRemoteTarget;
   readonly dataDir?: string;
@@ -622,33 +730,108 @@ export async function remoteTraceImport({
   readonly format?: TraceInputFormat | 'auto';
   readonly machineId?: string;
   readonly machineName?: string;
+  readonly maxBatchBytes?: number;
+  readonly maxBodyBytes?: number;
 }): Promise<TraceImportDbResult> {
   const parsed = parseTraceInputSource(input, { format });
-  const res = await fetchAuthenticatedWithLazyRegister({
-    target,
-    dataDir,
-    path: '/v1/rpc/trace-import',
-    buildInit: (identity) => ({
-      method: 'POST',
-      headers: buildAuthHeaders(target, identity, {
-        'content-type': 'application/json',
-      }),
-      body: JSON.stringify({
-        envelopes: parsed.envelopes,
-        format: parsed.report.format,
-        ...(machineId !== undefined ? { machineId } : {}),
-        ...(machineName !== undefined ? { machineName } : {}),
-      }),
-    }),
+  const { prefix, suffix, batches } = planRemoteTraceImportBatches({
+    envelopes: parsed.envelopes,
+    format: parsed.report.format,
+    ...(machineId !== undefined ? { machineId } : {}),
+    ...(machineName !== undefined ? { machineName } : {}),
+    maxBatchBytes,
+    maxBodyBytes,
   });
-  if (!res.ok) {
-    const errInfo = await parseErrorResponse(res, target.url);
-    throwRemoteRpcError(errInfo);
+
+  let db = '';
+  let resultFormat: TraceInputFormat = parsed.report.format;
+  const importedSessions: string[] = [];
+  let turnsWritten = 0;
+  let turnsReused = 0;
+  const warnings = [...parsed.report.warnings];
+  const droppedFields = [...parsed.report.droppedFields];
+  let completedBatches = 0;
+
+  const createPartialFailureError = (
+    batchIdx: number,
+    cause: unknown,
+    remoteStack?: string,
+  ): Error => {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    const err = new Error(
+      `Remote trace import failed on batch ${batchIdx + 1}/${batches.length} after committing ${completedBatches}/${batches.length} batches (${importedSessions.length}/${parsed.envelopes.length} sessions): ${detail}`,
+      { cause },
+    );
+    if (remoteStack) {
+      err.stack = remoteStack;
+    } else if (cause instanceof Error && cause.stack) {
+      err.stack = cause.stack;
+    }
+    return err;
+  };
+
+  for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+    const batch = batches[batchIdx]!;
+    const body = prefix + batch.items.join(',') + suffix;
+    try {
+      let res: Response;
+      try {
+        res = await fetchAuthenticatedWithLazyRegister({
+          target,
+          dataDir,
+          path: '/v1/rpc/trace-import',
+          buildInit: (identity) => ({
+            method: 'POST',
+            headers: buildAuthHeaders(target, identity, {
+              'content-type': 'application/json',
+            }),
+            body,
+          }),
+        });
+      } catch (err) {
+        if (completedBatches === 0) throw err;
+        throw createPartialFailureError(batchIdx, err);
+      }
+
+      if (!res.ok) {
+        const errInfo = await parseErrorResponse(res, target.url);
+        if (completedBatches === 0) {
+          throwRemoteRpcError(errInfo);
+        }
+        const rpcErr = new Error(errInfo.message);
+        if (errInfo.stack) rpcErr.stack = errInfo.stack;
+        throw createPartialFailureError(batchIdx, rpcErr, errInfo.stack);
+      }
+
+      let serverRes: TraceImportDbResult;
+      try {
+        serverRes = (await res.json()) as TraceImportDbResult;
+      } catch (err) {
+        if (completedBatches === 0) throw err;
+        throw createPartialFailureError(batchIdx, err);
+      }
+
+      db = serverRes.db;
+      resultFormat = serverRes.format ?? resultFormat;
+      importedSessions.push(...(serverRes.importedSessions ?? []));
+      turnsWritten += serverRes.turnsWritten ?? 0;
+      turnsReused += serverRes.turnsReused ?? 0;
+      if (Array.isArray(serverRes.warnings)) warnings.push(...serverRes.warnings);
+      if (Array.isArray(serverRes.droppedFields)) droppedFields.push(...serverRes.droppedFields);
+      completedBatches += 1;
+    } finally {
+      batch.items.length = 0;
+    }
   }
-  const serverRes = (await res.json()) as TraceImportDbResult;
+
   return {
-    ...serverRes,
-    warnings: [...parsed.report.warnings, ...(serverRes.warnings ?? [])],
-    droppedFields: [...parsed.report.droppedFields, ...(serverRes.droppedFields ?? [])],
+    ok: true,
+    db,
+    format: resultFormat,
+    importedSessions,
+    turnsWritten,
+    turnsReused,
+    warnings,
+    droppedFields,
   };
 }

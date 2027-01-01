@@ -3,13 +3,18 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 
 import { parseQueryConcurrency } from '../packages/core/src/query-pool.ts';
+import {
+  registerRemoteMachine,
+  remoteTraceImport,
+} from '../packages/core/src/remote-client.ts';
 import {
   ObeliskServerAlreadyRunningError,
   startObeliskServer,
@@ -17,9 +22,11 @@ import {
 import {
   decodeSyncPushBody,
   encodeSyncPushBody,
+  MAX_TRACE_IMPORT_BODY_BYTES,
 } from '../packages/core/src/sync-protocol.ts';
 import { encodeUsfTurnPayload, preferredUsfCodec } from '../packages/core/src/usf-codec.ts';
 import { computeUsfTurnId } from '../packages/core/src/usf.ts';
+import { cliEntry, cliEnv, repoRoot } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 function makeTurn(userId, userText, asstId, asstText, at) {
@@ -628,4 +635,583 @@ test('Issue #464: decodeSyncPushBody classifies only known client format/corrupt
     () => mockedDecode(sampleAb(), /** @type {any} */ ('br')),
     (err) => err instanceof Error && err.statusCode === 415,
   );
+});
+
+function runCliAsync(args, { home, env = {}, cwd = repoRoot } = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      process.execPath,
+      ['--disable-warning=ExperimentalWarning', cliEntry, ...args],
+      {
+        cwd,
+        env: cliEnv({ home, env }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', rejectPromise);
+    child.on('close', (status) => {
+      resolvePromise({ status, stdout, stderr });
+    });
+  });
+}
+
+function makeUsfEnvelope(sessionId, userText, assistantText, at, origin) {
+  const turn = makeTurn(`${sessionId}-u`, userText, `${sessionId}-a`, assistantText, at);
+  return {
+    ...(origin ? { origin } : {}),
+    session: {
+      usf: 1,
+      id: sessionId,
+      harness: { name: 'pi' },
+      turns: [turn],
+    },
+  };
+}
+
+async function startTraceImportProxy(targetBaseUrl, { onTraceImport } = {}) {
+  const imports = [];
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const rawBody = Buffer.concat(chunks);
+      const isTraceImport = req.method === 'POST' && req.url === '/v1/rpc/trace-import';
+      let record = null;
+      if (isTraceImport) {
+        const parsed = JSON.parse(rawBody.toString('utf8'));
+        record = {
+          index: imports.length,
+          byteLength: rawBody.byteLength,
+          charLength: rawBody.toString('utf8').length,
+          sessionIds: Array.isArray(parsed.envelopes)
+            ? parsed.envelopes.map((e) => e?.session?.id)
+            : [],
+          format: parsed.format,
+          machineId: parsed.machineId,
+          machineName: parsed.machineName,
+        };
+        imports.push(record);
+        if (onTraceImport) {
+          const override = await onTraceImport(record, req, res);
+          if (override === true) return;
+        }
+      }
+
+      const fwdHeaders = {};
+      for (const name of [
+        'authorization',
+        'content-type',
+        'x-obelisk-machine-id',
+        'x-obelisk-machine-secret',
+        'x-obelisk-local-admin',
+      ]) {
+        const val = req.headers[name];
+        if (typeof val === 'string') fwdHeaders[name] = val;
+      }
+      const upstream = await fetch(`${targetBaseUrl}${req.url ?? '/'}`, {
+        method: req.method,
+        headers: fwdHeaders,
+        ...(rawBody.byteLength > 0 && req.method !== 'GET' && req.method !== 'HEAD'
+          ? { body: rawBody }
+          : {}),
+      });
+      const respBuf = Buffer.from(await upstream.arrayBuffer());
+      res.statusCode = upstream.status;
+      const contentType = upstream.headers.get('content-type');
+      if (contentType) res.setHeader('content-type', contentType);
+      res.end(respBuf);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.statusCode = 502;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      } else {
+        res.destroy();
+      }
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    imports,
+    close: async () => {
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+    },
+  };
+}
+
+async function querySessionsMeta(baseUrl, token, machine) {
+  const res = await fetch(`${baseUrl}/v1/rpc/query`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'x-obelisk-machine-id': machine.machine_id,
+      'x-obelisk-machine-secret': machine.machine_secret,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      script: 'return sessions().map(s => ({ id: s.id, machine_id: s.machine_id, machine_name: s.machine_name })).sort((a, b) => a.id.localeCompare(b.id));',
+    }),
+  });
+  assert.equal(res.status, 200);
+  return (await res.json()).result;
+}
+
+test('Issue #513: remoteTraceImport auto-batches multibyte UTF-8 USF JSONL by exact byte budget, preserves metadata and order, and isolates single envelopes between maxBatchBytes and maxBodyBytes', async () => {
+  const srvDir = makeTempDir('obelisk-513-srv-');
+  const cliDir = makeTempDir('obelisk-513-cli-');
+  const localHome = makeTempDir('obelisk-513-local-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  const proxy = await startTraceImportProxy(srv.baseUrl);
+  try {
+    const target = {
+      source: 'env',
+      url: proxy.baseUrl,
+      authMode: 'token',
+      token: srv.issuedToken,
+      autostart: false,
+    };
+    const { identity: machine } = await registerRemoteMachine({
+      target: { ...target, url: srv.baseUrl },
+      dataDir: cliDir,
+    });
+
+    // 4 sessions x ~4 KiB UTF-8 (~1.6K UTF-16 chars each): total UTF-16 length < 10 KiB,
+    // while total UTF-8 byte length > 16 KiB, forcing splits only when measuring UTF-8 bytes.
+    const multibyteUnit = '中文🚀'; // 4 UTF-16 code units, 10 UTF-8 bytes
+    const envelopes = [0, 1, 2, 3].map((idx) =>
+      makeUsfEnvelope(
+        `mb-ses-${idx}`,
+        `prompt-${idx}`,
+        multibyteUnit.repeat(400),
+        `2026-12-26T00:0${idx}:00.000Z`,
+      ),
+    );
+    const archivePath = join(cliDir, 'multibyte.usf.jsonl');
+    writeFileSync(archivePath, `${envelopes.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+
+    const localFirst = await runCliAsync(
+      ['trace', 'import', archivePath, '--from', 'usf', '--machine-id', 'archive-batch-test', '--machine-name', 'Batch-Archive-Host'],
+      { home: localHome },
+    );
+    assert.equal(localFirst.status, 0, localFirst.stderr || localFirst.stdout);
+    const localFirstJson = JSON.parse(localFirst.stdout);
+
+    const maxBatchBytes = 10 * 1024;
+    const maxBodyBytes = 32 * 1024;
+    const remoteFirst = await remoteTraceImport({
+      target,
+      dataDir: cliDir,
+      input: { kind: 'path', path: archivePath },
+      format: 'usf',
+      machineId: 'archive-batch-test',
+      machineName: 'Batch-Archive-Host',
+      maxBatchBytes,
+      maxBodyBytes,
+    });
+
+    assert.ok(proxy.imports.length > 1, `expected > 1 batch POSTs, got ${proxy.imports.length}`);
+    const totalCharLen = proxy.imports.reduce((sum, r) => sum + r.charLength, 0);
+    const totalByteLen = proxy.imports.reduce((sum, r) => sum + r.byteLength, 0);
+    assert.ok(totalCharLen < maxBatchBytes, `expected UTF-16 char total (${totalCharLen}) < ${maxBatchBytes}`);
+    assert.ok(totalByteLen > maxBatchBytes, `expected UTF-8 byte total (${totalByteLen}) > ${maxBatchBytes}`);
+    for (const rec of proxy.imports) {
+      assert.ok(rec.byteLength <= maxBatchBytes, `batch ${rec.index} (${rec.byteLength} bytes) exceeded ${maxBatchBytes}`);
+      assert.equal(rec.machineId, 'archive-batch-test');
+      assert.equal(rec.machineName, 'Batch-Archive-Host');
+    }
+
+    assert.deepEqual(remoteFirst.importedSessions, localFirstJson.importedSessions);
+    assert.equal(remoteFirst.turnsWritten, localFirstJson.turnsWritten);
+    assert.equal(remoteFirst.turnsReused, localFirstJson.turnsReused);
+    assert.equal(remoteFirst.format, localFirstJson.format);
+
+    // Second import verifies turnsReused aggregation matches local importExternalTraceIntoDb.
+    const localSecond = await runCliAsync(
+      ['trace', 'import', archivePath, '--from', 'usf', '--machine-id', 'archive-batch-test', '--machine-name', 'Batch-Archive-Host'],
+      { home: localHome },
+    );
+    assert.equal(localSecond.status, 0, localSecond.stderr || localSecond.stdout);
+    const localSecondJson = JSON.parse(localSecond.stdout);
+    assert.ok(localSecondJson.turnsReused > 0);
+
+    const remoteSecond = await remoteTraceImport({
+      target,
+      dataDir: cliDir,
+      input: { kind: 'path', path: archivePath },
+      format: 'usf',
+      machineId: 'archive-batch-test',
+      machineName: 'Batch-Archive-Host',
+      maxBatchBytes,
+      maxBodyBytes,
+    });
+    assert.deepEqual(remoteSecond.importedSessions, localSecondJson.importedSessions);
+    assert.equal(remoteSecond.turnsWritten, localSecondJson.turnsWritten);
+    assert.equal(remoteSecond.turnsReused, localSecondJson.turnsReused);
+
+    // Every batch's sessions preserve machineId and machineName in SQLite.
+    const stored = await querySessionsMeta(srv.baseUrl, srv.issuedToken, machine);
+    assert.deepEqual(
+      stored,
+      [0, 1, 2, 3].map((idx) => ({
+        id: `mb-ses-${idx}`,
+        machine_id: 'archive-batch-test',
+        machine_name: 'Batch-Archive-Host',
+      })),
+    );
+
+    // Single envelope strictly between maxBatchBytes and maxBodyBytes succeeds in its own batch.
+    proxy.imports.length = 0;
+    const mixedEnvelopes = [
+      makeUsfEnvelope('mix-small-0', 'u0', 'small-0', '2026-12-26T01:00:00.000Z'),
+      makeUsfEnvelope('mix-mid-1', 'u1', multibyteUnit.repeat(1800), '2026-12-26T01:01:00.000Z'),
+      makeUsfEnvelope('mix-small-2', 'u2', 'small-2', '2026-12-26T01:02:00.000Z'),
+    ];
+    const mixedPath = join(cliDir, 'mixed.usf.jsonl');
+    writeFileSync(mixedPath, `${mixedEnvelopes.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+
+    const mixedRes = await remoteTraceImport({
+      target,
+      dataDir: cliDir,
+      input: { kind: 'path', path: mixedPath },
+      format: 'usf',
+      maxBatchBytes,
+      maxBodyBytes,
+    });
+    assert.deepEqual(mixedRes.importedSessions, ['mix-small-0', 'mix-mid-1', 'mix-small-2']);
+    assert.equal(proxy.imports.length, 3);
+    assert.deepEqual(proxy.imports[0].sessionIds, ['mix-small-0']);
+    assert.deepEqual(proxy.imports[1].sessionIds, ['mix-mid-1']);
+    assert.ok(proxy.imports[1].byteLength > maxBatchBytes);
+    assert.ok(proxy.imports[1].byteLength <= maxBodyBytes);
+    assert.deepEqual(proxy.imports[2].sessionIds, ['mix-small-2']);
+  } finally {
+    await proxy.close();
+    await srv.close();
+  }
+});
+
+test('Issue #513: remoteTraceImport fails fast client-side before any HTTP POST when an envelope exceeds maxBodyBytes', async () => {
+  const srvDir = makeTempDir('obelisk-513-over-srv-');
+  const cliDir = makeTempDir('obelisk-513-over-cli-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  const proxy = await startTraceImportProxy(srv.baseUrl);
+  try {
+    const target = {
+      source: 'env',
+      url: proxy.baseUrl,
+      authMode: 'token',
+      token: srv.issuedToken,
+      autostart: false,
+    };
+    const { identity: machine } = await registerRemoteMachine({
+      target: { ...target, url: srv.baseUrl },
+      dataDir: cliDir,
+    });
+
+    const small = (id) => makeUsfEnvelope(id, 'u', 'ok', '2026-12-26T02:00:00.000Z');
+    const oversizedNonMibEnv = makeUsfEnvelope(
+      'oversized-ses-2',
+      'u2',
+      '中文🚀'.repeat(900),
+      '2026-12-26T02:02:00.000Z',
+    );
+    const nonMibLimit = 8 * 1024;
+    const expectedNonMibBytes = Buffer.byteLength(
+      JSON.stringify({ envelopes: [oversizedNonMibEnv], format: 'usf' }),
+      'utf8',
+    );
+    assert.ok(expectedNonMibBytes > nonMibLimit);
+
+    const archivePath = join(cliDir, 'oversized-non-mib.usf.jsonl');
+    writeFileSync(
+      archivePath,
+      `${[small('ok-ses-0'), small('ok-ses-1'), oversizedNonMibEnv].map((e) => JSON.stringify(e)).join('\n')}\n`,
+      'utf8',
+    );
+
+    await assert.rejects(
+      () =>
+        remoteTraceImport({
+          target,
+          dataDir: cliDir,
+          input: { kind: 'path', path: archivePath },
+          format: 'usf',
+          maxBatchBytes: 4 * 1024,
+          maxBodyBytes: nonMibLimit,
+        }),
+      (err) => {
+        assert.match(err.message, /index 2/i);
+        assert.match(err.message, /oversized-ses-2/);
+        assert.ok(err.message.includes(`${expectedNonMibBytes} bytes`), `missing exact byte size in: ${err.message}`);
+        assert.ok(err.message.includes(`${nonMibLimit} bytes`), `missing limit in: ${err.message}`);
+        assert.doesNotMatch(err.message, /MiB/);
+        return true;
+      },
+    );
+
+    assert.equal(proxy.imports.length, 0, 'oversized preflight failure must send 0 HTTP POSTs');
+    const stored = await querySessionsMeta(srv.baseUrl, srv.issuedToken, machine);
+    assert.equal(stored.length, 0, 'oversized preflight failure must import 0 sessions');
+
+    // Exact MiB multiple limit includes "(1 MiB)".
+    const mibLimit = 1024 * 1024;
+    const oversizedMibEnv = makeUsfEnvelope(
+      'oversized-mib-2',
+      'u2',
+      'x'.repeat(mibLimit + 1024),
+      '2026-12-26T02:03:00.000Z',
+    );
+    const mibPath = join(cliDir, 'oversized-mib.usf.jsonl');
+    writeFileSync(
+      mibPath,
+      `${[small('m-0'), small('m-1'), oversizedMibEnv].map((e) => JSON.stringify(e)).join('\n')}\n`,
+      'utf8',
+    );
+    await assert.rejects(
+      () =>
+        remoteTraceImport({
+          target,
+          dataDir: cliDir,
+          input: { kind: 'path', path: mibPath },
+          format: 'usf',
+          maxBatchBytes: 512 * 1024,
+          maxBodyBytes: mibLimit,
+        }),
+      (err) => {
+        assert.match(err.message, /index 2/i);
+        assert.match(err.message, /oversized-mib-2/);
+        assert.ok(err.message.includes(`${mibLimit} bytes (1 MiB)`), `missing MiB label in: ${err.message}`);
+        return true;
+      },
+    );
+    assert.equal(proxy.imports.length, 0);
+  } finally {
+    await proxy.close();
+    await srv.close();
+  }
+});
+
+test('Issue #513: mid-import failure on batch 2/3 reports committed batch/session progress while preserving underlying error, cause, and stack', async () => {
+  const srvDir = makeTempDir('obelisk-513-mid-srv-');
+  const cliDir = makeTempDir('obelisk-513-mid-cli-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  let failBatchIndex = 1;
+  const proxy = await startTraceImportProxy(srv.baseUrl, {
+    onTraceImport: (rec, _req, res) => {
+      if (rec.index === failBatchIndex) {
+        res.statusCode = 500;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            error: 'injected batch failure',
+            stack: 'Error: injected batch failure\n    at recordingProxy',
+          }),
+        );
+        return true;
+      }
+      return false;
+    },
+  });
+  try {
+    const target = {
+      source: 'env',
+      url: proxy.baseUrl,
+      authMode: 'token',
+      token: srv.issuedToken,
+      autostart: false,
+    };
+    const { identity: machine } = await registerRemoteMachine({
+      target: { ...target, url: srv.baseUrl },
+      dataDir: cliDir,
+    });
+
+    // 6 sessions (~2.3 KiB each) with maxBatchBytes = 5 KiB -> 3 batches of 2 sessions each.
+    const envelopes = [0, 1, 2, 3, 4, 5].map((idx) =>
+      makeUsfEnvelope(`mid-ses-${idx}`, `u-${idx}`, 'p'.repeat(2000), `2026-12-26T03:0${idx}:00.000Z`),
+    );
+    const archivePath = join(cliDir, 'midfail.usf.jsonl');
+    writeFileSync(archivePath, `${envelopes.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+
+    // Failure on batch 1 (completedBatches === 0) preserves the exact underlying error message.
+    failBatchIndex = 0;
+    await assert.rejects(
+      () =>
+        remoteTraceImport({
+          target,
+          dataDir: cliDir,
+          input: { kind: 'path', path: archivePath },
+          format: 'usf',
+          maxBatchBytes: 5 * 1024,
+          maxBodyBytes: 64 * 1024,
+        }),
+      (err) => {
+        assert.equal(err.message, 'injected batch failure');
+        assert.match(err.stack ?? '', /at recordingProxy/);
+        return true;
+      },
+    );
+    assert.equal((await querySessionsMeta(srv.baseUrl, srv.issuedToken, machine)).length, 0);
+
+    // Failure on batch 2/3 reports batch index + committed batches/sessions and preserves cause/stack.
+    proxy.imports.length = 0;
+    failBatchIndex = 1;
+    await assert.rejects(
+      () =>
+        remoteTraceImport({
+          target,
+          dataDir: cliDir,
+          input: { kind: 'path', path: archivePath },
+          format: 'usf',
+          maxBatchBytes: 5 * 1024,
+          maxBodyBytes: 64 * 1024,
+        }),
+      (err) => {
+        assert.equal(
+          err.message,
+          'Remote trace import failed on batch 2/3 after committing 1/3 batches (2/6 sessions): injected batch failure',
+        );
+        assert.match(err.cause?.message ?? '', /injected batch failure/);
+        assert.match(err.stack ?? '', /at recordingProxy/);
+        return true;
+      },
+    );
+
+    const stored = await querySessionsMeta(srv.baseUrl, srv.issuedToken, machine);
+    assert.deepEqual(
+      stored.map((s) => s.id),
+      ['mid-ses-0', 'mid-ses-1'],
+    );
+  } finally {
+    await proxy.close();
+    await srv.close();
+  }
+});
+
+test('Issue #513: built CLI imports >64 MiB multi-session USF JSONL end-to-end against unmodified server under 16 MiB batches', async () => {
+  const srvDir = makeTempDir('obelisk-513-e2e-srv-');
+  const cliHome = makeTempDir('obelisk-513-e2e-cli-');
+  const localHome = makeTempDir('obelisk-513-e2e-local-');
+  const srv = await startObeliskServer({
+    dataDir: srvDir,
+    host: '127.0.0.1',
+    port: 0,
+    localWatch: false,
+  });
+  const proxy = await startTraceImportProxy(srv.baseUrl);
+  try {
+    // 22 sessions x ~3.0 MiB UTF-8 (CJK + 4-byte emoji) -> ~66 MiB (>64 MiB) archive on disk.
+    const sessionCount = 22;
+    const filler = '中文🚀obelisk-batch-'.repeat(130_000); // ~3.0 MiB UTF-8 per session
+    const lines = [];
+    const expectedIds = [];
+    for (let i = 0; i < sessionCount; i++) {
+      const id = `bulk-ses-${String(i).padStart(2, '0')}`;
+      expectedIds.push(id);
+      lines.push(JSON.stringify(makeUsfEnvelope(id, `u-${i}`, `${id}:${filler}`, '2026-12-26T04:00:00.000Z')));
+    }
+    const archivePath = join(cliHome, 'over-64mib.usf.jsonl');
+    writeFileSync(archivePath, `${lines.join('\n')}\n`, 'utf8');
+    lines.length = 0;
+    const archiveBytes = statSync(archivePath).size;
+    assert.ok(
+      archiveBytes > MAX_TRACE_IMPORT_BODY_BYTES,
+      `expected archive (${archiveBytes} bytes) > ${MAX_TRACE_IMPORT_BODY_BYTES} bytes`,
+    );
+
+    const localRes = await runCliAsync(
+      ['trace', 'import', archivePath, '--from', 'usf'],
+      { home: localHome },
+    );
+    assert.equal(localRes.status, 0, localRes.stderr || localRes.stdout);
+    const localJson = JSON.parse(localRes.stdout);
+
+    // Pre-register the client machine identity (matching `obelisk remote set`) so
+    // the server accepts the first ~13 MiB batch without `rejectBeforeBody` tearing
+    // down the socket on 403 `machine_not_registered` mid-upload.
+    await registerRemoteMachine({
+      target: {
+        source: 'env',
+        url: srv.baseUrl,
+        authMode: 'token',
+        token: srv.issuedToken,
+        autostart: false,
+      },
+      dataDir: join(cliHome, '.obelisk'),
+    });
+
+    const cliRes = await runCliAsync(
+      ['trace', 'import', archivePath, '--from', 'usf'],
+      {
+        home: cliHome,
+        env: {
+          OBELISK_REMOTE_URL: proxy.baseUrl,
+          OBELISK_REMOTE_TOKEN: srv.issuedToken,
+        },
+      },
+    );
+    assert.equal(cliRes.status, 0, cliRes.stderr || cliRes.stdout);
+    const remoteJson = JSON.parse(cliRes.stdout);
+
+    assert.ok(proxy.imports.length > 1, `expected > 1 batch POSTs, got ${proxy.imports.length}`);
+    for (const rec of proxy.imports) {
+      assert.ok(rec.byteLength <= 16 * 1024 * 1024, `batch ${rec.index} (${rec.byteLength} bytes) exceeded 16 MiB`);
+      assert.ok(rec.byteLength < MAX_TRACE_IMPORT_BODY_BYTES);
+    }
+
+    assert.deepEqual(remoteJson.importedSessions, expectedIds);
+    assert.deepEqual(remoteJson.importedSessions, localJson.importedSessions);
+    assert.equal(remoteJson.turnsWritten, localJson.turnsWritten);
+    assert.equal(remoteJson.turnsReused, localJson.turnsReused);
+    assert.equal(remoteJson.format, 'usf');
+
+    // Confirm all 22 sessions are queryable on the server.
+    const queryRes = await fetch(`${srv.baseUrl}/v1/rpc/query`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${srv.issuedToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        script: 'return sessions().map(s => s.id).sort();',
+      }),
+    });
+    assert.equal(queryRes.status, 200);
+    const queriedIds = (await queryRes.json()).result;
+    assert.deepEqual(queriedIds, expectedIds);
+  } finally {
+    await proxy.close();
+    await srv.close();
+  }
 });
