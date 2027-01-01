@@ -3276,6 +3276,7 @@ function discoverAtRoot(
           replaceSnapshot: false,
           duplicateEvidence,
           duplicateRoot: true,
+          pages: pagesByPath.get(normalize(dupUnit.key)),
           ...(dupContinuity === undefined ? {} : { verifiedDeviceShift: true, verifiedContinuity: dupContinuity }),
           historicalAliases: [
             ...historicalAliasesByPath.get(canonical(dupUnit.key)) ?? [],

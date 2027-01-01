@@ -8,8 +8,8 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, copyFileSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
 
@@ -84,6 +84,7 @@ function harness(t, { root = makeTempDir('obelisk-codex-pages-'), sessionStorage
   };
   return {
     day, db, provider, index,
+    pending: () => createProviderIndexPlan(db, registry, { readMode: 'normal', sessionStorageMode }).items.length,
     put: (name, text, { zst = false } = {}) => {
       const path = join(day, zst ? `${name}.zst` : name);
       writeFileSync(path, zst ? zstdCompressSync(Buffer.from(text)) : text);
@@ -542,6 +543,18 @@ test('identical copies of an earlier page count as one page, different copies ar
   const { errors, issues } = h.index();
   assert.match([...errors, ...issues].join('\n'), /copies with different contents/);
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
+});
+
+test('identical copies of the live page are not replayed on every pass', (t) => {
+  const h = harness(t);
+  const archived = join(h.day, '..', '..', '..', '..', 'archived_sessions');
+  mkdirSync(archived);
+  h.put(fileName(0, THREAD), FIRST, { zst: true });
+  const live = h.put(fileName(4, THREAD, PAGE_2), SECOND, { zst: true });
+  copyFileSync(live, join(archived, basename(live)));
+  assert.deepEqual(h.index(), clean);
+  assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
+  assert.equal(h.pending(), 0);
 });
 
 test('self-contained storage drops reverted turns and keeps raw() readable', (t) => {
