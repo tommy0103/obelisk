@@ -1645,12 +1645,28 @@ function discoverAtRoot(
   const treeOwnerRootByMemberPath = new Map<string, string>();
   const rootsNeedingTreeUpgrade = new Set<string>();
 
+  // The cursor under a root's path describes the indexed rows only while the session names that
+  // path. A rollout that left and came back, as Codex does to archive and unarchive a thread,
+  // finds the cursor from before it left. Resuming from it would emit no session for an unchanged
+  // file, so the path that is gone would stay, and would count messages from in between twice.
+  const rereadRoots = new Set<string>();
+  const resumableCursor = (path: string): Cursor => {
+    const cursor = ctx.lastCursor(path);
+    if (cursor === null || indexedByPath.has(path)) return cursor;
+    const root = extractCachedCodexMemberInfo(path, cursor);
+    if (!root?.rawId || root.parentRawId !== null) return cursor;
+    const indexedPath = indexedBySessionId.get(codexDbId(root.rawId, rootScope) ?? '')?.jsonlPath;
+    if (indexedPath === undefined || canonical(indexedPath) === canonical(path)
+      || !pathInside(rootDir, indexedPath) || existingCodexRepresentation(indexedPath) !== null) return cursor;
+    rereadRoots.add(normalize(path));
+    return null;
+  };
   const seenCandidateRoots = new Set<string>();
   const registerCandidateRootCursors = (candidateRootPath: string): void => {
     if (seenCandidateRoots.has(candidateRootPath)) return;
     seenCandidateRoots.add(candidateRootPath);
     const normRoot = normalize(candidateRootPath);
-    const lastCur = ctx.lastCursor(candidateRootPath);
+    const lastCur = resumableCursor(candidateRootPath);
     let lastTree: CodexTreeCursorState | null = null;
     if (lastCur !== null) {
       lastTree = extractCodexTreeState(lastCur);
@@ -1693,11 +1709,13 @@ function discoverAtRoot(
       registerCandidateRootCursors(canonical(file.path));
     }
   }
+  // Without a cursor, a pass that did not select the root would take its subagents for orphans.
+  for (const path of rereadRoots) changedFiles.add(path);
 
   const effectiveLastCursor = (filePath: string): Cursor => {
     const norm = normalize(filePath);
     if (embeddedLastCursor.has(norm)) return embeddedLastCursor.get(norm)!;
-    return ctx.lastCursor(filePath);
+    return resumableCursor(filePath);
   };
   const effectivePreviousCursor = (filePath: string): Cursor => {
     if (isCensusPass) return null;
@@ -1926,6 +1944,7 @@ function discoverAtRoot(
         ...(options.replaceSnapshot ? { replaceSnapshot: true } : {}),
         ...(options.duplicateEvidence !== undefined ? { duplicateEvidence: options.duplicateEvidence } : {}),
         ...(options.metadataOnly ? { metadataOnly: true } : {}),
+        ...(rereadRoots.has(rootNorm) ? { reread: true } : {}),
         ...(rootSpec.historicalAliases ? { historicalAliases: rootSpec.historicalAliases } : {}),
       },
     };
@@ -4155,9 +4174,9 @@ export function* parse(
   const prevLimits = activeFingerprintLimits;
   activeFingerprintLimits = limits;
   try {
-    const kind = (unit.meta as { kind?: unknown } | undefined)?.kind;
-    if (kind === 'codex-root-tree') {
-      return yield* parseCodexTree(unit, _cursor, metrics, testHooks, limits);
+    const meta = unit.meta as { kind?: unknown; reread?: boolean } | undefined;
+    if (meta?.kind === 'codex-root-tree') {
+      return yield* parseCodexTree(unit, meta.reread ? null : _cursor, metrics, testHooks, limits);
     }
     return yield* parseSingleCodexFile(unit, _cursor, metrics, testHooks, limits);
   } finally {

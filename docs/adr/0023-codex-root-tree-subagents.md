@@ -129,6 +129,13 @@ sidechain `messages` under the root `session_id`):
        Because the entire tree lives in one `IndexUnit`, `external`,
        `self-contained`, `trace export`, and downstream synchronization consumers
        all observe atomic whole-tree snapshots with zero sibling tearing.
+   - **A root cursor belongs to the path its session names:** Codex archives and
+     unarchives a thread by moving its rollout, so a file can come back to a path
+     that still has the cursor from before it left. That cursor no longer
+     describes the indexed rows. When the session names another path and that file
+     is gone, discovery treats the returned root as one without a cursor, in every
+     pass, and the tree is read once from its start. The old cursor stays
+     available as evidence of identity (`previousCursor`).
    - **Changed-path routing & `watchHints`:** Watcher paths across any
      `sessions/YYYY/MM/DD/` or `archived_sessions/` directory route through a
      lookup table built from current member paths, checkpointed member paths (so
