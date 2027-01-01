@@ -95,6 +95,56 @@ test('obelisk trace export: lossless >25k external re-parse, strict fail-closed 
   assert.equal(existsSync(missingOut), false, 'failed export must not leave partial output file');
 });
 
+test('trace export and view compare ISO bounds by instant, including both endpoints', () => {
+  const home = makeTempDir('obelisk-trace-bounds-');
+  // The captured session has one message at 2026-09-14T18:00:48.249Z.
+  cpSync(fixture('claude/custom-title-session.jsonl'), join(home, '.claude', 'projects', 'fixture', 'capture.jsonl'));
+  const build = runCli(['--build'], { home });
+  assert.equal(build.status, 0, build.stderr || build.stdout);
+
+  const exported = (...args) => {
+    const res = runCli(['trace', 'export', ...args], { home });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim() ? JSON.parse(res.stdout).session.id : null;
+  };
+  const bounds = ['--after', '2026-09-15T02:00:48.249+08:00', '--before', '2026-09-14T13:00:48.249-05:00'];
+  assert.equal(exported(...bounds), 'capture');
+  assert.equal(exported('--after', '2026-09-14T18:00:48Z'), 'capture');
+  assert.equal(exported('--after', '2026-09-14T13:00:48.250-05:00'), null);
+  assert.equal(exported('--before', '2026-09-15T02:00:48.248+08:00'), null);
+
+  const site = join(home, 'site');
+  const view = runCli(['trace', 'view', ...bounds, '--export-static', site], { home });
+  assert.equal(view.status, 0, view.stderr);
+  const preload = JSON.parse(readFileSync(join(site, 'trace-preload.json'), 'utf8'));
+  assert.deepEqual(preload.envelopes.map(env => env.session.id), ['capture']);
+});
+
+test('indexed trace bounds include equal instants in older read-only indexes', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at TEXT, ended_at TEXT);
+      INSERT INTO sessions VALUES
+        ('seconds', '2026-09-14T18:00:48Z', NULL),
+        ('offset', NULL, '2026-09-15T02:00:48+08:00'),
+        ('local', '2026-09-14T18:00:48', NULL),
+        ('canonical', '2026-09-14T18:00:48.000Z', NULL),
+        ('later', '2026-09-14T18:00:48.001Z', NULL);
+      PRAGMA query_only = ON;
+    `);
+    const ids = filter => selectIndexedSessions(db, filter).map(row => row.id).sort();
+    const at = '2026-09-14T18:00:48Z';
+    assert.deepEqual(ids({ after: at, before: at }), ['canonical', 'offset', 'seconds']);
+    assert.deepEqual(ids({ after: '2026-09-14T18:00:48.001Z' }), ['later']);
+    assert.deepEqual(ids({ before: '2026-09-14T18:00:47.999Z' }), []);
+    const local = '2026-09-14T18:00:48';
+    assert.deepEqual(ids({ after: local, before: local }), ['local']);
+  } finally {
+    db.close();
+  }
+});
+
 test('obelisk trace convert: file and stdin (-) conversion across usf, atif, and sts', () => {
   const home = makeTempDir('obelisk-trace-convert-');
   const sampleAtif = {
