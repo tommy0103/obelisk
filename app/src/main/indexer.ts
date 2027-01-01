@@ -584,6 +584,7 @@ function buildIndex({
               plan: providerPlan,
               onCommitted: noteCommitted,
             });
+            skipped.push(...providerResult.skippedArtifacts);
             finalize(providerResult);
           }, { label: 'force-rebuild' });
         } catch (error) {
@@ -670,6 +671,7 @@ function buildIndex({
           return 'skip';
         },
       });
+      skipped.push(...providerResult.skippedArtifacts);
       if (providerResult.stopped) {
         return deferredBuildResult('database_busy', {
           files,

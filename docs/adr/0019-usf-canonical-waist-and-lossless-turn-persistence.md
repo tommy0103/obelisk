@@ -91,7 +91,17 @@ two-table lossless turn store inside `obelisk.sqlite`:
        are automatically retained (suppressing `delete-session` tombstones and
        preserving `usf_sessions` + `usf_turns` across incremental refreshes,
        `obelisk --build`, and Desktop `preserveDbPath` replacement snapshots) once
-       their backing raw transcript is deleted from disk.
+       nothing is left at their stored transcript path.
+     - An absent path does not say whether the transcript was deleted or moved
+       (`codex unarchive`, a renamed Claude project directory, a renamed Pi
+       session file). When the same provider discovers the retained session's own
+       transcript at another path, that file is read from its start and takes over
+       only if it still holds every stored item with its stored timestamp. Item
+       IDs alone are not proof: Codex and Pi number lines, so a copy that was
+       continued separately reuses them. Any other copy leaves the stored history
+       unchanged and is reported as a skipped file without failing the build; it
+       is checked again when it changes. Surviving subagent files alone never take
+       a session over.
 
 4. **Explicit `SessionStorageMode` (`'self-contained' | 'external'`), local mode switch, and `O(\text{delta} + |T_{\text{affected}}|)` incremental write path.**
    - `getSessionStorageMode(db, sessionId)` classifies each indexed session into

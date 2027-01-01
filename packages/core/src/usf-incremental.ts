@@ -228,6 +228,20 @@ function isOrphanFamilyUnit(unit: IndexUnit): boolean {
   return meta?.kind === 'orphan-family';
 }
 
+/** A subagent or workflow file whose records belong inside another unit's session. */
+export function isSameSessionChildUnit(unit: IndexUnit): boolean {
+  if ((unit.meta as { kind?: unknown } | undefined)?.kind === 'workflow') return true;
+  return Boolean(unit.isSubagent && unit.agentId && unit.agentId !== unit.sessionId);
+}
+
+/** A unit that reads a session's own transcript, not only what is left of its subagents. */
+export function isSessionRootUnit(unit: IndexUnit): boolean {
+  return unit.sessionId !== ''
+    && !isProviderTombstoneUnit(unit)
+    && !isOrphanFamilyUnit(unit)
+    && !isSameSessionChildUnit(unit);
+}
+
 function decodeStoredTurn(db: SqliteDb, sessionId: string, turnId: string): UsfTurn {
   const row = db
     .prepare('SELECT codec, payload FROM usf_turns WHERE session_id = ? AND turn_id = ?')
@@ -1624,11 +1638,7 @@ function classifyUnitRecords(
 
   const targetSessionId = unit.sessionId;
   if (isOrphanFamilyUnit(unit)) return { kind: 'full-snapshot' };
-  const metaKind = (unit.meta as { kind?: unknown } | undefined)?.kind;
-  if (metaKind === 'workflow') return { kind: 'same-session-child' };
-  if (unit.isSubagent && unit.agentId && unit.agentId !== targetSessionId) {
-    return { kind: 'same-session-child' };
-  }
+  if (isSameSessionChildUnit(unit)) return { kind: 'same-session-child' };
 
   let hasSessionRec: SessionRecord | null = null;
   let hasMainContent = false;
@@ -3382,6 +3392,52 @@ function applyDurationsToDrafts(
   }
 }
 
+/** Every piece of content in `turns`, keyed by its id, with the time it was written. */
+function collectContentTimes(turns: readonly UsfTurn[]): Map<string, string | undefined> {
+  const times = new Map<string, string | undefined>();
+  const visitRun = (run: UsfRun) => {
+    if (run.kind === 'agent') visitItems(run.items);
+    else for (const agent of run.agents) visitItems(agent.items);
+  };
+  const visitItems = (items: readonly UsfItem[]) => {
+    for (const item of items) {
+      if (item.type === 'run') {
+        visitRun(item.run);
+        continue;
+      }
+      // A result can sit beside its call or inside it, depending on how it was folded.
+      times.set(item.type === 'tool_result' ? `result:${item.id}` : `${item.type}:${item.id}`, item.at);
+      if (item.type !== 'assistant' || !Array.isArray(item.content)) continue;
+      item.content.forEach((part, index) => {
+        times.set(`part:${item.id}:${index}`, undefined);
+        if (part.type !== 'tool_call') return;
+        if (part.result !== undefined) times.set(`result:${part.id}`, part.result.at);
+        for (const run of part.runs ?? []) visitRun(run);
+      });
+    }
+  };
+  for (const turn of turns) visitItems(turn.items);
+  return times;
+}
+
+/**
+ * Whether `nextTurns` still holds everything stored for the session. Ids alone do not prove it:
+ * some providers number lines, so a copy that was continued separately reuses them.
+ */
+function holdsStoredHistory(
+  db: SqliteDb,
+  sessionId: string,
+  storedTurnIds: readonly string[],
+  nextTurns: readonly UsfTurn[],
+): boolean {
+  const nextTurnIds = new Set(nextTurns.map((turn) => turn.id));
+  const replaced = storedTurnIds.filter((id) => !nextTurnIds.has(id));
+  if (replaced.length === 0) return true;
+  const next = collectContentTimes(nextTurns);
+  const stored = collectContentTimes(replaced.map((id) => decodeStoredTurn(db, sessionId, id)));
+  return [...stored].every(([key, at]) => next.has(key) && next.get(key) === at);
+}
+
 /**
  * Consume one `IndexUnit` in `self-contained` mode (`usf_turns` lossless BLOBs + hot SQL projection)
  * while preserving the provider's native `index_state` cursor and `O(delta + |T_affected|)` complexity.
@@ -3392,6 +3448,11 @@ export function persistSelfContainedUnit(
   unit: IndexUnit,
   cursor: Cursor,
   localMachine?: LocalMachineStamp,
+  { sourceMoved = false, reportSkipped = () => {} }: {
+    /** The session's stored transcript is gone, and this unit was found at another path. */
+    sourceMoved?: boolean;
+    reportSkipped?: (error: string) => void;
+  } = {},
 ): Cursor {
   // 1. Control / observation units carry no session rows — intercept non-tombstone
   //    `delete-session` retractions so owning self-contained sessions strip the retracted
@@ -3471,6 +3532,17 @@ export function persistSelfContainedUnit(
     return upgradeExternalSessionToSelfContained(db, provider, unit, localMachine);
   }
 
+  // ADR-0019: a transcript found at another path takes over a retained session only if it still
+  // holds the stored history. Files of its subagents are read once the root has taken over.
+  if (sourceMoved && isSameSessionChildUnit(unit) && isLocalBackingPathMissing(String(prevSession?.jsonl_path ?? ''))) {
+    return cursor;
+  }
+  const keepStoredHistory = (nextCursor: Cursor): Cursor => {
+    reportSkipped('This file lacks part of the history stored for its session, whose original transcript is gone; the stored history was kept');
+    writeIndexStateCursor(db, unit.key, nextCursor, unit.indexMtime);
+    return nextCursor;
+  };
+
   // If an earlier sibling unit in the same batch upgraded the whole family at `cursor = null`,
   // advance `effectiveCursor` to the freshly committed checkpoint so delta lines are never replayed twice.
   const storedNow = cursor !== null ? readStoredProviderCursor(db, unit.key) : null;
@@ -3486,6 +3558,9 @@ export function persistSelfContainedUnit(
   }
 
   const classification = classifyUnitRecords(db, unit, records, effectiveCursor);
+  if (sourceMoved && !isSameSessionChildUnit(unit) && classification.kind !== 'full-snapshot') {
+    return keepStoredHistory(nextCursor);
+  }
 
   // 3. Empty stream / tombstone / guardian retraction handling
   if (classification.kind === 'empty') {
@@ -3623,6 +3698,10 @@ export function persistSelfContainedUnit(
         retractedIds,
         liveWorkflowRecordIds,
       );
+    }
+
+    if (sourceMoved && !holdsStoredHistory(db, targetSessionId, prevTurnIds, concreteTurns)) {
+      return keepStoredHistory(nextCursor);
     }
 
     const prevTurnIdSet = new Set(prevTurnIds);
