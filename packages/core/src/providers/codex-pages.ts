@@ -47,6 +47,8 @@ export interface CodexHistoryPage {
 export interface CodexPages {
   readonly rolloutId: string;
   readonly history: readonly CodexHistoryPage[];
+  /** Why `history` cannot be read again. It is known from the cursor, so the live page can still grow. */
+  readonly unreadable?: string;
 }
 
 /** What a cursor remembers about `CodexPages`. Paths may change; content may not. */
@@ -59,6 +61,11 @@ interface RolloutFile extends CodexRolloutName {
   readonly path: string;
 }
 
+interface CodexPageGap {
+  readonly rolloutId: string;
+  readonly error: Error;
+}
+
 interface CodexPageInventory {
   /** Live page path (normalized) → its history. Absent for ordinary threads. */
   readonly pagesByPath: ReadonlyMap<string, CodexPages>;
@@ -67,9 +74,12 @@ interface CodexPageInventory {
   /** Live rollout ID of every thread named by the file-name grammar. */
   readonly liveByThread: ReadonlyMap<string, { readonly rolloutId: string; readonly path: string }>;
   readonly unresolved: readonly { readonly threadRawId: string; readonly paths: readonly string[]; readonly error: unknown }[];
+  /** Pages that are not there to read. Their threads resolve to the pages that are. */
+  readonly gaps: readonly (CodexPageGap & { readonly threadRawId: string; readonly path: string })[];
 }
 
-function readHistoryBase(path: string): { rolloutId: string; endByteOffset: number } | null {
+/** `undefined` when the page does not hold its header (yet). */
+function readHistoryBase(path: string): { rolloutId: string; endByteOffset: number } | null | undefined {
   let payload: Record<string, unknown> | null = null;
   readCodexLines(path, (line) => {
     let record: unknown;
@@ -80,7 +90,7 @@ function readHistoryBase(path: string): { rolloutId: string; endByteOffset: numb
     return false;
   });
   const captured = payload as Record<string, unknown> | null;
-  if (captured === null) throw new Error('Codex page has no session metadata');
+  if (captured === null) return undefined;
   const base = captured.history_base as { thread_id?: unknown; end_byte_offset?: unknown } | null | undefined;
   if (base === null || base === undefined) return null;
   if (typeof base.thread_id !== 'string' || !Number.isSafeInteger(base.end_byte_offset) || (base.end_byte_offset as number) <= 0) {
@@ -89,28 +99,44 @@ function readHistoryBase(path: string): { rolloutId: string; endByteOffset: numb
   return { rolloutId: base.thread_id, endByteOffset: base.end_byte_offset as number };
 }
 
-function walkHistory(live: RolloutFile, files: readonly RolloutFile[]): CodexHistoryPage[] {
+function withoutHeader(rolloutId: string): CodexPageGap {
+  return { rolloutId, error: new Error(`Codex page ${rolloutId} has no session metadata`) };
+}
+
+/** Follow the chain back from `live`. `gap` says why it stops before its first page. */
+function walkHistory(
+  live: RolloutFile, files: readonly RolloutFile[], liveBase = readHistoryBase(live.path),
+): { history: CodexHistoryPage[]; gap: CodexPageGap | null } {
   const history: CodexHistoryPage[] = [];
   const visited = new Set<string>([live.rolloutId]);
   let current = live;
-  for (;;) {
-    const base = readHistoryBase(current.path);
-    if (base === null) return history;
-    const sources = files.filter((file) => file.rolloutId === base.rolloutId);
+  let base = liveBase;
+  if (base === undefined) return { history, gap: withoutHeader(live.rolloutId) };
+  while (base !== null) {
+    const { rolloutId } = base;
+    const sources = files.filter((file) => file.rolloutId === rolloutId);
     // The prefix a fork inherits belongs to the thread it was forked from.
-    if (sources.some((file) => file.threadRawId !== live.threadRawId)) return history;
+    if (sources.some((file) => file.threadRawId !== live.threadRawId)) break;
     // A first page can only continue another thread, so its source is gone, not ours.
-    if (sources.length === 0 && current.rolloutId === current.threadRawId) return history;
-    if (sources.length === 0) throw new Error(`Codex history page ${base.rolloutId} is missing`);
-    if (visited.has(base.rolloutId)) throw new Error('Codex history pages form a cycle');
-    visited.add(base.rolloutId);
-    const copies = sources.map(({ path }) => ({ path, ...base }));
+    if (sources.length === 0 && current.rolloutId === current.threadRawId) break;
+    if (sources.length === 0) return { history, gap: { rolloutId, error: new Error(`Codex history page ${rolloutId} is missing`) } };
+    if (visited.has(rolloutId)) throw new Error('Codex history pages form a cycle');
+    visited.add(rolloutId);
+    const copies = sources.map(({ path }) => ({ path, ...base! }));
     if (copies.length > 1 && new Set(copies.map((copy) => readCodexHistoryPage(copy, () => {}))).size > 1) {
-      throw new Error(`Codex history page ${base.rolloutId} has copies with different contents`);
+      throw new Error(`Codex history page ${rolloutId} has copies with different contents`);
     }
     current = sources[0]!;
+    base = readHistoryBase(current.path);
+    if (base === undefined) return { history, gap: withoutHeader(rolloutId) };
     history.unshift(copies[0]!);
   }
+  return { history, gap: null };
+}
+
+/** Codex's own rule when its state database has no pointer for the thread. */
+function newer(a: RolloutFile, b: RolloutFile): boolean {
+  return a.timestamp > b.timestamp || (a.timestamp === b.timestamp && a.rolloutId > b.rolloutId);
 }
 
 function namedRollouts(paths: readonly string[]): RolloutFile[] {
@@ -124,7 +150,9 @@ function namedRollouts(paths: readonly string[]): RolloutFile[] {
 export function codexPagesForFile(path: string, siblingPaths: () => readonly string[]): CodexPages | null {
   const name = parseCodexRolloutName(path);
   if (name === null || name.rolloutId === name.threadRawId) return null;
-  return { rolloutId: name.rolloutId, history: walkHistory({ ...name, path }, namedRollouts(siblingPaths())) };
+  const { history, gap } = walkHistory({ ...name, path }, namedRollouts(siblingPaths()));
+  if (gap !== null) throw gap.error;
+  return { rolloutId: name.rolloutId, history };
 }
 
 /** Group a root's rollouts into threads. Only paginated threads cost a file read. */
@@ -140,15 +168,27 @@ export function resolveCodexPages(paths: readonly string[]): CodexPageInventory 
   const withheldPaths = new Set<string>();
   const liveByThread = new Map<string, { rolloutId: string; path: string }>();
   const unresolved: { threadRawId: string; paths: string[]; error: unknown }[] = [];
+  const gaps: (CodexPageGap & { threadRawId: string; path: string })[] = [];
   for (const [threadRawId, pages] of byThread) {
-    // Codex's own rule when its state database has no pointer for the thread.
-    const live = pages.reduce((a, b) => (
-      b.timestamp > a.timestamp || (b.timestamp === a.timestamp && b.rolloutId > a.rolloutId) ? b : a
-    ));
-    liveByThread.set(threadRawId, { rolloutId: live.rolloutId, path: live.path });
-    if (pages.every((page) => page.rolloutId === threadRawId)) continue;
+    pages.sort((a, b) => (newer(a, b) ? -1 : newer(b, a) ? 1 : 0));
     try {
-      const history = walkHistory(live, files);
+      let live = pages[0]!;
+      let base = live.rolloutId === threadRawId ? null : readHistoryBase(live.path);
+      // Until a new page holds its header, the page before it is still the live one.
+      while (base === undefined) {
+        withheldPaths.add(normalize(live.path));
+        gaps.push({ threadRawId, path: live.path, ...withoutHeader(live.rolloutId) });
+        pages.shift();
+        if (pages.length === 0) break;
+        live = pages[0]!;
+        base = live.rolloutId === threadRawId ? null : readHistoryBase(live.path);
+      }
+      if (base === undefined) continue;
+      liveByThread.set(threadRawId, { rolloutId: live.rolloutId, path: live.path });
+      if (pages.every((page) => page.rolloutId === threadRawId)) continue;
+      // A first page has no history of its own: its base, if any, is the thread it was forked from.
+      const { history, gap } = walkHistory(live, files, base);
+      if (gap !== null) gaps.push({ threadRawId, path: live.path, ...gap });
       for (const page of pages) {
         // Copies of the live page stay visible: discovery already reconciles duplicates.
         if (page.rolloutId === live.rolloutId) pagesByPath.set(normalize(page.path), { rolloutId: live.rolloutId, history });
@@ -159,7 +199,7 @@ export function resolveCodexPages(paths: readonly string[]): CodexPageInventory 
       unresolved.push({ threadRawId, paths: pages.map((page) => page.path), error });
     }
   }
-  return { pagesByPath, withheldPaths, liveByThread, unresolved };
+  return { pagesByPath, withheldPaths, liveByThread, unresolved, gaps };
 }
 
 /** Visit a page's kept lines and return the digest of exactly those bytes. */
@@ -190,16 +230,23 @@ export function readCodexHistoryPage(
   return hash.digest('hex');
 }
 
+/** Whether `pages` is what `checkpoint` recorded, or the newest part of it. */
+export function continuesCodexPages(checkpoint: CodexPagesCheckpoint, pages: CodexPages): boolean {
+  const older = checkpoint.history.length - pages.history.length;
+  return checkpoint.rolloutId === pages.rolloutId
+    && older >= 0
+    && pages.history.every((page, index) => {
+      const recorded = checkpoint.history[older + index]!;
+      return recorded.rolloutId === page.rolloutId && recorded.endByteOffset === page.endByteOffset;
+    });
+}
+
 export function sameCodexPages(
   checkpoint: CodexPagesCheckpoint | undefined,
   pages: CodexPages | undefined,
 ): boolean {
   if (checkpoint === undefined || pages === undefined) return checkpoint === undefined && pages === undefined;
-  return checkpoint.rolloutId === pages.rolloutId
-    && checkpoint.history.length === pages.history.length
-    && checkpoint.history.every((page, index) => (
-      page.rolloutId === pages.history[index]!.rolloutId && page.endByteOffset === pages.history[index]!.endByteOffset
-    ));
+  return checkpoint.history.length === pages.history.length && continuesCodexPages(checkpoint, pages);
 }
 
 export function isCodexPagesCheckpoint(value: unknown): value is CodexPagesCheckpoint {

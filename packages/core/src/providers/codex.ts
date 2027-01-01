@@ -31,7 +31,7 @@ import {
 } from '../parsing.ts';
 
 import {
-  codexPagesForFile, isCodexPagesCheckpoint, parseCodexRolloutName, readCodexHistoryPage, resolveCodexPages, sameCodexPages,
+  codexPagesForFile, continuesCodexPages, isCodexPagesCheckpoint, parseCodexRolloutName, readCodexHistoryPage, resolveCodexPages, sameCodexPages,
   type CodexPages, type CodexPagesCheckpoint,
 } from './codex-pages.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
@@ -40,6 +40,7 @@ import type {
   Cursor,
   DiscoverContext,
   HarnessKind,
+  IndexedSession,
   TranscriptRecord,
   IndexUnit,
   MessageRecord,
@@ -1603,12 +1604,12 @@ function discoverAtRoot(
     }
   }
   const quarantinedSessionIds = new Set<string>(initialQuarantinedSessionIds);
+  const keepIndexedSession = (id: string): void => {
+    quarantinedSessionIds.add(id);
+    ctx.retainSession?.(id);
+  };
   const quarantineSession = (sessionIds: Iterable<string>, issue: { path: string; error: string }): void => {
-    for (const id of sessionIds) {
-      if (!id) continue;
-      quarantinedSessionIds.add(id);
-      ctx.retainSession?.(id);
-    }
+    for (const id of sessionIds) if (id) keepIndexedSession(id);
     ctx.reportIncompleteInventory?.(issue);
   };
   const indexedIdsByExactPath = new Map<string, string[]>();
@@ -1655,6 +1656,7 @@ function discoverAtRoot(
   // From here on a paginated thread is its live page alone; the pages it
   // continues travel with that page instead of competing with it as roots.
   const pageInventory = resolveCodexPages(rolloutInventory.map((file) => file.path));
+  const pagesByPath = new Map(pageInventory.pagesByPath);
   const allTranscriptFiles = rolloutInventory.filter((file) => !pageInventory.withheldPaths.has(normalize(file.path)));
   const pageMoved = (indexedPath: string, livePath: string): boolean => {
     const indexedName = parseCodexRolloutName(indexedPath);
@@ -1741,11 +1743,47 @@ function discoverAtRoot(
     }
     quarantineSession(owners, sourceInventoryIssue(paths[0]!, error));
   }
+  // A page that is gone stays gone, so it must not hold up anyone else. The index
+  // may be the last place that has its turns: keep them, and let the live page grow
+  // from its cursor. Only an explicit rebuild settles for the pages that are left.
+  const readableRollouts = new Set(pageInventory.gaps.length === 0 ? [] : rolloutInventory.map((file) => parseCodexRolloutName(file.path)?.rolloutId));
+  for (const { rolloutId } of pageInventory.gaps) readableRollouts.delete(rolloutId);
+  const indexedPagesAreReadable = (threadRawId: string, owner: IndexedSession): boolean => {
+    // Another configured root can hold a thread with the same ID.
+    const path = [owner.jsonlPath, ...embeddedLastCursor.keys(), ...embeddedPreviousCursor.keys()]
+      .find((candidate) => parseCodexRolloutName(candidate)?.threadRawId === threadRawId && pathInside(rootDir, candidate));
+    if (path === undefined) return false;
+    const { rolloutId } = parseCodexRolloutName(path)!;
+    const indexedPages = codexCursorPages(effectiveLastCursor(path) ?? effectivePreviousCursor(path));
+    // An index from before pages were understood does not say what it merged.
+    if (rolloutId !== threadRawId && indexedPages?.rolloutId !== rolloutId) return false;
+    return [rolloutId, ...(indexedPages?.history ?? []).map((page) => page.rolloutId)].every((id) => readableRollouts.has(id));
+  };
+  for (const { threadRawId, path, error } of pageInventory.gaps) {
+    ctx.reportSkippedArtifact?.(sourceInventoryIssue(path, error));
+    const threadId = codexDbId(threadRawId, rootScope);
+    const owner = threadId === null ? undefined : indexedBySessionId.get(threadId) ?? indexedList.find((session) => (
+      session.memberSessionIds?.includes(threadId) && !session.linkOnlyMemberSessionIds?.has(threadId)
+    ));
+    if (ctx.force || owner === undefined) continue;
+    const livePath = normalize(path);
+    const left = pagesByPath.get(livePath);
+    const indexedPages = codexCursorPages(effectiveLastCursor(livePath));
+    if (left !== undefined && indexedPages !== undefined && continuesCodexPages(indexedPages, left)) {
+      if (indexedPages.history.length > left.history.length) {
+        pagesByPath.set(livePath, {
+          rolloutId: left.rolloutId,
+          history: indexedPages.history.map(({ rolloutId, endByteOffset }) => ({ path: '', rolloutId, endByteOffset })),
+          unreadable: error.message,
+        });
+      }
+    } else if (!indexedPagesAreReadable(threadRawId, owner)) keepIndexedSession(owner.sessionId);
+  }
   // An index written before pages were understood, or a page that became live
   // since, has to be replayed even when the live file itself did not change.
-  for (const path of pageInventory.pagesByPath.keys()) {
+  for (const path of pagesByPath.keys()) {
     const cursor = effectiveLastCursor(path);
-    if (cursor !== null && !sameCodexPages(codexCursorPages(cursor), pageInventory.pagesByPath.get(path))) changedFiles.add(path);
+    if (cursor !== null && !sameCodexPages(codexCursorPages(cursor), pagesByPath.get(path))) changedFiles.add(path);
   }
   for (const session of indexedList) {
     const indexedName = parseCodexRolloutName(session.jsonlPath);
@@ -1868,7 +1906,7 @@ function discoverAtRoot(
           : {}),
         ...(m.identityOnly ? { identityOnly: true, identityStat: m.identityStat } : {}),
         ...(unitAliases.length > 0 ? { historicalAliases: unitAliases } : {}),
-        ...(pageInventory.pagesByPath.has(normPath) ? { pages: pageInventory.pagesByPath.get(normPath) } : {}),
+        ...(pagesByPath.has(normPath) ? { pages: pagesByPath.get(normPath) } : {}),
       });
     }
     const rootNorm = normalize(rootUnit.key);
@@ -1892,7 +1930,7 @@ function discoverAtRoot(
           : {}),
         ...(rootMeta.identityOnly ? { identityOnly: true, identityStat: rootMeta.identityStat } : {}),
         ...(rootAliases.length > 0 ? { historicalAliases: rootAliases } : {}),
-        ...(pageInventory.pagesByPath.has(rootNorm) ? { pages: pageInventory.pagesByPath.get(rootNorm) } : {}),
+        ...(pagesByPath.has(rootNorm) ? { pages: pagesByPath.get(rootNorm) } : {}),
       });
     }
     const rootSpec = specsByPath.get(rootNorm)!;
@@ -2834,7 +2872,7 @@ function discoverAtRoot(
     }
     // A revert publishes the thread from another file, so the old page's rows go with it. An index
     // from before pages were understood can name the live page yet hold no checkpoint for it.
-    const livePages = pageInventory.pagesByPath.get(normalize(unit.key));
+    const livePages = pagesByPath.get(normalize(unit.key));
     if (!meta.parentThreadId && previous && (pageMoved(previous.jsonlPath, unit.key)
       || (livePages !== undefined && !sameCodexPages(codexCursorPages(ctx.lastCursor(unit.key)), livePages)))) {
       archiveTransition = true;
@@ -5514,7 +5552,7 @@ function* parseSingleCodexFile(
     assertCodexContinuityToken(unit.key, verifiedContinuity, { revalidateFull: true }, limits);
   }
   const historyPages = pages?.history ?? [];
-  const historyStats = historyPages.map((page) => codexStatSync(page.path));
+  let historyStats: CodexStats[] = [];
   let historyDigests = prior?.pages?.history.map((page) => page.sha256) ?? [];
   const onHistoryBytes = (bytes: number): void => {
     if (metrics) metrics.sourceBytesRead += bytes;
@@ -5795,6 +5833,8 @@ function* parseSingleCodexFile(
         : { line: scannedLineNum, obj: stagedRecord });
     };
     if (start === 0 && historyPages.length > 0) {
+      if (pages!.unreadable !== undefined) throw new Error(pages!.unreadable);
+      historyStats = historyPages.map((page) => codexStatSync(page.path));
       historyDigests = historyPages.map((page, index) => readCodexHistoryPage(page, (line, lineNum) => {
         scannedLineNum = (index + 1) * CODEX_PAGE_LINE_STRIDE + lineNum - 1;
         visitLine(line, true);
@@ -7534,7 +7574,9 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
     }
   }
   const inventory = resolveCodexPages(rolloutPaths);
-  if (inventory.unresolved.length > 0) throw inventory.unresolved[0]!.error;
+  // A conversion has no index to fall back on, so it must not pass off a part as the whole.
+  const broken = inventory.unresolved[0] ?? inventory.gaps[0];
+  if (broken !== undefined) throw broken.error;
   const entries = rolloutPaths.flatMap<StandaloneCodexFileEntry>((path) => {
     if (inventory.withheldPaths.has(normalize(path))) return [];
     const parsed = readStandaloneCodexEntry(path);

@@ -28,10 +28,16 @@ copies of one session.
    stay on the thread.
 4. The cursor records each earlier page's rollout ID, cut, and digest. Moving or
    compressing a page is not a change; `raw()` trusts the digest, not the path.
-5. An incomplete chain (a missing page, copies whose kept bytes differ, an
-   invalid base, or a cut inside a line) keeps the last complete projection and
-   reports why.
-6. Existing indexes are repaired by replaying paginated threads only. The
+5. A page that is gone (no file, or a file without its header) will not come back
+   by waiting, so it is skipped and recorded. Reporting it as an incomplete
+   inventory would refuse `--build` for every provider. The thread is indexed from
+   the pages after the gap. If the index already holds a page that is gone, it may
+   be the last copy: its rows stay, and the live page goes on appending from its
+   cursor. Only an explicit rebuild settles for the pages that are left. A new
+   page that has no header yet leaves the page before it live.
+6. Any other broken chain (copies whose kept bytes differ, an invalid base, or a
+   cut inside a line) keeps the last complete projection and reports why.
+7. Existing indexes are repaired by replaying paginated threads only. The
    canonical marker is not bumped, because every other session's rows are
    correct.
 
@@ -41,6 +47,11 @@ copies of one session.
   thread that has more than one. Ordinary threads cost only a file-name match.
 - Reverted messages have no row, and their IDs resolve to nothing. An ID that two
   pages shared before the repair now names the first page's line.
+- While the index keeps rows for a page that is gone, a change that needs the
+  whole thread again (another revert, or moving or compressing the live page)
+  waits for `obelisk --build`, and so does the rest of its root tree.
+- That rebuild drops the missing page's turns in `self-contained` storage too,
+  like any session whose source is still there but holds less than before.
 - History that a fork inherits stays with the thread it was forked from.
 - In `self-contained` storage, a subagent thread reverted to no messages at all
   keeps its earlier run until its next message:
