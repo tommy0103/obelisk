@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, copyFileSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { zstdCompressSync } from 'node:zlib';
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 
 import { installSchema } from '../packages/core/src/db.ts';
 import { createProviderIndexPlan, indexProviderPlan } from '../packages/core/src/provider-indexing.ts';
@@ -22,7 +22,7 @@ import { createQueryApi } from '../packages/core/src/query.ts';
 import { assembleSessionDetail } from '../packages/core/src/session-detail.ts';
 import { registerRemoteMachine } from '../packages/core/src/remote-client.ts';
 import { resolveActiveRemoteTarget, writePersistedRemoteConfig } from '../packages/core/src/remote-config.ts';
-import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
+import { flushFastLaneBeforeQuery, runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
 import { runWriteTransaction } from '../packages/core/src/tx.ts';
 import { decodeUsfTurnPayload } from '../packages/core/src/usf-codec.ts';
@@ -705,7 +705,12 @@ async function syncHarness(t) {
   await registerRemoteMachine({ target, dataDir, machineName: 'Laptop' });
   const provider = createCodexProvider({ rootDir: root });
   let parsed = 0;
-  const providerRegistry = createProviderRegistry([{ ...provider, parse: (...args) => { parsed++; return provider.parse(...args); } }]);
+  let discovered = 0;
+  const providerRegistry = createProviderRegistry([{
+    ...provider,
+    discover: (...args) => { discovered++; return provider.discover(...args); },
+    parse: (...args) => { parsed++; return provider.parse(...args); },
+  }]);
   const changeState = (sql) => {
     const state = new DatabaseSync(join(dataDir, 'sync-state.sqlite'));
     try { assert.equal(state.prepare(sql).run().changes, 1); } finally { state.close(); }
@@ -719,6 +724,12 @@ async function syncHarness(t) {
       const stats = await sync();
       assert.deepEqual([parsed - before, stats.chunksPushed], [0, 0]);
       return stats;
+    },
+    /** Whether the check before a query finds something to sync. */
+    queryFindsChanges: async () => {
+      const before = discovered;
+      await flushFastLaneBeforeQuery({ target, dataDir, homeDir: home, providerRegistry });
+      return discovered > before;
     },
     /** Make the next sync replay every session, as a new parser version does. */
     outdate: () => changeState("UPDATE sync_meta SET value='older' WHERE key='marker:codex'"),
@@ -980,6 +991,20 @@ test('remote sync goes on with a thread that lost a page and has its live page t
   await sync();
   assert.deepEqual(stored(), ['kept', 'left', 'new']);
   await idle();
+});
+
+test('a query finds nothing to sync once a live page has only been compressed', async (t) => {
+  const { first, live, queryFindsChanges, sync, stored } = await syncedThread(t);
+  unlinkSync(first);
+  await sync();
+  writeFileSync(`${live}.zst`, zstdCompressSync(readFileSync(live)));
+  unlinkSync(live);
+  await sync();
+  assert.deepEqual(stored(), ['kept', 'left']);
+  assert.equal(await queryFindsChanges(), false);
+  writeFileSync(`${live}.zst`, zstdCompressSync(Buffer.concat([zstdDecompressSync(readFileSync(`${live}.zst`)), Buffer.from(user(6, 'new'))])));
+  assert.equal(await queryFindsChanges(), true);
+  assert.deepEqual(stored(), ['kept', 'left', 'new']);
 });
 
 test('remote sync does not hold a thread for a page it never had', async (t) => {
