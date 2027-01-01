@@ -12,8 +12,8 @@ test('canonical transcript persistence schema changes only by explicit decision'
   const schema = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url));
   assert.equal(
     createHash('sha256').update(schema).digest('hex'),
-    // 2026-12-26: 1.0 storage/query covering index suite + tool_errors_fts (#256).
-    '9eb396686b16bed93639c35cd2ccc965a1733b22a2a8988324eb97ac4841a250',
+    // 2027-01-01: partial idx_messages_agent + covering partial idx_messages_subagent_session (#536).
+    '48aa21deb9647a3884130964d451399550d8da2c3ce0d226f0bacac505c0cbf2',
   );
 });
 

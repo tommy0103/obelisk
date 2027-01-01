@@ -76,7 +76,12 @@ function buildLegacy0xSchemaSql() {
     .replace(
       /CREATE INDEX IF NOT EXISTS idx_tr_failure_session[\s\S]*?;/,
       "CREATE INDEX IF NOT EXISTS idx_tr_failure_session ON tool_results(session_id)\n  WHERE is_error = 1 OR content LIKE 'Exit code %';",
-    );
+    )
+    .replace(
+      /CREATE INDEX IF NOT EXISTS idx_messages_agent[\s\S]*?;/,
+      'CREATE INDEX IF NOT EXISTS idx_messages_agent ON messages(agent_id);',
+    )
+    .replace(/CREATE INDEX IF NOT EXISTS idx_messages_subagent_session[\s\S]*?;\s*/, '');
 }
 
 test('schema.sql installs 1.0 descending covering indexes, drops redundant idx_messages_session, and triggers VDBE OP_DeferredSeek + Top-N IdxLE', () => {
@@ -355,7 +360,7 @@ test('migrateCoreSchemaIndexes upgrades a legacy 0.x DB one index per transactio
 
   // Step-by-step single-index transactions in strict priority order:
   const stepOrder = [];
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 12; i++) {
     if (!hasPendingCoreSchemaIndexes(db)) break;
     const res = migrateCoreSchemaIndexes(db, { maxSteps: 1 });
     assert.equal(res.stepsRun, 1);
@@ -370,6 +375,8 @@ test('migrateCoreSchemaIndexes upgrades a legacy 0.x DB one index per transactio
     'index:idx_messages_main_timeline',
     'index:idx_messages_cwd',
     'index:idx_tr_failure_session',
+    'index:idx_messages_agent',
+    'index:idx_messages_subagent_session',
   ]);
   assert.equal(hasPendingCoreSchemaIndexes(db), false);
 
@@ -442,7 +449,7 @@ test('runIdleMaintenanceSlice progressively finishes pending indexes, seeds sqli
 
   // Phase 1: slices advance index migrations one step at a time first
   let guard = 0;
-  while (hasPendingCoreSchemaIndexes(db) && guard++ < 10) {
+  while (hasPendingCoreSchemaIndexes(db) && guard++ < 12) {
     const res = runIdleMaintenanceSlice(db);
     assert.equal(res.kind, 'index_migration');
   }

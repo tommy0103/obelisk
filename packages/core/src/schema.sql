@@ -62,7 +62,12 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
   INSERT INTO messages_fts(rowid, uuid, session_id, text)
   VALUES (new.rowid, new.uuid, new.session_id, new.text);
 END;
-CREATE INDEX IF NOT EXISTS idx_messages_agent ON messages(agent_id);
+CREATE INDEX IF NOT EXISTS idx_messages_agent
+  ON messages(agent_id)
+  WHERE agent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_subagent_session
+  ON messages(session_id, agent_id)
+  WHERE agent_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_ts
   ON messages(session_id, timestamp, role, is_meta, visibility, agent_id, uuid);
 CREATE INDEX IF NOT EXISTS idx_messages_main_timeline

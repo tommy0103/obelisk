@@ -365,12 +365,103 @@ test('orphan repair reads message rows only through the subagent index', () => {
   const counts = Object.fromEntries(db.prepare('SELECT id, message_count FROM sessions').all().map(r => [r.id, r.message_count]));
   assert.deepEqual(counts, { orphan: 2, plain: 99, codex: 99, pathless: 99 });
 
-  // Candidate selection reads message rows only for subagent messages, not
-  // every message of every Claude session.
+  // Candidate selection probes the partial covering subagent-session index per
+  // eligible Claude session, avoiding both full-provider agent scans and
+  // per-message walks of plain Claude sessions.
   const selection = statements.find(sql => /FROM sessions s\b/.test(sql));
   const plan = db.prepare(`EXPLAIN QUERY PLAN ${selection}`).all().map(row => row.detail);
   const messageReads = plan.filter(detail => /^(SCAN|SEARCH) m\b/.test(detail));
   assert.ok(messageReads.length > 0, plan.join('\n'));
-  assert.ok(messageReads.every(detail => detail.includes('INDEX idx_messages_agent ')), plan.join('\n'));
+  assert.ok(
+    messageReads.every(detail => detail.includes('COVERING INDEX idx_messages_subagent_session ')),
+    plan.join('\n'),
+  );
+  assert.ok(!plan.some(detail => detail.includes('idx_messages_agent')), plan.join('\n'));
   db.close();
+});
+
+test('orphan repair uses covering idx_messages_subagent_session across workload extremes, degrades safely before migration, and keeps partial idx_messages_agent immune to NULL skew', () => {
+  for (const [label, claudeCount, subagentSessions] of [
+    ['mixed_claude_and_unrelated_subagents', 17, 150],
+    ['no_claude_many_unrelated_subagents', 0, 150],
+    ['claude_heavy_few_subagents', 200, 4],
+  ]) {
+    for (const runAnalyze of [false, true]) {
+      const db = freshDb();
+      const insSession = db.prepare(`
+        INSERT INTO sessions (id, project, source, jsonl_path, message_count, started_at, ended_at)
+        VALUES (?, '-p', ?, ?, 999, '2026-08-31T00:00:00Z', '2026-08-31T00:00:09Z')
+      `);
+      const insMsg = db.prepare(`
+        INSERT INTO messages (uuid, session_id, type, timestamp, role, text, content_type, agent_id, source)
+        VALUES (?, ?, 'user', ?, 'user', 'x', 'text', ?, ?)
+      `);
+      db.exec('BEGIN');
+      for (let i = 0; i < 200; i++) {
+        const isClaude = i < claudeCount;
+        const source = isClaude ? (i === 0 ? null : 'claude') : 'codex';
+        insSession.run(`s-${i}`, source, `/gone/s-${i}.jsonl`);
+        const hasSub = subagentSessions > 0 && (i < Math.min(4, subagentSessions) || (i >= 17 && i < subagentSessions));
+        for (let m = 0; m < 10; m++) {
+          const aid = hasSub && m === 9 ? `agent-${i}` : null;
+          insMsg.run(`s-${i}-m-${m}`, `s-${i}`, `2026-08-31T00:00:${String(m).padStart(2, '0')}Z`, aid, isClaude ? 'claude' : 'codex');
+        }
+      }
+      // USF-owned Claude session with subagent row must remain excluded.
+      if (claudeCount > 0) {
+        insSession.run('usf-claude', 'claude', '/gone/usf.jsonl');
+        insMsg.run('usf-m-0', 'usf-claude', '2026-08-31T00:00:01Z', 'agent-usf', 'claude');
+        db.prepare("INSERT INTO usf_sessions (session_id, turns_stored, turn_ids_json) VALUES ('usf-claude', 1, '[]')").run();
+        // Metadata-only child family supplied via familySessionIds (no agent_id row in messages).
+        insSession.run('meta-family', 'claude', '/gone/meta-family.jsonl');
+        insMsg.run('meta-m-0', 'meta-family', '2026-08-31T00:00:01Z', null, 'claude');
+      }
+      db.exec('COMMIT');
+      if (runAnalyze) db.exec('ANALYZE');
+
+      const statements = [];
+      const recording = { prepare: sql => { statements.push(sql); return db.prepare(sql); } };
+      const repaired = repairOrphanedSessionMetadata(recording, claudeCount > 0 ? ['meta-family'] : []);
+      assert.equal(repaired, claudeCount > 0 ? 5 : 0, `${label} analyze=${runAnalyze}`);
+
+      const selection = statements.find(sql => /FROM sessions s\b/.test(sql));
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${selection}`).all().map(row => row.detail);
+      const messageReads = plan.filter(detail => /^(SCAN|SEARCH) m\b/.test(detail));
+      assert.ok(
+        messageReads.length > 0 && messageReads.every(d => d.includes('COVERING INDEX idx_messages_subagent_session ')),
+        `${label} analyze=${runAnalyze}: ${plan.join(' | ')}`,
+      );
+      assert.ok(!plan.some(d => d.includes('idx_messages_agent')), `${label} analyze=${runAnalyze}: ${plan.join(' | ')}`);
+      assert.ok(!plan.some(d => d.includes('idx_messages_ts')), `${label} analyze=${runAnalyze}: ${plan.join(' | ')}`);
+
+      if (claudeCount > 0) {
+        assert.equal(db.prepare("SELECT message_count FROM sessions WHERE id = 's-0'").get().message_count, 10);
+        assert.equal(db.prepare("SELECT message_count FROM sessions WHERE id = 's-3'").get().message_count, 10);
+        assert.equal(db.prepare("SELECT message_count FROM sessions WHERE id = 's-4'").get().message_count, 999);
+        assert.equal(db.prepare("SELECT message_count FROM sessions WHERE id = 'usf-claude'").get().message_count, 999);
+        assert.equal(db.prepare("SELECT message_count FROM sessions WHERE id = 'meta-family'").get().message_count, 1);
+      }
+
+      // Transitional pre-migration fallback: without idx_messages_subagent_session the query must
+      // still succeed without throwing `no such index` and produce identical repaired counts.
+      if (label === 'mixed_claude_and_unrelated_subagents' && runAnalyze) {
+        db.exec('DROP INDEX idx_messages_subagent_session');
+        db.prepare("UPDATE sessions SET message_count = 999 WHERE id IN ('s-0','s-1','s-2','s-3','meta-family')").run();
+        assert.equal(repairOrphanedSessionMetadata(db, ['meta-family']), 5);
+
+        // Partial idx_messages_agent must never be chosen for unguarded agent_id IS NULL queries
+        // while still accelerating direct agent_id = ? lookups.
+        const nullPlan = db.prepare(`
+          EXPLAIN QUERY PLAN
+          SELECT m.* FROM messages m
+          WHERE m.session_id = ? AND (m.agent_id IS NULL OR m.agent_id = m.session_id)
+          ORDER BY m.timestamp LIMIT 50
+        `).all('s-0').map(r => r.detail);
+        assert.ok(!nullPlan.some(d => d.includes('idx_messages_agent')), nullPlan.join(' | '));
+        const eqPlan = db.prepare('EXPLAIN QUERY PLAN SELECT * FROM messages WHERE agent_id = ?').all('agent-0').map(r => r.detail);
+        assert.ok(eqPlan.some(d => d.includes('idx_messages_agent')), eqPlan.join(' | '));
+      }
+      db.close();
+    }
+  }
 });
