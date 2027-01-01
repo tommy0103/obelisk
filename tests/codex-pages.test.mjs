@@ -551,10 +551,14 @@ test('identical copies of the live page are not replayed on every pass', (t) => 
   const h = harness(t);
   const archived = join(h.day, '..', '..', '..', '..', 'archived_sessions');
   mkdirSync(archived);
-  h.put(fileName(0, THREAD), FIRST, { zst: true });
+  const first = h.put(fileName(0, THREAD), FIRST, { zst: true });
   const live = h.put(fileName(4, THREAD, PAGE_2), SECOND, { zst: true });
   copyFileSync(live, join(archived, basename(live)));
   assert.deepEqual(h.index(), clean);
+  assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
+  assert.equal(h.pending(), 0);
+  unlinkSync(first);
+  assert.deepEqual(h.index(), gone(THREAD));
   assert.deepEqual(h.texts(), ['keepalpha', 'newgamma']);
   assert.equal(h.pending(), 0);
 });

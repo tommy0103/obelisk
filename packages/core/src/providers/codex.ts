@@ -1782,7 +1782,7 @@ function discoverAtRoot(
     }
     const settled = settleCodexGap(gap, left, codexCursorPages(effectiveLastCursor(livePath)), indexHolds);
     if (settled === 'keep-index') keepIndexedSession(owner.sessionId);
-    else if (settled !== undefined) pagesByPath.set(livePath, settled);
+    else if (settled !== undefined) setPages(settled);
   }
   // Live pages whose thread the index built from other pages, or before pages were
   // understood. They are replayed even when the live file itself did not change, and
