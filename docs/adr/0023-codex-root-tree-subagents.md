@@ -137,22 +137,28 @@ sidechain `messages` under the root `session_id`):
      pass, and the tree is read once from its start.
    - **A root that moved is compared with what was indexed:** This holds for a
      root that came back and for one that is archived for the first time, whose
-     path has no cursor at all. The indexed rows are described by the cursor of
-     the path that the session names, and members are matched by thread ID,
-     because a subagent can move together with its thread. If the tree no longer
-     continues that cursor, for example after `codex migrate-rollouts`, `parse()`
-     emits the root `delete-session` first. Otherwise the rows stay, including
-     those of a subagent whose file is gone. Three limits apply:
-     - *Who compares*: only a caller that keeps the rows a unit does not repeat
-       (`keepsStoredRows`). Remote sync and full rebuilds replace the session
-       from the records anyway, and get no `delete-session`.
-     - *Missing folder*: a root without a cursor of its own deletes nothing while
-       the folder of the old path cannot be listed. The old file may still be
-       there, and this one an older copy of it.
-     - *Cost*: a rename keeps device, inode, mtime and size, so a plain move is
-       recognised without reading. A file that is another inode, or shorter, is
-       replaced without a comparison. Its content is compared only when the tree
-       holds rows of a subagent whose file is gone, which a replacement would lose.
+     path has no cursor at all. The tree is read from its start, and the indexed
+     rows are described by the cursor of the path that the session names. Whether
+     they are deleted first is decided as follows:
+     - *Nothing changed but the place*: a rename keeps device, inode, mtime and
+       size. If that holds for every member, the rows stay, and no file has to be
+       compared. Members are matched by thread ID, because a subagent can move
+       together with its thread.
+     - *All stored rows are read again*: otherwise `parse()` emits the root
+       `delete-session` first, for example after `codex migrate-rollouts`. This
+       loses nothing.
+     - *Rows are stored of a subagent that is not read again*, because its file is
+       gone, or the file of its parent: a deletion would lose them for good. They
+       are deleted only if a member no longer holds the lines its cursor describes.
+     Whether `parse()` could resume the tree must not decide this. It also falls
+     back to a snapshot, with a `delete-session`, when every file goes on and only
+     the tree around them changed.
+   - **Who compares a moved root, and when:** only a caller that keeps the rows a
+     unit does not repeat (`keepsStoredRows`). Remote sync and full rebuilds
+     replace the session from the records anyway, and get no `delete-session`. A
+     root without a cursor of its own deletes nothing while the folder of the old
+     path cannot be listed: the old file may still be there, and this one an older
+     copy of it.
    - **Changed-path routing & `watchHints`:** Watcher paths across any
      `sessions/YYYY/MM/DD/` or `archived_sessions/` directory route through a
      lookup table built from current member paths, checkpointed member paths (so
