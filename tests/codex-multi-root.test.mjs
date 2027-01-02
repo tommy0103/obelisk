@@ -2119,44 +2119,111 @@ test('Codex device-shift recovery fails closed on missing root, replaced directo
   }
 
   // 3. Conflicted evidence: two fresh checkpoints claiming distinct directory inodes, and two legacy checkpoints claiming distinct old devs.
+  // Use deterministic safe dev/ino identities so Windows NTFS volumes assigning
+  // MFT inodes > Number.MAX_SAFE_INTEGER cannot turn one legacy cursor into an
+  // untrusted identity (leaving a single shifted witness) or silently fail closed
+  // for the wrong reason when both inodes exceed 53 bits (#488).
   {
     const home = makeTempDir('obelisk-codex-353-conflict-');
     const root = join(home, '.codex');
-    const idA = '019ed000-0000-7000-8000-000000000935';
-    const idB = '019ed000-0000-7000-8000-000000000936';
-    const fileA = writeRollout(root, { id: idA, userText: 'conflict a' });
-    const fileB = writeRollout(root, { id: idB, userText: 'conflict b' });
+    const inoByPath = new Map();
+    let nextIno = 3001n;
+    const assignedIno = (target) => {
+      const key = String(target);
+      let ino = inoByPath.get(key);
+      if (ino === undefined) {
+        ino = nextIno++;
+        inoByPath.set(key, ino);
+      }
+      return ino;
+    };
+    const fdToPath = new Map();
+    const patchStat = (target, result, options) => {
+      if (!String(target).startsWith(home)) return result;
+      const ino = assignedIno(target);
+      return Object.assign(result, {
+        dev: options?.bigint ? 100n : 100,
+        ino: options?.bigint ? ino : Number(ino),
+      });
+    };
+    const fsMock = t.mock.module('node:fs', {
+      namedExports: {
+        closeSync: (fd) => { fdToPath.delete(fd); return closeSync(fd); },
+        existsSync,
+        fstatSync: (fd, options) => {
+          const result = fstatSync(fd, options);
+          const target = fdToPath.get(fd);
+          return target === undefined ? result : patchStat(target, result, options);
+        },
+        lstatSync,
+        openSync: (target, flags, mode) => {
+          const fd = openSync(target, flags, mode);
+          if (String(target).startsWith(home)) fdToPath.set(fd, String(target));
+          return fd;
+        },
+        readdirSync,
+        readSync,
+        realpathSync,
+        statSync: (target, options) => patchStat(target, statSync(target, options), options),
+      },
+    });
+    let parsingMock;
     const db = freshDb();
-    t.after(() => db.close());
-    const provider = createCodexProvider({ rootDir: root, homeDir: home });
-    assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
+    try {
+      const mockParsing = await import('../packages/core/src/parsing.ts?conflict-353-safe-ino');
+      parsingMock = t.mock.module(new URL('../packages/core/src/parsing.ts', import.meta.url).href, {
+        namedExports: { ...mockParsing },
+      });
+      const { createCodexProvider: createMock } = await import('../packages/core/src/providers/codex.ts?conflict-353-safe-ino');
+      const idA = '019ed000-0000-7000-8000-000000000935';
+      const idB = '019ed000-0000-7000-8000-000000000936';
+      const fileA = writeRollout(root, { id: idA, userText: 'conflict a' });
+      const fileB = writeRollout(root, { id: idB, userText: 'conflict b' });
+      const provider = createMock({ rootDir: root, homeDir: home });
+      assert.equal(indexProviderPlanStrict({ db, plan: planCodex(db, provider) }).complete, true);
 
-    const cursorB = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(fileB).cursor;
-    const [baseB, suffixB] = cursorB.split(':codex-store-v1:');
-    const storeB = JSON.parse(Buffer.from(suffixB, 'base64url').toString('utf8'));
-    const [devB, inoB, birthB] = storeB.identity.split(':');
-    storeB.identity = `${BigInt(devB) + 2n}:${BigInt(inoB) + 99n}:${birthB}`;
-    db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?')
-      .run(`${baseB}:codex-store-v1:${Buffer.from(JSON.stringify(storeB)).toString('base64url')}`, fileB);
-    writeRollout(root, { id: '019ed000-0000-7000-8000-000000000937', userText: 'blocked new rollout' });
-    const conflictFreshPlan = planCodex(db, provider, { force: true });
-    assert.equal(conflictFreshPlan.incompleteProviders.has('codex'), true);
-    assert.equal(conflictFreshPlan.items.length, 0);
+      const cursorB = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(fileB).cursor;
+      const [baseB, suffixB] = cursorB.split(':codex-store-v1:');
+      const storeB = JSON.parse(Buffer.from(suffixB, 'base64url').toString('utf8'));
+      const [devB, inoB, birthB] = storeB.identity.split(':');
+      storeB.identity = `${BigInt(devB) + 2n}:${BigInt(inoB) + 99n}:${birthB}`;
+      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?')
+        .run(`${baseB}:codex-store-v1:${Buffer.from(JSON.stringify(storeB)).toString('base64url')}`, fileB);
+      writeRollout(root, { id: '019ed000-0000-7000-8000-000000000937', userText: 'blocked new rollout' });
+      const conflictFreshPlan = planCodex(db, provider, { force: true });
+      assert.equal(conflictFreshPlan.incompleteProviders.has('codex'), true);
+      assert.equal(conflictFreshPlan.items.length, 0);
 
-    // Legacy conflicted devs (D+2 vs D+4 against live D).
-    for (const [f, delta] of [[fileA, 2n], [fileB, 4n]]) {
-      const [base] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(f).cursor.split(':codex-store-v1:');
-      const parts = base.split(':');
-      const data = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
-      data.dev = String(BigInt(statSync(f, { bigint: true }).dev) + delta);
-      delete data.sourceIdentityEncoding;
-      delete data.sourceBirthtimeNs;
-      parts[5] = Buffer.from(JSON.stringify(data)).toString('base64url');
-      db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(parts.join(':'), f);
+      // Legacy conflicted devs (D+2 vs D+4 against live D).
+      const liveDev = 100n;
+      const writeLegacyShifted = (f, delta) => {
+        const [base] = db.prepare('SELECT cursor FROM index_state WHERE jsonl_path=?').get(f).cursor.split(':codex-store-v1:');
+        const parts = base.split(':');
+        const data = JSON.parse(Buffer.from(parts[5], 'base64url').toString('utf8'));
+        data.dev = String(liveDev + delta);
+        delete data.sourceIdentityEncoding;
+        delete data.sourceBirthtimeNs;
+        parts[5] = Buffer.from(JSON.stringify(data)).toString('base64url');
+        db.prepare('UPDATE index_state SET cursor=? WHERE jsonl_path=?').run(parts.join(':'), f);
+      };
+      writeLegacyShifted(fileA, 2n);
+      writeLegacyShifted(fileB, 4n);
+      const conflictLegacyPlan = planCodex(db, provider, { force: true });
+      assert.equal(conflictLegacyPlan.incompleteProviders.has('codex'), true);
+      assert.equal(conflictLegacyPlan.items.length, 0);
+
+      // Reconciling both legacy witnesses to one consistent shifted old dev (D+2)
+      // unblocks the root, proving the failure above came from conflicted devs
+      // rather than untrusted/unverified cursors.
+      writeLegacyShifted(fileB, 2n);
+      const consistentLegacyPlan = planCodex(db, provider, { force: true });
+      assert.equal(consistentLegacyPlan.incompleteProviders.has('codex'), false);
+      assert.equal(consistentLegacyPlan.items.length, 3);
+    } finally {
+      db.close();
+      parsingMock?.restore();
+      fsMock.restore();
     }
-    const conflictLegacyPlan = planCodex(db, provider, { force: true });
-    assert.equal(conflictLegacyPlan.incompleteProviders.has('codex'), true);
-    assert.equal(conflictLegacyPlan.items.length, 0);
   }
 
   // 4. Cross-volume cp -p lookalike against legacy 0.3.2 checkpoint fails closed (including forged inode with newer birthtime and displaced default copy).
