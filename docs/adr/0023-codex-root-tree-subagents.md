@@ -143,7 +143,9 @@ sidechain `messages` under the root `session_id`):
      - a listed file was replaced by one that does not begin with what was read
        before. Rows are replaced line by line, so old ones would stay. The cursor of
        a compressed file has no fingerprint of its content, and Codex does not change
-       such a file, so there the new file only needs at least as many lines;
+       such a file, so there the new file only needs at least as many lines. The
+       cursor of a file that grew may have a fingerprint of its first part only, so a
+       file that differs after that part is not noticed;
      - the index is rebuilt or the session changes to self-contained storage,
        because both write the session as a whole. After a rebuild the next pass
        goes on;

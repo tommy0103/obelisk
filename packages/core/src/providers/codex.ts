@@ -976,8 +976,9 @@ function verifyCodexPrefix(
 }
 
 /**
- * Whether a file, plain or compressed, still begins with what was read when `cursor` was
- * stored. Null if the cursor cannot tell: that of a compressed file has no fingerprint.
+ * Whether a file, plain or compressed, still begins with the part that `cursor` has a
+ * fingerprint of. After an append in normal read mode, that can be less than what was read.
+ * Null if there is none, as in the cursor of a compressed file.
  */
 function codexFileContinues(
   filePath: string,
