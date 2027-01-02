@@ -738,9 +738,23 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         continue;
       }
 
-      if (parsedDeletions.size > 0) {
-        await flushPendingDeletions(parsedDeletions);
-        if (parsedDeletions.has(work.sessionId) && allRecords.length === 0) {
+      const assembled = assembleUsf(allRecords);
+      const reemittedSessionIds = new Set<string>(assembled.sessions.map((s) => s.session.id));
+      for (const rec of allRecords) {
+        if (rec.kind === 'session') {
+          reemittedSessionIds.add(rec.id);
+        }
+      }
+      const effectiveDeletions = new Set<string>();
+      for (const delId of parsedDeletions) {
+        if (!reemittedSessionIds.has(delId)) {
+          effectiveDeletions.add(delId);
+        }
+      }
+
+      if (effectiveDeletions.size > 0) {
+        await flushPendingDeletions(effectiveDeletions);
+        if (effectiveDeletions.has(work.sessionId) && assembled.sessions.length === 0) {
           const now = Date.now();
           for (const [uKey, uCur] of unitCursors) {
             recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now);
@@ -749,7 +763,6 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         }
       }
 
-      const assembled = assembleUsf(allRecords);
       const hit =
         assembled.sessions.find((s) => s.session.id === work.sessionId)
         ?? assembled.sessions[0];

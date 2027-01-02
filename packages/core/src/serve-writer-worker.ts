@@ -8,14 +8,14 @@
 // `obelisk.sqlite` whenever `(dev, ino)` changes after a Desktop atomic rebuild.
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 
 import { isPathWithin } from '../../adaptive-watcher/src/index.ts';
 import { writeHostedMemoryMarkdown } from './cas-blobs.ts';
-import { ATTUNE_MEMORY_COLUMNS, installSchema, openWriterLeaseDb, probeAttuneMemoryLayer } from './db.ts';
+import { ATTUNE_MEMORY_COLUMNS, openWriterLeaseDb, probeAttuneMemoryLayer } from './db.ts';
 import {
   backfillSessionTitles,
   ensureFtsReady,
@@ -36,12 +36,11 @@ import {
   resolveSessionStorageMode,
 } from './provider-settings.ts';
 import { openCopilotChronicleWithNodeSqlite } from './providers/copilot-node.ts';
-import { exactStatSync } from './providers/exact-stat.ts';
 import { openHermesStoreWithNodeSqlite } from './providers/hermes-node.ts';
 import { openOpencodeDatabaseWithNodeSqlite } from './providers/opencode-node.ts';
 import { createProviderRegistry } from './providers/registry.ts';
 import type { RegisteredMachineRole } from './server-auth.ts';
-import { migrateCoreSchemaColumns } from './schema-migrations.ts';
+import { createServeWriterDbManager } from './serve-writer-db.ts';
 import type { NodeSqliteDb } from './sqlite-types.ts';
 import {
   applySyncPushBatchInTransaction,
@@ -63,6 +62,7 @@ export interface ServeWriterWorkerInit {
   readonly settingsPath?: string;
   readonly homeDir?: string;
   readonly serverMachine: LocalMachineStamp;
+  readonly idleCloseMs?: number;
 }
 
 export type ServeWriterRequestMessage =
@@ -126,41 +126,25 @@ const blobsDir = join(init.dataDir, 'blobs');
 const lockPath = writerLockPathFor(init.dbPath);
 const headsCache = new SessionHeadsLru();
 
-let lastSeenIdentity: { readonly dev: string; readonly ino: string } | null = null;
+const queue: ServeWriterRequestMessage[] = [];
+let draining = false;
 
-function readDiskIdentity(path: string): { readonly dev: string; readonly ino: string } | null {
-  try {
-    const st = exactStatSync(path);
-    return { dev: st.dev, ino: st.ino };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Open `obelisk.sqlite` strictly inside the `writer.lock.sqlite` lease so idle handles
- * never block Windows atomic `renameSync` or unlink new `-wal`/`-shm` sidecars on POSIX,
- * while invalidating `headsCache` whenever `(dev, ino)` changes after a Desktop rebuild.
- */
-function openFreshDbUnderLease(): NodeSqliteDb {
-  const currentDisk = existsSync(init.dbPath) ? readDiskIdentity(init.dbPath) : null;
-  if (
-    lastSeenIdentity !== null
-    && (currentDisk === null
-      || currentDisk.dev !== lastSeenIdentity.dev
-      || currentDisk.ino !== lastSeenIdentity.ino)
-  ) {
+const dbManager = createServeWriterDbManager({
+  dbPath: init.dbPath,
+  ...(init.idleCloseMs !== undefined ? { idleCloseMs: init.idleCloseMs } : {}),
+  onRotate: () => {
     headsCache.clear();
-  }
-
-  mkdirSync(dirname(init.dbPath), { recursive: true });
-  const db = new DatabaseSync(init.dbPath);
-  configureConnection(db, { busyTimeoutMs: 250 });
-  migrateCoreSchemaColumns(db);
-  installSchema(db);
-  lastSeenIdentity = readDiskIdentity(init.dbPath);
-  return db;
-}
+  },
+  hasQueuedWork: () => queue.length > 0,
+  isDraining: () => draining,
+  acquireIdleLease: () =>
+    acquireWriterLease({
+      lockPath,
+      openDb: openWriterLeaseDb,
+      waitMs: 0,
+      retryDelayMs: 25,
+    }),
+});
 
 function acquireLeaseOrThrow(waitMs = 5000) {
   const lease = acquireWriterLease({
@@ -183,9 +167,6 @@ function writeServeHeartbeatRow(db: NodeSqliteDb): void {
     "INSERT OR REPLACE INTO index_state (jsonl_path, mtime, lines_processed) VALUES ('__serve_heartbeat__', ?, 0)",
   ).run(Date.now());
 }
-
-const queue: ServeWriterRequestMessage[] = [];
-let draining = false;
 
 function sendOk(id: number, result: unknown): void {
   port!.postMessage({ id, ok: true, result } satisfies ServeWriterResponseMessage);
@@ -242,7 +223,7 @@ function processGroupPushBatch(
   let commitErr: unknown = null;
   let db: NodeSqliteDb | null = null;
   try {
-    db = openFreshDbUnderLease();
+    db = dbManager.acquireUnderLease();
     const active = db;
     const txDb = nodeSqliteTransactionAdapter(active);
     responses = runRetryableWriteTransaction(
@@ -272,7 +253,7 @@ function processGroupPushBatch(
     headsCache.clear();
     commitErr = err;
   } finally {
-    db?.close();
+    if (db !== null) dbManager.releaseAfterUse(db, { hadError: commitErr !== null });
     lease.release();
   }
 
@@ -299,7 +280,7 @@ function processHeartbeat(msg: Extract<ServeWriterRequestMessage, { type: 'heart
   let hbErr: unknown = null;
   let db: NodeSqliteDb | null = null;
   try {
-    db = openFreshDbUnderLease();
+    db = dbManager.acquireUnderLease();
     const active = db;
     const txDb = nodeSqliteTransactionAdapter(active);
     runRetryableWriteTransaction(
@@ -313,7 +294,7 @@ function processHeartbeat(msg: Extract<ServeWriterRequestMessage, { type: 'heart
   } catch (err) {
     hbErr = err;
   } finally {
-    db?.close();
+    if (db !== null) dbManager.releaseAfterUse(db, { hadError: hbErr !== null });
     lease.release();
   }
   if (hbErr !== null) sendErr(msg.id, hbErr);
@@ -335,7 +316,7 @@ function processLocalIndex(msg: Extract<ServeWriterRequestMessage, { type: 'loca
   let idxErr: unknown = null;
   let db: NodeSqliteDb | null = null;
   try {
-    db = openFreshDbUnderLease();
+    db = dbManager.acquireUnderLease();
     const active = db;
     // Yield local provider watching whenever Desktop `Obelisk.app` owns local indexing!
     const appHb = active
@@ -474,7 +455,7 @@ function processLocalIndex(msg: Extract<ServeWriterRequestMessage, { type: 'loca
   } catch (err) {
     idxErr = err;
   } finally {
-    db?.close();
+    if (db !== null) dbManager.releaseAfterUse(db, { hadError: idxErr !== null });
     lease.release();
   }
   if (idxErr !== null) sendErr(msg.id, idxErr);
@@ -538,7 +519,7 @@ function processTraceImport(msg: Extract<ServeWriterRequestMessage, { type: 'tra
   let importErr: unknown = null;
   let db: NodeSqliteDb | null = null;
   try {
-    db = openFreshDbUnderLease();
+    db = dbManager.acquireUnderLease();
     const active = db;
     const txDb = nodeSqliteTransactionAdapter(active);
     importOut = runRetryableWriteTransaction(
@@ -609,7 +590,7 @@ function processTraceImport(msg: Extract<ServeWriterRequestMessage, { type: 'tra
   } catch (err) {
     importErr = err;
   } finally {
-    db?.close();
+    if (db !== null) dbManager.releaseAfterUse(db, { hadError: importErr !== null });
     lease.release();
   }
   if (importErr !== null) sendErr(msg.id, importErr);
@@ -757,7 +738,7 @@ function processAttuneOp(msg: Extract<ServeWriterRequestMessage, { type: 'attune
   let attuneErr: unknown = null;
   let db: NodeSqliteDb | null = null;
   try {
-    db = openFreshDbUnderLease();
+    db = dbManager.acquireUnderLease();
     const active = db;
     assertAttuneMemoryLayerReady(active);
     const txDb = nodeSqliteTransactionAdapter(active);
@@ -974,7 +955,7 @@ function processAttuneOp(msg: Extract<ServeWriterRequestMessage, { type: 'attune
   } catch (err) {
     attuneErr = err;
   } finally {
-    db?.close();
+    if (db !== null) dbManager.releaseAfterUse(db, { hadError: attuneErr !== null });
     lease.release();
   }
   if (attuneErr !== null) sendErr(msg.id, attuneErr);
@@ -982,18 +963,30 @@ function processAttuneOp(msg: Extract<ServeWriterRequestMessage, { type: 'attune
 }
 
 function clearServeHeartbeatOnShutdown(): void {
-  if (!existsSync(init.dbPath)) return;
+  if (!existsSync(init.dbPath)) {
+    dbManager.close();
+    return;
+  }
   const lease = acquireWriterLease({
     lockPath,
     openDb: openWriterLeaseDb,
     waitMs: 300,
     retryDelayMs: 20,
   });
-  if (!lease) return;
+  if (!lease) {
+    dbManager.close();
+    return;
+  }
   let db: NodeSqliteDb | null = null;
+  let usedResident = false;
   try {
-    db = new DatabaseSync(init.dbPath);
-    configureConnection(db, { busyTimeoutMs: 250 });
+    if (dbManager.hasOpenHandle()) {
+      db = dbManager.acquireUnderLease();
+      usedResident = true;
+    } else {
+      db = new DatabaseSync(init.dbPath);
+      configureConnection(db, { busyTimeoutMs: 250 });
+    }
     const active = db;
     const txDb = nodeSqliteTransactionAdapter(active);
     runRetryableWriteTransaction(
@@ -1007,7 +1000,11 @@ function clearServeHeartbeatOnShutdown(): void {
   } catch {
     // Best-effort cleanup on shutdown.
   } finally {
-    db?.close();
+    if (db !== null) {
+      if (usedResident) dbManager.releaseAfterUse(db, { forceClose: true });
+      else db.close();
+    }
+    dbManager.close();
     lease.release();
   }
 }
@@ -1044,9 +1041,10 @@ function runServeIdleMaintenanceTick(): void {
   }
   draining = true;
   let hasMore = false;
+  let maintErr: unknown = null;
   let db: NodeSqliteDb | null = null;
   try {
-    db = openFreshDbUnderLease();
+    db = dbManager.acquireUnderLease();
     const appHb = db
       .prepare("SELECT mtime FROM index_state WHERE jsonl_path = '__app_heartbeat__'")
       .get();
@@ -1056,10 +1054,11 @@ function runServeIdleMaintenanceTick(): void {
       const res = runIdleMaintenanceSlice(db);
       hasMore = res.hasMore;
     }
-  } catch {
+  } catch (err) {
+    maintErr = err;
     // Non-fatal background optimization; next idle pass retries safely.
   } finally {
-    db?.close();
+    if (db !== null) dbManager.releaseAfterUse(db, { hadError: maintErr !== null });
     lease.release();
     draining = false;
   }
