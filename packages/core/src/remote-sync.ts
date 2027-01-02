@@ -453,6 +453,10 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         session_id, provider, unit_key, jsonl_path, head_id, turn_ids_json, hot_turns_blob, hot_codec, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    // Before a query, the file is compared with the cursor of `unit_key`, so the two move together.
+    const moveSourceStmt = syncDb.prepare(
+      'UPDATE synced_sessions SET jsonl_path = ?1, unit_key = ?2 WHERE session_id = ?3 AND jsonl_path IS NOT ?1',
+    );
     const deleteSyncedSessionStmt = syncDb.prepare('DELETE FROM synced_sessions WHERE session_id = ?');
     // A first backfill writes progress to synced_sessions before any cursor exists.
     // Adapters need the cursor to prove who owns the source, so list only sessions that have one.
@@ -784,6 +788,7 @@ export async function runRemoteSyncOnce(options: RunRemoteSyncOptions): Promise<
         for (const [uKey, uCur] of unitCursors) {
           recordUnitCursor(uKey, work.provider.name, work.sessionId, uCur, now, sourceRef);
         }
+        moveSourceStmt.run(sourceRef, primaryUnitKey, work.sessionId);
         continue;
       }
 

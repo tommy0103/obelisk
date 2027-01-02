@@ -100,6 +100,12 @@ export interface DiscoverContext {
   previousCursor?(key: string): Cursor;
   /** Keep this indexed canonical session unchanged when it cannot be rebuilt. */
   retainSession?(sessionId: string): void;
+  /**
+   * Whether the caller keeps what it has stored of this session when a unit does
+   * not repeat it, and removes it only on a `delete-session` record. Absent or
+   * false when the records of a unit become the whole session, as in remote sync.
+   */
+  keepsStoredRows?(sessionId: string): boolean;
   /** Report that the source inventory could not be enumerated completely. */
   reportIncompleteInventory?(issue?: InventoryIssue): void;
   /**

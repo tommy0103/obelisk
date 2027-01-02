@@ -103,6 +103,60 @@ sidechain `messages` under the root `session_id`):
      Discovery attaches the tree's member list (`rawId`, `parentRawId`, `depth`,
      `agentPath`, `agentRole`, `agentNickname`, `guardian`, file identity) directly
      on `unit.meta`.
+   - **One file per rollout:** A restored or copied folder can leave the same
+     rollout in `sessions/` and in `archived_sessions/`. Both copies give the
+     same message IDs, so a tree reads only the copy with the most complete
+     lines; on a tie, the one that is already indexed. The other copies emit no
+     records and get a `codex-copy-v1` cursor, so they are read again only after
+     they change. Lines that only a shorter copy has are not indexed. A copy
+     replaces another one as the source of a thread only after the session is
+     stored under it. Until then the old copy keeps its tree cursor, because
+     remote sync stores copy cursors even when it cannot send the session, and
+     that tree cursor alone tells which files the session was built from. Indexes
+     of earlier versions can have both copies in one tree, so a tree that has the
+     copy that is out of reach does not count as a hand-over. Compressed
+     copies of a root are compared by content instead: copies that differ are
+     reported and not indexed, and of equal ones the tree reads one. Every copy's
+     cursor then holds the proof (`duplicateProof`), which a parse without the
+     previous cursor, as in remote sync, has to carry over.
+     `discoverStandalone(targetPath)` on a directory reads one copy by the same
+     rule, without cursors: on a tie, the first one found. There it also covers
+     compressed root copies that differ, because a single read cannot wait until
+     they match, and leaving the thread out would go unnoticed.
+   - **Rollouts out of reach:** A source folder that is missing or cannot be read
+     is not a deletion, and discovery cannot tell a folder that is away from one
+     that was deleted. One rule covers both: the server waits and the local index
+     goes on. They differ in what a unit means to them. The server takes the
+     records of a unit as the whole session, so it keeps the last complete state of
+     the thread, without new messages or a new title, until every rollout of the
+     tree can be listed, itself or as a copy with at least as many lines. The local
+     index keeps the rows that a unit does not repeat
+     (`DiscoverContext.keepsStoredRows`), so it reads what can be listed and keeps
+     the rows and the cursor of each subagent that is out of reach. This also holds
+     when the thread itself goes on in the other folder, and when a file that can be
+     listed was replaced, moved or, for a subagent, compressed. Discovery reports the
+     folder on every pass.
+
+     The local index waits too where going on would lose or mix up messages:
+     - the only copy of the thread that can be listed has fewer lines than the one
+       that is out of reach;
+     - a listed file was replaced by one that does not begin with what was read
+       before. Rows are replaced line by line, so old ones would stay. The cursor of
+       a compressed file has no fingerprint of its content, and Codex does not change
+       such a file, so there the new file only needs at least as many lines. The
+       cursor of a file that grew may have a fingerprint of its first part only, so a
+       file that differs after that part is not noticed;
+     - the index is rebuilt or the session changes to self-contained storage,
+       because both write the session as a whole. After a rebuild the next pass
+       goes on;
+     - the thread itself was compressed, which replaces the session;
+     - a self-contained session whose own file is missing, which the storage layer
+       keeps as it is whatever provider it is from.
+
+     When the folder exists and does not have the file, the file is deleted and
+     nothing waits, so an empty folder ends the wait after a folder was removed on
+     purpose. The server then drops the subagent with the next change of the thread;
+     the local index keeps its rows.
    - **Per-member ADR-0013 read plans inside a tree checkpoint cursor:** The
      tree cursor stores a versioned map `treeMembers: Record<memberPath, CodexMemberCursor>`
      carrying each file's existing ADR-0013 v4/v8 offset, `dev`/`inoExact`,
@@ -111,9 +165,9 @@ sidechain `messages` under the root `session_id`):
      - *Incremental tree delta (`countMode: 'delta'`)*: When the live member set
        and spawn-directory mappings are compatible (preserving cached
        `treeMembers` checkpoints when an already-indexed child rollout is
-       temporarily `ENOENT` during a non-force refresh, matching Codex's offline
-       child retention contract), unchanged members (including compressed
-       `.jsonl.zst` children) perform **zero file reads or Zstandard
+       temporarily `ENOENT` or out of reach during a non-force refresh, matching
+       Codex's offline child retention contract), unchanged members (including
+       compressed `.jsonl.zst` children) perform **zero file reads or Zstandard
        decompression**; newly appended or newly spawned members run their
        per-file `cooperative-append`, `verified-append`, or first-sight scan,
        and the unit's `SessionRecord` emits **`countMode: 'delta'`**. Because
