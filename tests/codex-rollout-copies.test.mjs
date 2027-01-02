@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { zstdCompressSync } from 'node:zlib';
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 
 import { readSelfContainedMessageText } from '../packages/core/src/persist-usf.ts';
 import {
@@ -61,14 +61,14 @@ function codexStore(home = makeTempDir('obelisk-codex-copies-')) {
     rootDir,
     sessionIndex,
     path,
-    write(where, extension = '.jsonl', { id = THREAD, parentId, agentPath, more = [] } = {}) {
+    write(where, extension = '.jsonl', { id = THREAD, parentId, agentPath, first = [], more = [] } = {}) {
       const [meta, ...rest] = ROLLOUT;
       const payload = {
         ...meta.payload,
         id,
         ...(parentId ? { source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_role: 'worker', agent_path: agentPath } } } } : {}),
       };
-      const text = jsonl([{ ...meta, payload }, ...rest, ...more]);
+      const text = jsonl([{ ...meta, payload }, ...first, ...rest, ...more]);
       writeFileSync(path(where, extension, id), extension.endsWith('.zst') ? zstdCompressSync(Buffer.from(text)) : text);
     },
     rename: (name) => writeFileSync(sessionIndex, jsonl([{ id: THREAD, thread_name: name, updated_at: '2026-07-01T12:00:00Z' }])),
@@ -138,6 +138,8 @@ function localIndex(store, { db, roots, storage: sessionStorageMode } = {}) {
     storedItemIds: () => rows(db, 'SELECT codec, payload FROM usf_turns')
       .flatMap(({ codec, payload }) => itemIds(decodeUsfTurnPayload(payload, codec))),
     session: () => ({ ...db.prepare('SELECT * FROM sessions').get() }),
+    content: () => Object.fromEntries(['sessions', 'messages', 'tool_calls', 'tool_results', 'subagents', 'summaries']
+      .map((table) => [table, rows(db, `SELECT * FROM ${table}`).map((row) => JSON.stringify(row)).sort()])),
   };
 }
 
@@ -813,17 +815,17 @@ for (const [how] of AWAY) {
     });
   });
 
-  test(`a thread waits when a shorter file replaces another of its subagents while one is away: ${how}`, { skip }, () => {
+  for (const [before, after] of [['.jsonl', '.jsonl.zst'], ['.jsonl.zst', '.jsonl']]) test(`a thread waits when a shorter file (${before} to ${after}) replaces another of its subagents while one is away: ${how}`, { skip }, () => {
     const store = storeWithSubagentElsewhere();
     const other = { id: OTHER_SUBAGENT, parentId: THREAD };
-    store.write('sessions', '.jsonl', { ...other, more: [prompt('only in the first file', 1)] });
+    store.write('sessions', before, { ...other, more: [prompt('only in the first file', 1)] });
     const index = localIndex(store);
     index.refresh();
     const complete = index.messages();
     const bringBack = store.putAway(how);
     try {
-      store.write('sessions', '.jsonl.zst', other);
-      unlinkSync(store.path('sessions', '.jsonl', OTHER_SUBAGENT));
+      store.write('sessions', after, other);
+      unlinkSync(store.path('sessions', before, OTHER_SUBAGENT));
       // Only reading the whole thread again tells what is not in it any more.
       assert.throws(() => index.refresh(undefined, { incomplete: true }), /subagent rollout .* is out of reach/);
       index.db.exec('ROLLBACK');
@@ -834,6 +836,70 @@ for (const [how] of AWAY) {
     index.refresh();
     assert.equal(index.refresh(), 0);
     assert.deepEqual(index.messages(), complete.filter((row) => row.text !== 'only in the first file'));
+  });
+
+  for (const [replaced, id] of [['the file of another of its subagents', OTHER_SUBAGENT], ['its own file', THREAD]]) {
+    for (const extension of ['.jsonl', '.jsonl.zst']) for (const thread of ['stays in its folder', 'goes on in the other folder']) {
+      if (id === THREAD && extension !== '.jsonl') continue; // A compressed thread waits anyway.
+      test(`a thread that ${thread} waits when other content replaces ${replaced} (${extension}) while a subagent is away: ${how}`, { skip }, () => {
+        const store = codexStore();
+        const moves = thread !== 'stays in its folder';
+        store.write(moves ? 'archived' : 'sessions');
+        store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+        store.write('sessions', '.jsonl', { id: OTHER_SUBAGENT, parentId: THREAD });
+        const index = localIndex(store);
+        index.refresh();
+        const before = index.content();
+        const bringBack = OUT_OF_REACH[how](store.path('archived'));
+        try {
+          if (moves) store.write('sessions', '.jsonl', { more: [prompt('the thread goes on', 1)] });
+          // A new file under the same path. A longer one with the same inode counts as an append.
+          unlinkSync(store.path('sessions', '.jsonl', id));
+          // It has more lines, and other ones of them are messages.
+          const first = [{ timestamp: '2026-07-01T10:00:00Z', type: 'event_msg', payload: { type: 'other' } }];
+          store.write('sessions', extension, { id, parentId: id === THREAD ? undefined : THREAD, first });
+          assert.throws(() => index.refresh(undefined, { incomplete: true }), /subagent rollout .* is out of reach/);
+          index.db.exec('ROLLBACK');
+          assert.deepEqual(index.content(), before);
+        } finally {
+          bringBack();
+        }
+        // With both folders there, the longer copy takes over whatever it contains.
+        if (moves) return;
+        index.refresh();
+        assert.equal(index.refresh(), 0);
+        const fresh = localIndex(store);
+        fresh.refresh();
+        assert.notDeepEqual(fresh.content(), before);
+        assert.deepEqual(index.content(), fresh.content());
+      });
+    }
+  }
+
+  test(`a thread that was archived and came back waits when a shorter file replaces it while a subagent is away: ${how}`, { skip }, () => {
+    const store = codexStore();
+    const [live, archived] = [store.path('sessions'), store.path('archived')];
+    store.write('sessions');
+    store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+    const index = localIndex(store);
+    index.refresh();
+    renameSync(live, archived);
+    index.refresh();
+    renameSync(archived, live);
+    index.refresh();
+    appendFileSync(live, jsonl(NEWS.slice(0, 3)));
+    index.refresh();
+    const before = index.content();
+    const bringBack = OUT_OF_REACH[how](archived);
+    try {
+      unlinkSync(live);
+      store.write('sessions', '.jsonl', { more: NEWS.slice(0, 1) });
+      assert.throws(() => index.refresh(undefined, { incomplete: true }), /subagent rollout .* is out of reach/);
+      index.db.exec('ROLLBACK');
+      assert.deepEqual(index.content(), before);
+    } finally {
+      bringBack();
+    }
   });
 
   test(`the subagent of a subagent goes on in the index while the one between is away: ${how}`, { skip }, async () => {
@@ -1239,18 +1305,32 @@ const MEANWHILE = {
     unlinkSync(other);
     appendFileSync(store.live, goOn(1));
   },
+  'another subagent is resumed that was compressed before': (store, goOn) => {
+    const other = store.path('sessions', '.jsonl', OTHER_SUBAGENT);
+    writeFileSync(other, `${zstdDecompressSync(readFileSync(`${other}.zst`))}${jsonl([prompt('the other subagent goes on', 1)])}`);
+    unlinkSync(`${other}.zst`);
+    appendFileSync(store.live, goOn(1));
+  },
+  'it is resumed and was compressed before': (store, goOn) => {
+    writeFileSync(store.live, `${zstdDecompressSync(readFileSync(`${store.live}.zst`))}${goOn(1)}`);
+    unlinkSync(`${store.live}.zst`);
+  },
   'a new subagent gets the name of the one that is gone': (store, goOn) => {
     store.write('sessions', '.jsonl', { id: OTHER_SUBAGENT, parentId: THREAD, agentPath: '/root/worker' });
     appendFileSync(store.live, goOn(1));
   },
 };
 for (const storage of ['external', 'self-contained']) for (const [what, happens] of Object.entries(MEANWHILE)) {
+  // A self-contained session stays as it is when the path of its own file is gone.
+  if (storage === 'self-contained' && what === 'it is resumed and was compressed before') continue;
   test(`a thread goes on in the index without the folder of its subagent when ${what} (${storage})`, async () => {
     const store = codexStore();
     store.live = store.path('sessions');
-    store.write('sessions');
+    const extension = what.endsWith('compressed before') ? '.jsonl.zst' : '.jsonl';
+    const withOther = what.includes('another subagent');
+    store.write('sessions', withOther ? '.jsonl' : extension);
     store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD, agentPath: '/root/worker' });
-    if (what.includes('another subagent')) store.write('sessions', '.jsonl', { id: OTHER_SUBAGENT, parentId: THREAD });
+    if (withOther) store.write('sessions', extension, { id: OTHER_SUBAGENT, parentId: THREAD });
     const index = localIndex(store, { storage });
     index.refresh();
     const complete = index.messages();

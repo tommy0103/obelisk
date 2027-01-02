@@ -139,7 +139,11 @@ sidechain `messages` under the root `session_id`):
 
      The local index waits too where going on would lose or mix up messages:
      - the only copy of the thread that can be listed has fewer lines than the one
-       that is out of reach, or a listed file was replaced by a shorter one;
+       that is out of reach;
+     - a listed file was replaced by one that does not begin with what was read
+       before. Rows are replaced line by line, so old ones would stay. The cursor of
+       a compressed file has no fingerprint of its content, and Codex does not change
+       such a file, so there the new file only needs at least as many lines;
      - the index is rebuilt or the session changes to self-contained storage,
        because both write the session as a whole. After a rebuild the next pass
        goes on;

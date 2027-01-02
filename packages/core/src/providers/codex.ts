@@ -975,6 +975,34 @@ function verifyCodexPrefix(
   }
 }
 
+/**
+ * Whether a file, plain or compressed, still begins with what was read when `cursor` was
+ * stored. Null if the cursor cannot tell: that of a compressed file has no fingerprint.
+ */
+function codexFileContinues(
+  filePath: string,
+  cursor: Cursor,
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
+): boolean | null {
+  const prior = decodeCodexCursor(cursor);
+  const size = prior === null ? 0 : resolvedPartialVerifiedSourceSize(prior, limits);
+  if (prior === null || size <= 0) return null;
+  const known: DecodedCodexCursor = { ...prior, verifiedPrefix: true, sourceSize: size };
+  if (!isCodexCompressedPath(filePath)) {
+    return fingerprintCodexFile(filePath, size, known, undefined, { stopOnMismatch: true }, limits).prefixMatches;
+  }
+  const fingerprint = createCodexFingerprint(size, known, limits);
+  let remaining = size;
+  readZstdLines(filePath, () => {}, {
+    onDecodedChunk: (chunk) => {
+      const prefix = chunk.subarray(0, remaining);
+      remaining -= prefix.length;
+      fingerprint.push(prefix);
+    },
+  });
+  return fingerprint.finish().prefixMatches;
+}
+
 function codexPrefixMatchesCursor(
   filePath: string,
   fileSize: number,
@@ -1898,6 +1926,13 @@ function discoverAtRoot(
     }
     return indexedTreesByPath.get(normalize(path)) ?? [];
   };
+  /** By path, what the index has read of the thread and its subagents, wherever that was. */
+  const indexedCursors = (sessionId: string): Record<string, string> => Object.fromEntries(
+    indexedList.filter((session) => session.sessionId === sessionId).flatMap(({ jsonlPath }) => {
+      const cursor = ctx.lastCursor(jsonlPath) ?? ctx.previousCursor?.(jsonlPath) ?? null;
+      return cursor === null ? [] : [...Object.entries(extractCodexTreeState(cursor)?.treeMembers ?? {}), [jsonlPath, cursor]];
+    }),
+  );
   // Earlier versions read every copy, so a tree of theirs can have both.
   const hasTakenOver = (path: string, unlisted: ReadonlySet<string>): boolean => (
     indexedTreesWith(path).some(({ paths }) => (
@@ -2223,6 +2258,7 @@ function discoverAtRoot(
         ...(unavailableMembers !== undefined ? {
           unavailableMembers,
           keepsStoredRows: ctx.keepsStoredRows?.(rootUnit.sessionId) === true,
+          storedCursors: indexedCursors(rootUnit.sessionId),
         } : {}),
         ...(options.guardianRetractions && options.guardianRetractions.length > 0
           ? { guardianRetractions: options.guardianRetractions }
@@ -4566,6 +4602,7 @@ function* parseCodexTree(
     spawnDirectory?: Readonly<Record<string, string | null>>;
     unavailableMembers?: readonly CodexUnavailableMember[];
     keepsStoredRows?: boolean;
+    storedCursors?: Readonly<Record<string, string>>;
     guardianRetractions?: readonly CodexGuardianRetractionSpec[];
     protectedThreadIds?: ReadonlySet<string>;
     sessionIndexChanged?: boolean;
@@ -5274,12 +5311,14 @@ function* parseCodexTree(
   if (!keepsUnavailable) assertWholeTree();
   if (metrics) metrics.plan = 'snapshot';
   const shouldRetractRoot = !keepsUnavailable && (Boolean(sourceMeta.replaceSnapshot) || _cursor !== null);
-  // Without the retraction, a file with fewer lines than before would leave old rows behind.
-  const priorLines = new Map<string, number>();
+  // Without the retraction, old rows stay wherever a file has no message on the same line
+  // any more. So each file has to go on from what was read of its thread before. That can
+  // have been in the other folder, where the cursor of this unit does not tell.
+  const priorCursors = new Map<string, string[]>();
   if (keepsUnavailable) {
-    for (const [path, cursor] of Object.entries({ ...priorTree?.treeMembers, [unit.key]: _cursor })) {
+    for (const [path, cursor] of Object.entries(sourceMeta.storedCursors ?? {})) {
       const rawId = extractCachedCodexMemberInfo(path, cursor)?.rawId;
-      if (rawId) priorLines.set(rawId, Math.max(priorLines.get(rawId) ?? -1, codexCursorLines(cursor)));
+      if (rawId) priorCursors.set(rawId, [...priorCursors.get(rawId) ?? [], cursor]);
     }
   }
   let emittedRootRetract = false;
@@ -5404,7 +5443,11 @@ function* parseCodexTree(
       }
     }
     if (step.value === null) return _cursor;
-    if (codexCursorLines(step.value) < (priorLines.get(member.threadRawId) ?? -1)) assertWholeTree();
+    for (const prior of priorCursors.get(member.threadRawId) ?? []) {
+      // Codex does not change a compressed file, so there the number of lines has to do.
+      if (codexCursorLines(step.value) < codexCursorLines(prior)
+        || codexFileContinues(member.path, prior, limits) === false) assertWholeTree();
+    }
     if (isRoot) {
       snapshotRootCursor = step.value;
     } else {
