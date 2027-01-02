@@ -134,11 +134,25 @@ sidechain `messages` under the root `session_id`):
      that still has the cursor from before it left. That cursor no longer
      describes the indexed rows. When the session names another path and that file
      is gone, discovery treats the returned root as one without a cursor, in every
-     pass, and the tree is read once from its start. The indexed rows are described
-     by the cursor of the path that the session names. If the tree no longer
+     pass, and the tree is read once from its start.
+   - **A root that moved is compared with what was indexed:** This holds for a
+     root that came back and for one that is archived for the first time, whose
+     path has no cursor at all. The indexed rows are described by the cursor of
+     the path that the session names, and members are matched by thread ID,
+     because a subagent can move together with its thread. If the tree no longer
      continues that cursor, for example after `codex migrate-rollouts`, `parse()`
-     emits the root `delete-session` first. Otherwise the rows stay, including those
-     of a subagent whose file is gone.
+     emits the root `delete-session` first. Otherwise the rows stay, including
+     those of a subagent whose file is gone. Three limits apply:
+     - *Who compares*: only a caller that keeps the rows a unit does not repeat
+       (`keepsStoredRows`). Remote sync and full rebuilds replace the session
+       from the records anyway, and get no `delete-session`.
+     - *Missing folder*: a root without a cursor of its own deletes nothing while
+       the folder of the old path cannot be listed. The old file may still be
+       there, and this one an older copy of it.
+     - *Cost*: a rename keeps device, inode, mtime and size, so a plain move is
+       recognised without reading. A file that is another inode, or shorter, is
+       replaced without a comparison. Its content is compared only when the tree
+       holds rows of a subagent whose file is gone, which a replacement would lose.
    - **Changed-path routing & `watchHints`:** Watcher paths across any
      `sessions/YYYY/MM/DD/` or `archived_sessions/` directory route through a
      lookup table built from current member paths, checkpointed member paths (so

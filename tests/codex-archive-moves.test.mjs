@@ -10,9 +10,10 @@ import assert from 'node:assert/strict';
 import { appendFileSync, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { zstdCompressSync } from 'node:zlib';
 
 import { createProviderIndexPlan, indexProviderPlanStrict } from '../packages/core/src/provider-indexing.ts';
-import { createCodexProvider } from '../packages/core/src/providers/codex.ts';
+import { createCodexParseMetrics, createCodexProvider } from '../packages/core/src/providers/codex.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { createQueryApi } from '../packages/core/src/query.ts';
 import { registerRemoteMachine } from '../packages/core/src/remote-client.ts';
@@ -27,6 +28,7 @@ const ROLLOUT = readFileSync(
 
 const THREAD = '019ed000-0000-7000-8000-000000000901';
 const SUBAGENT = '019ed000-0000-7000-8000-000000000902';
+const OTHER_SUBAGENT = '019ed000-0000-7000-8000-000000000903';
 const MOVES = ['archived', 'sessions', 'archived', 'sessions'];
 
 const LAYOUTS = [
@@ -44,10 +46,34 @@ const REWRITES = [
   { name: 'cut to its first line', keep: (lines) => lines.slice(0, 1) },
 ];
 
+/** Rewrites that leave most of a thread as it was. */
+const SMALL_REWRITES = [
+  { name: 'cut by the message that it got last', keep: (lines) => lines.slice(0, -1) },
+  { name: 'written again with one line moved to its end', keep: (lines) => [...lines.filter((_, index) => index !== 6), lines[6]] },
+];
+
+/** Where a thread is refreshed on its way, and where it is when it is rewritten, before the next refresh. */
+const JOURNEYS = [
+  { journey: 'archived for the first time', seen: [], to: 'archived', moved: [THREAD] },
+  { journey: 'archived for the first time with its subagent', seen: [], to: 'archived', moved: [THREAD, SUBAGENT] },
+  { journey: 'unarchived', seen: ['archived'], to: 'sessions', moved: [THREAD] },
+  { journey: 'unarchived with its subagent', seen: ['archived'], to: 'sessions', moved: [THREAD, SUBAGENT] },
+];
+
+/** What can happen to a thread while the file of its subagent is deleted. None of it changes an indexed line. */
+const UNCHANGED = [
+  { what: 'moves alone' },
+  { what: 'moves together with another subagent', moved: [THREAD, OTHER_SUBAGENT] },
+  { what: 'got a message that was indexed before the move', before: (store, where) => store.addPrompt(where) },
+  { what: 'gets a message after the move', after: (store, where) => store.addPrompt(where) },
+  { what: 'is written again with the same content', after: (store, where) => store.rewrite(where, (lines) => lines) },
+  { what: 'is compressed', after: (store, where) => store.compress(where) },
+];
+
 const jsonl = (lines) => lines.map((line) => `${JSON.stringify(line)}\n`).join('');
 
 /** A Codex home with one thread named `First name`, with its rollouts in sessions/. */
-function codexStore({ subagent = false } = {}) {
+function codexStore({ subagent = false, otherSubagent = false } = {}) {
   const home = makeTempDir('obelisk-codex-moves-');
   const rootDir = join(home, '.codex');
   const dirs = { sessions: join(rootDir, 'sessions', '2026', '07', '01'), archived: join(rootDir, 'archived_sessions') };
@@ -58,6 +84,7 @@ function codexStore({ subagent = false } = {}) {
   const write = (id, source) => writeFileSync(path('sessions', id), jsonl([header(id, source), ...rest]));
   write(THREAD);
   if (subagent) write(SUBAGENT, CHILD_OF_THREAD);
+  if (otherSubagent) write(OTHER_SUBAGENT, CHILD_OF_THREAD);
   writeFileSync(join(rootDir, 'session_index.jsonl'), jsonl([
     { id: THREAD, thread_name: 'First name', updated_at: '2026-07-01T12:00:00Z' },
   ]));
@@ -81,6 +108,10 @@ function codexStore({ subagent = false } = {}) {
       writeFileSync(`${path(where, id)}.tmp`, keep(lines).map((line) => `${line}\n`).join(''));
       renameSync(`${path(where, id)}.tmp`, path(where, id));
     },
+    compress(where) {
+      writeFileSync(`${path(where)}.zst`, zstdCompressSync(readFileSync(path(where))));
+      rmSync(path(where));
+    },
     addPrompt(where) {
       prompts += 1;
       appendFileSync(path(where), jsonl([{
@@ -92,22 +123,27 @@ function codexStore({ subagent = false } = {}) {
   };
 }
 
-function localIndex(store) {
+function localIndex(store, { readMode = 'normal' } = {}) {
   const path = join(makeTempDir('obelisk-codex-moves-db-'), 'obelisk.sqlite');
   const db = new DatabaseSync(path);
   db.exec(SCHEMA);
-  const registry = createProviderRegistry([createCodexProvider({ rootDir: store.rootDir, homeDir: store.home })]);
+  const provider = createCodexProvider({ rootDir: store.rootDir, homeDir: store.home });
+  let metrics;
+  const registry = createProviderRegistry([{ ...provider, parse: (unit, cursor) => provider.parse(unit, cursor, metrics) }]);
   return {
     db,
     /** One refresh. Returns how many units it had to index. */
-    refresh(changedPaths) {
-      const plan = createProviderIndexPlan(db, registry, { changedPaths });
-      assert.deepEqual(plan.inventoryIssues, []);
+    refresh(changedPaths, { issues = [], mode = readMode } = {}) {
+      metrics = createCodexParseMetrics();
+      const plan = createProviderIndexPlan(db, registry, { changedPaths, readMode: mode });
+      assert.deepEqual(plan.inventoryIssues.map(({ error }) => error), issues);
       db.exec('BEGIN');
       indexProviderPlanStrict({ db, plan });
       db.exec('COMMIT');
       return plan.items.length;
     },
+    /** What the last refresh read of the rollouts. */
+    read: () => ({ bytes: metrics.sourceBytesRead, lines: metrics.jsonLinesParsed }),
     session: () => ({ ...db.prepare('SELECT title, message_count, jsonl_path FROM sessions').get() }),
     messages: () => db.prepare('SELECT * FROM messages ORDER BY uuid').all().map((row) => ({ ...row })),
     toolCalls: () => db.prepare('SELECT * FROM tool_calls ORDER BY id').all().map((row) => ({ ...row })),
@@ -166,26 +202,31 @@ test('messages that Codex adds between two moves are counted once', () => {
 });
 
 for (const { name, keep } of REWRITES) {
-  for (const rewritten of [THREAD, SUBAGENT]) {
-    for (const pass of ['full', 'changed-path']) {
-      const what = rewritten === THREAD ? 'a thread' : 'a thread whose subagent';
-      test(`${what} comes back ${name} and keeps no message from before, with a ${pass} refresh`, () => {
-        const store = codexStore({ subagent: true });
-        const index = localIndex(store);
-        index.refresh();
-        store.move('archived');
-        index.refresh();
-        const changedPaths = store.move('sessions');
-        store.rewrite('sessions', keep, rewritten);
-        index.refresh(pass === 'full' ? undefined : [...changedPaths, store.path('sessions', rewritten)]);
-        const fresh = localIndex(store);
-        fresh.refresh();
-        assert.deepEqual(index.messages(), fresh.messages());
-        assert.deepEqual(index.toolCalls(), fresh.toolCalls());
-        assert.deepEqual(index.session(), fresh.session());
-        assert.deepEqual(index.withoutRaw(), []);
-        assert.equal(index.refresh(), 0);
-      });
+  for (const { journey, seen, to, moved } of JOURNEYS) {
+    for (const rewritten of [THREAD, SUBAGENT]) {
+      for (const pass of ['full', 'changed-path']) {
+        const what = rewritten === THREAD ? 'a thread' : 'a thread whose subagent';
+        test(`${what} is ${name} and ${journey}: no message from before stays, with a ${pass} refresh`, () => {
+          const store = codexStore({ subagent: true });
+          const index = localIndex(store);
+          index.refresh();
+          for (const where of seen) {
+            store.move(where, moved);
+            index.refresh();
+          }
+          const changedPaths = store.move(to, moved);
+          const where = moved.includes(rewritten) ? to : 'sessions';
+          store.rewrite(where, keep, rewritten);
+          index.refresh(pass === 'full' ? undefined : [...changedPaths, store.path(where, rewritten)]);
+          const fresh = localIndex(store);
+          fresh.refresh();
+          assert.deepEqual(index.messages(), fresh.messages());
+          assert.deepEqual(index.toolCalls(), fresh.toolCalls());
+          assert.deepEqual(index.session(), fresh.session());
+          assert.deepEqual(index.withoutRaw(), []);
+          assert.equal(index.refresh(), 0);
+        });
+      }
     }
   }
 }
@@ -210,19 +251,93 @@ test('a thread that comes back without the messages it got in archived_sessions/
   assert.equal(index.refresh(), 0);
 });
 
-test('a thread that comes back keeps the messages of a subagent whose file is gone', () => {
-  const store = codexStore({ subagent: true });
+for (const { what, moved = [THREAD], before, after } of UNCHANGED) {
+  for (const { journey, seen, to } of JOURNEYS.filter((each) => each.moved.length === 1)) {
+    for (const readMode of ['normal', 'strict']) {
+      test(`a thread that is ${journey} and ${what} keeps a subagent whose file is gone, in ${readMode} read mode`, () => {
+        const store = codexStore({ subagent: true, otherSubagent: true });
+        const index = localIndex(store, { readMode });
+        index.refresh();
+        for (const where of seen) {
+          store.move(where, moved);
+          index.refresh();
+        }
+        if (before) {
+          before(store, to === 'archived' ? 'sessions' : 'archived');
+          // The daemon reads an addition without checking what was there before.
+          index.refresh(undefined, { mode: 'normal' });
+        }
+        const messages = index.messages();
+        rmSync(store.path('sessions', SUBAGENT));
+        store.move(to, moved);
+        after?.(store, to);
+        index.refresh();
+        const uuids = new Set(index.messages().map(({ uuid }) => uuid));
+        assert.deepEqual(messages.filter(({ uuid }) => !uuids.has(uuid)), []);
+        assert.ok(index.session().jsonl_path.startsWith(store.path(to)));
+        assert.equal(index.refresh(), 0);
+      });
+    }
+  }
+}
+
+for (const { name, keep } of [...REWRITES, ...SMALL_REWRITES]) {
+  for (const { journey, seen, to, moved } of JOURNEYS.filter((each) => each.moved.length === 1)) {
+    for (const readMode of ['normal', 'strict']) {
+      test(`a thread that is ${name} and ${journey} keeps no message from before when the file of its subagent is gone, in ${readMode} read mode`, () => {
+        const store = codexStore({ subagent: true });
+        const index = localIndex(store, { readMode });
+        index.refresh();
+        for (const where of seen) {
+          store.move(where, moved);
+          index.refresh();
+        }
+        store.addPrompt(to === 'archived' ? 'sessions' : 'archived');
+        // The daemon reads an addition without checking what was there before.
+        index.refresh(undefined, { mode: 'normal' });
+        rmSync(store.path('sessions', SUBAGENT));
+        store.move(to, moved);
+        store.rewrite(to, keep);
+        index.refresh();
+        const fresh = localIndex(store);
+        fresh.refresh();
+        assert.deepEqual(index.messages(), fresh.messages());
+        assert.deepEqual(index.session(), fresh.session());
+        assert.equal(index.refresh(), 0);
+      });
+    }
+  }
+}
+
+for (const readMode of ['normal', 'strict']) {
+  for (const { name, subagent, moved } of LAYOUTS.filter((each) => each.moved.includes(THREAD))) {
+    for (const copied of [false, true]) {
+      test(`${name} is archived for the first time${copied ? ' as a copy' : ''}: no more is read than for a new index, in ${readMode} read mode`, () => {
+        const store = codexStore({ subagent });
+        const index = localIndex(store, { readMode });
+        index.refresh();
+        store.move('archived', moved);
+        if (copied) store.rewrite('archived', (lines) => lines);
+        index.refresh();
+        const fresh = localIndex(store, { readMode });
+        fresh.refresh();
+        assert.deepEqual(index.read(), fresh.read());
+        assert.deepEqual(index.messages(), fresh.messages());
+      });
+    }
+  }
+}
+
+test('an older copy of a thread in archived_sessions/ deletes nothing while sessions/ is away', () => {
+  const store = codexStore();
   const index = localIndex(store);
   index.refresh();
   const messages = index.messages();
-  store.move('archived');
-  index.refresh();
-  rmSync(store.path('sessions', SUBAGENT));
-  store.move('sessions');
-  index.refresh();
-  assert.equal(index.session().jsonl_path, store.path('sessions'));
-  assert.deepEqual(index.messages(), messages);
-  assert.equal(index.refresh(), 0);
+  copyFileSync(store.path('sessions'), store.path('archived'));
+  store.rewrite('archived', (lines) => lines.slice(0, Math.floor(lines.length / 2)));
+  renameSync(join(store.rootDir, 'sessions'), join(store.home, 'sessions-away'));
+  index.refresh(undefined, { issues: ['Source folder is unavailable'] });
+  assert.equal(index.messages().length, messages.length);
 });
 
 test('a thread that comes back as a copy is not indexed again on every refresh', () => {
@@ -266,16 +381,42 @@ for (const pass of ['a full refresh', 'a refresh that another file caused']) {
   });
 }
 
-test('remote sync follows a moved rollout and does not read it again on the next sync', async () => {
-  const store = codexStore({ subagent: true });
-  const srv = await startObeliskServer({
-    dataDir: join(makeTempDir('obelisk-codex-moves-srv-'), '.obelisk'), host: '127.0.0.1', port: 0, localWatch: false,
-  });
+/** Run `use` with a new server and a `sync` of `store` to it. */
+async function withServer(store, use) {
+  const serverDir = join(makeTempDir('obelisk-codex-moves-srv-'), '.obelisk');
+  const srv = await startObeliskServer({ dataDir: serverDir, host: '127.0.0.1', port: 0, localWatch: false });
   try {
     const dataDir = join(store.home, '.obelisk');
     const target = { source: 'file', url: srv.baseUrl, authMode: 'private', token: srv.issuedToken, autostart: false };
     await registerRemoteMachine({ target, dataDir });
-    const sync = () => runRemoteSyncOnce({ target, dataDir, homeDir: store.home });
+    await use({ serverDir, dataDir, sync: () => runRemoteSyncOnce({ target, dataDir, homeDir: store.home }) });
+  } finally {
+    await srv.close();
+  }
+}
+
+test('remote sync replaces the end of a thread that was cut and archived, and deletes nothing', async () => {
+  const store = codexStore({ subagent: true });
+  await withServer(store, async ({ serverDir, sync }) => {
+    await sync();
+    store.move('archived');
+    store.rewrite('archived', (lines) => lines.slice(0, Math.floor(lines.length / 2)));
+    const { chunksPushed, deletionsSent } = await sync();
+    assert.deepEqual({ chunksPushed, deletionsSent }, { chunksPushed: 1, deletionsSent: 0 });
+    const fresh = localIndex(store);
+    fresh.refresh();
+    const db = new DatabaseSync(join(serverDir, 'obelisk.sqlite'), { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, fresh.messages().length);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('remote sync follows a moved rollout and does not read it again on the next sync', async () => {
+  const store = codexStore({ subagent: true });
+  await withServer(store, async ({ dataDir, sync }) => {
     const inSyncState = (use) => {
       const db = new DatabaseSync(join(dataDir, 'sync-state.sqlite'));
       try {
@@ -296,7 +437,5 @@ test('remote sync follows a moved rollout and does not read it again on the next
       await sync();
       assert.equal(inSyncState((db) => db.prepare('SELECT MAX(updated_at) AS at FROM sync_cursors').get().at), 0);
     }
-  } finally {
-    await srv.close();
-  }
+  });
 });
