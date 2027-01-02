@@ -129,6 +129,36 @@ sidechain `messages` under the root `session_id`):
        Because the entire tree lives in one `IndexUnit`, `external`,
        `self-contained`, `trace export`, and downstream synchronization consumers
        all observe atomic whole-tree snapshots with zero sibling tearing.
+   - **A root cursor belongs to the path its session names:** Codex archives and
+     unarchives a thread by moving its rollout, so a file can come back to a path
+     that still has the cursor from before it left. That cursor no longer
+     describes the indexed rows. When the session names another path and that file
+     is gone, discovery treats the returned root as one without a cursor, in every
+     pass, and the tree is read once from its start.
+   - **A root that moved is compared with what was indexed:** This holds for a
+     root that came back and for one that is archived for the first time, whose
+     path has no cursor at all. The tree is read from its start, and the indexed
+     rows are described by the cursor of the path that the session names. Whether
+     they are deleted first is decided as follows:
+     - *Nothing changed but the place*: a rename keeps device, inode, mtime and
+       size. If that holds for every member, the rows stay, and no file has to be
+       compared. Members are matched by thread ID, because a subagent can move
+       together with its thread.
+     - *All stored rows are read again*: otherwise `parse()` emits the root
+       `delete-session` first, for example after `codex migrate-rollouts`. This
+       loses nothing.
+     - *Rows are stored of a subagent that is not read again*, because its file is
+       gone, or the file of its parent: a deletion would lose them for good. They
+       are deleted only if a member no longer holds the lines its cursor describes.
+     Whether `parse()` could resume the tree must not decide this. It also falls
+     back to a snapshot, with a `delete-session`, when every file goes on and only
+     the tree around them changed.
+   - **Who compares a moved root, and when:** only a caller that keeps the rows a
+     unit does not repeat (`keepsStoredRows`). Remote sync and full rebuilds
+     replace the session from the records anyway, and get no `delete-session`. A
+     root without a cursor of its own deletes nothing while the folder of the old
+     path cannot be listed: the old file may still be there, and this one an older
+     copy of it.
    - **Changed-path routing & `watchHints`:** Watcher paths across any
      `sessions/YYYY/MM/DD/` or `archived_sessions/` directory route through a
      lookup table built from current member paths, checkpointed member paths (so
