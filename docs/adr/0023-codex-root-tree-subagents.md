@@ -108,11 +108,7 @@ sidechain `messages` under the root `session_id`):
      same message IDs, so a tree reads only the copy with the most complete
      lines; on a tie, the one that is already indexed. The other copies emit no
      records and get a `codex-copy-v1` cursor, so they are read again only after
-     they change. Lines that only a shorter copy has are not indexed. A source
-     folder or file that is unavailable is not a deletion: another copy takes over
-     only if it has at least as many lines and every other indexed rollout of the
-     tree can be listed. Otherwise the whole session stays as it is, without
-     updates, and discovery reports the issue on every pass. A copy
+     they change. Lines that only a shorter copy has are not indexed. A copy
      replaces another one as the source of a thread only after the session is
      stored under it. Until then the old copy keeps its tree cursor, because
      remote sync stores copy cursors even when it cannot send the session, and
@@ -127,17 +123,34 @@ sidechain `messages` under the root `session_id`):
      rule, without cursors: on a tie, the first one found. There it also covers
      compressed root copies that differ, because a single read cannot wait until
      they match, and leaving the thread out would go unnoticed.
-   - **Subagents out of reach:** A subagent's only file can be in a source folder
-     that is missing or cannot be read, while its thread is in the other one. That
-     is not a deletion either. The local index goes on: an append to the thread
-     keeps the stored rows and the cursor of the subagent. What reads the thread
-     from its first line would drop them, so it waits until the folder is back: a
-     rebuild, a thread or another subagent that was moved or compressed, and every
-     remote sync. The server therefore keeps the last complete state of the thread,
-     without new messages or a new title. Discovery reports the folder on every
-     pass. When the folder exists and does not have the file, the subagent is
-     deleted and nothing waits, so an empty folder ends the wait after a folder was
-     removed on purpose.
+   - **Rollouts out of reach:** A source folder that is missing or cannot be read
+     is not a deletion, and discovery cannot tell a folder that is away from one
+     that was deleted. One rule covers both: the server waits and the local index
+     goes on. They differ in what a unit means to them. The server takes the
+     records of a unit as the whole session, so it keeps the last complete state of
+     the thread, without new messages or a new title, until every rollout of the
+     tree can be listed, itself or as a copy with at least as many lines. The local
+     index keeps the rows that a unit does not repeat
+     (`DiscoverContext.keepsStoredRows`), so it reads what can be listed and keeps
+     the rows and the cursor of each subagent that is out of reach. This also holds
+     when the thread itself goes on in the other folder, and when a file that can be
+     listed was replaced, moved or, for a subagent, compressed. Discovery reports the
+     folder on every pass.
+
+     The local index waits too where going on would lose or mix up messages:
+     - the only copy of the thread that can be listed has fewer lines than the one
+       that is out of reach, or a listed file was replaced by a shorter one;
+     - the index is rebuilt or the session changes to self-contained storage,
+       because both write the session as a whole. After a rebuild the next pass
+       goes on;
+     - the thread itself was compressed, which replaces the session;
+     - a self-contained session whose own file is missing, which the storage layer
+       keeps as it is whatever provider it is from.
+
+     When the folder exists and does not have the file, the file is deleted and
+     nothing waits, so an empty folder ends the wait after a folder was removed on
+     purpose. The server then drops the subagent with the next change of the thread;
+     the local index keeps its rows.
    - **Per-member ADR-0013 read plans inside a tree checkpoint cursor:** The
      tree cursor stores a versioned map `treeMembers: Record<memberPath, CodexMemberCursor>`
      carrying each file's existing ADR-0013 v4/v8 offset, `dev`/`inoExact`,

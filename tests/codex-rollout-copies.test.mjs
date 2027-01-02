@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
 
+import { readSelfContainedMessageText } from '../packages/core/src/persist-usf.ts';
 import {
   createProviderIndexPlan, indexProviderPlan, indexProviderPlanStrict, storedSessionCursor, writeProviderIndexMarkers,
 } from '../packages/core/src/provider-indexing.ts';
@@ -19,6 +20,7 @@ import { createCodexProvider } from '../packages/core/src/providers/codex.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { registerRemoteMachine } from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
+import { decodeUsfTurnPayload } from '../packages/core/src/usf-codec.ts';
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
 import { parseTraceInputSource } from '../packages/core/src/trace-io.ts';
 import { runCli } from './cli-test-helpers.mjs';
@@ -59,12 +61,12 @@ function codexStore(home = makeTempDir('obelisk-codex-copies-')) {
     rootDir,
     sessionIndex,
     path,
-    write(where, extension = '.jsonl', { id = THREAD, parentId, more = [] } = {}) {
+    write(where, extension = '.jsonl', { id = THREAD, parentId, agentPath, more = [] } = {}) {
       const [meta, ...rest] = ROLLOUT;
       const payload = {
         ...meta.payload,
         id,
-        ...(parentId ? { source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_role: 'worker' } } } } : {}),
+        ...(parentId ? { source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_role: 'worker', agent_path: agentPath } } } } : {}),
       };
       const text = jsonl([{ ...meta, payload }, ...rest, ...more]);
       writeFileSync(path(where, extension, id), extension.endsWith('.zst') ? zstdCompressSync(Buffer.from(text)) : text);
@@ -102,7 +104,14 @@ const isNews = (row) => row.text === 'the thread goes on';
 const news = (messages) => messages.filter(isNews).length;
 const withoutNews = (messages) => messages.filter((row) => !isNews(row));
 
-function localIndex(store, { db, roots } = {}) {
+/** The IDs of the items of a stored turn and of the runs inside it. */
+const itemIds = (value) => {
+  if (value === null || typeof value !== 'object') return [];
+  const own = Array.isArray(value.items) ? value.items.map((item) => item.id).filter(Boolean) : [];
+  return [...own, ...Object.values(value).flatMap(itemIds)];
+};
+
+function localIndex(store, { db, roots, storage: sessionStorageMode } = {}) {
   if (db === undefined) {
     db = new DatabaseSync(':memory:');
     db.exec(SCHEMA);
@@ -114,7 +123,7 @@ function localIndex(store, { db, roots } = {}) {
     registry,
     /** One refresh. Returns how many units it had to index. */
     refresh(changedPaths, { incomplete = false } = {}) {
-      const plan = createProviderIndexPlan(db, registry, { changedPaths });
+      const plan = createProviderIndexPlan(db, registry, { changedPaths, sessionStorageMode });
       if (incomplete) assert.notDeepEqual(plan.inventoryIssues, [], 'the source that is out of reach is reported');
       else assert.deepEqual(plan.inventoryIssues, []);
       db.exec('BEGIN');
@@ -123,6 +132,11 @@ function localIndex(store, { db, roots } = {}) {
       return plan.items.length;
     },
     messages: () => messagesIn(db),
+    /** What a self-contained session has without its files. */
+    storedTexts: () => rows(db, 'SELECT session_id, uuid FROM messages WHERE text IS NOT NULL ORDER BY uuid')
+      .map(({ session_id, uuid }) => readSelfContainedMessageText(db, session_id, uuid)),
+    storedItemIds: () => rows(db, 'SELECT codec, payload FROM usf_turns')
+      .flatMap(({ codec, payload }) => itemIds(decodeUsfTurnPayload(payload, codec))),
     session: () => ({ ...db.prepare('SELECT * FROM sessions').get() }),
   };
 }
@@ -591,7 +605,9 @@ for (const layout of LAYOUTS) {
 }
 
 for (const [how, putOutOfReach] of Object.entries(OUT_OF_REACH)) {
-  test(`no message of a subagent is lost when its thread goes on in the other folder while its longer copy is out of reach: ${how}`, {
+  // A file that is listed and cannot be read holds its session, whether it has copies or not.
+  const goesOn = how.startsWith('its folder');
+  test(`a thread ${goesOn ? 'goes on' : 'waits'} in the index while the longer copy of its subagent is out of reach, and the server waits: ${how}`, {
     skip: !canDenyReads && how !== 'its folder is missing' && 'reads cannot be denied here',
   }, async () => {
     const store = codexStore();
@@ -614,15 +630,20 @@ for (const [how, putOutOfReach] of Object.entries(OUT_OF_REACH)) {
         // The second pass has only what the first one left behind.
         for (const full of [false, false, true]) {
           index.refresh(undefined, { incomplete: true });
-          assert.deepEqual(index.messages(), complete);
+          assert.deepEqual(withoutNews(index.messages()), complete);
+          assert.equal(news(index.messages()), goesOn ? 1 : 0);
           await sync({ full });
           assert.deepEqual(messages(), complete);
         }
+        assert.equal(index.refresh(undefined, { incomplete: true }), 0);
       } finally {
         bringBack();
       }
       index.refresh();
-      assert.equal(index.messages().length, complete.length + 1);
+      index.refresh();
+      assert.equal(index.refresh(), 0);
+      assert.deepEqual(withoutNews(index.messages()), complete);
+      assert.equal(news(index.messages()), 1);
       await sync();
       assert.deepEqual(messages(), index.messages());
     });
@@ -716,6 +737,9 @@ for (const [how] of AWAY) {
       const replay = createProviderIndexPlan(index.db, index.registry);
       writeProviderIndexMarkers(index.db, replay, indexProviderPlanStrict({ db: index.db, plan: replay }));
       assert.deepEqual(index.messages(), complete);
+      index.refresh(undefined, { incomplete: true });
+      assert.equal(news(index.messages()), 1, 'the next pass goes on, because the folder may never come back');
+      assert.deepEqual(withoutNews(index.messages()), complete);
     } finally {
       bringBack();
     }
@@ -753,35 +777,63 @@ for (const [how] of AWAY) {
     });
   });
 
-  test(`a thread waits when another of its subagents is compressed while one is away: ${how}`, { skip }, async () => {
+  test(`a thread goes on in the index when another of its subagents is compressed while one is away: ${how}`, { skip }, async () => {
     const store = storeWithSubagentElsewhere();
     const other = { id: OTHER_SUBAGENT, parentId: THREAD };
     store.write('sessions', '.jsonl', other);
     const index = localIndex(store);
     index.refresh();
     const complete = index.messages();
+    const count = index.session().message_count;
     await withServer(store, async ({ sync, messages }) => {
       await sync();
       const bringBack = store.putAway(how);
       try {
         store.write('sessions', '.jsonl.zst', other);
         unlinkSync(store.path('sessions', '.jsonl', OTHER_SUBAGENT));
-        // Only reading the whole thread again tells what the other file holds.
-        assert.throws(() => index.refresh(undefined, { incomplete: true }), /subagent rollout .* is out of reach/);
-        index.db.exec('ROLLBACK');
-        assert.deepEqual(index.messages(), complete);
-        await sync();
-        assert.deepEqual(messages(), complete);
+        for (const added of [0, 1, 2]) {
+          if (added > 0) appendFileSync(store.live, jsonl([prompt('the thread goes on', added)]));
+          index.refresh(undefined, { incomplete: true });
+          assert.equal(index.refresh(undefined, { incomplete: true }), 0);
+          assert.deepEqual(withoutNews(index.messages()), complete);
+          assert.equal(news(index.messages()), added);
+          assert.equal(index.session().message_count, count + added);
+          await sync();
+          assert.deepEqual(messages(), complete);
+        }
       } finally {
         bringBack();
       }
       index.refresh();
       assert.equal(index.refresh(), 0);
-      assert.deepEqual(index.messages(), complete);
+      assert.deepEqual(withoutNews(index.messages()), complete);
       await sync();
-      assert.deepEqual(messages(), complete);
+      assert.deepEqual(messages(), index.messages());
       assert.equal((await sync()).chunksPushed, 0);
     });
+  });
+
+  test(`a thread waits when a shorter file replaces another of its subagents while one is away: ${how}`, { skip }, () => {
+    const store = storeWithSubagentElsewhere();
+    const other = { id: OTHER_SUBAGENT, parentId: THREAD };
+    store.write('sessions', '.jsonl', { ...other, more: [prompt('only in the first file', 1)] });
+    const index = localIndex(store);
+    index.refresh();
+    const complete = index.messages();
+    const bringBack = store.putAway(how);
+    try {
+      store.write('sessions', '.jsonl.zst', other);
+      unlinkSync(store.path('sessions', '.jsonl', OTHER_SUBAGENT));
+      // Only reading the whole thread again tells what is not in it any more.
+      assert.throws(() => index.refresh(undefined, { incomplete: true }), /subagent rollout .* is out of reach/);
+      index.db.exec('ROLLBACK');
+      assert.deepEqual(index.messages(), complete);
+    } finally {
+      bringBack();
+    }
+    index.refresh();
+    assert.equal(index.refresh(), 0);
+    assert.deepEqual(index.messages(), complete.filter((row) => row.text !== 'only in the first file'));
   });
 
   test(`the subagent of a subagent goes on in the index while the one between is away: ${how}`, { skip }, async () => {
@@ -942,6 +994,52 @@ test('the server keeps a subagent when a longer copy of its thread was not sent 
   });
 });
 
+test('a thread that comes back to the folder it was first in goes on there without its subagent, and its cursor still names it', () => {
+  const store = codexStore();
+  store.write('sessions');
+  const index = localIndex(store);
+  index.refresh();
+  unlinkSync(store.path('sessions'));
+  store.write('archived');
+  store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+  index.refresh();
+  const complete = index.messages();
+  assert.equal(new Set(complete.map((row) => row.agentId)).size, 2);
+  const bringBack = OUT_OF_REACH['its folder is missing'](store.path('archived'));
+  store.write('sessions', '.jsonl', { more: [prompt('the thread goes on', 1)] });
+  index.refresh(undefined, { incomplete: true });
+  assert.equal(index.refresh(undefined, { incomplete: true }), 0);
+  assert.equal(news(index.messages()), 1);
+  assert.deepEqual(withoutNews(index.messages()), complete);
+  assert.deepEqual(treeMembersOf(index.db, 'index_state', 'jsonl_path', store.path('sessions')), [store.path('archived', '.jsonl', SUBAGENT)]);
+  bringBack();
+  index.refresh();
+  index.refresh();
+  assert.equal(index.refresh(), 0);
+  assert.deepEqual(withoutNews(index.messages()), complete);
+});
+
+test('only an index that keeps the rows of a session tells its providers so', () => {
+  const store = codexStore();
+  store.write('sessions');
+  const index = localIndex(store);
+  index.refresh();
+  const { id } = index.session();
+  const keeps = (options) => {
+    let answer;
+    const [codex] = index.registry.list();
+    const registry = createProviderRegistry([{ ...codex, discover: (ctx) => { answer = ctx.keepsStoredRows(id); return []; } }]);
+    createProviderIndexPlan(index.db, registry, options);
+    return answer;
+  };
+  assert.equal(keeps({}), true);
+  assert.equal(keeps({ sessionStorageMode: 'self-contained' }), false, 'the change of storage writes the whole session');
+  assert.equal(keeps({ force: true }), false, 'a rebuild starts without rows');
+  appendFileSync(store.path('sessions'), jsonl([prompt('the thread goes on', 1)]));
+  localIndex(store, { db: index.db, storage: 'self-contained' }).refresh();
+  assert.equal(keeps({ sessionStorageMode: 'self-contained' }), true);
+});
+
 /**
  * Makes `state`, which this version wrote, what an earlier version left: the tree of the thread
  * also has the shorter copy as a member, and nothing tells the two apart.
@@ -1016,6 +1114,253 @@ for (const id of [THREAD, SUBAGENT]) {
     });
   }
 }
+
+const NEWS = Array.from({ length: 30 }, (_, second) => prompt('the thread goes on', second));
+
+const AWAY_WITH_ITS_THREAD = [
+  ...['.jsonl', '.jsonl.zst'].map((extension) => ({ how: 'its folder is missing', storage: 'external', extension })),
+  { how: 'its folder cannot be read', storage: 'external', extension: '.jsonl' },
+  ...['.jsonl', '.jsonl.zst'].map((extension) => ({ how: 'its folder cannot be read', storage: 'self-contained', extension })),
+];
+for (const { how, storage, extension } of AWAY_WITH_ITS_THREAD) {
+  for (const moved of ['copied', 'moved']) {
+    test(`a thread that was ${moved} to the other folder goes on in the index, and the server waits for its ${extension} subagent: ${how} (${storage})`, {
+      skip: !canDenyReads && how !== 'its folder is missing' && 'reads cannot be denied here',
+    }, async () => {
+      const store = codexStore();
+      store.write('archived', extension);
+      store.write('archived', extension, { id: SUBAGENT, parentId: THREAD, more: [prompt('the subagent ends last', 59)] });
+      store.rename('First name');
+      const index = localIndex(store, { storage });
+      index.refresh();
+      const complete = index.messages();
+      const { message_count: count, ended_at: end } = index.session();
+      const stored = complete.filter((row) => row.text !== null).length;
+      assert.equal(new Set(complete.map((row) => row.agentId)).size, 2);
+      await withServer(store, async ({ sync, messages }) => {
+        await sync();
+        if (moved === 'copied') {
+          store.write('sessions');
+          index.refresh();
+          await sync();
+        } else {
+          unlinkSync(store.path('archived', extension));
+          store.write('sessions');
+        }
+        const bringBack = OUT_OF_REACH[how](store.path('archived'));
+        const live = store.path('sessions');
+        const checkAll = async (added) => {
+          // The second pass has only what the first one left behind.
+          for (const changedPaths of [undefined, undefined, [live]]) {
+            index.refresh(changedPaths, { incomplete: true });
+            assert.deepEqual(withoutNews(index.messages()), complete);
+            assert.equal(news(index.messages()), added);
+            assert.equal(index.session().message_count, count + added);
+            assert.equal(index.session().ended_at, end);
+            if (storage === 'self-contained') assert.equal(index.storedTexts().filter((text) => text !== null).length, stored + added);
+            await sync({ changedPaths });
+            assert.deepEqual(messages(), complete);
+          }
+          assert.equal(index.refresh(undefined, { incomplete: true }), 0, 'nothing new, so nothing is read again');
+          await sync({ full: true });
+          assert.deepEqual(messages(), complete);
+        };
+        await checkAll(0);
+        appendFileSync(live, jsonl(NEWS.slice(0, 29)));
+        await checkAll(29);
+        appendFileSync(live, jsonl(NEWS.slice(29)));
+        await checkAll(30);
+
+        bringBack();
+        index.refresh();
+        index.refresh();
+        assert.equal(index.refresh(), 0);
+        assert.deepEqual(withoutNews(index.messages()), complete);
+        assert.equal(index.session().message_count, count + 30);
+        await sync();
+        assert.deepEqual(messages(), index.messages());
+        await sync();
+        assert.equal((await sync()).chunksPushed, 0);
+
+        // The folder is there and empty, so its files are deleted and nothing waits for them.
+        OUT_OF_REACH['its folder is missing'](store.path('archived'));
+        mkdirSync(dirname(store.path('archived')));
+        appendFileSync(live, jsonl([prompt('the thread goes on', 31)]));
+        index.refresh();
+        await sync();
+        assert.deepEqual(messages(), index.messages().filter((row) => row.agentId === null));
+      });
+    });
+  }
+}
+
+test('a self-contained thread whose file is gone stays complete and goes on when its folder is back', () => {
+  const store = codexStore();
+  store.write('archived');
+  store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+  const index = localIndex(store, { storage: 'self-contained' });
+  index.refresh();
+  const complete = index.messages();
+  store.write('sessions', '.jsonl', { more: [prompt('the thread goes on', 1)] });
+  const bringBack = OUT_OF_REACH['its folder is missing'](store.path('archived'));
+  index.refresh();
+  assert.deepEqual(index.messages(), complete);
+  bringBack();
+  index.refresh();
+  index.refresh();
+  assert.equal(index.refresh(), 0);
+  assert.equal(news(index.messages()), 1);
+  assert.deepEqual(withoutNews(index.messages()), complete);
+});
+
+/** What else happens to the files in sessions/ while the folder of a subagent is gone for good. */
+const replaceFile = (path, text) => {
+  writeFileSync(`${path}.new`, text);
+  renameSync(`${path}.new`, path);
+};
+const MEANWHILE = {
+  'its file is replaced by a longer one': (store, goOn) => replaceFile(store.live, `${readFileSync(store.live, 'utf8')}${goOn(1)}`),
+  'the file of another subagent is replaced': (store, goOn) => {
+    const other = store.path('sessions', '.jsonl', OTHER_SUBAGENT);
+    replaceFile(other, `${readFileSync(other, 'utf8')}${jsonl([prompt('the other subagent goes on', 1)])}`);
+    appendFileSync(store.live, goOn(1));
+  },
+  'it is compressed and then resumed': (store, goOn, pass) => {
+    const text = readFileSync(store.live, 'utf8');
+    writeFileSync(`${store.live}.zst`, zstdCompressSync(Buffer.from(text)));
+    unlinkSync(store.live);
+    pass();
+    writeFileSync(store.live, `${text}${goOn(1)}`);
+    unlinkSync(`${store.live}.zst`);
+  },
+  'another subagent is compressed': (store, goOn) => {
+    const other = store.path('sessions', '.jsonl', OTHER_SUBAGENT);
+    writeFileSync(`${other}.zst`, zstdCompressSync(Buffer.from(`${readFileSync(other, 'utf8')}${jsonl([prompt('the other subagent goes on', 1)])}`)));
+    unlinkSync(other);
+    appendFileSync(store.live, goOn(1));
+  },
+  'a new subagent gets the name of the one that is gone': (store, goOn) => {
+    store.write('sessions', '.jsonl', { id: OTHER_SUBAGENT, parentId: THREAD, agentPath: '/root/worker' });
+    appendFileSync(store.live, goOn(1));
+  },
+};
+for (const storage of ['external', 'self-contained']) for (const [what, happens] of Object.entries(MEANWHILE)) {
+  test(`a thread goes on in the index without the folder of its subagent when ${what} (${storage})`, async () => {
+    const store = codexStore();
+    store.live = store.path('sessions');
+    store.write('sessions');
+    store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD, agentPath: '/root/worker' });
+    if (what.includes('another subagent')) store.write('sessions', '.jsonl', { id: OTHER_SUBAGENT, parentId: THREAD });
+    const index = localIndex(store, { storage });
+    index.refresh();
+    const complete = index.messages();
+    const count = index.session().message_count;
+    await withServer(store, async ({ sync, messages }) => {
+      await sync();
+      const bringBack = OUT_OF_REACH['its folder is missing'](store.path('archived'));
+      happens(store, (second) => jsonl([prompt('the thread goes on', second)]), () => index.refresh(undefined, { incomplete: true }));
+      const known = new Set(complete.map((row) => row.uuid));
+      const fromOther = (row) => row.agentId?.endsWith(OTHER_SUBAGENT) && !known.has(row.uuid);
+      for (const added of [1, 2]) {
+        if (added > 1) appendFileSync(store.live, jsonl([prompt('the thread goes on', added)]));
+        index.refresh(undefined, { incomplete: true });
+        assert.equal(index.refresh(undefined, { incomplete: true }), 0);
+        assert.deepEqual(withoutNews(index.messages()).filter((row) => !fromOther(row)), complete);
+        assert.equal(news(index.messages()), added);
+        assert.equal(index.session().message_count, count + added);
+        if (what.includes('subagent')) assert.ok(index.messages().some(fromOther));
+        if (storage === 'self-contained') {
+          assert.deepEqual(index.storedTexts().filter((text) => text === null), []);
+          const items = index.storedItemIds();
+          assert.ok(items.length >= complete.length);
+          assert.equal(items.length, new Set(items).size, 'nothing is stored twice');
+        }
+        await sync();
+        assert.deepEqual(messages(), complete);
+      }
+      bringBack();
+      index.refresh();
+      index.refresh();
+      assert.equal(index.refresh(), 0);
+      assert.deepEqual(withoutNews(index.messages()).filter((row) => !fromOther(row)), complete);
+      assert.equal(index.session().message_count, count + 2);
+      await sync();
+      assert.deepEqual(messages(), index.messages());
+      await sync();
+      assert.equal((await sync()).chunksPushed, 0);
+    });
+  });
+}
+
+test('an index that is changed to self-contained storage loses no subagent whose folder is gone', () => {
+  const store = codexStore();
+  store.write('archived');
+  store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+  const index = localIndex(store);
+  index.refresh();
+  const complete = index.messages();
+  store.write('sessions', '.jsonl', { more: [prompt('the thread goes on', 1)] });
+  const bringBack = OUT_OF_REACH['its folder is missing'](store.path('archived'));
+  const changed = localIndex(store, { db: index.db, storage: 'self-contained' });
+  changed.refresh(undefined, { incomplete: true });
+  assert.deepEqual(changed.messages(), complete, 'the change reads the whole session again, so it waits');
+  bringBack();
+  changed.refresh();
+  changed.refresh();
+  assert.equal(news(changed.messages()), 1);
+  assert.deepEqual(withoutNews(changed.messages()), complete);
+});
+
+test('a longer copy of a subagent takes over in the index while the only file of another one is out of reach', async () => {
+  const store = codexStore();
+  const other = { id: OTHER_SUBAGENT, parentId: THREAD };
+  store.write('sessions');
+  store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+  store.write('archived', '.jsonl', other);
+  const index = localIndex(store);
+  index.refresh();
+  const complete = index.messages();
+  const count = index.session().message_count;
+  await withServer(store, async ({ sync, messages }) => {
+    await sync();
+    const bringBack = OUT_OF_REACH['its folder is missing'](store.path('archived'));
+    store.write('sessions', '.jsonl', { ...other, more: [prompt('the thread goes on', 1)] });
+    for (let pass = 0; pass < 2; pass++) {
+      index.refresh(undefined, { incomplete: true });
+      assert.deepEqual(withoutNews(index.messages()), complete);
+      assert.equal(news(index.messages()), 1);
+      assert.equal(index.session().message_count, count);
+      await sync();
+      assert.deepEqual(messages(), complete);
+    }
+    assert.equal(index.refresh(undefined, { incomplete: true }), 0);
+    bringBack();
+    index.refresh();
+    index.refresh();
+    assert.equal(index.refresh(), 0);
+    await sync();
+    assert.deepEqual(messages(), index.messages());
+    assert.deepEqual(withoutNews(messages()), complete);
+  });
+});
+
+test('a shorter copy of a thread waits in the index too, because it would replace what the longer one had', async () => {
+  const store = codexStore();
+  store.write('archived', '.jsonl', { more: [prompt('only in the longer copy', 1), prompt('only in the longer copy', 2)] });
+  store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+  store.write('sessions');
+  const index = localIndex(store);
+  index.refresh();
+  const complete = index.messages();
+  const bringBack = OUT_OF_REACH['its folder is missing'](store.path('archived'));
+  const live = store.path('sessions');
+  appendFileSync(live, jsonl([prompt('another way to go on', 1)]));
+  index.refresh(undefined, { incomplete: true });
+  assert.deepEqual(index.messages(), complete);
+  bringBack();
+  index.refresh();
+  assert.deepEqual(index.messages(), complete);
+});
 
 test('a subagent comes back to the server after its folder was missing, although its thread was compressed after it was synced', async () => {
   const store = codexStore();

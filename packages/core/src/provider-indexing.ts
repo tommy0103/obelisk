@@ -623,6 +623,9 @@ export function createProviderIndexPlan(
       snapshotRequired: fullReindex,
       previousCursor: key => checkpointCursor(previousState(key)),
       retainSession: id => retainedIds.add(id),
+      // A session that changes to self-contained storage is written as a whole.
+      keepsStoredRows: id => !fullReindex
+        && (sessionStorageMode === 'external' || getSessionStorageMode(db, id) === 'self-contained'),
       lastCursor: fullReindex ? () => null : cachedProviderCursor,
       changedPaths: fullReindex ? undefined : changedPaths,
       indexedSessions: () => indexedSessions,

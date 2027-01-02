@@ -755,9 +755,11 @@ function codexFilesByRolloutName(files: Iterable<{ readonly path: string }>): Ma
   return pathsByName;
 }
 
-/** An indexed subagent whose only file is out of reach, and why. */
+/** An indexed subagent whose file is out of reach, and why. */
 interface CodexUnavailableMember {
   readonly path: string;
+  /** What is stored of the file. */
+  readonly cursor: string;
   readonly issue: { readonly path: string; readonly error: string };
 }
 
@@ -1907,6 +1909,8 @@ function discoverAtRoot(
   );
   // By session, filled once it is known to which thread the listed rollouts belong.
   const unavailableMembersBySession = new Map<string, CodexUnavailableMember[]>();
+  // Subagent rollouts that are out of reach and have more lines than any listed copy.
+  const longerThanListed = new Set<string>();
   for (const [rolloutName, copies] of filesByRolloutName) {
     const unlisted = unlistedCopies.get(rolloutName);
     if (copies.length === 1 && unlisted === undefined) continue;
@@ -1934,24 +1938,35 @@ function discoverAtRoot(
       otherCopies.set(normalize(path), settled ? null : encodeCodexCopyCursor(count, rootScope));
     };
     // While the indexed copy is out of reach, another one takes over only if no
-    // message leaves the index with it. It needs as many lines, and the other
-    // rollouts of the tree must be listed, because the whole tree is read again.
+    // message is lost with it. It needs as many lines, and the other rollouts of
+    // the tree must be listed, because the whole tree is read again. A caller that
+    // keeps its stored rows does not need those: it goes on with what is listed.
     if (unlisted !== undefined && !copies.some((path) => hasTakenOver(path, unlisted))) {
       let kept = false;
       for (const path of unlisted) {
         const issue = unavailableSource(path);
         if (issue === null) continue;
         const trees = [path, ...copies].flatMap(indexedTreesWith);
-        if (Math.max(...copies.map(countLines)) >= indexedLines(path) && !trees.some(({ paths }) => (
+        const sessionIds = trees.flatMap((tree) => tree.sessionIds);
+        const longEnough = Math.max(...copies.map(countLines)) >= indexedLines(path);
+        const goesOn = sessionIds.length > 0 && sessionIds.every((id) => ctx.keepsStoredRows?.(id) === true);
+        if (longEnough && (goesOn || !trees.some(({ paths }) => (
           paths.some((other) => !isListed(other) && unavailableSource(other) !== null)
-        ))) continue;
-        quarantineSession(trees.flatMap(({ sessionIds }) => sessionIds), issue);
+        )))) continue;
+        // Without the newest lines of the thread itself there is nothing to go on with.
+        if (goesOn && !trees.some(({ paths }) => paths[0] === normalize(path))) longerThanListed.add(normalize(path));
+        else quarantineSession(sessionIds, issue);
         kept = true;
       }
       if (kept) {
         copies.forEach(markOtherCopy);
         continue;
       }
+    }
+    // The session is stored under a path that is out of reach, so a cursor of a listed
+    // copy is from before it was there.
+    if ([...unlisted ?? []].some((path) => indexedByPath.has(path) && unavailableSource(path) !== null)) {
+      copies.forEach((path) => rereadRoots.add(normalize(path)));
     }
     if (copies.length === 1 || (copies.every(isCodexCompressedPath) && !isSubagentRollout(copies))) continue;
     const indexedCopy = copies.find((path) => indexedByPath.has(path));
@@ -2205,7 +2220,10 @@ function discoverAtRoot(
         sessionIndexChanged: Boolean(rootMeta.sessionIndexChanged),
         members: orderedMembers,
         spawnDirectory,
-        ...(unavailableMembers !== undefined ? { unavailableMembers } : {}),
+        ...(unavailableMembers !== undefined ? {
+          unavailableMembers,
+          keepsStoredRows: ctx.keepsStoredRows?.(rootUnit.sessionId) === true,
+        } : {}),
         ...(options.guardianRetractions && options.guardianRetractions.length > 0
           ? { guardianRetractions: options.guardianRetractions }
           : {}),
@@ -2815,21 +2833,20 @@ function discoverAtRoot(
     }
   }
 
-  // A subagent whose only file is out of reach still belongs to its thread, and
-  // its own subagents find their thread through it. An append to the thread keeps
-  // what is stored of it. Reading the thread from its first line would lose it, so
-  // such a pass leaves the session as it is. Remote sync always reads from there,
-  // which only the parser can tell.
+  // A subagent whose file is out of reach still belongs to its thread, and its own
+  // subagents find their thread through it. The index keeps what it has of it and
+  // goes on with the rest. Where the records of a unit become the whole session, as
+  // on the server, the session stays as it is.
   if (!allFoldersListed) {
     const unavailableThreads = new Map<string, { parentRawId: string; member: CodexUnavailableMember }>();
     for (const cursors of [embeddedLastCursor, embeddedPreviousCursor]) {
       for (const [path, cursor] of cursors) {
-        if (isListed(path)) continue;
+        if (isListed(path) && !longerThanListed.has(normalize(path))) continue;
         const info = extractCachedCodexMemberInfo(path, cursor);
         if (!info?.rawId || !info.parentRawId || info.guardian || info.empty
           || parentByRawId.has(info.rawId) || unavailableThreads.has(info.rawId)) continue;
         const issue = unavailableSource(path);
-        if (issue !== null) unavailableThreads.set(info.rawId, { parentRawId: info.parentRawId, member: { path, issue } });
+        if (issue !== null) unavailableThreads.set(info.rawId, { parentRawId: info.parentRawId, member: { path, cursor, issue } });
       }
     }
     for (const [rawId, { parentRawId }] of unavailableThreads) registerThreadEdge(rawId, parentRawId);
@@ -3308,6 +3325,13 @@ function discoverAtRoot(
     return out;
   };
 
+  // Replacing a session needs its whole family. While a subagent is out of reach, a new
+  // file under the same path is read next to the rows that stay instead. A compressed one
+  // has to be compared first, so it waits.
+  for (const [sessionId, { retractSessionIds }] of transitions) {
+    if (unavailableMembersBySession.has(sessionId) && ctx.keepsStoredRows?.(sessionId) === true
+      && retractSessionIds.size === 0 && !duplicateCandidates.has(sessionId)) transitions.delete(sessionId);
+  }
   const targetSessionIds = new Set([...transitions.keys(), ...duplicateCandidates]);
   if (targetSessionIds.size === 0) {
     return [...buildNonTransitionUnits(safeMetadataIds), ...safeMetadata];
@@ -4541,6 +4565,7 @@ function* parseCodexTree(
     members: readonly CodexTreeMemberSpec[];
     spawnDirectory?: Readonly<Record<string, string | null>>;
     unavailableMembers?: readonly CodexUnavailableMember[];
+    keepsStoredRows?: boolean;
     guardianRetractions?: readonly CodexGuardianRetractionSpec[];
     protectedThreadIds?: ReadonlySet<string>;
     sessionIndexChanged?: boolean;
@@ -4568,7 +4593,7 @@ function* parseCodexTree(
   const members = sourceMeta.members;
   const liveSpawnDir: Record<string, string | null> = { ...(sourceMeta.spawnDirectory ?? {}) };
   const unavailableMembers = sourceMeta.unavailableMembers ?? [];
-  /** What is read from the first line replaces the whole session, so no subagent may be missing. */
+  /** What replaces the stored session may not miss a subagent. */
   const assertWholeTree = (): void => {
     const missing = unavailableMembers[0];
     if (missing === undefined) return;
@@ -4576,7 +4601,9 @@ function* parseCodexTree(
       missing.issue.path, `Codex subagent rollout ${missing.path} is out of reach: ${missing.issue.error}`,
     );
   };
-  if (_cursor === null) assertWholeTree();
+  // Where the stored rows stay, the files that can be read are read next to them.
+  const keepsUnavailable = unavailableMembers.length > 0 && sourceMeta.keepsStoredRows === true && !sourceMeta.replaceSnapshot;
+  if (_cursor === null && !keepsUnavailable) assertWholeTree();
 
   if (sourceMeta.metadataOnly && !sourceMeta.forceSnapshot) {
     const priorTree = extractCodexTreeState(_cursor);
@@ -5244,9 +5271,17 @@ function* parseCodexTree(
   }
 
   // Full-tree snapshot path (initial cursor === null, marker backfill, guardian flip, ambiguity flip, or member rewrite).
-  assertWholeTree();
+  if (!keepsUnavailable) assertWholeTree();
   if (metrics) metrics.plan = 'snapshot';
-  const shouldRetractRoot = Boolean(sourceMeta.replaceSnapshot) || _cursor !== null;
+  const shouldRetractRoot = !keepsUnavailable && (Boolean(sourceMeta.replaceSnapshot) || _cursor !== null);
+  // Without the retraction, a file with fewer lines than before would leave old rows behind.
+  const priorLines = new Map<string, number>();
+  if (keepsUnavailable) {
+    for (const [path, cursor] of Object.entries({ ...priorTree?.treeMembers, [unit.key]: _cursor })) {
+      const rawId = extractCachedCodexMemberInfo(path, cursor)?.rawId;
+      if (rawId) priorLines.set(rawId, Math.max(priorLines.get(rawId) ?? -1, codexCursorLines(cursor)));
+    }
+  }
   let emittedRootRetract = false;
   const snapshotSubagentsById = new Map<string, SubagentRecord>();
   const snapshotMemberStats = new Map<string, { stat: CodexStats; continuity?: CodexVerifiedContinuityToken }>();
@@ -5369,6 +5404,7 @@ function* parseCodexTree(
       }
     }
     if (step.value === null) return _cursor;
+    if (codexCursorLines(step.value) < (priorLines.get(member.threadRawId) ?? -1)) assertWholeTree();
     if (isRoot) {
       snapshotRootCursor = step.value;
     } else {
@@ -5381,6 +5417,7 @@ function* parseCodexTree(
   }
 
   if (snapshotRootCursor === null) return _cursor;
+  for (const { path, cursor } of unavailableMembers) snapshotTreeMembers[normalize(path)] = stripCodexStoreSuffix(cursor);
 
   if (!emittedRootRetract && snapshotRootSession !== null) {
     if (shouldRetractRoot) {
