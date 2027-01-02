@@ -1896,8 +1896,11 @@ function discoverAtRoot(
     }
     return indexedTreesByPath.get(normalize(path)) ?? [];
   };
-  const isTreeMember = (path: string): boolean => (
-    indexedTreesWith(path).some(({ paths }) => paths[0] !== normalize(path))
+  // Earlier versions read every copy, so a tree of theirs can have both.
+  const hasTakenOver = (path: string, unlisted: ReadonlySet<string>): boolean => (
+    indexedTreesWith(path).some(({ paths }) => (
+      paths[0] !== normalize(path) && ![...unlisted].some((other) => paths.includes(normalize(other)))
+    ))
   );
   const isListed = (path: string): boolean => (
     presentDiskPaths.has(normalize(path)) || filesByRolloutName.has(basename(canonical(path)))
@@ -1933,8 +1936,7 @@ function discoverAtRoot(
     // While the indexed copy is out of reach, another one takes over only if no
     // message leaves the index with it. It needs as many lines, and the other
     // rollouts of the tree must be listed, because the whole tree is read again.
-    // A listed copy that is a tree member has taken over before.
-    if (unlisted !== undefined && !copies.some(isTreeMember)) {
+    if (unlisted !== undefined && !copies.some((path) => hasTakenOver(path, unlisted))) {
       let kept = false;
       for (const path of unlisted) {
         const issue = unavailableSource(path);
@@ -1971,7 +1973,16 @@ function discoverAtRoot(
       if (copies.some((path) => changedFiles.has(normalize(path)))) changedFiles.add(normalize(chosen));
       else chosen = currentCopy;
     }
-    for (const path of copies) if (path !== chosen) markOtherCopy(path);
+    // Until the session is stored under the chosen copy, only the cursor of the other
+    // one tells which files it was built from. A sync that cannot send the session
+    // stores the cursors of other copies all the same, so that one must stay.
+    const handedOver = extractCodexTreeState(ctx.lastCursor(chosen)) !== null
+      && (indexedCopy === undefined || indexedCopy === chosen);
+    for (const path of copies) {
+      if (path === chosen) continue;
+      if (!handedOver && extractCodexTreeState(ctx.lastCursor(path)) !== null) otherCopies.set(normalize(path), null);
+      else markOtherCopy(path);
+    }
     // What is indexed stays as it is until its file can be read again.
     const readIssue = unreadable.get(chosen);
     if (readIssue !== undefined) {

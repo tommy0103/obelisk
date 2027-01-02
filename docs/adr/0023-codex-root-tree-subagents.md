@@ -112,7 +112,13 @@ sidechain `messages` under the root `session_id`):
      folder or file that is unavailable is not a deletion: another copy takes over
      only if it has at least as many lines and every other indexed rollout of the
      tree can be listed. Otherwise the whole session stays as it is, without
-     updates, and discovery reports the issue on every pass. Compressed
+     updates, and discovery reports the issue on every pass. A copy
+     replaces another one as the source of a thread only after the session is
+     stored under it. Until then the old copy keeps its tree cursor, because
+     remote sync stores copy cursors even when it cannot send the session, and
+     that tree cursor alone tells which files the session was built from. Indexes
+     of earlier versions can have both copies in one tree, so a tree that has the
+     copy that is out of reach does not count as a hand-over. Compressed
      copies of a root are compared by content instead: copies that differ are
      reported and not indexed, and of equal ones the tree reads one. Every copy's
      cursor then holds the proof (`duplicateProof`), which a parse without the

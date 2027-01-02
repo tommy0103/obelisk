@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
 
 import {
-  createProviderIndexPlan, indexProviderPlanStrict, storedSessionCursor, writeProviderIndexMarkers,
+  createProviderIndexPlan, indexProviderPlan, indexProviderPlanStrict, storedSessionCursor, writeProviderIndexMarkers,
 } from '../packages/core/src/provider-indexing.ts';
 import { createCodexProvider } from '../packages/core/src/providers/codex.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
@@ -97,6 +97,11 @@ const ownId = (id) => id && id.slice(id.lastIndexOf('codex:'));
 const messagesIn = (db) => rows(db, 'SELECT agent_id, uuid, text FROM messages ORDER BY uuid')
   .map(({ agent_id: agentId, uuid, text }) => ({ agentId: ownId(agentId), uuid: ownId(uuid), text }));
 
+const isNews = (row) => row.text === 'the thread goes on';
+/** How many messages came after what the test began with, and what it holds without them. */
+const news = (messages) => messages.filter(isNews).length;
+const withoutNews = (messages) => messages.filter((row) => !isNews(row));
+
 function localIndex(store, { db, roots } = {}) {
   if (db === undefined) {
     db = new DatabaseSync(':memory:');
@@ -139,12 +144,15 @@ async function withServer(store, body) {
     const onServer = (read) => {
       const db = new DatabaseSync(join(serverDataDir, 'obelisk.sqlite'), { readOnly: true });
       try {
+        // The server can be writing when many tests run at once.
+        db.exec('PRAGMA busy_timeout = 5000');
         return read(db);
       } finally {
         db.close();
       }
     };
     await body({
+      syncState: join(dataDir, 'sync-state.sqlite'),
       sync: (options = {}) => runRemoteSyncOnce({ target, dataDir, homeDir: store.home, ...options }),
       messages: () => onServer(messagesIn),
       titles: () => onServer((db) => rows(db, 'SELECT title FROM sessions').map((row) => row.title)),
@@ -828,6 +836,186 @@ test('an empty folder in place of the missing one ends the wait, because the sub
     assert.equal((await sync()).chunksPushed, 0);
   });
 });
+
+const UNFINISHED_SYNCS = {
+  'the server cannot be reached': (sync) => assert.rejects(sync({ signal: AbortSignal.abort() })),
+  'it is too large for the sync before a query': (sync) => sync({ lane: 'fast-only', fastLaneMaxBytes: 1 }),
+};
+
+for (const [why, unfinishedSync] of Object.entries(UNFINISHED_SYNCS)) {
+  for (const stored of ['nothing', 'the first part']) {
+    test(`the server keeps a subagent whose folder goes away after a longer copy of its thread was not sent: ${why}, ${stored} stored`, async () => {
+      const store = storeWithoutCopies();
+      store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD, more: [prompt('only in the longer copy', 1)] });
+      await withServer(store, async ({ sync, messages, syncState }) => {
+        await sync();
+        await sync();
+        const complete = messages();
+        assert.equal(complete.filter((row) => row.text === 'only in the longer copy').length, 1);
+        store.write('archived', '.jsonl', { more: [prompt('the thread goes on', 2)] });
+        for (let pass = 0; pass < 2; pass++) {
+          await unfinishedSync(sync);
+          assert.deepEqual(messages(), complete);
+          if (stored === 'nothing') continue;
+          // As after a large session of which only the first part was sent.
+          const db = new DatabaseSync(syncState);
+          db.prepare('UPDATE synced_sessions SET jsonl_path = ?1, unit_key = ?1').run(store.path('archived'));
+          db.close();
+        }
+        const bringBack = OUT_OF_REACH['its folder is missing'](store.path('archived'));
+        for (const full of [false, false, true]) {
+          await sync({ full });
+          assert.deepEqual(messages(), complete);
+        }
+        bringBack();
+        await sync();
+        assert.equal(news(messages()), 1);
+        assert.deepEqual(withoutNews(messages()), complete);
+        await sync();
+        assert.equal((await sync()).chunksPushed, 0);
+      });
+    });
+  }
+}
+
+test('the index keeps a subagent whose folder goes away after a longer copy of its thread could not be indexed', () => {
+  const store = storeWithoutCopies();
+  store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD, more: [prompt('only in the longer copy', 1)] });
+  const index = localIndex(store);
+  index.refresh();
+  index.refresh();
+  const complete = index.messages();
+  store.write('archived', '.jsonl', { more: [prompt('the thread goes on', 2)] });
+  const plan = createProviderIndexPlan(index.db, index.registry);
+  const items = plan.items.map((item) => (item.unit.sessionId === '' ? item : {
+    ...item, provider: { ...item.provider, parse: () => { throw new Error('the file changed while it was read'); } },
+  }));
+  const result = indexProviderPlan({ db: index.db, plan: { ...plan, items }, runTransaction: (_label, work) => work(), onError: () => 'skip' });
+  assert.equal(result.failedItems.length, 1);
+  const bringBack = OUT_OF_REACH['its folder is missing'](store.path('archived'));
+  const live = store.path('sessions');
+  writeFileSync(`${live}.new`, readFileSync(live, 'utf8') + jsonl([prompt('the thread goes on', 2)]));
+  renameSync(`${live}.new`, live);
+  index.refresh(undefined, { incomplete: true });
+  assert.deepEqual(withoutNews(index.messages()), complete);
+  bringBack();
+  index.refresh();
+  index.refresh();
+  assert.equal(index.refresh(), 0);
+  assert.equal(news(index.messages()), 1);
+  assert.deepEqual(withoutNews(index.messages()), complete);
+});
+
+/** What the cursor stored for `path` names besides the thread itself. */
+function treeMembersOf(db, table, key, path) {
+  const { cursor } = db.prepare(`SELECT cursor FROM ${table} WHERE ${key} = ?`).get(path);
+  return Object.keys(JSON.parse(Buffer.from(cursor.split(':')[5], 'base64url').toString()).treeMembers ?? {});
+}
+
+test('the server keeps a subagent when a longer copy of its thread was not sent and comes back to a path from before the subagent', async () => {
+  const store = codexStore();
+  store.write('archived');
+  await withServer(store, async ({ sync, messages, syncState }) => {
+    await sync();
+    unlinkSync(store.path('archived'));
+    store.write('sessions');
+    store.write('sessions', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+    store.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD, more: [prompt('only in the longer copy', 1)] });
+    await sync();
+    await sync();
+    const complete = messages();
+    assert.equal(complete.filter((row) => row.text === 'only in the longer copy').length, 1);
+    const db = new DatabaseSync(syncState);
+    assert.deepEqual(treeMembersOf(db, 'sync_cursors', 'unit_key', store.path('archived')), [], 'the cursor from before is still there');
+    db.close();
+    store.write('archived', '.jsonl', { more: [prompt('the thread goes on', 2)] });
+    await UNFINISHED_SYNCS['the server cannot be reached'](sync);
+    const bringBack = OUT_OF_REACH['its folder is missing'](store.path('archived'));
+    for (const full of [false, false, true]) {
+      await sync({ full });
+      assert.deepEqual(messages(), complete);
+    }
+    bringBack();
+    await sync();
+    assert.equal(news(messages()), 1);
+    assert.deepEqual(withoutNews(messages()), complete);
+  });
+});
+
+/**
+ * Makes `state`, which this version wrote, what an earlier version left: the tree of the thread
+ * also has the shorter copy as a member, and nothing tells the two apart.
+ */
+function asEarlierVersion({ db, table, key }, store, shorter) {
+  const shorterIndex = localIndex(store.only);
+  shorterIndex.refresh();
+  const cursorOf = (from, fromTable, fromKey, path) => from.prepare(`SELECT cursor FROM ${fromTable} WHERE ${fromKey} = ?`).get(path)?.cursor.split(':codex-store-v1:');
+  const stateOf = (cursor) => JSON.parse(Buffer.from(cursor.split(':')[5], 'base64url').toString());
+  const [shorterRoot] = cursorOf(shorterIndex.db, 'index_state', 'jsonl_path', shorterIndex.session().jsonl_path);
+  const inShorterStore = (path) => path.replace(store.rootDir, store.only.rootDir);
+  const memberCursor = shorter.id === THREAD
+    ? (() => { const parts = shorterRoot.split(':'); const { treeMembers: _m, treeSpawnDir: _s, rootTreeV1: _v, ...own } = stateOf(shorterRoot); parts[5] = Buffer.from(JSON.stringify(own)).toString('base64url'); return parts.join(':'); })()
+    : stateOf(shorterRoot).treeMembers[inShorterStore(shorter.path)];
+  assert.ok(memberCursor);
+  const row = db.prepare(`SELECT ${key} AS path, cursor FROM ${table} WHERE cursor LIKE '%codex%' OR cursor LIKE '%:%'`).all()
+    .find(({ path, cursor }) => path.endsWith('.jsonl') && path !== shorter.path && !cursor.includes('codex-copy-v1') && path.includes(THREAD));
+  const [cursor, suffix] = row.cursor.split(':codex-store-v1:');
+  const parts = cursor.split(':');
+  const state = stateOf(cursor);
+  state.treeMembers = { ...state.treeMembers, [shorter.path]: memberCursor };
+  parts[5] = Buffer.from(JSON.stringify(state)).toString('base64url');
+  db.prepare(`UPDATE ${table} SET cursor = ? WHERE ${key} = ?`).run(parts.join(':') + (suffix ? `:codex-store-v1:${suffix}` : ''), row.path);
+  db.prepare(`DELETE FROM ${table} WHERE ${key} = ?`).run(shorter.path);
+}
+
+for (const id of [THREAD, SUBAGENT]) {
+  const kind = id === THREAD ? 'thread' : 'subagent';
+  for (const [how, putOutOfReach] of Object.entries(OUT_OF_REACH).filter(([name]) => name.startsWith('its folder'))) {
+    test(`no message is lost with an index of an earlier version while the longer copy of a ${kind} is out of reach: ${how}`, {
+      skip: !canDenyReads && how !== 'its folder is missing' && 'reads cannot be denied here',
+    }, async () => {
+      const store = storeWithoutCopies();
+      store.only = storeWithoutCopies();
+      store.write('archived', '.jsonl', { id, parentId: id === SUBAGENT ? THREAD : undefined, more: [prompt('only in the longer copy', 1)] });
+      const shorter = { id, path: store.path('sessions', '.jsonl', id) };
+      const index = localIndex(store);
+      index.refresh();
+      index.refresh();
+      const complete = index.messages();
+      asEarlierVersion({ db: index.db, table: 'index_state', key: 'jsonl_path' }, store, shorter);
+      index.refresh();
+      assert.deepEqual(index.messages(), complete);
+      await withServer(store, async ({ sync, messages, syncState }) => {
+        await sync();
+        await sync();
+        const db = new DatabaseSync(syncState);
+        asEarlierVersion({ db, table: 'sync_cursors', key: 'unit_key' }, store, shorter);
+        db.close();
+        await sync();
+        assert.deepEqual(messages(), complete);
+        const bringBack = putOutOfReach(store.path('archived', '.jsonl', id));
+        const live = store.path('sessions', '.jsonl', id === THREAD ? SUBAGENT : THREAD);
+        appendFileSync(live, jsonl([prompt('the thread goes on', 2)]));
+        for (const changedPaths of [[live], undefined, undefined]) {
+          index.refresh(changedPaths, { incomplete: true });
+          assert.deepEqual(withoutNews(index.messages()), complete);
+          await sync({ changedPaths });
+          assert.deepEqual(messages(), complete);
+        }
+        bringBack();
+        index.refresh();
+        index.refresh();
+        assert.equal(index.refresh(), 0);
+        assert.deepEqual(withoutNews(index.messages()), complete);
+        assert.equal(news(index.messages()), 1);
+        await sync();
+        assert.deepEqual(messages(), index.messages());
+        await sync();
+        assert.equal((await sync()).chunksPushed, 0);
+      });
+    });
+  }
+}
 
 test('a subagent comes back to the server after its folder was missing, although its thread was compressed after it was synced', async () => {
   const store = codexStore();
