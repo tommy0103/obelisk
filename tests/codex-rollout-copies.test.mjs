@@ -18,6 +18,8 @@ import { createProviderRegistry } from '../packages/core/src/providers/registry.
 import { registerRemoteMachine } from '../packages/core/src/remote-client.ts';
 import { runRemoteSyncOnce } from '../packages/core/src/remote-sync.ts';
 import { startObeliskServer } from '../packages/core/src/serve-http.ts';
+import { parseTraceInputSource } from '../packages/core/src/trace-io.ts';
+import { runCli } from './cli-test-helpers.mjs';
 import { makeTempDir } from './temp-dirs.mjs';
 
 const SCHEMA = readFileSync(new URL('../packages/core/src/schema.sql', import.meta.url), 'utf8');
@@ -838,4 +840,68 @@ test('an index that an earlier version built from both copies settles after the 
   assert.equal(index.refresh(), 0);
   assert.equal(index.session().title, 'First name');
   assert.deepEqual(index.messages(), indexedWithoutCopies().messages());
+});
+
+/** What reading the Codex folder of `store` once gives, as `obelisk trace convert` and `import` do. */
+function readFolder(store) {
+  const provider = createCodexProvider({ rootDir: join(store.home, 'not-this-one'), homeDir: store.home });
+  const records = provider.discoverStandalone(store.rootDir).flatMap((unit) => [...provider.parse(unit, null)]);
+  return {
+    records: records.map((record) => (record.kind === 'session' ? { ...record, jsonl_path: null } : record)),
+    sessions: parseTraceInputSource({ kind: 'path', path: store.rootDir }).envelopes.map(({ session }) => session),
+  };
+}
+
+for (const layout of LAYOUTS) {
+  test(`a folder read once gives the same records as without copies for a thread with ${described(layout)}`, () => {
+    const expected = readFolder(storeWithoutCopies());
+    const store = storeWithCopies(layout);
+    assert.deepEqual(readFolder(store), expected);
+    store.write('archived', layout.archived, { id: SUBAGENT, parentId: THREAD });
+    assert.deepEqual(readFolder(store), expected, 'with the subagent in both folders as well');
+  });
+
+  for (const longer of ['sessions', 'archived']) {
+    test(`a folder read once gives every message of the longer copies, in ${longer}, for a thread with ${described(layout)}`, () => {
+      const store = codexStore();
+      const write = (where, more) => {
+        store.write(where, layout[where], { more });
+        store.write(where, layout[where], { id: SUBAGENT, parentId: THREAD, more });
+      };
+      write(longer, [prompt('only in the longer copy', 1)]);
+      const expected = readFolder(store);
+      assert.equal(expected.records.filter((record) => record.text === 'only in the longer copy').length, 2);
+      write(longer === 'sessions' ? 'archived' : 'sessions', []);
+      assert.deepEqual(readFolder(store), expected);
+    });
+  }
+}
+
+test('a folder that has only a subagent, in two copies, gives its records once', () => {
+  const store = codexStore();
+  store.write('sessions', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+  const expected = readFolder(store);
+  store.write('archived', '.jsonl.zst', { id: SUBAGENT, parentId: THREAD });
+  assert.deepEqual(readFolder(store), expected);
+});
+
+test('obelisk trace convert and trace import read a thread in a folder once when it has two copies', () => {
+  const alone = storeWithoutCopies();
+  const copied = storeWithCopies({ sessions: '.jsonl', archived: '.jsonl.zst' });
+  copied.write('archived', '.jsonl', { id: SUBAGENT, parentId: THREAD });
+  const [expected, actual] = [alone, copied].map(({ rootDir }) => {
+    const home = makeTempDir('obelisk-codex-copies-cli-');
+    const converted = runCli(['trace', 'convert', rootDir, '--to', 'usf'], { home });
+    assert.equal(converted.status, 0, converted.stderr);
+    const imported = runCli(['trace', 'import', rootDir], { home });
+    assert.equal(imported.status, 0, imported.stderr);
+    const db = new DatabaseSync(join(home, '.obelisk', 'obelisk.sqlite'), { readOnly: true });
+    try {
+      return { converted: converted.stdout, messages: messagesIn(db), counts: rows(db, 'SELECT message_count FROM sessions') };
+    } finally {
+      db.close();
+    }
+  });
+  assert.ok(expected.messages.length > 0);
+  assert.deepEqual(actual, expected);
 });

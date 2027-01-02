@@ -117,6 +117,10 @@ sidechain `messages` under the root `session_id`):
      reported and not indexed, and of equal ones the tree reads one. Every copy's
      cursor then holds the proof (`duplicateProof`), which a parse without the
      previous cursor, as in remote sync, has to carry over.
+     `discoverStandalone(targetPath)` on a directory reads one copy by the same
+     rule, without cursors: on a tie, the first one found. There it also covers
+     compressed root copies that differ, because a single read cannot wait until
+     they match, and leaving the thread out would go unnoticed.
    - **Per-member ADR-0013 read plans inside a tree checkpoint cursor:** The
      tree cursor stores a versioned map `treeMembers: Record<memberPath, CodexMemberCursor>`
      carrying each file's existing ADR-0013 v4/v8 offset, `dev`/`inoExact`,

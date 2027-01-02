@@ -742,6 +742,19 @@ function withoutCodexCopyCursors(ctx: DiscoverContext): DiscoverContext {
   };
 }
 
+/** The paths of each rollout by its plain file name, both in the order of `files`. Two paths are copies. */
+function codexFilesByRolloutName(files: Iterable<{ readonly path: string }>): Map<string, string[]> {
+  const pathsByName = new Map<string, string[]>();
+  for (const { path } of files) {
+    const rolloutName = basename(path).replace(/\.zst$/, '');
+    if (!CODEX_ROLLOUT_NAME_RE.test(rolloutName)) continue;
+    const paths = pathsByName.get(rolloutName);
+    if (paths === undefined) pathsByName.set(rolloutName, [path]);
+    else paths.push(path);
+  }
+  return pathsByName;
+}
+
 interface CodexCopyLines {
   readonly stat: CodexStats;
   /** Complete lines, counted the way cursors and message IDs count them. */
@@ -1707,14 +1720,7 @@ function discoverAtRoot(
   const presentDiskPaths = new Set<string>(allTranscriptFiles.map((f) => normalize(f.path)));
   const allFoldersListed = sessionsStatus === 'exists' && archivedStatus === 'exists' && !pass1ReadIncomplete;
 
-  const filesByRolloutName = new Map<string, string[]>();
-  for (const { path } of allTranscriptFiles) {
-    const rolloutName = basename(canonical(path));
-    if (!CODEX_ROLLOUT_NAME_RE.test(rolloutName)) continue;
-    const paths = filesByRolloutName.get(rolloutName);
-    if (paths === undefined) filesByRolloutName.set(rolloutName, [path]);
-    else paths.push(path);
-  }
+  const filesByRolloutName = codexFilesByRolloutName(allTranscriptFiles);
 
   const embeddedLastCursor = new Map<string, string>();
   const embeddedPreviousCursor = new Map<string, string>();
@@ -7587,6 +7593,29 @@ function buildStandaloneRootTreeUnit(
   };
 }
 
+/**
+ * Leaves one file of each rollout, as an index pass does: the copy with the most
+ * complete lines, or the first one on a tie. This also goes for compressed roots
+ * that differ. An index pass can hold those back until they match; a folder that
+ * is read once would lose the thread.
+ */
+function withoutOtherCodexCopies(entries: readonly StandaloneCodexFileEntry[]): StandaloneCodexFileEntry[] {
+  const otherCopies = new Set<string>();
+  for (const copies of codexFilesByRolloutName(entries).values()) {
+    if (copies.length === 1) continue;
+    let chosen = copies[0]!;
+    let most = -1;
+    for (const path of copies) {
+      const { lines } = countCodexCopyLines(path, [], null);
+      if (lines <= most) continue;
+      most = lines;
+      chosen = path;
+    }
+    for (const path of copies) if (path !== chosen) otherCopies.add(path);
+  }
+  return entries.filter(({ path }) => !otherCopies.has(path));
+}
+
 function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
   const resolved = normalize(targetPath);
   const inspected = inspectCodexPath(resolved, { noFollow: true });
@@ -7613,7 +7642,7 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
   }
   if (!inspected.stat.isDirectory()) return null;
 
-  const entries: StandaloneCodexFileEntry[] = [];
+  const found: StandaloneCodexFileEntry[] = [];
   const stack = [resolved];
   while (stack.length > 0) {
     const cur = stack.pop()!;
@@ -7630,11 +7659,12 @@ function discoverStandaloneCodex(targetPath: string): IndexUnit[] | null {
         stack.push(full);
       } else if (dirEntry.isFile()) {
         const parsed = readStandaloneCodexEntry(full);
-        if (parsed !== null) entries.push(parsed);
+        if (parsed !== null) found.push(parsed);
       }
     }
   }
-  if (entries.length === 0) return null;
+  if (found.length === 0) return null;
+  const entries = withoutOtherCodexCopies(found);
 
   const parentByRawId = new Map<string, string | null>();
   const rootsByRawId = new Map<string, StandaloneCodexFileEntry>();
