@@ -3,7 +3,7 @@
 
 // The same Codex rollout in sessions/ and in archived_sessions/, as a restored or
 // copied folder leaves it. Compressed roots with the same thread under any two names
-// are covered in codex-zst.test.mjs.
+// are covered in codex-zst.test.mjs. Also a subagent whose only file is out of reach.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +12,9 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
 
-import { createProviderIndexPlan, indexProviderPlanStrict, storedSessionCursor } from '../packages/core/src/provider-indexing.ts';
+import {
+  createProviderIndexPlan, indexProviderPlanStrict, storedSessionCursor, writeProviderIndexMarkers,
+} from '../packages/core/src/provider-indexing.ts';
 import { createCodexProvider } from '../packages/core/src/providers/codex.ts';
 import { createProviderRegistry } from '../packages/core/src/providers/registry.ts';
 import { registerRemoteMachine } from '../packages/core/src/remote-client.ts';
@@ -29,6 +31,7 @@ const ROLLOUT = readFileSync(
 
 const THREAD = '019ed000-0000-7000-8000-000000000801';
 const SUBAGENT = '019ed000-0000-7000-8000-000000000802';
+const OTHER_SUBAGENT = '019ed000-0000-7000-8000-000000000803';
 
 const LAYOUTS = [
   { sessions: '.jsonl', archived: '.jsonl' },
@@ -617,6 +620,214 @@ for (const [how, putOutOfReach] of Object.entries(OUT_OF_REACH)) {
     });
   });
 }
+
+const AWAY = Object.entries(OUT_OF_REACH).filter(([how]) => how.startsWith('its folder'));
+const OTHER = { sessions: 'archived', archived: 'sessions' };
+
+/** A thread and its subagent with one file each, in different folders. `putAway` takes the whole folder of the subagent. */
+function storeWithSubagentElsewhere({ thread = 'sessions', extension = '.jsonl' } = {}) {
+  const store = codexStore();
+  store.write(thread);
+  store.write(OTHER[thread], extension, { id: SUBAGENT, parentId: THREAD });
+  store.rename('First name');
+  const inFolder = thread === 'sessions' ? store.path('archived') : join(store.rootDir, 'sessions', '2026');
+  return { ...store, live: store.path(thread), putAway: (how) => OUT_OF_REACH[how](inFolder) };
+}
+
+for (const thread of ['sessions', 'archived']) {
+  for (const extension of ['.jsonl', '.jsonl.zst']) {
+    for (const [how] of AWAY) {
+      for (const reported of [false, true]) {
+        const pass = reported ? 'changed path reported' : 'full pass';
+        test(`a thread in ${thread} goes on in the index and waits on the server while its subagent is ${extension} and ${how} (${pass})`, {
+          skip: !canDenyReads && how !== 'its folder is missing' && 'reads cannot be denied here',
+        }, async () => {
+          const store = storeWithSubagentElsewhere({ thread, extension });
+          const changedPaths = reported ? [store.live, store.sessionIndex] : undefined;
+          const index = localIndex(store);
+          index.refresh();
+          const complete = index.messages();
+          const count = index.session().message_count;
+          await withServer(store, async ({ sync, messages, titles }) => {
+            await sync();
+            assert.deepEqual(messages(), complete);
+            const bringBack = store.putAway(how);
+            try {
+              index.refresh(changedPaths, { incomplete: true });
+              assert.deepEqual(index.messages(), complete);
+              await sync({ changedPaths });
+              assert.deepEqual(messages(), complete);
+
+              appendFileSync(store.live, jsonl([prompt('the thread goes on', 1)]));
+              store.rename('Second name');
+              // The second pass has only what the first one left behind.
+              for (let pass = 0; pass < 2; pass++) {
+                index.refresh(changedPaths, { incomplete: true });
+                assert.equal(index.messages().filter((row) => row.text === 'the thread goes on').length, 1);
+                assert.equal(index.messages().length, complete.length + 1);
+                assert.equal(index.session().message_count, count + 1);
+                assert.equal(index.session().title, 'Second name');
+                await sync({ changedPaths });
+                assert.deepEqual(messages(), complete);
+                assert.deepEqual(titles(), ['First name']);
+              }
+              await sync({ full: true });
+              assert.deepEqual(messages(), complete);
+            } finally {
+              bringBack();
+            }
+            index.refresh();
+            assert.equal(index.refresh(), 0);
+            assert.equal(index.messages().length, complete.length + 1);
+            await sync();
+            assert.deepEqual(messages(), index.messages());
+            assert.deepEqual(titles(), ['Second name']);
+            assert.equal((await sync()).chunksPushed, 0);
+          });
+        });
+      }
+    }
+  }
+}
+
+for (const [how] of AWAY) {
+  const skip = !canDenyReads && how !== 'its folder is missing' && 'reads cannot be denied here';
+
+  test(`a rebuild of the index keeps a thread as it is while its subagent is away: ${how}`, { skip }, () => {
+    const store = storeWithSubagentElsewhere();
+    const index = localIndex(store);
+    index.refresh();
+    const complete = index.messages();
+    const bringBack = store.putAway(how);
+    try {
+      appendFileSync(store.live, jsonl([prompt('the thread goes on', 1)]));
+      const forced = createProviderIndexPlan(index.db, index.registry, { force: true });
+      assert.ok(forced.incompleteProviders.has('codex'), 'a forced rebuild is not published');
+      // As after an update of Obelisk that reads every session again.
+      index.db.prepare('DELETE FROM index_state WHERE jsonl_path = ?').run(index.registry.list()[0].indexVersionMarker);
+      const replay = createProviderIndexPlan(index.db, index.registry);
+      writeProviderIndexMarkers(index.db, replay, indexProviderPlanStrict({ db: index.db, plan: replay }));
+      assert.deepEqual(index.messages(), complete);
+    } finally {
+      bringBack();
+    }
+    index.refresh();
+    assert.equal(index.refresh(), 0);
+    assert.equal(index.messages().length, complete.length + 1);
+  });
+
+  test(`a thread that is compressed while its subagent is away waits in the index and on the server: ${how}`, { skip }, async () => {
+    const store = storeWithSubagentElsewhere();
+    const index = localIndex(store);
+    index.refresh();
+    const complete = index.messages();
+    await withServer(store, async ({ sync, messages }) => {
+      await sync();
+      const bringBack = store.putAway(how);
+      try {
+        store.write('sessions', '.jsonl.zst', { more: [prompt('the thread goes on', 1)] });
+        unlinkSync(store.live);
+        for (const full of [false, false, true]) {
+          assert.equal(index.refresh(undefined, { incomplete: true }), 0);
+          assert.deepEqual(index.messages(), complete);
+          await sync({ full });
+          assert.deepEqual(messages(), complete);
+        }
+      } finally {
+        bringBack();
+      }
+      index.refresh();
+      assert.equal(index.refresh(), 0);
+      assert.equal(index.messages().length, complete.length + 1);
+      await sync();
+      assert.deepEqual(messages(), index.messages());
+      assert.equal((await sync()).chunksPushed, 0);
+    });
+  });
+
+  test(`a thread waits when another of its subagents is compressed while one is away: ${how}`, { skip }, async () => {
+    const store = storeWithSubagentElsewhere();
+    const other = { id: OTHER_SUBAGENT, parentId: THREAD };
+    store.write('sessions', '.jsonl', other);
+    const index = localIndex(store);
+    index.refresh();
+    const complete = index.messages();
+    await withServer(store, async ({ sync, messages }) => {
+      await sync();
+      const bringBack = store.putAway(how);
+      try {
+        store.write('sessions', '.jsonl.zst', other);
+        unlinkSync(store.path('sessions', '.jsonl', OTHER_SUBAGENT));
+        // Only reading the whole thread again tells what the other file holds.
+        assert.throws(() => index.refresh(undefined, { incomplete: true }), /subagent rollout .* is out of reach/);
+        index.db.exec('ROLLBACK');
+        assert.deepEqual(index.messages(), complete);
+        await sync();
+        assert.deepEqual(messages(), complete);
+      } finally {
+        bringBack();
+      }
+      index.refresh();
+      assert.equal(index.refresh(), 0);
+      assert.deepEqual(index.messages(), complete);
+      await sync();
+      assert.deepEqual(messages(), complete);
+      assert.equal((await sync()).chunksPushed, 0);
+    });
+  });
+
+  test(`the subagent of a subagent goes on in the index while the one between is away: ${how}`, { skip }, async () => {
+    const store = storeWithSubagentElsewhere();
+    const nested = store.path('sessions', '.jsonl', OTHER_SUBAGENT);
+    store.write('sessions', '.jsonl', { id: OTHER_SUBAGENT, parentId: SUBAGENT });
+    const index = localIndex(store);
+    index.refresh();
+    const complete = index.messages();
+    assert.equal(new Set(complete.map((row) => row.agentId)).size, 3);
+    await withServer(store, async ({ sync, messages }) => {
+      await sync();
+      assert.deepEqual(messages(), complete);
+      const bringBack = store.putAway(how);
+      try {
+        appendFileSync(nested, jsonl([prompt('the nested subagent goes on', 1)]));
+        for (const changedPaths of [[nested], undefined]) {
+          index.refresh(changedPaths, { incomplete: true });
+          assert.equal(index.messages().length, complete.length + 1);
+          await sync({ changedPaths });
+          assert.deepEqual(messages(), complete);
+        }
+      } finally {
+        bringBack();
+      }
+      index.refresh();
+      assert.equal(index.refresh(), 0);
+      await sync();
+      assert.equal(messages().length, complete.length + 1);
+      assert.deepEqual(messages(), index.messages());
+    });
+  });
+}
+
+test('an empty folder in place of the missing one ends the wait, because the subagent then counts as deleted', async () => {
+  const store = storeWithSubagentElsewhere();
+  const index = localIndex(store);
+  index.refresh();
+  const complete = index.messages();
+  await withServer(store, async ({ sync, messages }) => {
+    await sync();
+    store.putAway('its folder is missing');
+    appendFileSync(store.live, jsonl([prompt('the thread goes on', 1)]));
+    await sync();
+    assert.deepEqual(messages(), complete);
+    mkdirSync(dirname(store.path('archived')));
+    index.refresh();
+    assert.equal(index.refresh(), 0);
+    assert.equal(index.messages().length, complete.length + 1, 'the index keeps the rows of a deleted subagent');
+    await sync();
+    assert.deepEqual(messages(), index.messages().filter((row) => row.agentId === null));
+    assert.equal((await sync()).chunksPushed, 0);
+  });
+});
 
 test('a subagent comes back to the server after its folder was missing, although its thread was compressed after it was synced', async () => {
   const store = codexStore();

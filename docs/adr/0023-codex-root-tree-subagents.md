@@ -121,6 +121,17 @@ sidechain `messages` under the root `session_id`):
      rule, without cursors: on a tie, the first one found. There it also covers
      compressed root copies that differ, because a single read cannot wait until
      they match, and leaving the thread out would go unnoticed.
+   - **Subagents out of reach:** A subagent's only file can be in a source folder
+     that is missing or cannot be read, while its thread is in the other one. That
+     is not a deletion either. The local index goes on: an append to the thread
+     keeps the stored rows and the cursor of the subagent. What reads the thread
+     from its first line would drop them, so it waits until the folder is back: a
+     rebuild, a thread or another subagent that was moved or compressed, and every
+     remote sync. The server therefore keeps the last complete state of the thread,
+     without new messages or a new title. Discovery reports the folder on every
+     pass. When the folder exists and does not have the file, the subagent is
+     deleted and nothing waits, so an empty folder ends the wait after a folder was
+     removed on purpose.
    - **Per-member ADR-0013 read plans inside a tree checkpoint cursor:** The
      tree cursor stores a versioned map `treeMembers: Record<memberPath, CodexMemberCursor>`
      carrying each file's existing ADR-0013 v4/v8 offset, `dev`/`inoExact`,
@@ -129,9 +140,9 @@ sidechain `messages` under the root `session_id`):
      - *Incremental tree delta (`countMode: 'delta'`)*: When the live member set
        and spawn-directory mappings are compatible (preserving cached
        `treeMembers` checkpoints when an already-indexed child rollout is
-       temporarily `ENOENT` during a non-force refresh, matching Codex's offline
-       child retention contract), unchanged members (including compressed
-       `.jsonl.zst` children) perform **zero file reads or Zstandard
+       temporarily `ENOENT` or out of reach during a non-force refresh, matching
+       Codex's offline child retention contract), unchanged members (including
+       compressed `.jsonl.zst` children) perform **zero file reads or Zstandard
        decompression**; newly appended or newly spawned members run their
        per-file `cooperative-append`, `verified-append`, or first-sight scan,
        and the unit's `SessionRecord` emits **`countMode: 'delta'`**. Because

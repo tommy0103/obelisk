@@ -755,6 +755,12 @@ function codexFilesByRolloutName(files: Iterable<{ readonly path: string }>): Ma
   return pathsByName;
 }
 
+/** An indexed subagent whose only file is out of reach, and why. */
+interface CodexUnavailableMember {
+  readonly path: string;
+  readonly issue: { readonly path: string; readonly error: string };
+}
+
 interface CodexCopyLines {
   readonly stat: CodexStats;
   /** Complete lines, counted the way cursors and message IDs count them. */
@@ -1896,6 +1902,8 @@ function discoverAtRoot(
   const isListed = (path: string): boolean => (
     presentDiskPaths.has(normalize(path)) || filesByRolloutName.has(basename(canonical(path)))
   );
+  // By session, filled once it is known to which thread the listed rollouts belong.
+  const unavailableMembersBySession = new Map<string, CodexUnavailableMember[]>();
   for (const [rolloutName, copies] of filesByRolloutName) {
     const unlisted = unlistedCopies.get(rolloutName);
     if (copies.length === 1 && unlisted === undefined) continue;
@@ -2142,6 +2150,7 @@ function discoverAtRoot(
       priorTree?.treeSpawnDir,
       offlineAllowedChildRawIds,
     );
+    const unavailableMembers = unavailableMembersBySession.get(rootUnit.sessionId);
     const rootContinuity = options.verifiedContinuityByKey?.get(rootUnit.key) ?? rootMeta.verifiedContinuity;
     let maxMemberMtime = 0;
     for (const member of orderedMembers) {
@@ -2185,6 +2194,7 @@ function discoverAtRoot(
         sessionIndexChanged: Boolean(rootMeta.sessionIndexChanged),
         members: orderedMembers,
         spawnDirectory,
+        ...(unavailableMembers !== undefined ? { unavailableMembers } : {}),
         ...(options.guardianRetractions && options.guardianRetractions.length > 0
           ? { guardianRetractions: options.guardianRetractions }
           : {}),
@@ -2791,6 +2801,34 @@ function discoverAtRoot(
           }
         }
       }
+    }
+  }
+
+  // A subagent whose only file is out of reach still belongs to its thread, and
+  // its own subagents find their thread through it. An append to the thread keeps
+  // what is stored of it. Reading the thread from its first line would lose it, so
+  // such a pass leaves the session as it is. Remote sync always reads from there,
+  // which only the parser can tell.
+  if (!allFoldersListed) {
+    const unavailableThreads = new Map<string, { parentRawId: string; member: CodexUnavailableMember }>();
+    for (const cursors of [embeddedLastCursor, embeddedPreviousCursor]) {
+      for (const [path, cursor] of cursors) {
+        if (isListed(path)) continue;
+        const info = extractCachedCodexMemberInfo(path, cursor);
+        if (!info?.rawId || !info.parentRawId || info.guardian || info.empty
+          || parentByRawId.has(info.rawId) || unavailableThreads.has(info.rawId)) continue;
+        const issue = unavailableSource(path);
+        if (issue !== null) unavailableThreads.set(info.rawId, { parentRawId: info.parentRawId, member: { path, issue } });
+      }
+    }
+    for (const [rawId, { parentRawId }] of unavailableThreads) registerThreadEdge(rawId, parentRawId);
+    for (const [rawId, { parentRawId, member }] of unavailableThreads) {
+      const ancestry = resolveCodexAncestry(rawId, parentRawId, parentByRawId);
+      const sessionId = codexDbId(ancestry.rootRawId, rootScope);
+      if (ancestry.cyclic || sessionId === null || !liveRootRawIds.has(ancestry.rootRawId)) continue;
+      unavailableMembersBySession.set(sessionId, [...(unavailableMembersBySession.get(sessionId) ?? []), member]);
+      if (ctx.snapshotRequired) quarantineSession([sessionId], member.issue);
+      else ctx.reportIncompleteInventory?.(member.issue);
     }
   }
 
@@ -3445,7 +3483,8 @@ function discoverAtRoot(
         }
         return !availableIds.has(raw);
       });
-      if (missingMembers.length > 0) {
+      // Remote sync does not know the members of a session, only the files in its cursors.
+      if (missingMembers.length > 0 || unavailableMembersBySession.has(sessionId)) {
         ctx.retainSession?.(sessionId);
         for (const id of retractSessionIds) ctx.retainSession?.(id);
         ctx.reportIncompleteInventory?.({ path: root.key, error: 'Missing historical Codex family member during root replacement' });
@@ -4490,6 +4529,7 @@ function* parseCodexTree(
     rootScope?: string | null;
     members: readonly CodexTreeMemberSpec[];
     spawnDirectory?: Readonly<Record<string, string | null>>;
+    unavailableMembers?: readonly CodexUnavailableMember[];
     guardianRetractions?: readonly CodexGuardianRetractionSpec[];
     protectedThreadIds?: ReadonlySet<string>;
     sessionIndexChanged?: boolean;
@@ -4516,6 +4556,16 @@ function* parseCodexTree(
   const readMode = sourceMeta.readMode === 'strict' ? 'strict' : 'normal';
   const members = sourceMeta.members;
   const liveSpawnDir: Record<string, string | null> = { ...(sourceMeta.spawnDirectory ?? {}) };
+  const unavailableMembers = sourceMeta.unavailableMembers ?? [];
+  /** What is read from the first line replaces the whole session, so no subagent may be missing. */
+  const assertWholeTree = (): void => {
+    const missing = unavailableMembers[0];
+    if (missing === undefined) return;
+    throw new RetryableSourceReadError(
+      missing.issue.path, `Codex subagent rollout ${missing.path} is out of reach: ${missing.issue.error}`,
+    );
+  };
+  if (_cursor === null) assertWholeTree();
 
   if (sourceMeta.metadataOnly && !sourceMeta.forceSnapshot) {
     const priorTree = extractCodexTreeState(_cursor);
@@ -4883,13 +4933,14 @@ function* parseCodexTree(
       if (info?.rawId) priorMemberRawIds.add(info.rawId);
     }
 
-    // Preserve offline ENOENT descendants' cached member cursors during non-force incremental appends.
+    // Preserve the cached member cursors of descendants that are ENOENT or out of reach during non-force incremental appends.
     for (const [mp, mCur] of Object.entries(priorTree.treeMembers)) {
       const normMp = normalize(mp);
       const altMp = isCodexCompressedPath(normMp) ? normMp.slice(0, -'.zst'.length) : `${normMp}.zst`;
       if (!liveMemberNormPaths.has(normMp) && !liveMemberNormPaths.has(altMp)) {
-        if (inspectCodexPath(mp, { noFollow: true }).status === 'missing'
-          && inspectCodexPath(altMp, { noFollow: true }).status === 'missing') {
+        if (unavailableMembers.some(({ path }) => path === normMp)
+          || (inspectCodexPath(mp, { noFollow: true }).status === 'missing'
+            && inspectCodexPath(altMp, { noFollow: true }).status === 'missing')) {
           nextTreeMembers[normMp] = mCur;
         } else {
           // Present on disk under another status or replaced without matching tree membership: full snapshot!
@@ -5182,6 +5233,7 @@ function* parseCodexTree(
   }
 
   // Full-tree snapshot path (initial cursor === null, marker backfill, guardian flip, ambiguity flip, or member rewrite).
+  assertWholeTree();
   if (metrics) metrics.plan = 'snapshot';
   const shouldRetractRoot = Boolean(sourceMeta.replaceSnapshot) || _cursor !== null;
   let emittedRootRetract = false;
