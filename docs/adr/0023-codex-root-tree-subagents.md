@@ -108,7 +108,11 @@ sidechain `messages` under the root `session_id`):
      same message IDs, so a tree reads only the copy with the most complete
      lines; on a tie, the one that is already indexed. The other copies emit no
      records and get a `codex-copy-v1` cursor, so they are read again only after
-     they change. Lines that only a shorter copy has are not indexed. Compressed
+     they change. Lines that only a shorter copy has are not indexed. A source
+     folder or file that is unavailable is not a deletion: another copy takes over
+     only if it has at least as many lines and every other indexed rollout of the
+     tree can be listed. Otherwise the whole session stays as it is, without
+     updates, and discovery reports the issue on every pass. Compressed
      copies of a root are compared by content instead: copies that differ are
      reported and not indexed, and of equal ones the tree reads one. Every copy's
      cursor then holds the proof (`duplicateProof`), which a parse without the

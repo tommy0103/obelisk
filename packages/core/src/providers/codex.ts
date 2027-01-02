@@ -748,12 +748,18 @@ interface CodexCopyLines {
   readonly lines: number;
 }
 
+/** How many complete lines were read when `cursor` was stored, or -1. */
+function codexCursorLines(cursor: Cursor): number {
+  const lines = cursor === null ? NaN : Number(cursor.split(':', 2)[1]);
+  return Number.isSafeInteger(lines) ? lines : -1;
+}
+
 /** Reads the file only when none of `cursors` describes it as it is now. */
 function countCodexCopyLines(path: string, cursors: readonly Cursor[], rootScope: string | null): CodexCopyLines {
   const stat = codexStatSync(path);
   const current = cursors.find((cursor) => cursor !== null && !codexCursorSignatureDiffers(cursor, path, rootScope));
-  let lines = Number(current?.split(':', 2)[1]);
-  if (!Number.isSafeInteger(lines)) {
+  let lines = codexCursorLines(current ?? null);
+  if (lines < 0) {
     lines = 0;
     readCodexLines(path, (_line, terminated) => { if (terminated) lines++; });
   }
@@ -1699,6 +1705,16 @@ function discoverAtRoot(
     discoverCodexJsonlFiles(transcriptDir, reportPass1ReadIssue),
   );
   const presentDiskPaths = new Set<string>(allTranscriptFiles.map((f) => normalize(f.path)));
+  const allFoldersListed = sessionsStatus === 'exists' && archivedStatus === 'exists' && !pass1ReadIncomplete;
+
+  const filesByRolloutName = new Map<string, string[]>();
+  for (const { path } of allTranscriptFiles) {
+    const rolloutName = basename(canonical(path));
+    if (!CODEX_ROLLOUT_NAME_RE.test(rolloutName)) continue;
+    const paths = filesByRolloutName.get(rolloutName);
+    if (paths === undefined) filesByRolloutName.set(rolloutName, [path]);
+    else paths.push(path);
+  }
 
   const embeddedLastCursor = new Map<string, string>();
   const embeddedPreviousCursor = new Map<string, string>();
@@ -1708,7 +1724,8 @@ function discoverAtRoot(
 
   const seenCandidateRoots = new Set<string>();
   // The cursor under the plain name of a compressed root is from before the
-  // compression. It tells only what no newer cursor tells (`outdated`).
+  // compression. It counts only until a listed copy of the root has been indexed,
+  // and it tells only what no newer cursor tells (`outdated`).
   const registerCandidateRootCursors = (candidateRootPath: string, outdated = false): void => {
     if (seenCandidateRoots.has(candidateRootPath)) return;
     seenCandidateRoots.add(candidateRootPath);
@@ -1755,9 +1772,12 @@ function discoverAtRoot(
   }
   for (const file of allTranscriptFiles) {
     registerCandidateRootCursors(file.path);
-    if (isCodexCompressedPath(file.path)) {
-      registerCandidateRootCursors(canonical(file.path), true);
-    }
+    if (!isCodexCompressedPath(file.path)) continue;
+    const copies = filesByRolloutName.get(basename(canonical(file.path))) ?? [file.path];
+    if (!copies.some((path) => {
+      const cursor = ctx.lastCursor(path) ?? ctx.previousCursor?.(path) ?? null;
+      return isCodexCopyCursor(cursor) || extractCodexTreeState(cursor) !== null;
+    })) registerCandidateRootCursors(canonical(file.path), true);
   }
 
   // Roots to index from their first line although a stored cursor describes the file.
@@ -1786,14 +1806,6 @@ function discoverAtRoot(
   // cursor, so that they are read again only after they change. When all copies
   // of a root are compressed they are compared by content instead, further below.
   const otherCopies = new Map<string, string | null>();
-  const filesByRolloutName = new Map<string, string[]>();
-  for (const { path } of allTranscriptFiles) {
-    const rolloutName = basename(canonical(path));
-    if (!CODEX_ROLLOUT_NAME_RE.test(rolloutName)) continue;
-    const paths = filesByRolloutName.get(rolloutName);
-    if (paths === undefined) filesByRolloutName.set(rolloutName, [path]);
-    else paths.push(path);
-  }
   // The name has the thread ID, so any copy can tell. Opening one is the last resort.
   const isSubagentRollout = (copies: readonly string[]): boolean => {
     for (const path of copies) {
@@ -1810,23 +1822,125 @@ function discoverAtRoot(
     }
     return false;
   };
-  for (const copies of filesByRolloutName.values()) {
-    if (copies.length === 1 || (copies.every(isCodexCompressedPath) && !isSubagentRollout(copies))) continue;
-    const indexedCopy = copies.find((path) => indexedByPath.has(path));
-    // Files in sessions/ are listed first.
-    const currentCopy = indexedCopy ?? copies.find((path) => effectiveLastCursor(path) !== null) ?? copies[0]!;
+  const indexedLines = (path: string): number => (
+    codexCursorLines(effectiveLastCursor(path) ?? effectivePreviousCursor(path))
+  );
+  // A file is deleted only when its source folder is there and does not have it.
+  // While a folder is unavailable, these are the indexed rollouts that are not
+  // listed although another copy of them is, by rollout name.
+  const unlistedCopies = new Map<string, Set<string>>();
+  const noteUnlistedCopy = (path: string): void => {
+    if (presentDiskPaths.has(normalize(path))) return;
+    const plain = canonical(path);
+    const rolloutName = basename(plain);
+    // A file that was compressed where it is has no copy.
+    if (filesByRolloutName.get(rolloutName)?.every((copy) => canonical(copy) !== plain) !== true) return;
+    unlistedCopies.set(rolloutName, (unlistedCopies.get(rolloutName) ?? new Set()).add(path));
+  };
+  if (!allFoldersListed) {
+    for (const paths of [indexedByPath, embeddedLastCursor, embeddedPreviousCursor]) {
+      for (const path of paths.keys()) {
+        noteUnlistedCopy(path);
+        if (!isCodexCompressedPath(path)) continue;
+        // Equal compressed copies of a root are named in its cursor.
+        const meta = decodeCodexZstMeta(effectiveLastCursor(path) ?? effectivePreviousCursor(path));
+        if (meta?.kind === 'root') meta.duplicateProof?.paths.forEach(noteUnlistedCopy);
+      }
+    }
+  }
+  /** Why a rollout that is not listed may still exist, or null when it is gone. */
+  const unavailableSource = (path: string): { path: string; error: string } | null => {
+    const folder = [
+      { dir: sessionsDir, status: sessionsStatus },
+      { dir: archivedSessionsDir, status: archivedStatus },
+    ].find(({ dir }) => pathInside(dir, path));
+    if (folder === undefined) return null;
+    if (folder.status === 'missing') return { path: folder.dir, error: 'Source folder is unavailable' };
+    const file = inspectCodexPath(path, { noFollow: true });
+    if (file.status === 'error') return sourceInventoryIssue(path, file.error);
+    return file.status === 'ok' ? { path, error: 'Source folder is unavailable' } : null;
+  };
+  // Only needed while a source is unavailable, so it is built on first use.
+  let indexedTreesByPath: Map<string, { paths: string[]; sessionIds: string[] }[]> | undefined;
+  /** The trees that the index was built from and that have `path`, with the sessions that hold them. */
+  const indexedTreesWith = (path: string): { paths: string[]; sessionIds: string[] }[] => {
+    if (indexedTreesByPath === undefined) {
+      indexedTreesByPath = new Map();
+      for (const rootPath of seenCandidateRoots) {
+        const cursor = ctx.lastCursor(rootPath) ?? ctx.previousCursor?.(rootPath) ?? null;
+        const root = extractCachedCodexMemberInfo(rootPath, cursor);
+        const sessionId = root?.parentRawId === null ? codexDbId(root.rawId, rootScope) : null;
+        const tree = {
+          paths: [rootPath, ...Object.keys(extractCodexTreeState(cursor)?.treeMembers ?? {})].map((member) => normalize(member)),
+          sessionIds: [...(indexedIdsByExactPath.get(rootPath) ?? []), ...(sessionId === null ? [] : [sessionId])],
+        };
+        if (tree.sessionIds.length === 0) continue;
+        for (const member of tree.paths) {
+          const trees = indexedTreesByPath.get(member);
+          if (trees === undefined) indexedTreesByPath.set(member, [tree]);
+          else trees.push(tree);
+        }
+      }
+    }
+    return indexedTreesByPath.get(normalize(path)) ?? [];
+  };
+  const isTreeMember = (path: string): boolean => (
+    indexedTreesWith(path).some(({ paths }) => paths[0] !== normalize(path))
+  );
+  const isListed = (path: string): boolean => (
+    presentDiskPaths.has(normalize(path)) || filesByRolloutName.has(basename(canonical(path)))
+  );
+  for (const [rolloutName, copies] of filesByRolloutName) {
+    const unlisted = unlistedCopies.get(rolloutName);
+    if (copies.length === 1 && unlisted === undefined) continue;
     const counted = new Map<string, CodexCopyLines>();
+    const unreadable = new Map<string, { path: string; error: string }>();
     const countLines = (path: string): number => {
+      const known = counted.get(path);
+      if (known !== undefined) return known.lines;
       try {
         const count = countCodexCopyLines(path, [providerCtx.lastCursor(path), effectiveLastCursor(path)], rootScope);
         counted.set(path, count);
         return count.lines;
       } catch (error) {
-        reportPass1ReadIssue(sourceInventoryIssue(path, error));
-        // What is indexed stays as it is until its file can be read again.
-        return path === indexedCopy ? Infinity : -1;
+        const issue = sourceInventoryIssue(path, error);
+        reportPass1ReadIssue(issue);
+        unreadable.set(path, issue);
+        return indexedLines(path);
       }
     };
+    const markOtherCopy = (path: string): void => {
+      const ownCursor = providerCtx.lastCursor(path);
+      const count = counted.get(path);
+      const settled = count === undefined
+        || (ownCursor !== null && isCodexCopyCursor(ownCursor) && !codexCursorSignatureDiffers(ownCursor, path, rootScope));
+      otherCopies.set(normalize(path), settled ? null : encodeCodexCopyCursor(count, rootScope));
+    };
+    // While the indexed copy is out of reach, another one takes over only if no
+    // message leaves the index with it. It needs as many lines, and the other
+    // rollouts of the tree must be listed, because the whole tree is read again.
+    // A listed copy that is a tree member has taken over before.
+    if (unlisted !== undefined && !copies.some(isTreeMember)) {
+      let kept = false;
+      for (const path of unlisted) {
+        const issue = unavailableSource(path);
+        if (issue === null) continue;
+        const trees = [path, ...copies].flatMap(indexedTreesWith);
+        if (Math.max(...copies.map(countLines)) >= indexedLines(path) && !trees.some(({ paths }) => (
+          paths.some((other) => !isListed(other) && unavailableSource(other) !== null)
+        ))) continue;
+        quarantineSession(trees.flatMap(({ sessionIds }) => sessionIds), issue);
+        kept = true;
+      }
+      if (kept) {
+        copies.forEach(markOtherCopy);
+        continue;
+      }
+    }
+    if (copies.length === 1 || (copies.every(isCodexCompressedPath) && !isSubagentRollout(copies))) continue;
+    const indexedCopy = copies.find((path) => indexedByPath.has(path));
+    // Files in sessions/ are listed first.
+    const currentCopy = indexedCopy ?? copies.find((path) => indexedLines(path) >= 0) ?? copies[0]!;
     let chosen = currentCopy;
     let most = -1;
     for (const path of copies) {
@@ -1843,12 +1957,11 @@ function discoverAtRoot(
       if (copies.some((path) => changedFiles.has(normalize(path)))) changedFiles.add(normalize(chosen));
       else chosen = currentCopy;
     }
-    for (const path of copies) {
-      if (path === chosen) continue;
-      const ownCursor = providerCtx.lastCursor(path);
-      const count = counted.get(path);
-      const settled = isCodexCopyCursor(ownCursor) && !codexCursorSignatureDiffers(ownCursor!, path, rootScope);
-      otherCopies.set(normalize(path), count === undefined || settled ? null : encodeCodexCopyCursor(count, rootScope));
+    for (const path of copies) if (path !== chosen) markOtherCopy(path);
+    // What is indexed stays as it is until its file can be read again.
+    const readIssue = unreadable.get(chosen);
+    if (readIssue !== undefined) {
+      quarantineSession(indexedTreesWith(chosen).flatMap(({ sessionIds }) => sessionIds), readIssue);
     }
     // Indexes built before copies were told apart store the session under one copy
     // and its cursor under the other.
@@ -2888,6 +3001,10 @@ function discoverAtRoot(
   const discovered = rawDiscovered.filter(unit => {
     const m = unit.meta as { suppressedOrphan?: boolean; guardian?: boolean; threadRawId?: string | null };
     if (m.suppressedOrphan) return false;
+    // A session that stays as it is also keeps the cursors of its files.
+    if (quarantinedSessionIds.size > 0 && otherCopies.has(normalize(unit.key))) {
+      return !indexedTreesWith(unit.key).some(({ sessionIds }) => sessionIds.some((id) => quarantinedSessionIds.has(id)));
+    }
     if (m.guardian || !m.threadRawId) return true;
     return !quarantinedSessionIds.has(unit.sessionId);
   });
@@ -2975,6 +3092,7 @@ function discoverAtRoot(
   }
   for (const [id, count] of unchangedRoots) if (count > 1) duplicateCandidates.add(id);
   for (const [id, count] of observedRoots) if (count > 1) duplicateCandidates.add(id);
+  for (const id of quarantinedSessionIds) duplicateCandidates.delete(id);
   // Sessions whose compressed roots were compared before and have not changed since.
   const duplicateProofs = new Map<string, CodexDuplicateProof>();
 
