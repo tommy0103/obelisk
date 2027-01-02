@@ -1649,16 +1649,18 @@ function discoverAtRoot(
   // path. A rollout that left and came back, as Codex does to archive and unarchive a thread,
   // finds the cursor from before it left. Resuming from it would emit no session for an unchanged
   // file, so the path that is gone would stay, and would count messages from in between twice.
-  const rereadRoots = new Set<string>();
+  // What the rows were read from is described by the cursor of the path that the session names.
+  const rereadRoots = new Map<string, Cursor>();
   const resumableCursor = (path: string): Cursor => {
     const cursor = ctx.lastCursor(path);
-    if (cursor === null || indexedByPath.has(path)) return cursor;
+    // A former root that is a subagent now belongs to the cursor of its thread.
+    if (cursor === null || indexedByPath.has(path) || treeOwnerRootByMemberPath.has(normalize(path))) return cursor;
     const root = extractCachedCodexMemberInfo(path, cursor);
     if (!root?.rawId || root.parentRawId !== null) return cursor;
     const indexedPath = indexedBySessionId.get(codexDbId(root.rawId, rootScope) ?? '')?.jsonlPath;
     if (indexedPath === undefined || canonical(indexedPath) === canonical(path)
       || !pathInside(rootDir, indexedPath) || existingCodexRepresentation(indexedPath) !== null) return cursor;
-    rereadRoots.add(normalize(path));
+    rereadRoots.set(normalize(path), ctx.previousCursor?.(indexedPath) ?? null);
     return null;
   };
   const seenCandidateRoots = new Set<string>();
@@ -1710,7 +1712,7 @@ function discoverAtRoot(
     }
   }
   // Without a cursor, a pass that did not select the root would take its subagents for orphans.
-  for (const path of rereadRoots) changedFiles.add(path);
+  for (const path of rereadRoots.keys()) changedFiles.add(path);
 
   const effectiveLastCursor = (filePath: string): Cursor => {
     const norm = normalize(filePath);
@@ -1944,7 +1946,7 @@ function discoverAtRoot(
         ...(options.replaceSnapshot ? { replaceSnapshot: true } : {}),
         ...(options.duplicateEvidence !== undefined ? { duplicateEvidence: options.duplicateEvidence } : {}),
         ...(options.metadataOnly ? { metadataOnly: true } : {}),
-        ...(rereadRoots.has(rootNorm) ? { reread: true } : {}),
+        ...(rereadRoots.has(rootNorm) ? { reread: true, indexedCursor: rereadRoots.get(rootNorm) } : {}),
         ...(rootSpec.historicalAliases ? { historicalAliases: rootSpec.historicalAliases } : {}),
       },
     };
@@ -4174,14 +4176,40 @@ export function* parse(
   const prevLimits = activeFingerprintLimits;
   activeFingerprintLimits = limits;
   try {
-    const meta = unit.meta as { kind?: unknown; reread?: boolean } | undefined;
+    const meta = unit.meta as { kind?: unknown; reread?: boolean; indexedCursor?: Cursor } | undefined;
     if (meta?.kind === 'codex-root-tree') {
-      return yield* parseCodexTree(unit, meta.reread ? null : _cursor, metrics, testHooks, limits);
+      // Without a cursor there is nothing to replace: remote sync compares the whole tree itself.
+      if (meta.reread && _cursor !== null) {
+        return yield* rereadCodexTree(unit, meta.indexedCursor ?? _cursor, metrics, testHooks, limits);
+      }
+      return yield* parseCodexTree(unit, _cursor, metrics, testHooks, limits);
     }
     return yield* parseSingleCodexFile(unit, _cursor, metrics, testHooks, limits);
   } finally {
     activeFingerprintLimits = prevLimits;
   }
+}
+
+/**
+ * Read a tree from its start although rows of it are stored. If the files no longer continue what
+ * `indexedCursor` describes, the stored rows are deleted first. Otherwise they stay, and with them
+ * the rows of a subagent whose file is gone.
+ */
+function* rereadCodexTree(
+  unit: IndexUnit,
+  indexedCursor: Cursor,
+  metrics?: CodexParseMetrics,
+  testHooks?: CodexParseTestHooks,
+  limits: CodexFingerprintLimits = activeFingerprintLimits,
+): Generator<TranscriptRecord, Cursor> {
+  const resumed = parseCodexTree(unit, indexedCursor, metrics, testHooks, limits);
+  const first = resumed.next();
+  if (!first.done && first.value.kind === 'delete-session') {
+    yield first.value;
+    return yield* resumed;
+  }
+  resumed.return(null);
+  return yield* parseCodexTree(unit, null, metrics, testHooks, limits);
 }
 
 function* parseCodexTree(

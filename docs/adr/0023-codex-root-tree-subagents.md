@@ -134,8 +134,11 @@ sidechain `messages` under the root `session_id`):
      that still has the cursor from before it left. That cursor no longer
      describes the indexed rows. When the session names another path and that file
      is gone, discovery treats the returned root as one without a cursor, in every
-     pass, and the tree is read once from its start. The old cursor stays
-     available as evidence of identity (`previousCursor`).
+     pass, and the tree is read once from its start. The indexed rows are described
+     by the cursor of the path that the session names. If the tree no longer
+     continues that cursor, for example after `codex migrate-rollouts`, `parse()`
+     emits the root `delete-session` first. Otherwise the rows stay, including those
+     of a subagent whose file is gone.
    - **Changed-path routing & `watchHints`:** Watcher paths across any
      `sessions/YYYY/MM/DD/` or `archived_sessions/` directory route through a
      lookup table built from current member paths, checkpointed member paths (so

@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Codex archives a thread by moving its rollout from sessions/ to archived_sessions/, and
-// moves it back to unarchive it. The file stays the same, so the index has to follow it.
+// moves it back to unarchive it. The index has to follow the file. Most of the time the content
+// stays the same, but `codex migrate-rollouts` can rewrite it before the next refresh.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -35,6 +36,14 @@ const LAYOUTS = [
   { name: 'a thread that stays while its subagent moves', subagent: true, moved: [SUBAGENT] },
 ];
 
+const CHILD_OF_THREAD = { source: { subagent: { thread_spawn: { parent_thread_id: THREAD, agent_role: 'worker' } } } };
+
+const REWRITES = [
+  { name: 'cut to half its lines', keep: (lines) => lines.slice(0, Math.floor(lines.length / 2)) },
+  { name: 'without one line in the middle', keep: (lines) => lines.filter((_, index) => index !== 6) },
+  { name: 'cut to its first line', keep: (lines) => lines.slice(0, 1) },
+];
+
 const jsonl = (lines) => lines.map((line) => `${JSON.stringify(line)}\n`).join('');
 
 /** A Codex home with one thread named `First name`, with its rollouts in sessions/. */
@@ -44,12 +53,11 @@ function codexStore({ subagent = false } = {}) {
   const dirs = { sessions: join(rootDir, 'sessions', '2026', '07', '01'), archived: join(rootDir, 'archived_sessions') };
   for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
   const path = (where, id = THREAD) => join(dirs[where], `rollout-2026-07-01T10-00-00-${id}.jsonl`);
-  const write = (id, source) => {
-    const [meta, ...rest] = ROLLOUT;
-    writeFileSync(path('sessions', id), jsonl([{ ...meta, payload: { ...meta.payload, id, ...source } }, ...rest]));
-  };
+  const [meta, ...rest] = ROLLOUT;
+  const header = (id, source) => ({ ...meta, payload: { ...meta.payload, id, ...source } });
+  const write = (id, source) => writeFileSync(path('sessions', id), jsonl([header(id, source), ...rest]));
   write(THREAD);
-  if (subagent) write(SUBAGENT, { source: { subagent: { thread_spawn: { parent_thread_id: THREAD, agent_role: 'worker' } } } });
+  if (subagent) write(SUBAGENT, CHILD_OF_THREAD);
   writeFileSync(join(rootDir, 'session_index.jsonl'), jsonl([
     { id: THREAD, thread_name: 'First name', updated_at: '2026-07-01T12:00:00Z' },
   ]));
@@ -58,6 +66,7 @@ function codexStore({ subagent = false } = {}) {
     home,
     rootDir,
     path,
+    header,
     /** Move the rollouts of `ids` to `where` and return the paths that changed. */
     move(where, ids = [THREAD]) {
       const from = where === 'archived' ? 'sessions' : 'archived';
@@ -65,6 +74,12 @@ function codexStore({ subagent = false } = {}) {
         renameSync(path(from, id), path(where, id));
         return [path(from, id), path(where, id)];
       });
+    },
+    /** Replace a rollout the way Codex does: write a new file, then rename it over the old one. */
+    rewrite(where, keep, id = THREAD) {
+      const lines = readFileSync(path(where, id), 'utf8').trimEnd().split('\n');
+      writeFileSync(`${path(where, id)}.tmp`, keep(lines).map((line) => `${line}\n`).join(''));
+      renameSync(`${path(where, id)}.tmp`, path(where, id));
     },
     addPrompt(where) {
       prompts += 1;
@@ -95,6 +110,7 @@ function localIndex(store) {
     },
     session: () => ({ ...db.prepare('SELECT title, message_count, jsonl_path FROM sessions').get() }),
     messages: () => db.prepare('SELECT * FROM messages ORDER BY uuid').all().map((row) => ({ ...row })),
+    toolCalls: () => db.prepare('SELECT * FROM tool_calls ORDER BY id').all().map((row) => ({ ...row })),
     /** The messages for which a query's raw() finds no transcript line. */
     withoutRaw() {
       const reader = new DatabaseSync(path, { readOnly: true });
@@ -147,6 +163,90 @@ test('messages that Codex adds between two moves are counted once', () => {
     assert.deepEqual(index.session(), fresh.session());
     assert.deepEqual(index.messages(), fresh.messages());
   }
+});
+
+for (const { name, keep } of REWRITES) {
+  for (const rewritten of [THREAD, SUBAGENT]) {
+    for (const pass of ['full', 'changed-path']) {
+      const what = rewritten === THREAD ? 'a thread' : 'a thread whose subagent';
+      test(`${what} comes back ${name} and keeps no message from before, with a ${pass} refresh`, () => {
+        const store = codexStore({ subagent: true });
+        const index = localIndex(store);
+        index.refresh();
+        store.move('archived');
+        index.refresh();
+        const changedPaths = store.move('sessions');
+        store.rewrite('sessions', keep, rewritten);
+        index.refresh(pass === 'full' ? undefined : [...changedPaths, store.path('sessions', rewritten)]);
+        const fresh = localIndex(store);
+        fresh.refresh();
+        assert.deepEqual(index.messages(), fresh.messages());
+        assert.deepEqual(index.toolCalls(), fresh.toolCalls());
+        assert.deepEqual(index.session(), fresh.session());
+        assert.deepEqual(index.withoutRaw(), []);
+        assert.equal(index.refresh(), 0);
+      });
+    }
+  }
+}
+
+test('a thread that comes back without the messages it got in archived_sessions/ loses them in the index too', () => {
+  const store = codexStore({ subagent: true });
+  const index = localIndex(store);
+  index.refresh();
+  const expected = index.session();
+  const messages = index.messages();
+  store.move('archived');
+  store.addPrompt('archived');
+  index.refresh();
+  assert.equal(index.messages().length, messages.length + 1);
+  store.move('sessions');
+  // Cut in place, the file is again what was indexed in sessions/ at first.
+  const lines = readFileSync(store.path('sessions'), 'utf8').trimEnd().split('\n');
+  writeFileSync(store.path('sessions'), lines.slice(0, -1).map((line) => `${line}\n`).join(''));
+  index.refresh();
+  assert.deepEqual(index.messages(), messages);
+  assert.deepEqual(index.session(), expected);
+  assert.equal(index.refresh(), 0);
+});
+
+test('a thread that comes back keeps the messages of a subagent whose file is gone', () => {
+  const store = codexStore({ subagent: true });
+  const index = localIndex(store);
+  index.refresh();
+  const messages = index.messages();
+  store.move('archived');
+  index.refresh();
+  rmSync(store.path('sessions', SUBAGENT));
+  store.move('sessions');
+  index.refresh();
+  assert.equal(index.session().jsonl_path, store.path('sessions'));
+  assert.deepEqual(index.messages(), messages);
+  assert.equal(index.refresh(), 0);
+});
+
+test('a thread that comes back as a copy is not indexed again on every refresh', () => {
+  const store = codexStore();
+  const index = localIndex(store);
+  index.refresh();
+  store.move('archived');
+  index.refresh();
+  copyFileSync(store.path('archived'), store.path('sessions'));
+  index.refresh();
+  assert.equal(index.refresh(), 0);
+});
+
+test('a thread that comes back as a subagent is not indexed again on every refresh', () => {
+  const store = codexStore({ subagent: true });
+  const index = localIndex(store);
+  store.rewrite('sessions', ([, ...rest]) => [JSON.stringify(store.header(SUBAGENT)), ...rest], SUBAGENT);
+  index.refresh();
+  store.move('archived', [SUBAGENT]);
+  index.refresh();
+  store.move('sessions', [SUBAGENT]);
+  store.rewrite('sessions', ([, ...rest]) => [JSON.stringify(store.header(SUBAGENT, CHILD_OF_THREAD)), ...rest], SUBAGENT);
+  index.refresh();
+  assert.equal(index.refresh(), 0);
 });
 
 for (const pass of ['a full refresh', 'a refresh that another file caused']) {
