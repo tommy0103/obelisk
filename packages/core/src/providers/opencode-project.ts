@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { normalizeObservedCwd, projectSlugFromPath, trunc, truncJson, usageFieldsOf, type UsageFields } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
 import type { IndexUnit, MessageRecord, MessageVisibility, SessionRecord, SubagentRecord, SummaryRecord, TranscriptRecord } from './types.ts';
-import { readSessionEntry, sourceTables, type SessionRow, type SessionMessageRow, type MessageRow, type PartRow } from './opencode-source.ts';
+import { readSessionEntry, sourceTables, type DiscoveredSessionEntry, type SessionRow, type SessionMessageRow, type MessageRow, type PartRow } from './opencode-source.ts';
 import { isRecord, transcriptObject, modernMessageData, legacyMessageData, legacyPartData, str, parseModelRef, completedCompaction } from './opencode-decode.ts';
 import { opencodeSessionId } from './opencode-identity.ts';
 
@@ -92,6 +92,13 @@ export interface ParentTaskLink {
   readonly durationMs: number | null;
 }
 
+export const EMPTY_PARENT_TASK_LINK: ParentTaskLink = { toolCallId: null, durationMs: null };
+
+export interface ParseSessionOptions {
+  readonly resolveParentLink?: (parentRawId: string, childRawId: string) => ParentTaskLink;
+  readonly onParentTaskLinks?: (links: Map<string, ParentTaskLink>) => void;
+}
+
 function extractToolStateText(state: Record<string, unknown>): string {
   if (typeof state.content === 'string') return state.content;
   if (Array.isArray(state.content)) {
@@ -133,22 +140,81 @@ function extractToolStateDurationMs(state: Record<string, unknown>): number | nu
   return Number.isSafeInteger(elapsed) && elapsed >= 0 ? elapsed : null;
 }
 
-export function resolveParentTaskLink(
+interface ParentTaskLinkCollector {
+  record(childRawId: string, hit: ParentTaskLink, isActive: boolean): void;
+  finish(): Map<string, ParentTaskLink>;
+}
+
+/** Preserves first active hit over first inactive fallback per launched child. */
+function createParentTaskLinkCollector(): ParentTaskLinkCollector {
+  const active = new Map<string, ParentTaskLink>();
+  const inactive = new Map<string, ParentTaskLink>();
+  return {
+    record(childRawId, hit, isActive) {
+      if (isActive) {
+        if (!active.has(childRawId)) active.set(childRawId, hit);
+      } else if (!inactive.has(childRawId)) {
+        inactive.set(childRawId, hit);
+      }
+    },
+    finish() {
+      if (inactive.size === 0) return active;
+      for (const [childRawId, hit] of inactive) {
+        if (!active.has(childRawId)) active.set(childRawId, hit);
+      }
+      return active;
+    },
+  };
+}
+
+function sqliteStorageRank(value: unknown): number {
+  if (value === null || value === undefined) return 0;
+  if (typeof value === 'number' || typeof value === 'bigint') return 1;
+  if (typeof value === 'string') return 2;
+  return 3;
+}
+
+/** Matches SQLite ORDER BY ASC storage-class and BINARY collation semantics. */
+function compareSqliteValue(a: unknown, b: unknown): number {
+  const rankA = sqliteStorageRank(a);
+  const rankB = sqliteStorageRank(b);
+  if (rankA !== rankB) return rankA - rankB;
+  if (rankA === 0) return 0;
+  if (rankA === 1) {
+    const na = a as number | bigint;
+    const nb = b as number | bigint;
+    return na < nb ? -1 : na > nb ? 1 : 0;
+  }
+  if (rankA === 2) {
+    if (a === b) return 0;
+    return Buffer.compare(Buffer.from(a as string, 'utf8'), Buffer.from(b as string, 'utf8'));
+  }
+  const ba = Buffer.isBuffer(a) ? a : Buffer.from(a as Uint8Array);
+  const bb = Buffer.isBuffer(b) ? b : Buffer.from(b as Uint8Array);
+  return Buffer.compare(ba, bb);
+}
+
+type V2OrderKey = Pick<SessionMessageRow, 'seq' | 'time_created' | 'id'>;
+
+function isBeforeV2RevertCut(row: V2OrderKey, cut: V2OrderKey | undefined): boolean {
+  if (cut === undefined) return true;
+  const bySeq = compareSqliteValue(row.seq, cut.seq);
+  if (bySeq !== 0) return bySeq < 0;
+  const byTime = compareSqliteValue(row.time_created, cut.time_created);
+  if (byTime !== 0) return byTime < 0;
+  return compareSqliteValue(row.id, cut.id) < 0;
+}
+
+/**
+ * Single-pass builder mapping every launched child raw session ID to its
+ * parent dispatch link, preserving active-over-inactive revert precedence.
+ */
+export function collectParentTaskLinks(
   db: SqliteDb,
   dbPath: string,
-  parentRawId: string,
-  childRawId: string,
-): ParentTaskLink {
-  let tables: Set<string>;
-  let parentEntry: ReturnType<typeof readSessionEntry>;
-  try {
-    tables = sourceTables(db);
-    parentEntry = readSessionEntry(db, tables, parentRawId);
-  } catch {
-    return { toolCallId: null, durationMs: null };
-  }
-  if (!parentEntry) return { toolCallId: null, durationMs: null };
-
+  parentEntry: DiscoveredSessionEntry,
+): Map<string, ParentTaskLink> {
+  const parentRawId = parentEntry.row.id;
   const parentSessionId = opencodeSessionId(parentRawId, dbPath);
   let parentRevert: RevertInfo | null = null;
   try {
@@ -157,26 +223,29 @@ export function resolveParentTaskLink(
     parentRevert = null;
   }
 
-  let inactiveFallback: ParentTaskLink | null = null;
+  const collector = createParentTaskLinkCollector();
 
   if (parentEntry.format === 'v2') {
+    // Reverts often target non-assistant rows (e.g., user turns), so resolve
+    // the revert boundary key without filtering by type and without reading data.
+    const revertCut = parentRevert?.messageID
+      ? (db.prepare(
+        'SELECT seq, time_created, id FROM session_message WHERE session_id = ? AND id = ? ORDER BY seq, time_created, id LIMIT 1',
+      ).get(parentRawId, parentRevert.messageID) as unknown as V2OrderKey | undefined)
+      : undefined;
+
     const pMessages = db
-      .prepare('SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? ORDER BY seq, time_created, id')
+      .prepare("SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq, time_created, id")
       .all(parentRawId) as unknown as SessionMessageRow[];
-    let activeCutIndex = -1;
-    if (parentRevert?.messageID) {
-      activeCutIndex = pMessages.findIndex((m) => m.id === parentRevert!.messageID);
-    }
-    for (let mIdx = 0; mIdx < pMessages.length; mIdx++) {
-      const m = pMessages[mIdx]!;
-      if (m.type !== 'assistant') continue;
+
+    for (const m of pMessages) {
       let data: Record<string, unknown>;
       try {
         data = modernMessageData(m);
       } catch {
         continue;
       }
-      const isActive = activeCutIndex === -1 || mIdx < activeCutIndex;
+      const isActive = isBeforeV2RevertCut(m, revertCut);
       const content = Array.isArray(data.content) ? data.content : [];
       for (let cIdx = 0; cIdx < content.length; cIdx++) {
         const item = content[cIdx];
@@ -185,18 +254,17 @@ export function resolveParentTaskLink(
         const toolName = str(item.name);
         if (callId === null || toolName === null) continue;
         const state = isRecord(item.state) ? item.state : {};
-        if (launchedChildSessionId(toolName, state) !== childRawId) continue;
+        const launchedChildId = launchedChildSessionId(toolName, state);
+        if (launchedChildId === null) continue;
         const blockKey = String(cIdx).padStart(4, '0');
         const uuid = `${parentSessionId}:m:${String(m.seq).padStart(6, '0')}:${encodeURIComponent(m.id)}:c:${blockKey}:tool`;
-        const hit: ParentTaskLink = {
+        collector.record(launchedChildId, {
           toolCallId: `${uuid}:call:${encodeURIComponent(callId)}`,
           durationMs: extractToolStateDurationMs(state),
-        };
-        if (isActive) return hit;
-        if (!inactiveFallback) inactiveFallback = hit;
+        }, isActive);
       }
     }
-    return inactiveFallback ?? { toolCallId: null, durationMs: null };
+    return collector.finish();
   }
 
   const pMessages = db
@@ -253,17 +321,33 @@ export function resolveParentTaskLink(
       const toolName = str(pData.tool);
       if (callId === null || toolName === null) continue;
       const state = isRecord(pData.state) ? pData.state : {};
-      if (launchedChildSessionId(toolName, state) !== childRawId) continue;
+      const launchedChildId = launchedChildSessionId(toolName, state);
+      if (launchedChildId === null) continue;
       const uuid = `${parentSessionId}:m:${String(mIdx).padStart(6, '0')}:${encodeURIComponent(m.id)}:p:${encodeURIComponent(p.id)}:tool`;
-      const hit: ParentTaskLink = {
+      collector.record(launchedChildId, {
         toolCallId: `${uuid}:call:${encodeURIComponent(callId)}`,
         durationMs: extractToolStateDurationMs(state),
-      };
-      if (isPartActive) return hit;
-      if (!inactiveFallback) inactiveFallback = hit;
+      }, isPartActive);
     }
   }
-  return inactiveFallback ?? { toolCallId: null, durationMs: null };
+  return collector.finish();
+}
+
+export function resolveParentTaskLink(
+  db: SqliteDb,
+  dbPath: string,
+  parentRawId: string,
+  childRawId: string,
+): ParentTaskLink {
+  let parentEntry: DiscoveredSessionEntry | undefined;
+  try {
+    const tables = sourceTables(db);
+    parentEntry = readSessionEntry(db, tables, parentRawId);
+  } catch {
+    return EMPTY_PARENT_TASK_LINK;
+  }
+  if (!parentEntry) return EMPTY_PARENT_TASK_LINK;
+  return collectParentTaskLinks(db, dbPath, parentEntry).get(childRawId) ?? EMPTY_PARENT_TASK_LINK;
 }
 
 function deriveSubagentSummaryMetrics(
@@ -353,6 +437,7 @@ export function* parseV2(
   meta: { dbPath: string; rawSessionId: string },
   db: SqliteDb,
   session: SessionRow,
+  options?: ParseSessionOptions,
 ): Generator<TranscriptRecord, string> {
   const sessionId = unit.sessionId;
   const isSubagent = unit.isSubagent === true;
@@ -362,8 +447,10 @@ export function* parseV2(
   ).all(meta.rawSessionId) as unknown as SessionMessageRow[];
 
   const parentLink: ParentTaskLink = isSubagent && session.parent_id !== null
-    ? resolveParentTaskLink(db, meta.dbPath, session.parent_id, meta.rawSessionId)
-    : { toolCallId: null, durationMs: null };
+    ? (options?.resolveParentLink
+      ? options.resolveParentLink(session.parent_id, meta.rawSessionId)
+      : resolveParentTaskLink(db, meta.dbPath, session.parent_id, meta.rawSessionId))
+    : EMPTY_PARENT_TASK_LINK;
   const fingerprint = fingerprintSession('v2', session, isSubagent, messages, undefined, undefined, parentLink);
   const revert = parseRevert(session.revert);
 
@@ -378,6 +465,7 @@ export function* parseV2(
   let visibleCount = 0;
   let previousMessageUuid: string | null = null;
   const records: TranscriptRecord[] = [];
+  const launchedChildren = options?.onParentTaskLinks ? createParentTaskLinkCollector() : null;
 
   for (let mIdx = 0; mIdx < messages.length; mIdx++) {
     const m = messages[mIdx]!;
@@ -702,6 +790,15 @@ export function* parseV2(
           const uuid = `${sessionId}:m:${String(m.seq).padStart(6, '0')}:${encodeURIComponent(m.id)}:c:${blockKey}:tool`;
           const toolCallId = `${uuid}:call:${encodeURIComponent(callId)}`;
           const state = isRecord(item.state) ? item.state : {};
+          if (launchedChildren !== null) {
+            const launchedChildId = launchedChildSessionId(toolName, state);
+            if (launchedChildId !== null) {
+              launchedChildren.record(launchedChildId, {
+                toolCallId,
+                durationMs: extractToolStateDurationMs(state),
+              }, isMessageActive);
+            }
+          }
           const status = str(state.status);
           const input = state.input ?? {};
           const filePath = toolFilePath(toolName, input);
@@ -932,6 +1029,11 @@ export function* parseV2(
     previousMessageUuid = uuid;
   }
 
+  // Only report collected child dispatch links after every row decoded cleanly.
+  if (launchedChildren !== null) {
+    options?.onParentTaskLinks?.(launchedChildren.finish());
+  }
+
   const resolvedEndedAt = endedAt ?? timestampOfMs(session.time_updated ?? session.time_created);
   if (isSubagent && session.parent_id !== null) {
     const { durationMs, totalTokens } = deriveSubagentSummaryMetrics(records, startedAt, resolvedEndedAt, parentLink.durationMs);
@@ -974,6 +1076,7 @@ export function* parseV1(
   meta: { dbPath: string; rawSessionId: string },
   db: SqliteDb,
   session: SessionRow,
+  options?: ParseSessionOptions,
 ): Generator<TranscriptRecord, string> {
   const sessionId = unit.sessionId;
   const isSubagent = unit.isSubagent === true;
@@ -987,8 +1090,10 @@ export function* parseV1(
   ).all(meta.rawSessionId) as unknown as PartRow[];
 
   const parentLink: ParentTaskLink = isSubagent && session.parent_id !== null
-    ? resolveParentTaskLink(db, meta.dbPath, session.parent_id, meta.rawSessionId)
-    : { toolCallId: null, durationMs: null };
+    ? (options?.resolveParentLink
+      ? options.resolveParentLink(session.parent_id, meta.rawSessionId)
+      : resolveParentTaskLink(db, meta.dbPath, session.parent_id, meta.rawSessionId))
+    : EMPTY_PARENT_TASK_LINK;
   const fingerprint = fingerprintSession('v1', session, isSubagent, undefined, messages, parts, parentLink);
   const revert = parseRevert(session.revert);
 
@@ -1010,6 +1115,7 @@ export function* parseV1(
   let visibleCount = 0;
   let previousMessageUuid: string | null = null;
   const records: TranscriptRecord[] = [];
+  const launchedChildren = options?.onParentTaskLinks ? createParentTaskLinkCollector() : null;
 
   for (let mIdx = 0; mIdx < messages.length; mIdx++) {
     const m = messages[mIdx]!;
@@ -1208,6 +1314,15 @@ export function* parseV1(
           const uuid = `${sessionId}:m:${String(mIdx).padStart(6, '0')}:${encodeURIComponent(m.id)}:p:${encodeURIComponent(p.id)}:tool`;
           const toolCallId = `${uuid}:call:${encodeURIComponent(callId)}`;
           const state = isRecord(pData.state) ? pData.state : {};
+          if (launchedChildren !== null) {
+            const launchedChildId = launchedChildSessionId(toolName, state);
+            if (launchedChildId !== null) {
+              launchedChildren.record(launchedChildId, {
+                toolCallId,
+                durationMs: extractToolStateDurationMs(state),
+              }, isPartActive);
+            }
+          }
           const status = str(state.status);
           const input = state.input ?? {};
           const filePath = toolFilePath(toolName, input);
@@ -1348,6 +1463,11 @@ export function* parseV1(
         Object.assign(assistantRecords.at(-1)!, v1StepUsageTokens(mData.tokens, recordedThinking(assistantRecords)));
       }
     }
+  }
+
+  // Only report collected child dispatch links after every row decoded cleanly.
+  if (launchedChildren !== null) {
+    options?.onParentTaskLinks?.(launchedChildren.finish());
   }
 
   const resolvedEndedAt = endedAt ?? timestampOfMs(session.time_updated ?? session.time_created);

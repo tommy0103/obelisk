@@ -24,10 +24,19 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, sep } from 'node:path';
 
-import { encodeCursor, decodeCursor, encodeStoreCursor, decodeStoreCursor, storePhysicalState, digest } from './opencode-manifest.ts';
+import { encodeCursor, decodeCursor, encodeStoreCursor, decodeStoreCursor, storePhysicalState, sourceSnapshotToken, digest } from './opencode-manifest.ts';
 import type { StoreObservation, StoreCursorState, PendingSession } from './opencode-manifest.ts';
 import { RetryableSourceReadError } from './source-read-error.ts';
-import { parseV1, parseV2, fingerprintSession, resolveParentTaskLink } from './opencode-project.ts';
+import {
+  parseV1,
+  parseV2,
+  fingerprintSession,
+  resolveParentTaskLink,
+  collectParentTaskLinks,
+  EMPTY_PARENT_TASK_LINK,
+  type ParentTaskLink,
+  type ParseSessionOptions,
+} from './opencode-project.ts';
 import { checkIsSubagent, sourceTables, readSessionEntry, observeSessions, observeSession, transcriptSchema } from './opencode-source.ts';
 import type { SessionMessageRow, MessageRow, PartRow } from './opencode-source.ts';
 import { isRecord, modernMessageData, legacyMessageData, legacyPartData, str, parseModelRef, completedCompaction } from './opencode-decode.ts';
@@ -51,6 +60,34 @@ const name = 'opencode';
 const OPENCODE_CANONICAL_TRANSCRIPT_MARKER = '__opencode_canonical_transcript_v13__';
 
 const TOMBSTONE_CURSOR = '0:0:v1:tombstone';
+const MAX_PARENT_LINK_CACHE_ENTRIES = 64;
+
+interface CachedParentTaskLinks {
+  readonly snapshotToken: string;
+  readonly schema: string;
+  readonly format: 'v1' | 'v2';
+  readonly revert: string | null;
+  readonly timeUpdated: number | null;
+  readonly links: ReadonlyMap<string, ParentTaskLink>;
+}
+
+function parentLinkCacheKey(dbPath: string, parentRawId: string): string {
+  return `${normalize(dbPath)}\0${parentRawId}`;
+}
+
+function setCachedParentLinks(
+  cache: Map<string, CachedParentTaskLinks>,
+  key: string,
+  entry: CachedParentTaskLinks,
+): void {
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > MAX_PARENT_LINK_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
 
 export type OpencodeDatabaseOpener = (dbPath: string) => SqliteDb;
 
@@ -464,6 +501,7 @@ function* parse(
   unit: IndexUnit,
   _cursor: Cursor,
   opener: OpencodeDatabaseOpener,
+  parentLinkCache: Map<string, CachedParentTaskLinks>,
 ): Generator<TranscriptRecord, Cursor> {
   const meta = unit.meta as OpencodeUnitMeta;
   if (!meta || (meta.kind !== 'opencode-session' && meta.kind !== 'opencode-tombstone' && meta.kind !== 'opencode-observation' && meta.kind !== 'opencode-observation-proof')) {
@@ -554,24 +592,100 @@ function* parse(
   try {
     sourceTables(db);
     const physical = storePhysicalState(meta.dbPath);
+    const tokenBefore = sourceSnapshotToken(meta.dbPath, physical);
     db.exec('BEGIN');
     try {
       const tables = sourceTables(db);
+      // SQLite BEGIN is deferred: the read snapshot is pinned by the first
+      // SELECT above. Sample again afterward so any concurrent write racing
+      // across snapshot acquisition fails closed (no cache read or write).
+      const tokenAfter = sourceSnapshotToken(meta.dbPath);
+      const snapshotToken = tokenBefore !== null && tokenBefore === tokenAfter ? tokenBefore : null;
       const entry = observeSession(db, tables, meta.rawSessionId);
+      const schema = transcriptSchema(db);
       // The discovered manifest only says why this session is worth reading. What
       // is published is this snapshot, so only the facts the unit was planned
       // from have to hold: a live store keeps writing between discovery and parse.
       if (entry === undefined || entry.format !== meta.format || entry.isSubagent !== (unit.isSubagent ?? false)
         || entry.row.parent_id !== meta.parentId
         || (projectSlugFromPath(normalizeObservedCwd(entry.row.directory)) ?? undefined) !== unit.project
-        || transcriptSchema(db) !== meta.store.schema || physical.identity !== meta.store.identity) {
+        || schema !== meta.store.schema || physical.identity !== meta.store.identity) {
         throw new RetryableSourceReadError(meta.dbPath, `opencode: source changed before parse: ${meta.rawSessionId}`);
       }
+
+      const resolveParentLink = (parentRawId: string, childRawId: string): ParentTaskLink => {
+        let parentEntry: ReturnType<typeof readSessionEntry>;
+        try {
+          parentEntry = readSessionEntry(db, tables, parentRawId);
+        } catch {
+          return EMPTY_PARENT_TASK_LINK;
+        }
+        if (parentEntry === undefined) return EMPTY_PARENT_TASK_LINK;
+
+        const cacheKey = parentLinkCacheKey(meta.dbPath, parentRawId);
+        if (snapshotToken !== null) {
+          const cached = parentLinkCache.get(cacheKey);
+          if (cached !== undefined
+            && cached.snapshotToken === snapshotToken
+            && cached.schema === schema
+            && cached.format === parentEntry.format
+            && cached.revert === parentEntry.row.revert
+            && cached.timeUpdated === parentEntry.row.time_updated) {
+            // Promote hit to most-recently-used.
+            parentLinkCache.delete(cacheKey);
+            parentLinkCache.set(cacheKey, cached);
+            return cached.links.get(childRawId) ?? EMPTY_PARENT_TASK_LINK;
+          }
+        }
+
+        const links = collectParentTaskLinks(db, meta.dbPath, parentEntry);
+        if (snapshotToken !== null) {
+          setCachedParentLinks(parentLinkCache, cacheKey, {
+            snapshotToken,
+            schema,
+            format: parentEntry.format,
+            revert: parentEntry.row.revert,
+            timeUpdated: parentEntry.row.time_updated,
+            links,
+          });
+        }
+        return links.get(childRawId) ?? EMPTY_PARENT_TASK_LINK;
+      };
+
+      const collected: { links: Map<string, ParentTaskLink> | null } = { links: null };
+      const parseOptions: ParseSessionOptions = {
+        resolveParentLink,
+        ...(snapshotToken !== null ? {
+          onParentTaskLinks: (links) => {
+            collected.links = links;
+          },
+        } : {}),
+      };
+
       const generator = entry.format === 'v2'
-        ? parseV2(unit, meta, db, entry.row) : parseV1(unit, meta, db, entry.row);
+        ? parseV2(unit, meta, db, entry.row, parseOptions)
+        : parseV1(unit, meta, db, entry.row, parseOptions);
       const records: TranscriptRecord[] = [];
       let step = generator.next();
       while (!step.done) { records.push(step.value); step = generator.next(); }
+
+      if (snapshotToken !== null && collected.links !== null) {
+        const ownKey = parentLinkCacheKey(meta.dbPath, meta.rawSessionId);
+        if (collected.links.size > 0) {
+          setCachedParentLinks(parentLinkCache, ownKey, {
+            snapshotToken,
+            schema,
+            format: entry.format,
+            revert: entry.row.revert,
+            timeUpdated: entry.row.time_updated,
+            links: collected.links,
+          });
+        } else {
+          // Avoid evicting active parent maps with childless sessions while clearing stale entries.
+          parentLinkCache.delete(ownKey);
+        }
+      }
+
       if (meta.reconcileFingerprint === undefined || meta.reconcileFingerprint !== step.value) {
         if (meta.reconcileFingerprint !== undefined) yield { kind: 'delete-session', sessionId: unit.sessionId };
         yield* records;
@@ -863,6 +977,7 @@ export function createOpencodeProvider({
     throw new Error('No OpencodeDatabaseOpener injected');
   };
   const opener = openDatabase ?? fallbackOpener;
+  const parentLinkCache = new Map<string, CachedParentTaskLinks>();
 
   const defaultDir = defaultOpencodeDataRoot(homeDir);
   const resolvedRoot = rootDir !== undefined && rootDir.trim().length > 0
@@ -894,7 +1009,7 @@ export function createOpencodeProvider({
       return [store, `${store}-wal`];
     },
     discover: (ctx: DiscoverContext) => discoverAll(resolvedRoot, homeDir, ctx, opener),
-    parse: (unit, cursor) => parse(unit, cursor, opener),
+    parse: (unit, cursor) => parse(unit, cursor, opener, parentLinkCache),
     watchTargets: (configuredRoot: string): WatchTarget[] => {
       const isDefault = resolvedRoot === undefined && (!configuredRoot || configuredRoot.trim().length === 0 || normalize(configuredRoot) === normalize(defaultDir));
       if (isDefault) {

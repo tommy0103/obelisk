@@ -2960,3 +2960,715 @@ test('OpenCode V2 session_v2 external/self-contained exports and non-forced v4->
     } finally { idx.close(); }
   }
 });
+
+function parentReadTrackingProvider(dir, { onBeforeBegin, onAfterBegin, onAfterFirstSelect } = {}) {
+  const counts = {
+    bySession: new Map(),
+    v2ByType: new Map(),
+    totalPayloadRows: 0,
+  };
+  const reset = () => {
+    counts.bySession.clear();
+    counts.v2ByType.clear();
+    counts.totalPayloadRows = 0;
+  };
+  const provider = createOpencodeProvider({
+    rootDir: dir,
+    openDatabase: (dbPath) => {
+      const db = openDb(dbPath);
+      let inTx = false;
+      let sawFirstSelectInTx = false;
+      return {
+        exec: (sql) => {
+          if (sql === 'BEGIN') onBeforeBegin?.();
+          db.exec(sql);
+          if (sql === 'BEGIN') {
+            inTx = true;
+            sawFirstSelectInTx = false;
+            onAfterBegin?.();
+          } else if (sql === 'COMMIT' || sql === 'ROLLBACK') {
+            inTx = false;
+            sawFirstSelectInTx = false;
+          }
+        },
+        close: () => db.close(),
+        prepare: (sql) => {
+          const stmt = db.prepare(sql);
+          const track = (rows, args) => {
+            if (inTx && !sawFirstSelectInTx) {
+              sawFirstSelectInTx = true;
+              onAfterFirstSelect?.(sql);
+            }
+            for (const row of rows) {
+              if (typeof row.data === 'string') {
+                counts.totalPayloadRows++;
+                const sid = typeof row.session_id === 'string' ? row.session_id : String(args[0] ?? '');
+                counts.bySession.set(sid, (counts.bySession.get(sid) ?? 0) + 1);
+                if (typeof row.type === 'string') {
+                  const key = `${sid}:${row.type}`;
+                  counts.v2ByType.set(key, (counts.v2ByType.get(key) ?? 0) + 1);
+                }
+              }
+            }
+            return rows;
+          };
+          return {
+            run: (...args) => stmt.run(...args),
+            all: (...args) => track(stmt.all(...args), args),
+            get: (...args) => {
+              const row = stmt.get(...args);
+              track(row ? [row] : [], args);
+              return row;
+            },
+          };
+        },
+      };
+    },
+  });
+  return { provider, counts, reset };
+}
+
+test('OpenCode parent dispatch resolution bounds parent payload reads across V2 and V1 sibling fan-out', () => {
+  for (const format of ['v2', 'v1']) {
+    for (const siblingCount of [1, 10, 30]) {
+      const source = upstreamStore(format === 'v2' ? 'v2.0.32' : 'v1.19.3');
+      const idx = indexFixture(source.provider);
+      try {
+        const expectedLinks = new Map();
+        const parentSid = opencodeSessionId('parent', source.path);
+        const child0Sid = opencodeSessionId('child_0', source.path);
+        const pad = 'payload '.repeat(64);
+        source.db.exec('BEGIN');
+        if (format === 'v2') {
+          const userTurns = 40;
+          const assistantTurns = 40;
+          upstreamSession(source.db, 'parent', 'session_v2');
+          source.db.prepare('INSERT INTO event_sequence VALUES (?,?,?)').run('parent', 1, 'owner');
+          for (let i = 0; i < userTurns; i++) {
+            upstreamMessage(source.db, 'parent', `pu_${i}`, 'user', i * 2, { text: `user ${i} ${pad}` });
+            const content = [{ type: 'text', text: `assistant ${i} ${pad}` }];
+            if (i < siblingCount) {
+              const seq = i * 2 + 1;
+              content.push({
+                type: 'tool',
+                id: `call_${i}`,
+                name: 'subagent',
+                state: {
+                  status: 'completed',
+                  input: { agent: 'explore', prompt: `work ${i}` },
+                  output: 'done',
+                  metadata: { sessionID: `child_${i}` },
+                  time: { start: 1000, end: 1000 + (i + 1) * 100 },
+                },
+              });
+              expectedLinks.set(opencodeSessionId(`child_${i}`, source.path), {
+                toolCallId: `${parentSid}:m:${String(seq).padStart(6, '0')}:pa_${i}:c:0001:tool:call:call_${i}`,
+                durationMs: (i + 1) * 100,
+              });
+            }
+            upstreamMessage(source.db, 'parent', `pa_${i}`, 'assistant', i * 2 + 1, { content });
+          }
+          for (let c = 0; c < siblingCount; c++) {
+            upstreamSession(source.db, `child_${c}`, 'session_v2', 'parent');
+            source.db.prepare('INSERT INTO event_sequence VALUES (?,?,?)').run(`child_${c}`, 1, 'owner');
+            upstreamMessage(source.db, `child_${c}`, `cu_${c}`, 'user', 0, { text: `child ${c}` });
+            if (c === 0) {
+              upstreamMessage(source.db, 'child_0', 'ca_0', 'assistant', 1, {
+                content: [{
+                  type: 'tool',
+                  id: 'call_gc',
+                  name: 'subagent',
+                  state: {
+                    status: 'completed',
+                    input: { agent: 'explore', prompt: 'nested' },
+                    output: 'done',
+                    metadata: { sessionID: 'grandchild_0' },
+                    time: { start: 2000, end: 2450 },
+                  },
+                }],
+              });
+              upstreamSession(source.db, 'grandchild_0', 'session_v2', 'child_0');
+              source.db.prepare('INSERT INTO event_sequence VALUES (?,?,?)').run('grandchild_0', 1, 'owner');
+              upstreamMessage(source.db, 'grandchild_0', 'gu_0', 'user', 0, { text: 'grandchild prompt' });
+              expectedLinks.set(opencodeSessionId('grandchild_0', source.path), {
+                toolCallId: `${child0Sid}:m:000001:ca_0:c:0000:tool:call:call_gc`,
+                durationMs: 450,
+              });
+            }
+          }
+          source.db.exec('COMMIT');
+
+          // Scenario A: parent + children (+ grandchild) indexed together -> 0 extra parent/child reads.
+          const trackedInitial = parentReadTrackingProvider(source.dir);
+          const regInitial = createProviderRegistry([trackedInitial.provider]);
+          const resInitial = indexProviderPlan({
+            db: idx.db,
+            plan: createProviderIndexPlan(idx.db, regInitial),
+            runTransaction: (_label, work) => runWriteTransaction(idx.db, work),
+            onError: (err) => { throw err; },
+          });
+          assert.equal(resInitial.complete, true);
+          assert.equal(
+            trackedInitial.counts.bySession.get('parent'),
+            userTurns + assistantTurns,
+            `V2 (${siblingCount} siblings): parent+children batch reads parent rows once (0 extra child scans)`,
+          );
+          assert.equal(
+            trackedInitial.counts.bySession.get('child_0'),
+            2,
+            `V2 (${siblingCount} siblings): grandchild reuses child_0 dispatch map without rereading child_0`,
+          );
+          for (const [agentId, expected] of expectedLinks) {
+            const row = idx.db.prepare('SELECT parent_tool_use_id, duration_ms FROM subagents WHERE agent_id = ?').get(agentId);
+            assert.equal(row.parent_tool_use_id, expected.toolCallId);
+            assert.equal(row.duration_ms, expected.durationMs);
+          }
+
+          // Scenario B: parent unchanged, all children dirty, cold provider -> 1 assistant-only parent scan total.
+          source.db.exec('BEGIN');
+          for (let c = 0; c < siblingCount; c++) {
+            upstreamMessage(source.db, `child_${c}`, `cu2_${c}`, 'user', 2, { text: `follow-up ${c}` });
+            source.db.prepare('UPDATE event_sequence SET seq = seq + 1 WHERE aggregate_id = ?').run(`child_${c}`);
+          }
+          source.db.exec('COMMIT');
+
+          const trackedCold = parentReadTrackingProvider(source.dir);
+          const resCold = indexProviderPlan({
+            db: idx.db,
+            plan: createProviderIndexPlan(idx.db, createProviderRegistry([trackedCold.provider])),
+            runTransaction: (_label, work) => runWriteTransaction(idx.db, work),
+            onError: (err) => { throw err; },
+          });
+          assert.equal(resCold.complete, true);
+          assert.equal(
+            trackedCold.counts.bySession.get('parent'),
+            assistantTurns,
+            `V2 (${siblingCount} dirty siblings): cold parent lookup reads assistant rows once, bounded independent of sibling count`,
+          );
+          assert.equal(
+            trackedCold.counts.v2ByType.get('parent:user') ?? 0,
+            0,
+            'V2 parent dispatch scan skips user rows entirely',
+          );
+          for (const [agentId, expected] of expectedLinks) {
+            const row = idx.db.prepare('SELECT parent_tool_use_id, duration_ms FROM subagents WHERE agent_id = ?').get(agentId);
+            assert.equal(row.parent_tool_use_id, expected.toolCallId);
+            assert.equal(row.duration_ms, expected.durationMs);
+          }
+        } else {
+          const msgPairs = 35;
+          upstreamSession(source.db, 'parent');
+          for (let i = 0; i < msgPairs; i++) {
+            const uIdx = i * 2;
+            const aIdx = i * 2 + 1;
+            const uId = `pm_${String(uIdx).padStart(4, '0')}`;
+            const aId = `pm_${String(aIdx).padStart(4, '0')}`;
+            source.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)')
+              .run(uId, 'parent', 1000 + uIdx, 1000 + uIdx, JSON.stringify({ role: 'user' }));
+            source.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)')
+              .run(`pp_${String(uIdx).padStart(4, '0')}_0`, uId, 'parent', 1000 + uIdx, 1000 + uIdx, JSON.stringify({ type: 'text', text: `user ${i} ${pad}` }));
+            source.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)')
+              .run(aId, 'parent', 1000 + aIdx, 1000 + aIdx, JSON.stringify({ role: 'assistant' }));
+            source.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)')
+              .run(`pp_${String(aIdx).padStart(4, '0')}_0`, aId, 'parent', 1000 + aIdx, 1000 + aIdx, JSON.stringify({ type: 'text', text: `reply ${i} ${pad}` }));
+            if (i < siblingCount) {
+              const partId = `pp_${String(aIdx).padStart(4, '0')}_1`;
+              source.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)')
+                .run(partId, aId, 'parent', 1000 + aIdx, 1000 + aIdx, JSON.stringify({
+                  type: 'tool',
+                  callID: `call_${i}`,
+                  tool: 'task',
+                  state: {
+                    status: 'completed',
+                    input: { description: `work ${i}` },
+                    output: 'done',
+                    metadata: { sessionId: `child_${i}` },
+                    time: { start: 1000, end: 1000 + (i + 1) * 100 },
+                  },
+                }));
+              expectedLinks.set(opencodeSessionId(`child_${i}`, source.path), {
+                toolCallId: `${parentSid}:m:${String(aIdx).padStart(6, '0')}:${aId}:p:${partId}:tool:call:call_${i}`,
+                durationMs: (i + 1) * 100,
+              });
+            }
+          }
+          for (let c = 0; c < siblingCount; c++) {
+            upstreamSession(source.db, `child_${c}`, 'session', 'parent');
+            source.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)')
+              .run(`cm_${c}_0`, `child_${c}`, 2000 + c, 2000 + c, JSON.stringify({ role: 'user' }));
+            source.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)')
+              .run(`cp_${c}_0`, `cm_${c}_0`, `child_${c}`, 2000 + c, 2000 + c, JSON.stringify({ type: 'text', text: `child ${c}` }));
+            if (c === 0) {
+              source.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)')
+                .run('cm_0_1', 'child_0', 2500, 2500, JSON.stringify({ role: 'assistant' }));
+              source.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)')
+                .run('cp_0_gc', 'cm_0_1', 'child_0', 2500, 2500, JSON.stringify({
+                  type: 'tool',
+                  callID: 'call_gc',
+                  tool: 'task',
+                  state: {
+                    status: 'completed',
+                    input: { description: 'nested' },
+                    output: 'done',
+                    metadata: { sessionId: 'grandchild_0' },
+                    time: { start: 2500, end: 2950 },
+                  },
+                }));
+              upstreamSession(source.db, 'grandchild_0', 'session', 'child_0');
+              source.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)')
+                .run('gm_0', 'grandchild_0', 2600, 2600, JSON.stringify({ role: 'user' }));
+              source.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)')
+                .run('gp_0', 'gm_0', 'grandchild_0', 2600, 2600, JSON.stringify({ type: 'text', text: 'grandchild' }));
+              expectedLinks.set(opencodeSessionId('grandchild_0', source.path), {
+                toolCallId: `${child0Sid}:m:000001:cm_0_1:p:cp_0_gc:tool:call:call_gc`,
+                durationMs: 450,
+              });
+            }
+          }
+          source.db.exec('COMMIT');
+
+          const expectedParentPayloadRows = msgPairs * 2 + msgPairs * 2 + siblingCount;
+          const trackedInitial = parentReadTrackingProvider(source.dir);
+          const resInitial = indexProviderPlan({
+            db: idx.db,
+            plan: createProviderIndexPlan(idx.db, createProviderRegistry([trackedInitial.provider])),
+            runTransaction: (_label, work) => runWriteTransaction(idx.db, work),
+            onError: (err) => { throw err; },
+          });
+          assert.equal(resInitial.complete, true);
+          assert.equal(
+            trackedInitial.counts.bySession.get('parent'),
+            expectedParentPayloadRows,
+            `V1 (${siblingCount} siblings): parent+children batch reads parent rows once (0 extra child scans)`,
+          );
+          assert.equal(
+            trackedInitial.counts.bySession.get('child_0'),
+            4,
+            `V1 (${siblingCount} siblings): grandchild reuses child_0 dispatch map without rereading child_0`,
+          );
+          for (const [agentId, expected] of expectedLinks) {
+            const row = idx.db.prepare('SELECT parent_tool_use_id, duration_ms FROM subagents WHERE agent_id = ?').get(agentId);
+            assert.equal(row.parent_tool_use_id, expected.toolCallId);
+            assert.equal(row.duration_ms, expected.durationMs);
+          }
+
+          source.db.exec('BEGIN');
+          for (let c = 0; c < siblingCount; c++) {
+            source.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)')
+              .run(`cp_${c}_1`, `cm_${c}_0`, `child_${c}`, 3000 + c, 3000 + c, JSON.stringify({ type: 'text', text: `follow-up ${c}` }));
+          }
+          source.db.exec('COMMIT');
+
+          const trackedCold = parentReadTrackingProvider(source.dir);
+          const resCold = indexProviderPlan({
+            db: idx.db,
+            plan: createProviderIndexPlan(idx.db, createProviderRegistry([trackedCold.provider])),
+            runTransaction: (_label, work) => runWriteTransaction(idx.db, work),
+            onError: (err) => { throw err; },
+          });
+          assert.equal(resCold.complete, true);
+          assert.equal(
+            trackedCold.counts.bySession.get('parent'),
+            expectedParentPayloadRows,
+            `V1 (${siblingCount} dirty siblings): cold parent lookup reads parent once, bounded independent of sibling count`,
+          );
+          for (const [agentId, expected] of expectedLinks) {
+            const row = idx.db.prepare('SELECT parent_tool_use_id, duration_ms FROM subagents WHERE agent_id = ?').get(agentId);
+            assert.equal(row.parent_tool_use_id, expected.toolCallId);
+            assert.equal(row.duration_ms, expected.durationMs);
+          }
+        }
+      } finally {
+        source.db.close();
+        idx.close();
+      }
+    }
+  }
+});
+
+test('OpenCode parent dispatch resolution stays fresh across mid-batch same-ms body-only edits, WAL reuse, non-WAL updates, revert changes, and racing commits', () => {
+  for (const mode of ['wal-reuse', 'delete']) {
+    const source = upstreamStore('v2.0.32');
+    const idx = indexFixture(source.provider);
+    try {
+      if (mode === 'delete') {
+        source.db.exec('PRAGMA journal_mode = DELETE;');
+      }
+      upstreamSession(source.db, 'P', 'session_v2');
+      upstreamSession(source.db, 'C1', 'session_v2', 'P');
+      upstreamSession(source.db, 'C2', 'session_v2', 'P');
+      const makeTask = (id, childId, end) => ({
+        type: 'tool',
+        id,
+        name: 'subagent',
+        state: {
+          status: 'completed',
+          input: { agent: 'explore', prompt: 'run' },
+          output: 'ok',
+          metadata: { sessionID: childId },
+          time: { start: 1000, end },
+        },
+      });
+      upstreamMessage(source.db, 'P', 'm1', 'assistant', 1, {
+        content: [makeTask('call_a', 'C1', 2100), makeTask('call_b', 'C2', 2200)],
+      });
+      upstreamMessage(source.db, 'P', 'm2', 'assistant', 2, {
+        content: [makeTask('call_c', 'C1', 2900)],
+      });
+      upstreamMessage(source.db, 'C1', 'cu1', 'user', 1, { text: 'c1' });
+      upstreamMessage(source.db, 'C2', 'cu2', 'user', 1, { text: 'c2' });
+      if (mode === 'wal-reuse') {
+        // Pre-grow WAL and run non-truncating PASSIVE checkpoint so subsequent writes
+        // reuse existing WAL file space without changing -wal file size.
+        source.db.prepare('UPDATE session_message SET data = ? WHERE id = ?').run(JSON.stringify({ text: 'c1' }), 'cu1');
+        source.db.prepare('UPDATE session_message SET data = ? WHERE id = ?').run(JSON.stringify({ text: 'c2' }), 'cu2');
+        source.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+      }
+
+      const provider = createOpencodeProvider({ rootDir: source.dir, openDatabase: openDb });
+      const units = discover(provider);
+      const unitP = units.find(u => u.meta.rawSessionId === 'P');
+      const unitC1 = units.find(u => u.meta.rawSessionId === 'C1');
+      const unitC2 = units.find(u => u.meta.rawSessionId === 'C2');
+      const parentSid = opencodeSessionId('P', source.path);
+
+      // Warm cache via parent parse, then verify initial child dispatch links.
+      drain(provider.parse(unitP, null));
+      const subOf = unit => drain(provider.parse(unit, null)).values.find(r => r.kind === 'subagent');
+      assert.equal(subOf(unitC1).parent_tool_use_id, `${parentSid}:m:000001:m1:c:0000:tool:call:call_a`);
+      assert.equal(subOf(unitC1).duration_ms, 1100);
+      assert.equal(subOf(unitC2).parent_tool_use_id, `${parentSid}:m:000001:m1:c:0001:tool:call:call_b`);
+      assert.equal(subOf(unitC2).duration_ms, 1200);
+
+      // Same-ms, exact-same-byte-length body-only UPDATE leaving time_updated & revert unchanged:
+      // swaps block order, target children, and durations.
+      const beforePayload = source.db.prepare('SELECT data FROM session_message WHERE id = ?').get('m1').data;
+      const swappedPayload = JSON.stringify({
+        content: [makeTask('call_b', 'C2', 2500), makeTask('call_a', 'C1', 2600)],
+      });
+      assert.equal(Buffer.byteLength(swappedPayload), Buffer.byteLength(beforePayload), 'same-byte-length in-place payload edit');
+      source.db.prepare('UPDATE session_message SET data = ? WHERE id = ?').run(swappedPayload, 'm1');
+
+      assert.equal(
+        subOf(unitC1).parent_tool_use_id,
+        `${parentSid}:m:000001:m1:c:0001:tool:call:call_a`,
+        `${mode}: body-only edit immediately invalidates cached toolCallId`,
+      );
+      assert.equal(subOf(unitC1).duration_ms, 1600, `${mode}: body-only edit immediately invalidates cached durationMs`);
+      assert.equal(subOf(unitC2).parent_tool_use_id, `${parentSid}:m:000001:m1:c:0000:tool:call:call_b`);
+      assert.equal(subOf(unitC2).duration_ms, 1500);
+
+      // Revert update on P cuts off m1, so C1 falls back to m1's first inactive vs m2's inactive;
+      // specifically revert at m1 makes m1 and m2 inactive -> first inactive hit for C1 is still m1,
+      // while removing C1 from m1 and leaving m2 active/inactive proves revert changes re-evaluate.
+      source.db.prepare('UPDATE session_v2 SET revert = ? WHERE id = ?')
+        .run(JSON.stringify({ messageID: 'm2' }), 'P');
+      assert.equal(subOf(unitC1).parent_tool_use_id, `${parentSid}:m:000001:m1:c:0001:tool:call:call_a`);
+      source.db.prepare('UPDATE session_message SET data = ? WHERE id = ?')
+        .run(JSON.stringify({ content: [makeTask('call_b', 'C2', 2500)] }), 'm1');
+      // Now C1 only appears in reverted m2 (inactive fallback).
+      assert.equal(subOf(unitC1).parent_tool_use_id, `${parentSid}:m:000002:m2:c:0000:tool:call:call_c`);
+      assert.equal(subOf(unitC1).duration_ms, 1900);
+    } finally {
+      source.db.close();
+      idx.close();
+    }
+  }
+
+  // Concurrent write racing between BEGIN and first SELECT (snapshot pin) must fail closed.
+  const raceSource = upstreamStore('v2.0.32');
+  try {
+    upstreamSession(raceSource.db, 'P', 'session_v2');
+    upstreamSession(raceSource.db, 'C1', 'session_v2', 'P');
+    const makeTask = (id, end) => ({
+      type: 'tool',
+      id,
+      name: 'subagent',
+      state: {
+        status: 'completed',
+        input: { agent: 'explore', prompt: 'run' },
+        output: 'ok',
+        metadata: { sessionID: 'C1' },
+        time: { start: 1000, end },
+      },
+    });
+    upstreamMessage(raceSource.db, 'P', 'm1', 'assistant', 1, { content: [makeTask('call_old', 2000)] });
+    upstreamMessage(raceSource.db, 'C1', 'cu1', 'user', 1, { text: 'c1' });
+
+    let injectRace = false;
+    let raced = 0;
+    const tracked = parentReadTrackingProvider(raceSource.dir, {
+      onAfterBegin: () => {
+        if (injectRace && raced === 0) {
+          raced++;
+          // Commit BEFORE sourceTables(db) pins SQLite's deferred BEGIN snapshot.
+          raceSource.db.prepare('UPDATE session_message SET data = ? WHERE id = ?')
+            .run(JSON.stringify({ content: [makeTask('call_new', 3500)] }), 'm1');
+        }
+      },
+    });
+    const units = discover(tracked.provider);
+    const unitP = units.find(u => u.meta.rawSessionId === 'P');
+    const unitC1 = units.find(u => u.meta.rawSessionId === 'C1');
+    const parentSid = opencodeSessionId('P', raceSource.path);
+
+    // Warm cache with call_old.
+    drain(tracked.provider.parse(unitP, null));
+    injectRace = true;
+    const sub = drain(tracked.provider.parse(unitC1, null)).values.find(r => r.kind === 'subagent');
+    assert.equal(raced, 1);
+    assert.equal(sub.parent_tool_use_id, `${parentSid}:m:000001:m1:c:0000:tool:call:call_new`);
+    assert.equal(sub.duration_ms, 2500);
+  } finally {
+    raceSource.db.close();
+  }
+});
+
+test('OpenCode failed parent parse never poisons parent dispatch links and destination rollback converges', () => {
+  // 1. V2 malformed parent mid-loop: message 1 launches C1, message 2 throws, message 3 launches C2.
+  const v2 = upstreamStore('v2.0.32');
+  const idxV2 = indexFixture(v2.provider);
+  try {
+    upstreamSession(v2.db, 'P', 'session_v2');
+    upstreamSession(v2.db, 'C1', 'session_v2', 'P');
+    upstreamSession(v2.db, 'C2', 'session_v2', 'P');
+    const task = (id, childId) => ({
+      type: 'tool',
+      id,
+      name: 'subagent',
+      state: { status: 'completed', input: { agent: 'explore' }, output: 'ok', metadata: { sessionID: childId } },
+    });
+    upstreamMessage(v2.db, 'P', 'm1', 'assistant', 1, { content: [task('call_c1', 'C1')] });
+    v2.db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)').run('m2', 'P', 'assistant', 2, 1000, 1000, '{');
+    upstreamMessage(v2.db, 'P', 'm3', 'assistant', 3, { content: [task('call_c2', 'C2')] });
+    upstreamMessage(v2.db, 'C1', 'cu1', 'user', 1, { text: 'c1' });
+    upstreamMessage(v2.db, 'C2', 'cu2', 'user', 1, { text: 'c2' });
+
+    const provider = createOpencodeProvider({ rootDir: v2.dir, openDatabase: openDb });
+    const units = discover(provider);
+    const unitP = units.find(u => u.meta.rawSessionId === 'P');
+    const unitC1 = units.find(u => u.meta.rawSessionId === 'C1');
+    const unitC2 = units.find(u => u.meta.rawSessionId === 'C2');
+    const parentSid = opencodeSessionId('P', v2.path);
+
+    // P throws mid-loop on m2; must NOT populate partial cache missing C2.
+    assert.throws(() => drain(provider.parse(unitP, null)), /invalid JSON payload/);
+    const sub1 = drain(provider.parse(unitC1, null)).values.find(r => r.kind === 'subagent');
+    const sub2 = drain(provider.parse(unitC2, null)).values.find(r => r.kind === 'subagent');
+    assert.equal(sub1.parent_tool_use_id, `${parentSid}:m:000001:m1:c:0000:tool:call:call_c1`);
+    assert.equal(sub2.parent_tool_use_id, `${parentSid}:m:000003:m3:c:0000:tool:call:call_c2`);
+
+    // Repair m2 and verify full index converges, then exercise destination rollback + retry.
+    v2.db.prepare('UPDATE session_message SET data = ? WHERE id = ?')
+      .run(JSON.stringify({ content: [{ type: 'text', text: 'repaired' }] }), 'm2');
+    assert.equal(idxV2.run().result.complete, true);
+    assert.equal(
+      idxV2.db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id = ?').get(opencodeSessionId('C2', v2.path)).parent_tool_use_id,
+      `${parentSid}:m:000003:m3:c:0000:tool:call:call_c2`,
+    );
+
+    // Retarget m1 so C2 moves to block 0000 of m1, fail parent commit, then retry.
+    v2.db.prepare('UPDATE session_message SET data = ? WHERE id = ?')
+      .run(JSON.stringify({ content: [task('call_c2_new', 'C2'), task('call_c1_new', 'C1')] }), 'm1');
+    v2.db.prepare('UPDATE session_message SET data = ? WHERE id = ?')
+      .run(JSON.stringify({ content: [{ type: 'text', text: 'no launch' }] }), 'm3');
+    const rolledBack = indexProviderPlan({
+      db: idxV2.db,
+      plan: createProviderIndexPlan(idxV2.db, createProviderRegistry([v2.provider])),
+      runTransaction: (_label, work) => runWriteTransaction(idxV2.db, work),
+      onPersisted: (item) => {
+        if (item.unit.meta.rawSessionId === 'P') throw new Error('synthetic destination rollback');
+      },
+      onError: () => 'skip',
+    });
+    assert.equal(rolledBack.complete, false);
+    assert.equal(
+      idxV2.db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id = ?').get(opencodeSessionId('C1', v2.path)).parent_tool_use_id,
+      `${parentSid}:m:000001:m1:c:0000:tool:call:call_c1`,
+      'rolled-back parent preserves prior committed child links',
+    );
+    assert.equal(idxV2.run().result.complete, true);
+    assert.equal(
+      idxV2.db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id = ?').get(opencodeSessionId('C1', v2.path)).parent_tool_use_id,
+      `${parentSid}:m:000001:m1:c:0001:tool:call:call_c1_new`,
+    );
+    assert.equal(
+      idxV2.db.prepare('SELECT parent_tool_use_id FROM subagents WHERE agent_id = ?').get(opencodeSessionId('C2', v2.path)).parent_tool_use_id,
+      `${parentSid}:m:000001:m1:c:0000:tool:call:call_c2_new`,
+    );
+  } finally {
+    v2.db.close();
+    idxV2.close();
+  }
+
+  // 2. V1 malformed part mid-loop does not poison cache for sibling parsed after corrupt part.
+  const v1 = upstreamStore('v1.19.3');
+  try {
+    upstreamSession(v1.db, 'P');
+    upstreamSession(v1.db, 'C1', 'session', 'P');
+    upstreamSession(v1.db, 'C2', 'session', 'P');
+    v1.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run('m1', 'P', 1000, 1000, JSON.stringify({ role: 'assistant' }));
+    v1.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run('p1', 'm1', 'P', 1000, 1000, JSON.stringify({
+      type: 'tool', callID: 'c1', tool: 'task', state: { status: 'completed', input: {}, output: 'ok', metadata: { sessionId: 'C1' } },
+    }));
+    v1.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run('p2_bad', 'm1', 'P', 1001, 1001, '{');
+    v1.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run('p3', 'm1', 'P', 1002, 1002, JSON.stringify({
+      type: 'tool', callID: 'c2', tool: 'task', state: { status: 'completed', input: {}, output: 'ok', metadata: { sessionId: 'C2' } },
+    }));
+    for (const id of ['C1', 'C2']) {
+      v1.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run(`u_${id}`, id, 2000, 2000, JSON.stringify({ role: 'user' }));
+    }
+
+    const provider = createOpencodeProvider({ rootDir: v1.dir, openDatabase: openDb });
+    const units = discover(provider);
+    const parentSid = opencodeSessionId('P', v1.path);
+    assert.throws(() => drain(provider.parse(units.find(u => u.meta.rawSessionId === 'P'), null)), /invalid JSON payload/);
+    const sub2 = drain(provider.parse(units.find(u => u.meta.rawSessionId === 'C2'), null)).values.find(r => r.kind === 'subagent');
+    assert.equal(sub2.parent_tool_use_id, `${parentSid}:m:000000:m1:p:p3:tool:call:c2`);
+  } finally {
+    v1.db.close();
+  }
+});
+
+test('OpenCode V2 and V1 parent dispatch resolution preserves revert precedence, non-assistant revert anchors, V1 part-level revert, and missing-child null', () => {
+  // 1. V2 with a user-row revert anchor, active-over-inactive precedence, first-inactive fallback, and missing child.
+  const v2 = upstreamStore('v2.0.32');
+  try {
+    upstreamSession(v2.db, 'P', 'session_v2');
+    v2.db.prepare('UPDATE session_v2 SET revert = ? WHERE id = ?')
+      .run(JSON.stringify({ messageID: 'm_user_cut' }), 'P');
+    for (const id of ['C_both', 'C_inactive', 'C_dup', 'C_missing']) {
+      upstreamSession(v2.db, id, 'session_v2', 'P');
+      upstreamMessage(v2.db, id, `u_${id}`, 'user', 0, { text: id });
+    }
+    const call = (id, childId, end, input = { agent: 'explore' }) => ({
+      type: 'tool',
+      id,
+      name: 'subagent',
+      state: { status: 'completed', input, output: 'ok', metadata: { sessionID: childId }, time: { start: 1000, end } },
+    });
+    upstreamMessage(v2.db, 'P', 'm_active_1', 'assistant', 1, {
+      content: [
+        call('dup_first', 'C_dup', 1500),
+        call('dup_second', 'C_dup', 1900),
+        call('both_active', 'C_both', 1600),
+        // Follow-up with non-empty sessionID must never link C_missing.
+        call('followup_missing', 'C_missing', 1700, { sessionID: 'C_missing', prompt: 'continue' }),
+      ],
+    });
+    // Revert anchor is a user message (skipped by the assistant-only scan).
+    upstreamMessage(v2.db, 'P', 'm_user_cut', 'user', 2, { text: 'revert boundary user row' });
+    upstreamMessage(v2.db, 'P', 'm_inactive_1', 'assistant', 3, {
+      content: [
+        call('both_inactive', 'C_both', 9000),
+        call('inact_first', 'C_inactive', 2200),
+        call('inact_second', 'C_inactive', 2800),
+      ],
+    });
+
+    const parentSid = opencodeSessionId('P', v2.path);
+    // Test both warm (parent parsed first) and cold (children parsed without parsing parent) paths.
+    for (const warm of [true, false]) {
+      const provider = createOpencodeProvider({ rootDir: v2.dir, openDatabase: openDb });
+      const units = discover(provider);
+      if (warm) drain(provider.parse(units.find(u => u.meta.rawSessionId === 'P'), null));
+      const subOf = id => drain(provider.parse(units.find(u => u.meta.rawSessionId === id), null)).values.find(r => r.kind === 'subagent');
+
+      assert.equal(subOf('C_both').parent_tool_use_id, `${parentSid}:m:000001:m_active_1:c:0002:tool:call:both_active`, `warm=${warm}`);
+      assert.equal(subOf('C_both').duration_ms, 600, `warm=${warm}`);
+      assert.equal(subOf('C_dup').parent_tool_use_id, `${parentSid}:m:000001:m_active_1:c:0000:tool:call:dup_first`, `warm=${warm}`);
+      assert.equal(subOf('C_dup').duration_ms, 500, `warm=${warm}`);
+      assert.equal(subOf('C_inactive').parent_tool_use_id, `${parentSid}:m:000003:m_inactive_1:c:0001:tool:call:inact_first`, `warm=${warm}`);
+      assert.equal(subOf('C_inactive').duration_ms, 1200, `warm=${warm}`);
+      assert.equal(subOf('C_missing').parent_tool_use_id, null, `warm=${warm}`);
+    }
+  } finally {
+    v2.db.close();
+  }
+
+  // 2. V2 NULL/BINARY tie-break equivalence against SQLite ORDER BY seq, time_created, id.
+  const tieDir = makeTempDir('opencode-v2-tie-');
+  const tiePath = join(tieDir, 'opencode.db');
+  const tieDb = new DatabaseSync(tiePath);
+  try {
+    tieDb.exec(`
+      CREATE TABLE session_v2 (
+        id text PRIMARY KEY, project_id text, parent_id text, directory text, title text, version text,
+        revert text, cost real, tokens_input integer, tokens_output integer, tokens_reasoning integer,
+        tokens_cache_read integer, tokens_cache_write integer, agent text, model text,
+        time_created integer, time_updated integer, time_archived integer
+      );
+      CREATE TABLE session_message (
+        id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer,
+        time_created integer, time_updated integer, data text NOT NULL
+      );
+    `);
+    tieDb.prepare('INSERT INTO session_v2 (id, directory, version, revert, time_created, time_updated) VALUES (?,?,?,?,?,?)')
+      .run('P', '/work', '2.0.32', JSON.stringify({ messageID: 'a_cut' }), 1000, 1000);
+    tieDb.prepare('INSERT INTO session_v2 (id, parent_id, directory, version, time_created, time_updated) VALUES (?,?,?,?,?,?)')
+      .run('C', 'P', '/work', '2.0.32', 1000, 1000);
+    const launch = (callId, end) => JSON.stringify({
+      content: [{ type: 'tool', id: callId, name: 'subagent', state: { status: 'completed', input: {}, output: 'ok', metadata: { sessionID: 'C' }, time: { start: 1000, end } } }],
+    });
+    // Same seq=1, same time_created=1000: SQLite BINARY sorts 'B_before' (0x42) < 'a_cut' (0x61) < 'z_after' (0x7a).
+    tieDb.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)').run('B_before', 'P', 'assistant', 1, 1000, 1000, launch('call_B', 1400));
+    tieDb.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)').run('a_cut', 'P', 'user', 1, 1000, 1000, JSON.stringify({ text: 'cut' }));
+    tieDb.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)').run('z_after', 'P', 'assistant', 1, 1000, 1000, launch('call_z', 9900));
+    tieDb.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)').run('c1', 'C', 'user', 1, 1000, 1000, JSON.stringify({ text: 'child' }));
+    tieDb.close();
+
+    const parentSid = opencodeSessionId('P', tiePath);
+    for (const warm of [true, false]) {
+      const provider = createOpencodeProvider({ rootDir: tieDir, openDatabase: openDb });
+      const units = discover(provider);
+      if (warm) drain(provider.parse(units.find(u => u.meta.rawSessionId === 'P'), null));
+      const sub = drain(provider.parse(units.find(u => u.meta.rawSessionId === 'C'), null)).values.find(r => r.kind === 'subagent');
+      assert.equal(sub.parent_tool_use_id, `${parentSid}:m:000001:B_before:c:0000:tool:call:call_B`, `BINARY tie-break warm=${warm}`);
+      assert.equal(sub.duration_ms, 400);
+    }
+  } finally {
+    try { tieDb.close(); } catch { /* already closed on success path */ }
+  }
+
+  // 3. V1 part-level revert and exact mIdx ordinal preservation across interleaved user messages.
+  const v1 = upstreamStore('v1.19.3');
+  try {
+    upstreamSession(v1.db, 'P');
+    v1.db.prepare('UPDATE session SET revert = ? WHERE id = ?')
+      .run(JSON.stringify({ messageID: 'm2_asst', partID: 'p2_cut' }), 'P');
+    for (const id of ['C_both', 'C_inact', 'C_missing']) {
+      upstreamSession(v1.db, id, 'session', 'P');
+      v1.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run(`u_${id}`, id, 2000, 2000, JSON.stringify({ role: 'user' }));
+    }
+    // Two user messages before assistant message m2_asst -> m2_asst MUST have ordinal mIdx=2 (m:000002).
+    v1.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run('m0_user', 'P', 1000, 1000, JSON.stringify({ role: 'user', text: 'u0' }));
+    v1.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run('m1_user', 'P', 1010, 1010, JSON.stringify({ role: 'user', text: 'u1' }));
+    v1.db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run('m2_asst', 'P', 1020, 1020, JSON.stringify({ role: 'assistant' }));
+    const v1Part = (callID, childId, end) => JSON.stringify({
+      type: 'tool',
+      callID,
+      tool: 'task',
+      state: { status: 'completed', input: { description: childId }, output: 'ok', metadata: { sessionId: childId }, time: { start: 1000, end } },
+    });
+    v1.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run('p1_active', 'm2_asst', 'P', 1020, 1020, v1Part('call_act', 'C_both', 1300));
+    v1.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run('p2_cut', 'm2_asst', 'P', 1021, 1021, v1Part('call_inact_1', 'C_inact', 1800));
+    v1.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run('p3_after', 'm2_asst', 'P', 1022, 1022, v1Part('call_both_inact', 'C_both', 9900));
+    v1.db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run('p4_after', 'm2_asst', 'P', 1023, 1023, v1Part('call_inact_2', 'C_inact', 9800));
+
+    const parentSid = opencodeSessionId('P', v1.path);
+    for (const warm of [true, false]) {
+      const provider = createOpencodeProvider({ rootDir: v1.dir, openDatabase: openDb });
+      const units = discover(provider);
+      if (warm) drain(provider.parse(units.find(u => u.meta.rawSessionId === 'P'), null));
+      const subOf = id => drain(provider.parse(units.find(u => u.meta.rawSessionId === id), null)).values.find(r => r.kind === 'subagent');
+
+      assert.equal(subOf('C_both').parent_tool_use_id, `${parentSid}:m:000002:m2_asst:p:p1_active:tool:call:call_act`, `V1 warm=${warm}`);
+      assert.equal(subOf('C_both').duration_ms, 300);
+      assert.equal(subOf('C_inact').parent_tool_use_id, `${parentSid}:m:000002:m2_asst:p:p2_cut:tool:call:call_inact_1`, `V1 warm=${warm}`);
+      assert.equal(subOf('C_inact').duration_ms, 800);
+      assert.equal(subOf('C_missing').parent_tool_use_id, null, `V1 warm=${warm}`);
+    }
+  } finally {
+    v1.db.close();
+  }
+});
